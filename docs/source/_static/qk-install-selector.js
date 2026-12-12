@@ -33,15 +33,17 @@
     '    <button type="button" class="qk-opt" data-value="3.11">3.11</button>',
     '    <button type="button" class="qk-opt" data-value="3.12">3.12</button>',
     '    <button type="button" class="qk-opt qk-active" data-value="3.13">3.13</button>',
+    '    <button type="button" class="qk-opt" data-value="3.14">3.14</button>',
     '  </div>',
     '</div>',
     '<div class="qk-row">',
     '  <div class="qk-label">Compute Platform</div>',
     '  <div class="qk-options" data-group="platform">',
     '    <button type="button" class="qk-opt qk-active" data-value="cpu">CPU</button>',
-    '    <button type="button" class="qk-opt" data-value="cu128">CUDA 12.8</button>',
-    '    <button type="button" class="qk-opt" data-value="rocm71">ROCm 7.1</button>',
-    '    <button type="button" class="qk-opt" data-value="rocm72">ROCm 7.2</button>',
+    '    <button type="button" class="qk-opt" data-value="cu132">CUDA 13.2</button>',
+    '    <button type="button" class="qk-opt" data-value="cu126">CUDA 12.6</button>',
+    '    <button type="button" class="qk-opt" data-value="rocm714">ROCm 7.14</button>',
+    '    <button type="button" class="qk-opt" data-value="rocm102">ROCm 10.2</button>',
     '  </div>',
     '</div>',
     '<div class="qk-row qk-cmd-row">',
@@ -63,17 +65,19 @@
     btn.classList.add("qk-active");
   }
 
-  var PREBUILT_PY = ["3.11", "3.12", "3.13"];
+  var PREBUILT_PY = ["3.11", "3.12", "3.13", "3.14"];
 
   function applyConstraints(root) {
     var os = selected(root, "os");
     var python = selected(root, "python");
     var platBtns = root.querySelectorAll('[data-group="platform"] .qk-opt');
 
-    // ROCm builds are Linux-only.
+    // CUDA 13.2 and ROCm 7.14 builds are Linux-only and CUDA 12.6 builds Windows-only; ROCm 10.2
+    // (PyTorch from AMD's package index) is built for both (see "Supported Platforms").
     platBtns.forEach(function (b) {
       var v = b.getAttribute("data-value");
-      var disabled = (os === "windows" && (v === "rocm71" || v === "rocm72"));
+      var disabled = (os === "windows" && (v === "cu132" || v === "rocm714")) ||
+                     (os !== "windows" && v === "cu126");
       b.classList.toggle("qk-disabled", disabled);
       if (disabled && b.classList.contains("qk-active")) {
         b.classList.remove("qk-active");
@@ -81,7 +85,7 @@
       }
     });
 
-    // Pre-built wheels need PyTorch 2.10+ and Python 3.11-3.13; otherwise fall back to universal.
+    // Pre-built wheels need PyTorch 2.10+ and Python 3.11-3.14; otherwise fall back to universal.
     var torch = selected(root, "torch");
     var prebuiltBtn = root.querySelector('[data-group="wheel"] [data-value="prebuilt"]');
     var prebuiltDisabled = (torch !== "2.10+") || (PREBUILT_PY.indexOf(python) === -1);
@@ -100,6 +104,14 @@
 
     if (wheel === "prebuilt") {
       outEl.textContent = "pip install amd-quark --extra-index-url https://pypi.amd.com/quark/" + platform + "/simple";
+    } else if (platform === "rocm102") {
+      // With AMD's ROCm 10.2 PyTorch (Windows, or Linux) the universal wheel's first-import kernel
+      // build needs the ROCm SDK matching it (see "AMD GPUs Supported by the Pre-built ROCm Wheels").
+      outEl.textContent = [
+        'pip install "rocm[devel]==10.2.0" --index-url https://stable.repo.amd.com/rocm/whl-next/',
+        "rocm-sdk init",
+        "pip install amd-quark"
+      ].join("\n");
     } else {
       outEl.textContent = "pip install amd-quark";
     }

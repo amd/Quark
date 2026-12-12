@@ -39,7 +39,7 @@ float16: [-65504, 65504]
 
 bfloat16: [-3.4e38, 3.4e38]
 
-For *(x / y_scale)*, it rounds to the nearest even for types. Refer to https://en.wikipedia.org/wiki/Rounding for details.
+For *(x / y_scale)*, the rounding behavior when converting to bfloat16 is controlled by the ``round_mode`` attribute. For integer types, it always rounds to the nearest even. Refer to https://en.wikipedia.org/wiki/Rounding for details.
 
 *y_zero_point* and *y* must have the same type. *y_zero_point* is usually not used for quantization to float16 and bfloat16 types, but the quantization formula remains the same for consistency, and the type of the attribute *y_zero_point* still determines the quantization type. *x* and *y_scale* are allowed to have different types. The type of *y_scale* determines the precision of the division operation between *x* and *y_scale*, unless the precision attribute is specified.
 
@@ -55,6 +55,16 @@ Attributes
 **axis - INT** (default is '1'):
 
 (Optional) The axis of the dequantizing dimension of the input tensor. Used only for per-axis/per-channel quantization. Negative value means counting dimensions from the back. Accepted range is *[-r, r-1]* where *r = rank(input)*. When the rank of the input is 1, per-tensor/per-layer quantization is applied, rendering the axis unnecessary in this scenario.
+
+**round_mode - STRING** (default is 'half_even'):
+
+(Optional) Rounding mode. This setting is only effective for bfloat16 quantization on CPU. For other integer data types or on other hardware (CUDA/ROCm), it is fixed to the default. Accepted values:
+
+- ``'up'``: Round away from zero.
+- ``'down'``: Round toward zero (truncate).
+- ``'nearest'``: Round to nearest, ties toward positive infinity.
+- ``'half_up'``: Round to nearest, ties away from zero (symmetric inf).
+- ``'half_even'``: Round to nearest, ties to even (IEEE 754 default rounding mode).
 
 Inputs
 ``````

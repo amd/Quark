@@ -93,7 +93,7 @@ FP16->BF16
     python -m quark.onnx.tools.convert_fp16_to_bf16 --input $FLOAT_16_ONNX_MODEL_PATH --output $BFLOAT_16_ONNX_MODEL_PATH --format customqdq
 
 .. note::
-    When inference with ONNXRuntime, you need to register the custom OPs so(Linux) or dll(Windows) file in the ORT session options.
+    When inference with ONNXRuntime, you need to register the custom OPs so (Linux) or pyd (Windows; dll with PyTorch older than 2.10) file in the ORT session options.
 
 .. code:: python
 

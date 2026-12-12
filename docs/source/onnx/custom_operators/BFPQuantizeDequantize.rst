@@ -58,7 +58,22 @@ Attributes
 
 **convert_to_bfloat_before_bfp - INT** (default is '0'):
 
-(Optional) Convert the input tensor to bfloat16 before converting to BFP or MX if set to 1. This is a custom option for specific kernels.
+(Optional) Controls optional bfloat16 pre-conversion. Accepted values:
+
+- ``0``: No pre-conversion; the input is passed directly to BFP/MX quantization.
+- ``1``: Convert the input tensor from float32 to bfloat16 before BFP/MX quantization.
+- ``2``: Convert the input tensor from float32 to bfloat16 and output the result directly, skipping BFP/MX quantization entirely.
+
+The rounding mode for the float32-to-bfloat16 step in modes 1 and 2 is controlled by ``convert_to_bfloat_with_rounding_mode``.
+
+**convert_to_bfloat_with_rounding_mode - INT** (default is '2'):
+
+(Optional) Rounding mode used for the float32-to-bfloat16 pre-conversion step. Only effective when ``convert_to_bfloat_before_bfp`` is set to 1 or 2. Accepted values:
+
+- ``0``: Round half away from zero (symmetric infinite).
+- ``1``: Round half toward positive infinity (ties round up).
+- ``2``: Round half to even (IEEE 754 default rounding mode).
+- ``3``: Round toward zero (truncate).
 
 Table 1. Configurations of commonly used block float-point series data types
 

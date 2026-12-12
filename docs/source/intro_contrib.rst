@@ -64,7 +64,7 @@ By contributing to the ``contrib`` area, you agree to the following responsibili
 
   We will make reasonable efforts to communicate with you before taking such action, but unmaintained code poses risks to the overall project and may need to be removed to protect the integrity of the Quark ecosystem.
 
-* **Release Schedules:** Quark's official release schedule is determined by the Core Team and **is not subject to change based on the readiness or release requirements of** ``contrib`` **contributions**. If you have a time-sensitive customer need that cannot wait for the next official release, please follow the process for `Creating a Quark Private Drop for Customers` in our Wiki. Users can reach out to the Quark team to discuss how to use our **private drop mechanism** to create a non-official development version. This approach unblocks immediate customer needs while we collaborate to streamline the contribution for inclusion in the next stable release.
+* **Release Schedules:** Quark's official release schedule is determined by the Core Team and **is not subject to change based on the readiness or release requirements of** ``contrib`` **contributions**. If you have a time-sensitive customer need that cannot wait for the next official release, please follow the process described in `Creating Quark private drops for customers <https://amd.atlassian.net/wiki/spaces/Q/pages/997657424/Creating+Quark+private+drops+for+customers>`_. Users can reach out to the Quark team to discuss how to use our **private drop mechanism** to create a non-official development version. This approach unblocks immediate customer needs while we collaborate to streamline the contribution for inclusion in the next stable release.
 
 * **Legal Responsibility:** All code, including contributions to the ``contrib`` area, must pass a legal review conducted by AMD's Legal department. You are responsible for ensuring your code complies with all applicable licenses and resolving any legal issues identified during the review process before your code can be merged.
 
@@ -98,9 +98,11 @@ E.g., for taking ownership for ``your-component-name``:
 
     /quark/contrib/your-component-name @your-github-username
 
+* **Draft release notes:** If your contribution adds a feature or deprecates code, you **must** draft a corresponding entry in ``docs/source/release_notes.md`` as part of your PR, following the *Update release notes* guidelines in the main ``CONTRIBUTING.md`` file. Add your entry under the current release, in the section matching your component's backend.
+
 * **Contribution Guidelines:** For general development guidelines, including information on setting up your environment, writing tests, and submitting a pull request, please refer to the main ``CONTRIBUTING.md`` file in the repository.
 
-* **Contributing an algorithm (optional):** If you are contributing a quantization algorithm for the PyTorch backend, Quark provides ``QuarkAlgorithm`` — a wrapper that lets your code live in your own component directory instead of being threaded into Quark's core files. Follow :doc:`How to Add a New contrib Algorithm <contrib_add_algorithm>`, which explains how to package and register your algorithm.
+* **Contributing an algorithm (optional):** If you are contributing a quantization algorithm for the PyTorch or ONNX backend, Quark provides ``QuarkAlgorithm`` — a processor base class that lets your code live in your own component directory instead of being threaded into Quark's core files. Follow :doc:`How to Add a New contrib Algorithm <contrib_add_algorithm>`, which explains how to package and register your algorithm.
 
 * **Update the ``.gitignore``:** If your contribution includes files that should not be tracked by Git, you must update the ``.gitignore`` file in your component's directory. This ensures that temporary files, build artifacts, or other non-essential files are not included in the repository.
 
@@ -117,7 +119,23 @@ Each ``contrib`` component is expected to include its own dedicated tests to ens
 
 * **Test Quality:** Your unit tests must be fast, small, and achieve the **minimum code coverage threshold required by Quark**. Failure to meet the coverage threshold **will block your contribution from being merged**. Please refer to the general ``CONTRIBUTING.md`` guidelines and test's ``README.md`` (aka ``test/README.md``) for the specific coverage requirements and other testing policies.
 
-* **CI/CD Integration:** To integrate your tests into Quark's continuous integration/continuous deployment (CI/CD) workflows and scripts, you **must consult with a DevOps engineer** from the Quark Core Team. They will assist in updating the infrastructure to properly run your tests.
+* **CI/CD Integration:** Your tests run automatically. The pull-request pipeline runs every ``quark/contrib/*/test/`` folder in Quark's standard test environment, so a component whose tests only need that environment needs **no CI change at all**. Do not add packages to that run, from ``conftest.py`` or any other way. If some of your tests need packages that environment does not provide, skip those tests at module level when the packages are missing (see below), so the shared run stays green and still runs the rest of your tests, and add a standalone workflow for your contribution, as described in :ref:`the CI/CD section <running_cicd_contribution>`, that installs those packages and runs your tests. Never edit the shared CI workflows or scripts for this. You **must consult with a DevOps engineer** from the Quark Core Team, who reviews and approves your workflow.
+
+**What Goes in Your** ``conftest.py``:
+
+Your ``test/conftest.py`` is loaded in the same test run as the other components' tests, so keep it small and free of side effects.
+
+Do:
+
+* Define the fixtures and helpers your tests share.
+* Keep every module-level import of ``conftest.py`` importable in Quark's standard test environment.
+
+Don't:
+
+* Don't skip or stop tests from ``conftest.py``: doing so there ends the whole test run, including the other components' tests. Skip at module level, in the test modules that need the missing dependency.
+* Don't hide your whole ``test`` folder when a dependency is missing: the tests that do not need it must keep running.
+* Don't install packages from ``conftest.py``. New packages are installed by your contribution's own workflow.
+* Don't change state that other components' tests can see, such as environment variables or global settings.
 
 .. _documenting_contribution:
 
@@ -174,6 +192,10 @@ This labeling convention ensures clear separation between core Quark infrastruct
 Creating Workflows
 """""""""""""""""""
 
+Most contributions need **no workflow at all**: the pull-request pipeline already runs every ``quark/contrib/*/test/`` folder. Add a workflow only when your tests need something that shared run does not provide (any package Quark's test environment does not have, component-specific environment variables, a different GPU count), or when you run something other than unit tests (a nightly benchmark on your own runners, for example).
+
+**A contribution uses its own workflow, and never changes a core one.** The shared CI workflows, scripts and actions are maintained by the Quark Core Team for every component at once. A contribution pull request that edits them is rejected in review, however small the change. If a core workflow lacks something you need, open an issue describing the gap; do not patch it in your contribution.
+
 **Workflow File Naming:**
 
 All workflows for contributions must be created in the ``.github/workflows`` folder and must use the following naming convention:
@@ -181,46 +203,95 @@ All workflows for contributions must be created in the ``.github/workflows`` fol
 * **Prefix:** ``contrib__<component_name>__``
 * **Format:** ``contrib__<component_name>__<workflow_description>.yml``
 
-For example, if your component is named ``my-component`` and you're creating a test workflow, the file should be named:
-``contrib__my-component__test.yml``
+For example, if your component is named ``my-component`` and you're creating a unit-test workflow, the file should be named:
+``contrib__my-component__unittest.yml``
 
 This naming convention makes it immediately clear that the workflow belongs to a specific contribution and distinguishes it from core Quark workflows.
 
-**Workflow Approval:**
+**Your Workflow Is Self-Contained:**
 
-**All new workflow files must be approved by Quark DevOps** before they can be merged into the repository. When submitting a pull request that includes new workflow files:
+Everything specific to your component lives in your workflow file and in your component directory:
 
-1. **Notify DevOps:** Explicitly mention in your pull request that you are adding new CI/CD workflows.
-2. **Provide Details:** Include information about:
-   * What the workflow does
-   * What runners/labels it requires
-   * Expected execution time
-   * Any special hardware or software requirements
-3. **Wait for Approval:** Do not merge the pull request until Quark DevOps has reviewed and approved the workflow configuration.
+* **Triggers:** react to ``pull_request`` yourself, scoped with ``paths:`` to your component directories (``quark/contrib/<component_name>/**``, ``examples/contrib/<component_name>/**``, ``tutorials/contrib/<component_name>/**``) and to the workflow file itself, plus ``workflow_dispatch``. Your check reports on its own, separately from the core checks, and Quark DevOps decides whether to make it required for merging.
 
-**Example Workflow Structure:**
+* **Reuse core building blocks by calling them, not by editing them.** Your workflow may use the same Quark CI image, shared actions and test entry point as the core workflows; ask Quark DevOps which ones fit your case. Pass your component's settings to the tests as environment variables.
 
-Here's an example of how a contribution workflow might be structured:
+* **New packages need your own workflow.** Declare them in ``quark/contrib/<component_name>/requirements.txt`` (see :ref:`how_to_contribute_steps`), and install them in your workflow before it runs your tests. Never install them from the tests or ``conftest.py``, and never add them to the shared run. There they are missing, and only the tests that need them are skipped (see :ref:`testing_contribution`).
+
+* **Your component imports without its optional dependencies.** Only the features that need a dependency may require it. Load those features lazily, and when the dependency is missing, raise an error that says how to install it.
+
+* **Coverage.** The shared pull-request run measures the coverage of all of ``quark/contrib`` without your extra dependencies, so code that only runs with them counts as uncovered there. Keep that code thin, and check its coverage in your own workflow, which has the dependency, with the same threshold.
+
+* **Do not trust pull-request data.** Never put values a pull request controls, such as the branch name or the title, into a shell command. Pass them as environment variables and quote them where they are used.
+
+* **No credentials in the workflow file.** Index URLs, package names and version pins are fine; tokens and passwords are not. If your dependency source needs authentication, arrange an organization secret with Quark DevOps.
+
+* **Runners:** Quark's shared ``ROCm`` and ``CUDA`` runners may only be used with Quark DevOps agreement, since every contribution workflow competes with the core ones for them. Otherwise run on partner-provided runners with your ``contrib-<component_name>-*`` labels (see above).
+
+A unit-test workflow for ``my-component`` has this shape:
 
 .. code-block:: yaml
 
-    name: contrib__my-component__test
+    name: contrib__my-component__unittest
 
     on:
       pull_request:
+        branches: ['release/**', 'main']
         paths:
+          - '.github/workflows/contrib__my-component__unittest.yml'
           - 'quark/contrib/my-component/**'
-      push:
-        branches: [main]
-        paths:
-          - 'quark/contrib/my-component/**'
+          - 'examples/contrib/my-component/**'
+          - 'tutorials/contrib/my-component/**'
+      workflow_dispatch:
+
+    permissions:
+      contents: read
 
     jobs:
-      test:
-        runs-on: contrib-my-component-cpu
+      test-my-component:
+        runs-on: contrib-my-component-rocm
         steps:
-          - uses: actions/checkout@v4
-          # ... your test steps here
+          - uses: actions/checkout@v7
+          # Set up Quark's test environment with the shared building blocks
+          # Quark DevOps points you to.
+          - name: Install my-component's extra packages
+            run: python -m pip install -r quark/contrib/my-component/requirements.txt
+          - name: Run my-component tests
+            run: python -m pytest quark/contrib/my-component/test
+
+**Workflows Other Than Unit Tests:**
+
+A nightly benchmark or a long-running validation is an ordinary workflow with its own ``schedule`` or ``workflow_dispatch`` trigger. Run it on your ``contrib-<component_name>-*`` runner labels and keep it independent of the pull-request pipeline:
+
+.. code-block:: yaml
+
+    name: contrib__my-component__nightly-benchmark
+
+    on:
+      schedule:
+        - cron: '17 3 * * *'
+      workflow_dispatch:
+
+    jobs:
+      benchmark:
+        runs-on: contrib-my-component-rocm
+        steps:
+          - uses: actions/checkout@v7
+          # ... your steps here
+
+**Workflow Approval:**
+
+**All new or changed workflow files must be approved by Quark DevOps** before they can be merged into the repository. Following this guide does not replace that review: a pull request that adds or changes a contribution workflow is not merged without Quark DevOps approval, however closely the workflow follows these rules. When submitting a pull request that includes new or changed workflow files:
+
+1. **Notify DevOps:** Explicitly mention in your pull request that you are adding new CI/CD workflows.
+2. **Provide Details:** Include information about:
+
+   * What the workflow does
+   * What runners/labels it requires, and whether it needs Quark's shared GPU runners
+   * Expected execution time
+   * Any special hardware or software requirements, and every variable the workflow injects into the test container
+
+3. **Wait for Approval:** Do not merge the pull request until Quark DevOps has reviewed and approved the workflow configuration.
 
 Creating Reusable Actions
 """""""""""""""""""""""""
@@ -241,7 +312,7 @@ For example, if your component is named ``my-component`` and you're creating a s
 
 **Action Approval:**
 
-**The same approval policy applies to reusable actions as workflows.** All new reusable action directories and files must be approved by Quark DevOps before they can be merged into the repository. When submitting a pull request that includes new reusable actions:
+**The same approval policy applies to reusable actions as workflows.** All new or changed reusable action directories and files must be approved by Quark DevOps before they can be merged into the repository. When submitting a pull request that includes new or changed reusable actions:
 
 1. **Notify DevOps:** Explicitly mention in your pull request that you are adding new reusable actions.
 2. **Provide Details:** Include information about:

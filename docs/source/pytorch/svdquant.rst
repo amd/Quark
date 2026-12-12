@@ -165,6 +165,14 @@ for complete, validated SDXL / SD3 / Flux examples, and
 :doc:`xDiT Inference with Quark Quantization <example_quark_torch_xdit>`
 for running quantized diffusion models with multi-GPU distributed inference.
 
+Some models cannot go through ``SVDQuantProcessor`` at all: they have no diffusers
+pipeline, or the serving stack builds them out of something other than
+``nn.Linear``.  For those, the same smoothing and SVD can be applied offline to the
+checkpoint instead.  See
+:doc:`MiniMax-H3 W4A8 SVDQuant for vLLM-Omni <example_quark_torch_minimax_h3_w4a8>`
+for a worked example that exports a calibrated W4A8 SVDQuant checkpoint for a
+video-generation DiT with pre-fused QKV and gate/up projections.
+
 Native inference (MXFP4)
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 

@@ -14,6 +14,10 @@ Quark APIs for PyTorch
    Pruning <../autoapi/quark/torch/pruning/api/index>
    Quantization <../autoapi/quark/torch/quantization/api/index>
    Export <../autoapi/quark/torch/export/api/index>
+   QAT and QAD Training <../autoapi/quark/torch/training/api/index>
+   QAD Losses <../autoapi/quark/torch/training/api/losses/index>
+   Learned Quantization Parameters <../autoapi/quark/torch/training/api/learned_qparams/index>
+   Training Datasets <../autoapi/quark/torch/datasets/api/index>
    Pruner Configuration <../autoapi/quark/torch/pruning/config/index>
    Quantizer Configuration <../autoapi/quark/torch/quantization/config/config/index>
    Quantizer Template <../autoapi/quark/torch/quantization/config/template/index>

@@ -102,11 +102,13 @@ In addition to the INT8/UINT8, the quark.onnx supports quantizing models to othe
 +----------------------+------------------+
 | MXInt8               | MXInt8Spec       |
 +----------------------+------------------+
+| FP8E4M3FN            | FP8E4M3FNSpec    |
++----------------------+------------------+
 
 
 .. note::
 
-   BFP16 and MX data types use custom ops. When inference with ONNX Runtime, we need to register the custom op's so(Linux) or dll(Windows) file in the ORT session options.
+   BFP16 and MX data types use custom ops. When inference with ONNX Runtime, we need to register the custom op's so (Linux) or pyd (Windows; dll with PyTorch older than 2.10) file in the ORT session options.
 
 .. code:: python
 

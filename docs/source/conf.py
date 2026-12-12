@@ -65,7 +65,9 @@ extensions = [
     'breathe',
     'myst_nb',
     'notfound.extension',
+    'quark_cli_support',
     'quark_version_substitution',
+    'quark_theme_metadata',
     'sphinx_design',
     'sphinx.ext.autodoc',
     'sphinx.ext.coverage',
@@ -74,6 +76,7 @@ extensions = [
     'sphinx.ext.graphviz',
     'sphinx.ext.intersphinx',
     'sphinx.ext.mathjax',
+    'sphinx.ext.napoleon',
     'sphinx.ext.ifconfig',
     'sphinx.ext.todo',
     'sphinx.ext.viewcode',
@@ -87,6 +90,8 @@ autoapi_options = ["members", "show-module-summary"]
 autoapi_ignore = [
     '*/quark/contrib/*',
     '*/quark/skills.py',
+    # Private Quant-Perf skill assets: standalone helper scripts, not API modules.
+    '*/quark/experimental/torch/quant_perf/skills/*',
 ]
 # TODO: include contrib into documentation soon
 # TODO: https://github.com/readthedocs/sphinx-autoapi/issues/312 must use *subfolder* pattern
@@ -121,13 +126,13 @@ def _deny_autoapi_inference(package_names):
 
 _deny_autoapi_inference(["transformers"])
 
-FACTORY_TYPES = {"typing.List": "[]", "list": "[]", "typing.Dict": "{}", "dict": "{}", "str": "''"}
+FACTORY_TYPES = {"typing.List": "[]", "list": "[]", "typing.Dict": "{}", "dict": "{}", "str": "''", "Path": "Path.cwd()"}
 
 def fix_signature(app, what, name, obj, options, signature, return_annotation):
     """
     Fixes a formatting bug in sphinx-autodoc with ``dataclasses.dataclass``'s ``default_factory`` reported in: https://github.com/sphinx-doc/sphinx/issues/10893 and https://github.com/sphinx-doc/sphinx/issues/12695.
     In case the signature contains "<" or ">", its rendering breaks with things like "~typing.Optional[~quark.torch.quantization.config.type.QuanitzationMode]" being rendered.
-    This functions fixes the generated ``signature`` string and replaces the substring ``"<factory>"`` with the relevant default for each data type (``{}`` for dict, ``[]`` for list, ``""`` for string)
+    This functions fixes the generated ``signature`` string and replaces the substring ``"<factory>"`` with the relevant default for each data type (``{}`` for dict, ``[]`` for list, ``""`` for string), and ``ClassName()`` for any other class
 
     TODO: remove once https://github.com/sphinx-doc/sphinx/issues/10893 and https://github.com/sphinx-doc/sphinx/issues/12695 are fixed.
     """
@@ -154,6 +159,13 @@ def fix_signature(app, what, name, obj, options, signature, return_annotation):
                         break
 
                 if default is None:
+                    # Any other factory that is a plain class (`pins: ~quark.experimental.eval.pins.PinTable =
+                    # <factory>`) is shown as a call of that class. Anything else is still an error.
+                    annotation = arg.split(":", 1)[-1].rsplit("=", 1)[0].strip()
+                    if re.fullmatch(r"~?[\w.]+", annotation):
+                        default = annotation.rsplit(".", 1)[-1].lstrip("~") + "()"
+
+                if default is None:
                     raise RuntimeError(f"Unexpected data type for <factory>. Details:\n\twhat={what}, \n\tname={name}, \n\tobj={obj}, \n\toptions={options}, \n\tsignature={signature}, \n\treturn_annotation={return_annotation}")
 
                 fixed_arg = arg.replace("<factory>", default)
@@ -170,7 +182,14 @@ def fix_signature(app, what, name, obj, options, signature, return_annotation):
 # TODO: Revisit when to ignore classes
 # Ignore `WARNING: py:class reference target not found: torch.nn.Module`, etc.
 
-nitpick_ignore_regex = [(r'py:class', r'.*')]
+nitpick_ignore_regex = [
+    (r'py:class', r'.*'),
+    # quark.experimental.eval's pydantic fields: the `Annotated[int, ...]` of a signature is not a reference to
+    # anything.
+    (r'py:obj', r'typing\.Annotated\[.*'),
+    # Nor is a `Literal["image", "managed"]`, which Sphinx splits at its comma (`typing.Literal['image'`).
+    (r'py:obj', r'typing\.Literal\[.*'),
+]
 
 # TODO: Remove once https://github.com/sphinx-doc/sphinx/issues/4961 is addressed.
 # Bypass `WARNING: more than one target found for cross-reference 'Config': quark.onnx.quantization.config.config.Config, quark.torch.pruning.config.PConfig, quark.torch.quantization.config.config.Config`, etc.
@@ -228,7 +247,29 @@ exclude_patterns.append('*autoapi/quark/index.rst')
 # rendered docs). Exclude them so Sphinx doesn't warn they're not in a toctree.
 exclude_patterns.append('tutorials/**/README.md')
 
+# quark-eval's tutorials (tutorials/eval) install an evaluator, and one needs Docker and a model server: they are
+# rendered as they are, never run by the docs build. Here, not in the myst_nb settings below, so Read the Docs too.
+nb_execution_excludepatterns = ['tutorials/eval/*']
+
 nitpicky = True
+
+# quark.experimental.eval's docstrings are Google style; `Args:` and `Returns:` sections render as such. Numpy style is
+# left as it is, since Quark's own docstrings are not written in it.
+napoleon_google_docstring = True
+napoleon_numpy_docstring = False
+
+# Link targets like `page.md#section` need an anchor for each heading, down to this level.
+myst_heading_anchors = 4
+
+# quark-eval's pages (eval/docs, adapted by eval/docs/embed.py) carry their autodoc options on each directive, so
+# nothing here changes how Quark's own pages render (they use autodoc too). The one global setting they need:
+# SchemaClass is spelled out because the `type[...]` it stands for would be an ambiguous reference to every `type` field.
+autodoc_type_aliases = {
+    'EngineServerClass': 'EngineServerClass',
+    'SchemaClass': 'quark.experimental.eval.upstream.SchemaClass',
+    'RuntimeClass': 'RuntimeClass',
+    'SpecClass': 'SpecClass',
+}
 
 # The name of the Pygments (syntax highlighting) style to use.
 pygments_style = 'sphinx'
@@ -246,6 +287,13 @@ highlight_language = 'none'
 #
 # html_theme = 'sphinx_book_theme'
 html_theme = 'rocm_docs_theme'
+
+# Don't ship the per-page .rst/.ipynb source copies (the _sources/ dir) or the
+# "View page source" links in the built site. These are dead weight on the
+# per-branch gh-pages previews (which are size-capped); the canonical sources
+# live in the repo. See ci_doc.yml's "Slim docs site" step and ci_ghpages_retention.
+html_copy_source = False
+html_show_sourcelink = False
 
 # For 'rocm_docs_theme' them
 html_context = {}

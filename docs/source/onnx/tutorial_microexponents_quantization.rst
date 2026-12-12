@@ -50,7 +50,7 @@ MX9 in AMD Quark for ONNX.
 
    quantizer.quantize_model(input_model_path, output_model_path, data_reader)
 
-*Note* : When inferencing with ONNXRuntime, you need to register the custom operator's shared object file (Linux) or DLL file (Windows) in the ORT session options.
+*Note* : When inferencing with ONNXRuntime, you need to register the custom operator's shared object file (Linux) or pyd file (Windows; DLL file with PyTorch older than 2.10) in the ORT session options.
 
 .. code-block:: python
 

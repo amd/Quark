@@ -30,6 +30,10 @@ Attributes
 
 (Optional) The axis of the dequantizing dimension of the input tensor. Used for per-axis/per-channel quantization. Negative value means counting dimensions from the back. Accepted range is *[-r, r-1]* where *r = rank(input)*.
 
+**round_mode - STRING** (default is 'half_even'):
+
+(Optional) Accepted values are the same as in ExtendedQuantizeLinear: ``'up'``, ``'down'``, ``'nearest'``, ``'half_up'``, ``'half_even'``. Reserved for future use and currently has no effect on any execution provider.
+
 Inputs
 ``````
 

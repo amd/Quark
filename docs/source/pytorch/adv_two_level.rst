@@ -103,6 +103,11 @@ Why is this quantization scheme interesting in terms of mapping it to hardware?
 
 One element is that scaling can be implemented as bit shifts, both for the block scales and subblock scales, as these are stored as powers of two.
 
+Example
+-------
+
+A reproducible example quantizing ResNet18 (ImageNet) and LLMs to MX6 and MX9, exporting them with packed ``uint8`` weights and reloading them, with accuracy results, is available at https://github.com/amd/Quark/tree/HEAD/examples/torch/vision/mx6_mx9.
+
 Notes
 -----
 

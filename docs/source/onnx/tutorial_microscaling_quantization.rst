@@ -56,7 +56,7 @@ Here is a simple example of how to enable MX quantization with MXINT8 in AMD Qua
 
 .. note::
 
-   When inferencing with ONNXRuntime, you need to register the custom operator's shared object file (Linux) or DLL file (Windows) in the ORT session options.
+   When inferencing with ONNXRuntime, you need to register the custom operator's shared object file (Linux) or pyd file (Windows; DLL file with PyTorch older than 2.10) in the ORT session options.
 
 .. code-block:: python
 

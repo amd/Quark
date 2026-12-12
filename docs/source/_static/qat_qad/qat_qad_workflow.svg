@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 300" width="1000" height="300" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#4A5568"/>
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#C8102E"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1000" height="300" rx="14" fill="#FFFFFF"/>
+
+  <text x="20" y="30" font-size="15" font-weight="bold" fill="#4A5568">The full lifecycle: from a full-precision model to an accurate quantized model</text>
+
+  <!-- Full-precision model -->
+  <rect x="20" y="60" width="140" height="76" rx="10" fill="#EBF4FF" stroke="#2B6CB0" stroke-width="2"/>
+  <text x="90" y="92" text-anchor="middle" font-size="15" font-weight="bold" fill="#1A365D">Full-precision</text>
+  <text x="90" y="113" text-anchor="middle" font-size="15" font-weight="bold" fill="#1A365D">model</text>
+
+  <line x1="160" y1="98" x2="196" y2="98" stroke="#4A5568" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- 1. PTQ -->
+  <rect x="200" y="48" width="210" height="100" rx="10" fill="#F7FAFC" stroke="#4A5568" stroke-width="2"/>
+  <text x="305" y="77" text-anchor="middle" font-size="15" font-weight="bold" fill="#1A202C">1. Quantize (PTQ)</text>
+  <text x="305" y="100" text-anchor="middle" font-size="12" fill="#2D3748">ModelQuantizer(config)</text>
+  <text x="305" y="117" text-anchor="middle" font-size="12" fill="#2D3748">.quantize_model(model)</text>
+  <text x="305" y="137" text-anchor="middle" font-size="11" font-style="italic" fill="#718096">fake quantizers + calibration</text>
+
+  <line x1="410" y1="98" x2="436" y2="98" stroke="#4A5568" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- 2. Evaluate -->
+  <rect x="440" y="60" width="160" height="76" rx="10" fill="#F7FAFC" stroke="#4A5568" stroke-width="2"/>
+  <text x="520" y="92" text-anchor="middle" font-size="15" font-weight="bold" fill="#1A202C">2. Evaluate</text>
+  <text x="520" y="113" text-anchor="middle" font-size="12" fill="#2D3748">accuracy, perplexity</text>
+
+  <line x1="600" y1="98" x2="626" y2="98" stroke="#4A5568" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- Decision -->
+  <polygon points="695,48 760,98 695,148 630,98" fill="#FFFFF0" stroke="#B7791F" stroke-width="2"/>
+  <text x="695" y="94" text-anchor="middle" font-size="12" font-weight="bold" fill="#744210">Accurate</text>
+  <text x="695" y="110" text-anchor="middle" font-size="12" font-weight="bold" fill="#744210">enough?</text>
+
+  <line x1="760" y1="98" x2="796" y2="98" stroke="#4A5568" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="778" y="88" text-anchor="middle" font-size="12" font-weight="bold" fill="#276749">yes</text>
+
+  <!-- 4. Deploy -->
+  <rect x="800" y="48" width="180" height="100" rx="10" fill="#F0FFF4" stroke="#276749" stroke-width="2"/>
+  <text x="890" y="77" text-anchor="middle" font-size="15" font-weight="bold" fill="#22543D">4. Deploy</text>
+  <text x="890" y="100" text-anchor="middle" font-size="12" fill="#22543D">ModelQuantizer.freeze()</text>
+  <text x="890" y="117" text-anchor="middle" font-size="12" fill="#22543D">export_safetensors()</text>
+  <text x="890" y="137" text-anchor="middle" font-size="11" font-style="italic" fill="#2F855A">vLLM, SGLang, ...</text>
+
+  <line x1="695" y1="148" x2="695" y2="192" stroke="#C8102E" stroke-width="2" marker-end="url(#arrow-red)"/>
+  <text x="708" y="176" font-size="12" font-weight="bold" fill="#C8102E">no</text>
+
+  <!-- 3. QAT / QAD -->
+  <rect x="520" y="196" width="400" height="86" rx="10" fill="#FFF5F5" stroke="#C8102E" stroke-width="2"/>
+  <text x="720" y="224" text-anchor="middle" font-size="15" font-weight="bold" fill="#822727">3. Recover accuracy by training</text>
+  <text x="720" y="247" text-anchor="middle" font-size="12" fill="#822727">QATTrainer: the model's own loss, on labeled data</text>
+  <text x="720" y="266" text-anchor="middle" font-size="12" fill="#822727">QADTrainer: match the full-precision teacher</text>
+
+  <!-- Back to evaluate -->
+  <path d="M 520 215 L 505 215 L 505 140" fill="none" stroke="#C8102E" stroke-width="2" marker-end="url(#arrow-red)"/>
+  <!-- The full-precision model is the QAD teacher -->
+  <path d="M 90 136 L 90 262 L 516 262" fill="none" stroke="#2B6CB0" stroke-width="2" stroke-dasharray="6,5"/>
+  <text x="300" y="254" text-anchor="middle" font-size="12" font-style="italic" fill="#2B6CB0">QAD: the full-precision model is the teacher</text>
+</svg>

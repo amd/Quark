@@ -43,7 +43,7 @@ The table below groups all ``extra_options`` keys into functional categories.
    * - 1
      - Preprocessing & Graph Optimization
      - Model simplification, operator fusion (LayerNorm, Gelu, InstanceNorm), BatchNorm folding, and format/layout conversion steps applied to the graph before quantization begins.
-     - ``ShapeShifterYaml``, ``PreprocessYAML``, ``SkipPreprocess``, ``OptimizeModel``, ``SimplifyModel``, ``SimplifyModelOptions``, ``ConvertFP16ToFP32``, ``ConvertNCHWToNHWC``, ``ConvertOpsetVersion``, ``ConvertBNToConv``, ``ConvertReduceMeanToGlobalAvgPool``, ``SplitLargeKernelPool``, ``ConvertSplitToSlice``, ``ConvertClipToRelu``, ``FuseInstanceNorm``, ``FuseL2Norm``, ``FuseGelu``, ``FuseLayerNorm``, ``FoldBatchNorm``, ``FoldRelu``, ``ReplaceClip6Relu``
+     - ``ShapeShifterYaml``, ``PreprocessYAML``, ``SkipPreprocess``, ``OptimizeModel``, ``SimplifyModel``, ``SimplifyModelOptions``, ``ConvertFP16ToFP32``, ``ConvertNCHWToNHWC``, ``ConvertOpsetVersion``, ``ConvertBNToConv``, ``ConvertReduceMeanToGlobalAvgPool``, ``SplitLargeKernelPool``, ``ConvertSplitToSlice``, ``ConvertClipToRelu``, ``FuseInstanceNorm``, ``FuseL2Norm``, ``FuseGelu``, ``FuseLayerNorm``, ``FoldBatchNorm``, ``FoldDivIntoMatMul``, ``FoldRelu``, ``ReplaceClip6Relu``
    * - 2
      - Quantization Target Selection
      - Determines the scope of quantization: which operator types, named nodes, or subgraphs are targeted, and whether to quantize weights only or all tensors.
@@ -51,7 +51,7 @@ The table below groups all ``extra_options`` keys into functional categories.
    * - 3
      - QDQ Node Management
      - Controls insertion style of QuantizeLinear/DequantizeLinear (QDQ) pairs and removal of redundant QDQ nodes between adjacent operators, especially for DPU/NPU fusion patterns.
-     - ``AddQDQPairToWeight``, ``ForceQuantizeNoInputCheck``, ``DedicatedQDQPair``, ``EnableDualQuantNodePairs``, ``OpTypesToExcludeOutputQuantization``, ``NodesToExcludeOutputQuantization``, ``QDQOpTypePerChannelSupportToAxis``, ``RemoveQDQConvClip``, ``RemoveQDQConvRelu``, ``RemoveQDQConvLeakyRelu``, ``RemoveQDQConvPRelu``, ``RemoveQDQConvGelu``, ``RemoveQDQMulAdd``, ``RemoveQDQBetweenOps``, ``RemoveQDQInstanceNorm``, ``RemoveFusedQDQ``
+     - ``AddQDQPairToWeight``, ``ForceQuantizeNoInputCheck``, ``DedicatedQDQPair``, ``EnableDualQuantNodePairs``, ``OpTypesToExcludeOutputQuantization``, ``NodesToExcludeOutputQuantization``, ``QDQOpTypePerChannelSupportToAxis``, ``RemoveQDQConvClip``, ``RemoveQDQConvRelu``, ``RemoveQDQConvLeakyRelu``, ``RemoveQDQConvPRelu``, ``RemoveQDQConvGelu``, ``RemoveQDQConvSilu``, ``RemoveQDQMulAdd``, ``RemoveQDQBetweenOps``, ``RemoveQDQInstanceNorm``, ``RemoveFusedQDQ``
    * - 4
      - Calibration Configuration
      - Tunes calibration behaviour: range symmetry, moving-average smoothing, percentile thresholds, random-data input, per-tensor overrides, parallelism, memory/disk trade-offs, and save-restore checkpointing.
@@ -71,7 +71,7 @@ The table below groups all ``extra_options`` keys into functional categories.
    * - 8
      - BF16 / BFP / MX Quantization
      - Options specific to floating-point block quantization formats (BFloat16, BFP16, MX): boundary clipping, replacing QDQ with Cast for inference speed, block-axis refinement, and Vaiml compiler export.
-     - ``BF16WithClip``, ``BF16QDQToCast``, ``RefineBlockAxis``, ``EnableVaimlBF16``
+     - ``BF16WithClip``, ``BF16QDQToCast``, ``RefineBlockAxis``, ``RefineBF16RoundingMode``, ``EnableVaimlBF16``
    * - 9
      - MatMul NBits (LLM Weight-Only)
      - Enables n-bit (typically 4-bit) weight-only quantization for MatMul ops, with algorithm choice (DEFAULT / GPTQ / HQQ), group size, and accuracy-level sub-parameters.
@@ -83,7 +83,7 @@ The table below groups all ``extra_options`` keys into functional categories.
    * - 11
      - Debug, Logging & Evaluation
      - Controls log verbosity and debug output, and optionally evaluates quantization quality by computing cosine similarity and L2 loss against the original float model.
-     - ``DebugMode``, ``PrintSummary``, ``IgnoreWarnings``, ``EvalMetrics``, ``EvalDataReader``
+     - ``DebugMode``, ``PrintSummary``, ``IgnoreWarnings``, ``OpTypeValidationMode``, ``EvalMetrics``, ``EvalDataReader``
 
 Quantization Configuration
 --------------------------
@@ -97,14 +97,14 @@ Quantization Configuration
        specific_layer_config: dict[QLayerConfig, list[str]] | None = None,
        layer_type_config: dict[QLayerConfig | None, list[str]] | None = None,
        exclude: list[Union[str, list[tuple[list[str]]]]] | None = None,
-       algo_config: list[AlgoConfig] | None = None,
+       algo_config: list[BaseAlgoConfig] | None = None,
        use_external_data_format: bool = False,
        extra_options: dict[str, Any] | None = None,
     )
 
 *  **global_config**: (QLayerConfig) The global quantization configuration applied to all layers unless overridden. Defaults to QLayerConfig(activaiton=Int8Spec(), weight=Int8Spec()) .
 
-   -  input_tensors/weight (QTensorConfig): The Tensor-level quantization configuration of input_tensors or weight. The options are Int8Spec, UInt8Spec, XInt8Spec, Int16Spec, UInt16Spec, Int32Spec, UInt32Spec, BFloat16Spec, BFP16Spec. It includes attributes whether symmetric quantization is used, the type of scaling strategy, the calibration method applied, and the level of quantization granularity.
+   -  input_tensors/weight (QTensorConfig): The Tensor-level quantization configuration of input_tensors or weight. The options are Int8Spec, UInt8Spec, XInt8Spec, Int16Spec, UInt16Spec, Int32Spec, UInt32Spec, BFloat16Spec, BFP16Spec, FP8E4M3FNSpec. It includes attributes whether symmetric quantization is used, the type of scaling strategy, the calibration method applied, and the level of quantization granularity.
 
       - symmetric (bool): Whether use symmetric quantization for QTensorConfigs like Int8Spec. For signed data types such as Int8Spec, the default value is True, while for unsigned data types such as UInt8Spec, the default value is False.
       - scale_type (ScaleType): The scale type of QTensorConfigs like Int8Spec. The options are ScaleType.Float32, ScaleType.PowerOf2 and ScaleType.Int16.
@@ -114,7 +114,7 @@ Quantization Configuration
 *  **specific_layer_config**: (Dictionary or None) Dictionary that maps layer identifiers to specific quantization. For example: Individual layer specification: {QLayerConfig(input_tensors=Int8Spec(), weight=Int16Spec(), bias=Int16Spec(), output_tensors=Int8Spec()): ["/conv1/Conv", "/conv2/Conv"]}; layer name pattern specification: {QLayerConfig(input_tensors=Int16Spec(), weight=Int16Spec(), bias=Int16Spec(), output_tensors=Int16Spec()): ["^/conv1/.*", "^/conv2/.*"]}; subgraph specification {QLayerConfig(input_tensors=Int16Spec(), weight=Int8Spec(), bias=Int8Spec(), output_tensors=Int16Spec()): [(["Conv1", "Conv2"], ["Relu9", "MatMul10"])]}, where the subgraph starts with "Conv1" and "Conv2" and ends with "Relu9" and "MatMul10". Defaults to None. **Note**: For example, if "/conv1/Conv"'s output tensor is "/conv2/Conv"'s input_tensor, the quantization of "/conv1/Conv"'s output tensor will be reset by "/conv2/Conv"'s input_tensor because "/conv2/Conv" is written behind by "/conv1/Conv".
 *  **layer_type_config**: (Dictionary or None) Dictionary mapping all nodes to the given operation type to their specific quantizaiton like {QLayerConfig(input_tensors=Int8Spec(), weight=Int16Spec(), bias=Int16Spec(), output_tensors=Int16Spec()): ["Conv", "ConvTranspose"], None: ["MatMul", "Gemm"]}. Key is None means excluding all nodes of these operation types. Defaults to None.
 *  **exclude**: (List or None) Excludes the nodes specified, nodes matched by regular expressions (Must start with ^ and contain the .* characters), and the specified subgraphs from quantization. "/conv1/Conv" is the name of a node; "^/layer0/.*" is a regular expression pattern; (["Conv1", "Conv2"], ["Relu9", "MatMul10"]) is a subgraph that starts with "Conv1" and "Conv2" and ends with "Relu9" and "MatMul10". Defaults to None.
-*  **algo_config**: (List) Each element in this list is an instance of an algorithm class like [CLEConfig(cle_steps=2), AdaRoundConfig(learning_rate=0.1, num_iterations=100)]. Defaults to None.
+*  **algo_config**: (List) Each element in this list is an instance of an algorithm class like [CLEConfig(cle_steps=2), AdaRoundConfig(learning_rate=0.1, num_iterations=100)]. One list holds every algorithm to run, built-in or registered in ``ALGORITHM_REGISTRY`` alike: adding an algorithm's config requests the algorithm, and the config holds its arguments. The algorithms run in the order listed, except where one declares it depends on another; the built-ins keep their usual order (CLE, SmoothQuant, QuaRot before quantization; GPTQ, bias correction, auto mixed precision, AdaRound/AdaQuant after). The algorithm sections of ``extra_options`` (``CLESteps``, ``SmoothAlpha``, ``FastFinetune``, ``GPTQParams``, ``AutoMixprecision``, ...) are deprecated: they are still read, converted to these configs before any algorithm runs, and override the matching field of a config given here. Defaults to None.
 *  **use_external_data_format**: (Boolean) This option is used for large size (>2GB) model. The model proto and data will be stored in separate files. The default is False.
 *  **extra_options**: (dict[str, Any] or None) The various options for different cases. Current used:
 
@@ -220,6 +220,7 @@ Quantization Configuration
    -  **RemoveQDQConvLeakyRelu**: (Boolean) If True, the QDQ between Conv/Add/Gemm and LeakyRelu will be removed for DPU. The default is True.
    -  **RemoveQDQConvPRelu**: (Boolean) If True, the QDQ between Conv/Add/Gemm and PRelu will be removed for DPU. The default is True.
    -  **RemoveQDQConvGelu**: (Boolean) If True, the QDQ between Conv/Add/Gemm and Gelu will be removed. The default is False.
+   -  **RemoveQDQConvSilu**: (Boolean) If True, the quantization nodes (Q/DQ pairs or single fused nodes such as BFPQuantizeDequantize/MXQuantizeDequantize) immediately before and after the Sigmoid branch of a SiLU (``Mul(x, Sigmoid(x))``) activation pattern are removed, provided the Sigmoid is directly preceded by a compute node (such as Conv and ConvTranspose). Because downstream compilers fuse the SiLU pattern together with the preceding compute node, quantization nodes inserted inside the Sigmoid path are redundant and can degrade accuracy. The default is False.
    -  **RemoveQDQMulAdd**: (Boolean) If True, the QDQ between Mul and Add will be removed for NPU. The default is False.
    -  **RemoveQDQBetweenOps**: (List of tuples (Strings, Strings) or None) This parameter accepts a list of tuples representing operation type pairs (e.g., Conv and Relu). If set, the QDQ between the specified pairs of operations will be removed for NPU. The default is None.
    -  **RemoveQDQInstanceNorm**: (Boolean) If True, the QDQ between InstanceNorm and Relu/LeakyRelu/PRelu will be removed for DPU. The default is False.
@@ -228,7 +229,9 @@ Quantization Configuration
    -  **BF16WithClip**: (Boolean) If True, during BFloat16 quantization, insert "Clip" node before customized "QuantizeLinear" node to add boundary protection for input_tensors. The default is False.
    -  **BF16QDQToCast**: (Boolean) If True, during BFloat16 quantization, replace QuantizeLinear/DeQuantizeLinear ops with Cast ops to accelerate BFloat16 quantized inference. The default is False.
    -  **RefineBlockAxis**: (Boolean) If True, the block axes of BFP or MX quantization nodes will be refined. The axis will always be on the K (reduction) dimensions for matrix multiplication operations (e.g. Gemm and MatMul). For Softmax operations, the axis should be consistent with the axis attribute of the Softmax operation. When the quantization type of activation or weight is BFP or MX, the default is True. Otherwise it's False.
+   -  **RefineBF16RoundingMode**: (Boolean) If True, the ``convert_to_bfloat_before_bfp`` and ``convert_to_bfloat_with_rounding_mode`` attributes of BFPQuantizeDequantize nodes surrounding compute nodes (such as Conv and ConvTranspose) are adjusted to match the expected hardware rounding behaviour. For input BFP nodes: the activation input (index 0) uses ``convert_to_bfloat_before_bfp=1`` with RNE rounding (mode 2); the weight input (index 1) uses ``convert_to_bfloat_before_bfp=1`` with truncate rounding (mode 3); the bias input (index 2) uses ``convert_to_bfloat_before_bfp=2`` (bf16-only, BFP step skipped) with truncate rounding (mode 3). For the output BFP node: ``convert_to_bfloat_with_rounding_mode=0`` (symmetric_inf / half-away-from-zero) is always applied; ``convert_to_bfloat_before_bfp=1`` if the BFP node's consumer is another compute node, or ``convert_to_bfloat_before_bfp=2`` if it is not. The default is False.
    -  **FixShapes**: (String) Set the input and output shapes of the quantized model to a fixed shape by default if not explicitly specified. The example: 'FixShapes':'input_1:[1,224,224,3];input_2:[1,96,96,3];output_1:[1,100];output_2:[1,1000]'
+   -  **FoldDivIntoMatMul**: (Boolean) If True, a scalar ``Div`` used for attention-score scaling is folded into the upstream ``MatMul``/``Gemm`` projection and the ``Div`` node is removed. The default is False. ``VINT8_CONFIG`` and ``VINT8_QCONFIG`` set this to True.
    -  **FoldRelu**: (Boolean) If True, the Relu will be fold to Conv when use ExtendedQuantFormat. The default is False.
    -  **CalibDataSize**: (Int) This parameter controls how many data are used for calibration. The default to using all the data in the calibration dataloader.
    -  **CalibWorkerNum**: (Int) This parameter controls how many workers (processes) to collect data. The more workers there are, the less time it takes, but the more memory it consumes (because each worker requires independent memory space). It supports all methods except for CalibrationMethod.MinMax and PowerOfTwoMethod.NonOverflow. The default is 1.
@@ -276,6 +279,10 @@ Quantization Configuration
       -  **"accuracy"**: Prioritize quantization quality. Intended for high‑precision requirements; takes more time and uses more RAM/VRAM and disk usage.
       -  **"speed"**: Accelerate the quantization process. Intended for faster turnaround; may reduce accuracy and increases RAM/VRAM and disk usage.
       -  **"resource_efficiency"**: Minimise RAM/VRAM and disk usage. Intended for resource‑constrained environments; takes more time.
+   -  **OpTypeValidationMode**: (String) Controls how unrecognized op type names in list-valued ``extra_options`` fields (``OpTypesToQuantize``, ``ExtraOpTypesToQuantize``, ``OpTypesToExcludeOutputQuantization``, ``CalibPassthroughOpTypes``, ``CopySharedInit``, ``CopyBiasInit``) are handled. Recognized values are:
+      -  **"strict"** *(default)*: Raise a ``ValueError`` listing all unrecognized op type names. A close-match suggestion (e.g. ``Did you mean 'MatMul'?``) is included when one exists.
+      -  **"warn"**: Log a warning for each unrecognized name but continue without raising.
+      -  **"off"**: Disable validation entirely.
    -  **FillAllValueInfo**: (Boolean) If True, value info (data type and shape) is filled for all intermediate tensors in the quantized model after quantization. This is required by many downstream compilers to infer tensor shapes throughout the graph. The default is False.
 
 Table 7. Quantization Data Types can be selected

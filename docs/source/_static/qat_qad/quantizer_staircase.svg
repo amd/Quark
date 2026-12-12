@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 360" width="520" height="360" font-family="Helvetica, Arial, sans-serif">
+  <rect x="0" y="0" width="520" height="360" rx="14" fill="#FFFFFF"/>
+  <line x1="70.0" y1="40" x2="70.0" y2="300" stroke="#EDF2F7" stroke-width="1"/>
+  <line x1="70" y1="300.0" x2="490" y2="300.0" stroke="#EDF2F7" stroke-width="1"/>
+  <line x1="105.0" y1="40" x2="105.0" y2="300" stroke="#EDF2F7" stroke-width="1"/>
+  <line x1="70" y1="278.3" x2="490" y2="278.3" stroke="#EDF2F7" stroke-width="1"/>
+  <line x1="140.0" y1="40" x2="140.0" y2="300" stroke="#EDF2F7" stroke-width="1"/>
+  <line x1="70" y1="256.7" x2="490" y2="256.7" stroke="#EDF2F7" stroke-width="1"/>
+  <line x1="175.0" y1="40" x2="175.0" y2="300" stroke="#EDF2F7" stroke-width="1"/>
+  <line x1="70" y1="235.0" x2="490" y2="235.0" stroke="#EDF2F7" stroke-width="1"/>
+  <line x1="210.0" y1="40" x2="210.0" y2="300" stroke="#EDF2F7" stroke-width="1"/>
+  <line x1="70" y1="213.3" x2="490" y2="213.3" stroke="#EDF2F7" stroke-width="1"/>
+  <line x1="245.0" y1="40" x2="245.0" y2="300" stroke="#EDF2F7" stroke-width="1"/>
+  <line x1="70" y1="191.7" x2="490" y2="191.7" stroke="#EDF2F7" stroke-width="1"/>
+  <line x1="280.0" y1="40" x2="280.0" y2="300" stroke="#EDF2F7" stroke-width="1"/>
+  <line x1="70" y1="170.0" x2="490" y2="170.0" stroke="#EDF2F7" stroke-width="1"/>
+  <line x1="315.0" y1="40" x2="315.0" y2="300" stroke="#EDF2F7" stroke-width="1"/>
+  <line x1="70" y1="148.3" x2="490" y2="148.3" stroke="#EDF2F7" stroke-width="1"/>
+  <line x1="350.0" y1="40" x2="350.0" y2="300" stroke="#EDF2F7" stroke-width="1"/>
+  <line x1="70" y1="126.7" x2="490" y2="126.7" stroke="#EDF2F7" stroke-width="1"/>
+  <line x1="385.0" y1="40" x2="385.0" y2="300" stroke="#EDF2F7" stroke-width="1"/>
+  <line x1="70" y1="105.0" x2="490" y2="105.0" stroke="#EDF2F7" stroke-width="1"/>
+  <line x1="420.0" y1="40" x2="420.0" y2="300" stroke="#EDF2F7" stroke-width="1"/>
+  <line x1="70" y1="83.3" x2="490" y2="83.3" stroke="#EDF2F7" stroke-width="1"/>
+  <line x1="455.0" y1="40" x2="455.0" y2="300" stroke="#EDF2F7" stroke-width="1"/>
+  <line x1="70" y1="61.7" x2="490" y2="61.7" stroke="#EDF2F7" stroke-width="1"/>
+  <line x1="490.0" y1="40" x2="490.0" y2="300" stroke="#EDF2F7" stroke-width="1"/>
+  <line x1="70" y1="40.0" x2="490" y2="40.0" stroke="#EDF2F7" stroke-width="1"/>
+  <rect x="70" y="40" width="52.5" height="260" fill="#F7FAFC"/>
+  <rect x="402.5" y="40" width="87.5" height="260" fill="#F7FAFC"/>
+  <text x="96.2" y="58" text-anchor="middle" font-size="11" fill="#718096">clipped</text>
+  <text x="446.2" y="58" text-anchor="middle" font-size="11" fill="#718096">clipped</text>
+  <line x1="70" y1="170.0" x2="490" y2="170.0" stroke="#A0AEC0" stroke-width="1.5"/>
+  <line x1="280.0" y1="40" x2="280.0" y2="300" stroke="#A0AEC0" stroke-width="1.5"/>
+  <rect x="70" y="40" width="420" height="260" fill="none" stroke="#A0AEC0" stroke-width="1"/>
+  <path d="M 70.0 300.0 L 490.0 40.0" fill="none" stroke="#C8102E" stroke-width="2.5" stroke-dasharray="7,5"/>
+  <path d="M 70.0 256.7 L 87.5 256.7 L 87.5 256.7 L 122.5 256.7 L 122.5 256.7 L 157.5 256.7 L 157.5 235.0 L 192.5 235.0 L 192.5 213.3 L 227.5 213.3 L 227.5 191.7 L 262.5 191.7 L 262.5 170.0 L 297.5 170.0 L 297.5 148.3 L 332.5 148.3 L 332.5 126.7 L 367.5 126.7 L 367.5 105.0 L 402.5 105.0 L 402.5 105.0 L 437.5 105.0 L 437.5 105.0 L 472.5 105.0 L 472.5 105.0 L 490.0 105.0" fill="none" stroke="#2B6CB0" stroke-width="3"/>
+  <text x="280.0" y="334" text-anchor="middle" font-size="13" fill="#2D3748">full-precision value W / s</text>
+  <text x="30" y="170.0" text-anchor="middle" font-size="13" fill="#2D3748" transform="rotate(-90 30 170.0)">fake-quantized value Ŵ / s</text>
+  <text x="140.0" y="316" text-anchor="middle" font-size="11" fill="#718096">-4</text>
+  <text x="62" y="260.7" text-anchor="end" font-size="11" fill="#718096">-4</text>
+  <text x="210.0" y="316" text-anchor="middle" font-size="11" fill="#718096">-2</text>
+  <text x="62" y="217.3" text-anchor="end" font-size="11" fill="#718096">-2</text>
+  <text x="350.0" y="316" text-anchor="middle" font-size="11" fill="#718096">2</text>
+  <text x="62" y="130.7" text-anchor="end" font-size="11" fill="#718096">2</text>
+  <text x="420.0" y="316" text-anchor="middle" font-size="11" fill="#718096">4</text>
+  <text x="62" y="87.3" text-anchor="end" font-size="11" fill="#718096">4</text>
+  <rect x="76" y="68" width="214" height="56" rx="6" fill="#FFFFFF" stroke="#E2E8F0"/>
+  <line x1="84" y1="84" x2="114" y2="84" stroke="#2B6CB0" stroke-width="3"/>
+  <text x="122" y="88" font-size="12" fill="#2D3748">forward: round and clamp</text>
+  <line x1="84" y1="108" x2="114" y2="108" stroke="#C8102E" stroke-width="2.5" stroke-dasharray="7,5"/>
+  <text x="122" y="112" font-size="12" fill="#2D3748">backward: identity (STE)</text>
+  <text x="20" y="24" font-size="14" font-weight="bold" fill="#4A5568">A 3-bit fake quantizer and its STE gradient</text>
+</svg>

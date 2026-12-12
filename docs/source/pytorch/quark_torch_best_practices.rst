@@ -57,6 +57,16 @@ This method is primarily used for low-bit weight-only quantization (for example,
                              --dataset wikitext_for_gptq_benchmark \
                              --quant_algo gptq
 
+- **imatrix**
+
+This method weights the quantization error of each weight by the mean squared activation of its input channel, the importance matrix of llama.cpp, when the scales are chosen. It updates no weights, and applies to per-group integer weights and to MXFP4 and NVFP4 weights. The collector writes ``imatrix.safetensors`` in the working directory, which the second algorithm then reads.
+
+.. code-block:: bash
+
+   python3 quantize_quark.py --model_dir meta-llama/Llama-3.1-8B-Instruct \
+                             --quant_scheme uint4_wo_128 \
+                             --quant_algo imatrix,imatrix_apply
+
 - **SmoothQuant**
 
 SmoothQuant reduces activation outliers by shifting the quantization challenge from activations to weights. The parameter :math:`\alpha` controls the degree of merging. If you find the accuracy is not good after using SmoothQuant, consider fine-tuning the value of :math:`\alpha` in ``./models/llama/smooth_config.json``.
@@ -90,6 +100,18 @@ This default behavior can be configured and largely modified according to the :p
                              --quant_scheme int8 \
                              --quant_algo rotation
 
+- **Local-Hessian**
+
+Local-Hessian chooses the scale of each NVFP4 (16-weight) or MXFP4 (32-weight) block by minimizing the Hessian-weighted error of the layer *output* on calibration data, instead of the weight error. NVFP4 searches all 126 positive FP8 E4M3 block scales; MXFP4 picks among 0.5x, 1x, and 2x the default max E8M0 scale. The quantized format and the deployment path are unchanged, and there is no runtime cost. The algorithm follows `NVIDIA Model Optimizer's Local-Hessian <https://nvidia.github.io/Model-Optimizer/announcements/20260909-local-hessian.html>`_.
+
+.. code-block:: bash
+
+   python3 quantize_quark.py --model_dir Qwen/Qwen3.5-9B \
+                             --quant_scheme mxfp4 \
+                             --quant_algo local_hessian
+
+Local-Hessian can run on its own or be composed in series with a following algorithm. The supported composition is MXFP4 Local-Hessian followed by GPTQ, with GPTQ ``static_groups=True`` and Local-Hessian ``debug=False``. Composing Local-Hessian with GPTQ is rejected for NVFP4. Only dense linear layers with static NVFP4 or MXFP4 weights in the eager flow are calibrated. Fused and batched expert weights are not supported.
+
 Try Different Quantization Schemes
 ----------------------------------
 
@@ -118,4 +140,4 @@ If accuracy issues persist after applying the above methods, consider trying :do
 Try QAT
 -------
 
-Quantization-Aware Training (QAT) often delivers superior performance compared to PTQ, as demonstrated in models such as ChatGLM-3-6B. Consider using the AMD Quark QAT method.
+Quantization-Aware Training (QAT) often delivers superior performance compared to PTQ. Consider using the AMD Quark QAT method, as shown in :doc:`Language Model QAT <example_quark_torch_llm_qat>`.

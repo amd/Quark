@@ -31,6 +31,7 @@ The example folder is in amd_quark.zip.
    Diffusion Model Quantization <example_quark_torch_diffusers>
    Diffusion Models with HuggingFace Diffusers <example_quark_torch_huggingface_diffusers>
    Diffusion Model Quantization xDiT <example_quark_torch_xdit>
+   MiniMax-H3 W4A8 SVDQuant for vLLM-Omni <example_quark_torch_minimax_h3_w4a8>
    AMD Quark Extension for Brevitas Integration <example_quark_torch_brevitas>
    Integration with AMD Pytorch-light (APL) <example_quark_torch_pytorch_light>
    Language Model Pruning <example_quark_torch_llm_pruning>

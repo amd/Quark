@@ -50,10 +50,11 @@ The class :py:class:`.QTensorConfig` aims to describe the quantization specifica
                                        observer_cls=PerTensorMinMaxObserver,
                                        is_dynamic=False)
 
+   # The helper classes such as Int8PerTensorSpec take scale_type and round_method as strings.
    INT8_PER_TENSOR_SPEC = Int8PerTensorSpec(observer_method="min_max",
                                            symmetric=True,
-                                           scale_type=ScaleType.float,
-                                           round_method=RoundType.half_even,
+                                           scale_type="float",
+                                           round_method="half_even",
                                            is_dynamic=False).to_quantization_spec()
 
    UINT4_PER_GROUP_ASYM_SPEC = QTensorConfig(dtype=Dtype.uint4,
@@ -99,6 +100,7 @@ Here is the algorithms configuration of Llama2-7b as an example:
 .. code-block:: python
 
    from quark.torch.quantization.config.config import AWQConfig, SmoothQuantConfig, GPTQConfig, RotationConfig, QronosConfig
+   from quark.torch.algorithm.imatrix import ImatrixApplyConfig, ImatrixConfig
 
    ALGORITHM_CONFIG=AWQConfig(
      scaling_layers=[
@@ -161,16 +163,23 @@ Here is the algorithms configuration of Llama2-7b as an example:
        beta=1e4
    )
 
+   ALGORITHM_CONFIG = [
+       ImatrixConfig(model_decoder_layers='model.layers', output_path='imatrix.safetensors'),
+       ImatrixApplyConfig(imatrix_path='imatrix.safetensors'),
+   ]
+
 For AWQ, AMD Quark for PyTorch only supports ``AWQ`` with quantization data type as ``uint4/int4`` and ``per group``, running on ``Linux`` with the ``GPU mode`` for now. More details are available in the :py:class:`.AWQConfig` documentation.
 
 
 For SmoothQuant, more details are available in the :py:class:`.SmoothQuantConfig` documentation. A high-level explanation about SmoothQuant is available in :doc:`Activation/weight smoothing (SmoothQuant) documentation <smoothquant>`.
 
 For GPTQ, AMD Quark for PyTorch only supports ``GPTQ`` with quantization
-data type as ``uint4/int4`` and ``per group``, running on ``Linux`` with
+data type as ``uint4/int4`` and ``per group``, or as one of the GGUF block formats (``gguf_*``, see :doc:`GGUF Exporting <export/quark_export_gguf>`), running on ``Linux`` with
 the ``GPU mode`` for now. More details are available in the :py:class:`.GPTQConfig` documentation.
 
 For Qronos, AMD Quark for PyTorch only supports ``Qronos`` with quantization data type as one of ``[int3, int4, uint4, mxfp4]``, and ``per group``, running on ``Linux`` with the ``GPU mode`` for now. More details are available in the :py:class:`.QronosConfig` documentation.
+
+For imatrix, AMD Quark for PyTorch only supports ``imatrix_apply`` with quantization data type as ``int2/uint2``, ``int4/uint4``, ``int8/uint8`` and ``per group``, or as ``mxfp4`` or ``nvfp4``, and ``imatrix`` must run before it. It applies to a weight specification that keeps Quark's default observer, and ``direct_quantize_checkpoint()`` does not support it. A high-level explanation about imatrix is available in :doc:`imatrix documentation <imatrix>`.
 
 Step 4: Setting up the overall ``QConfig`` for the model.
 ----------------------------------------------------------
@@ -204,3 +213,63 @@ For example:
    quant_config = replace(quant_config, layer_quant_config=KV_CACHE_CFG)
 
 More details are available in the :py:class:`.quark.torch.quantization.config.config.QConfig` documentation.
+
+Optional subpixel convolution conversion in FX mode
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Set ``enable_subpixel_conv=True`` to have Quark replace supported nearest-neighbor
+x2 upsampling followed by a 3x3 convolution during FX preparation. The default is
+``False``. The model's Python source does not need to change:
+
+.. code-block:: python
+
+   from quark.torch.quantization.config.config import QConfig
+   from quark.torch.quantization.config.type import QuantizationMode
+
+   quant_config = QConfig(
+       global_quant_config=W_INT8_A_INT8_PER_TENSOR_CONFIG,
+       quant_mode=QuantizationMode.fx_graph_mode,
+       enable_subpixel_conv=True,
+   )
+
+Keep the existing model export, calibration, training and ONNX export calls.
+Both ``ModelQuantizer`` in FX mode and ``FxGraphQuantizer`` apply the conversion
+before fake-quant insertion and calibration. The replacement is a 2x2 convolution
+with four times the output channels, ``PixelShuffle(2)``, and a one-pixel crop on
+every side. Initial float outputs agree up to floating-point rounding. Subsequent
+QAT trains the new parameters, so trained weights need not map back to a 3x3
+convolution. Create the optimizer **after** quantization preparation, and prepare
+the same converted architecture before loading its QAT checkpoint.
+
+Supported patterns have static rank-four NCHW shapes, an exact x2 nearest resize,
+and a 3x3 convolution with stride/dilation one. The convolution may use groups,
+including depthwise groups, and may omit bias. Padding is either implicit zero
+padding of one pixel, or an explicit one-pixel zero/replicate pad between resize
+and convolution. Replicate padding is moved to the low-resolution input. Parameter
+device, dtype and trainability are retained on CPU and CUDA/ROCm. Supported dtypes
+are float16, bfloat16, float32 and float64; overflowing merged weights are skipped.
+
+If the convolution output feeds only an element-wise activation with scalar
+arguments (ReLU, ReLU6/``hardtanh``, clamp, LeakyReLU, sigmoid, hardsigmoid,
+hardswish, SiLU or GELU), the activation stays directly after the 2x2
+convolution and the pixel shuffle and crop follow it, so a convolution +
+activation pattern that Quark quantizes together (for example ReLU) is kept.
+Other activations are quantized as without the rewrite. Pixel shuffle and crop
+only move values: the output quantizer of the convolution (or activation) is
+moved to the end of the crop, as for other shape operations, so it is
+calibrated on the cropped tensor and following operations share it. The
+activation quantizers therefore match the model without the rewrite. Other
+activations such as ``PReLU`` (per-channel slope) stay after the crop.
+
+Convolutions immediately followed by ``BatchNorm`` are left unchanged so the
+existing Conv-BN fusion, running statistics updates and freezing behavior are
+preserved during QAT. The combined Resize-Conv-BN pattern is not currently
+optimized by this option. Moving BN across pixel shuffle or folding it before
+training would require a separate rewrite that preserves BN training semantics.
+
+Dynamic sizes, unsupported padding, reused upsample/pad outputs and shared or
+aliased parameters are left unchanged with a logged reason. ``QConfig.exclude``
+module-name patterns and explicit non-quantized scopes are respected. The option
+is specific to the PyTorch FX pipeline; it does not configure ONNX PTQ. Enable it
+only for deployment targets that support the resulting convolution groups,
+``DepthToSpace`` and crop, and validate accuracy and latency on that target.

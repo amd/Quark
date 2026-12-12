@@ -101,7 +101,7 @@ However, notice that the number of input features to the down-projection (interm
 .. code-block:: json
 
      {
-        "name": "quarot",
+        "name": "rotation",
         "backbone": "model",
         "model_decoder_layers": "model.layers",
         "r1": true,
@@ -113,8 +113,13 @@ However, notice that the number of input features to the down-projection (interm
         "self_attn": "self_attn"
     }
 
+.. note::
 
-Here are the results for the perplexity of the quantized model Qwen2-7B, with and without quarot:
+   Earlier releases accepted ``"name": "quarot"`` here, which was rewritten to ``"rotation"`` with
+   ``r1`` through ``r4`` all enabled unless the config set them explicitly. That spelling has been
+   removed --- use ``"rotation"`` and state the rotations you want, as above.
+
+Here are the results for the perplexity of the quantized model Qwen2-7B, with and without rotation:
 
 +----------------------------------------------+---------------------+-------------------------+
 | Quantization Strategy                        | Algorithm           | Perplexity (Wikitext-2) |

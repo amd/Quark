@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 360" width="1000" height="360" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#4A5568"/>
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#C8102E"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1000" height="360" rx="14" fill="#FFFFFF"/>
+
+  <text x="20" y="30" font-size="15" font-weight="bold" fill="#4A5568">Quantization-aware distillation: the quantized student learns from the full-precision teacher</text>
+
+  <!-- Batch -->
+  <rect x="20" y="138" width="130" height="76" rx="10" fill="#F7FAFC" stroke="#4A5568" stroke-width="2"/>
+  <text x="85" y="170" text-anchor="middle" font-size="15" font-weight="bold" fill="#1A202C">Batch</text>
+  <text x="85" y="191" text-anchor="middle" font-size="12" fill="#2D3748">input_ids</text>
+  <text x="85" y="206" text-anchor="middle" font-size="11" fill="#718096">(labels optional)</text>
+
+  <path d="M 150 160 L 190 160 L 190 92 L 226 92" fill="none" stroke="#4A5568" stroke-width="2" marker-end="url(#arrow)"/>
+  <path d="M 150 192 L 190 192 L 190 262 L 226 262" fill="none" stroke="#4A5568" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- Teacher -->
+  <rect x="230" y="54" width="250" height="76" rx="10" fill="#EBF4FF" stroke="#2B6CB0" stroke-width="2"/>
+  <text x="355" y="84" text-anchor="middle" font-size="15" font-weight="bold" fill="#1A365D">Teacher (full precision)</text>
+  <text x="355" y="106" text-anchor="middle" font-size="12" fill="#1A365D">frozen, eval mode, no gradients</text>
+  <text x="355" y="122" text-anchor="middle" font-size="11" font-style="italic" fill="#2B6CB0">usually the model before quantization</text>
+
+  <!-- Student -->
+  <rect x="230" y="224" width="250" height="76" rx="10" fill="#FFF5F5" stroke="#C8102E" stroke-width="2"/>
+  <text x="355" y="254" text-anchor="middle" font-size="15" font-weight="bold" fill="#822727">Student (quantized)</text>
+  <text x="355" y="276" text-anchor="middle" font-size="12" fill="#822727">fake quantizers, trainable</text>
+  <text x="355" y="292" text-anchor="middle" font-size="11" font-style="italic" fill="#C8102E">starts from the PTQ model</text>
+
+  <line x1="480" y1="92" x2="526" y2="92" stroke="#4A5568" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="480" y1="262" x2="526" y2="262" stroke="#4A5568" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- Distributions -->
+  <rect x="530" y="62" width="160" height="60" rx="10" fill="#EBF4FF" stroke="#2B6CB0" stroke-width="2"/>
+  <text x="610" y="88" text-anchor="middle" font-size="13" font-weight="bold" fill="#1A365D">soft targets</text>
+  <text x="610" y="108" text-anchor="middle" font-size="12" fill="#1A365D">softmax(z_teacher / T)</text>
+
+  <rect x="530" y="232" width="160" height="60" rx="10" fill="#FFF5F5" stroke="#C8102E" stroke-width="2"/>
+  <text x="610" y="258" text-anchor="middle" font-size="13" font-weight="bold" fill="#822727">predictions</text>
+  <text x="610" y="278" text-anchor="middle" font-size="12" fill="#822727">softmax(z_student / T)</text>
+
+  <path d="M 690 92 L 735 92 L 735 150 L 756 150" fill="none" stroke="#4A5568" stroke-width="2" marker-end="url(#arrow)"/>
+  <path d="M 690 262 L 735 262 L 735 202 L 756 202" fill="none" stroke="#4A5568" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- Loss -->
+  <rect x="760" y="122" width="220" height="108" rx="10" fill="#FFFFF0" stroke="#B7791F" stroke-width="2"/>
+  <text x="870" y="150" text-anchor="middle" font-size="15" font-weight="bold" fill="#744210">Distillation loss</text>
+  <text x="870" y="173" text-anchor="middle" font-size="12" fill="#744210">T² · KL(teacher ‖ student)</text>
+  <text x="870" y="192" text-anchor="middle" font-size="11" fill="#975A16">(or JSD, or a custom QADLoss)</text>
+  <text x="870" y="214" text-anchor="middle" font-size="11" fill="#975A16">+ own loss on labels, if kd_alpha &lt; 1</text>
+
+  <!-- Gradient back to the student only -->
+  <path d="M 870 230 L 870 330 L 355 330 L 355 304" fill="none" stroke="#C8102E" stroke-width="2" stroke-dasharray="6,4" marker-end="url(#arrow-red)"/>
+  <text x="612" y="350" text-anchor="middle" font-size="12" fill="#C8102E">gradients flow into the student only (straight-through the fake quantizers)</text>
+</svg>

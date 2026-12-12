@@ -62,7 +62,7 @@ Quick Start
 .. note::
 
    This workflow requires the vLLM ROCm container. See the
-   `example README <https://gitenterprise.xilinx.com/AMDNeuralOpt/Quark/blob/main/examples/torch/experimental/mix_precision/README.md>`_
+   `example README <https://github.com/AMD-NeuralOpt/Quark/blob/main/examples/torch/experimental/mix_precision/README.md>`_
    for full environment setup instructions.
 
 .. code-block:: bash
@@ -81,5 +81,5 @@ Quick Start
 Further Reading
 ---------------
 
-* `Example script and README <https://gitenterprise.xilinx.com/AMDNeuralOpt/Quark/blob/main/examples/torch/experimental/mix_precision/README.md>`_
-* `API design document <https://gitenterprise.xilinx.com/AMDNeuralOpt/Quark/blob/main/quark/experimental/torch/mix_precision/README.md>`_
+* `Example script and README <https://github.com/AMD-NeuralOpt/Quark/blob/main/examples/torch/experimental/mix_precision/README.md>`_
+* `API design document <https://github.com/AMD-NeuralOpt/Quark/blob/main/quark/experimental/torch/mix_precision/README.md>`_

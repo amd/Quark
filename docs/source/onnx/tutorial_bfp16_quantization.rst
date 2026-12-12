@@ -45,7 +45,7 @@ for ONNX.
    config = QConfig(global_config=QLayerConfig(input_tensors=BFP16Spec(), weight=BFP16Spec()))
 
 
-.. note:: When inferring with ONNX Runtime, we need to register the custom op's so (Linux) or dll (Windows) file in the ORT session options.
+.. note:: When inferring with ONNX Runtime, we need to register the custom op's so (Linux) or pyd (Windows; dll with PyTorch older than 2.10) file in the ORT session options.
 
 .. code-block:: python
 

@@ -147,7 +147,7 @@ Notes:
 - KV cache quantization is only supported for fp8 now.
 - The minimum value of KV Cache scale is 1.0.
 - Attention quantization is only supported for fp8 now.
-- Algorithm is supported for awq, gptq, smoothquant, autosmoothquant and rotation.
+- Algorithm is supported for awq, gptq, smoothquant, imatrix, imatrix_apply, autosmoothquant and rotation.
 - Layer-wise and layer-type-wise are supported all the quantization schemes.
 - Layer-wise and layer-type-wise configurations can override global schemes.
 

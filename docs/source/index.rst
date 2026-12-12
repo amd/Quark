@@ -25,12 +25,13 @@ Key Features
    - **Eager Mode Post-Training Quantization (PTQ):** Quantize pre-trained models without the need for retraining data.
    - **FX Graph Mode PTQ and Quantization-Aware Training (QAT):** Optimize models during training for superior accuracy on quantized hardware.
    - **Optimized QAT Methods:** Support Trained Quantization Thresholds For Accurate And Efficient Fixed-Point Inference Of Deep Neural Networks (TQT), Learned Step Size Quantization (LSQ) for better QAT result.
+   - **LLM Quantization-Aware Training (QAT) and Distillation (QAD), experimental:** Recover the accuracy of aggressively quantized models with Hugging Face Trainers that train through the quantizers, from the model's own loss or from its full-precision teacher. See :doc:`pytorch/qat_qad`.
    - **Flexible Quantization Strategies:** Choose from symmetric/asymmetric, weight-only/static/dynamic quantization, and various quantization levels (per tensor/channel) to fine-tune performance and accuracy trade-offs.
    - **Extensive Data Type Support:** Quantize models using a wide range of data types, including `float16`, `bfloat16`, `int4`, `uint4`, `int8`, `fp8 (e4m3fn and e5m2)`, Shared Micro exponents with Multi-Level Scaling (`MX6`, `MX9`), and `Microscaling (MX)` data types with `int8`, `fp8_e4m3fn`, `fp8_e5m2`, `fp4`, `fp6_e3m2`, and `fp6_e2m3` elements.
    - **Configurable Calibration Methods:** Optimize quantization accuracy with `MinMax`, `Percentile`, and `MSE` calibration methods.
 * **Advanced Capabilities:**
    - **Large Language Model Optimization:** Specialized support for quantizing large language models with `kv-cache` quantization.
-   - **Cutting-Edge Algorithms:** Leverage state-of-the-art algorithms like `SmoothQuant`, `AWQ`, `GPTQ`, `Qronos` for `uint4` quantization on GPUs, achieving optimal performance for demanding tasks.
+   - **Cutting-Edge Algorithms:** Leverage state-of-the-art algorithms like `SmoothQuant`, `AWQ`, `GPTQ`, `Qronos`, `imatrix` for `uint4` quantization on GPUs, achieving optimal performance for demanding tasks.
 * **Seamless Integration and Deployment:**
    - **Export to multiple formats:** Export quantized models to `ONNX`, `JSON-safetensors`, and `GGUF` formats for deployment on a wide range of platforms.
    - **APL Integration:** Seamlessly integrate with AMD Pytorch-light (APL) for optimized performance on AMD hardware, to provide `INT-K`, `BFP16`, and `BRECQ` support.
@@ -79,6 +80,8 @@ Key Features
    PyTorch Examples <pytorch/pytorch_examples>
    ONNX Tutorials <tutorials_onnx>
    ONNX Examples <onnx/onnx_examples>
+   Quark Eval Tutorials <tutorials_eval>
+   Quark Eval Examples <eval_examples>
 
 .. supported-accelerators:
 .. toctree::
@@ -108,6 +111,7 @@ Key Features
    Activation/Weight Smoothing (SmoothQuant) <pytorch/smoothquant>
    Auto SmoothQuant <tutorials/torch/auto_smoothquant_document_and_example>
    Activation-aware Weight Quantization (AWQ) <pytorch/awq_document>
+   Importance Matrix (imatrix) <pytorch/imatrix>
    SVD-Based Error Correction (SVDQuant) <pytorch/svdquant>
    Block Floating Point 16 <pytorch/tutorial_bfp16>
    Extensions <pytorch/extensions>
@@ -127,7 +131,7 @@ Key Features
    Accuracy Improvement <onnx/accuracy_improvement>
    Efficiency Improvement <onnx/efficiency_improvement>
    Tooling <onnx/tooling>
-   Using Quark Agent Skills (Claude Code) <onnx/agent_skills_onnx>
+   Using Quark Agent Skills (Claude Code, Cursor, and Codex) <onnx/agent_skills_onnx>
 
 .. toctree::
    :hidden:
@@ -143,8 +147,11 @@ Key Features
    :maxdepth: 1
 
    Quark CLI <quark_cli>
+   Quark Eval <eval/index>
+   Writing Quark Agent Skills <agent_skills>
    Mix Precision Auto-Search <mix_precision>
    Blockwise Joint Tuning <pytorch/blockwise_joint_tuning>
+   Quantization-Aware Training (QAT) and Distillation (QAD) <pytorch/qat_qad>
    Speculative Decoding <speculative_decoding>
    Built-in Profiling <builtin_profiling>
 
@@ -155,6 +162,8 @@ Key Features
 
    PyTorch APIs <autoapi/pytorch_apis>
    ONNX APIs <autoapi/onnx_apis>
+   CLI APIs <autoapi/cli_apis>
+   Quark Eval APIs <autoapi/eval_apis>
 
 .. toctree::
    :hidden:

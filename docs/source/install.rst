@@ -44,11 +44,11 @@ We will install Quark from PyPI, which will pull in required dependencies.
 
    pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
 
-Next, if you are using the ONNX-to-ONNX flow in Quark, please install ONNX Runtime. We recommend using an ONNX Runtime version ≥ 1.22.2 and ≤ 1.28.0 for compatibility.
+Next, if you are using the ONNX-to-ONNX flow in Quark, please install ONNX Runtime. We recommend using an ONNX Runtime version ≥ 1.22.2 and ≤ 1.31.1 for compatibility.
 
 .. code-block:: bash
 
-   pip install "onnxruntime>=1.22.2,<=1.28.0"
+   pip install "onnxruntime>=1.22.2,<=1.31.1"
 
 Next, if you are using the OnnxRuntime Gen AI (OGA) Flow for LLM models, please install ONNX Runtime Gen AI.
 
@@ -78,7 +78,8 @@ The rest of this guide gives more specific installation instructions for:
 Install Python
 ^^^^^^^^^^^^^^
 
-Python 3.11, 3.12 or 3.13 is required. *Python 3.14 is not currently supported* by Quark's dependencies.
+Python 3.11, 3.12, 3.13 or 3.14 is required. On Python 3.14, the optional ``onnxruntime-extensions``
+package of the ``cli`` extra is not installed, because it does not publish a Python 3.14 build yet.
 
 On all platforms we recommend installing Python with an environment such as `Miniforge <https://github.com/conda-forge/miniforge>`_,
 which will simplify installation of dependencies.
@@ -108,6 +109,60 @@ If you are using an conda-based environment, such as Miniforge,
 we recommend that you install the following dependencies with ``pip install``.
 
 
+Supported Platforms
+^^^^^^^^^^^^^^^^^^^
+
+AMD Quark runs on Linux and Windows, on the CPU, NVIDIA GPUs (CUDA) and AMD GPUs (ROCm). The
+pre-built wheels on the AMD package index (see *Quick Install Selector* below) are published for
+these combinations, each for Python 3.11, 3.12, 3.13 and 3.14. Install the PyTorch build of your
+combination first (see *Install PyTorch with GPU Support* below):
+
+.. list-table::
+   :header-rows: 1
+   :widths: 10 24 18 48
+
+   * - OS
+     - Accelerator (wheel index)
+     - PyTorch
+     - PyTorch build
+   * - Linux
+     - CPU (``cpu``)
+     - 2.14.1, 2.15.0
+     - PyTorch's CPU build
+   * - Linux
+     - CUDA 13.2 (``cu132``)
+     - 2.14.1, 2.15.0
+     - PyTorch's CUDA 13.2 build, from PyTorch's package index
+   * - Linux
+     - ROCm 7.14 (``rocm714``)
+     - 2.14.1, 2.15.0
+     - PyTorch's ROCm 7.14 build, from PyTorch's package index
+   * - Linux
+     - ROCm 10.2 (``rocm102``)
+     - 2.14.0, 2.15.0
+     - AMD's ROCm 10.2 build (TheRock), from AMD's package index
+   * - Windows
+     - CPU (``cpu``)
+     - 2.14.1, 2.15.0
+     - PyTorch's CPU build
+   * - Windows
+     - CUDA 12.6 (``cu126``)
+     - 2.13.0, 2.14.1
+     - PyTorch's CUDA 12.6 build, from PyTorch's package index
+   * - Windows
+     - ROCm 10.2 (``rocm102``)
+     - 2.14.0, 2.15.0
+     - AMD's ROCm 10.2 build (TheRock), from AMD's package index, with AMD Software: Adrenalin
+       Edition 26.10.41.05 or later
+
+AMD publishes PyTorch 2.14 as 2.14.0: what PyTorch 2.14.1 adds concerns Apple and NVIDIA builds
+and its release process, so for ROCm it is the same PyTorch 2.14. Windows CUDA stays one release
+behind because PyTorch publishes no CUDA 12.6 build of 2.15.
+
+The universal wheel on PyPI is not tied to these versions: it compiles its kernels for the PyTorch,
+CUDA or ROCm installed on your machine the first time they are imported.
+
+
 Install PyTorch with GPU Support
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -122,7 +177,16 @@ To install **PyTorch with CUDA** 12.6 GPU support, in a Python environment using
 
    pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu126
 
-If CUDA is not available, install PyTorch without GPU support:
+To install **PyTorch with ROCm** 10.2 GPU support, use AMD's package index (PyTorch does not publish
+Windows ROCm wheels). It requires AMD Software: Adrenalin Edition 26.10.41.05 or later. The
+``device-all`` extra installs the GPU kernels for every supported architecture; ``device-<arch>``
+(for example ``device-gfx1201`` for the Radeon AI PRO R9700) installs a single one:
+
+.. code-block:: bash
+
+   pip install "torch[device-all]==2.15.0+rocm10.2.0" "torchvision[device-all]==0.29.2+rocm10.2.0" --index-url https://stable.repo.amd.com/rocm/whl-next/
+
+If neither CUDA nor ROCm is available, install PyTorch without GPU support:
 
 .. code-block:: bash
 
@@ -133,19 +197,32 @@ Linux
 """""
 .. note::
 
-   The commands below assume **ROCm 7.1**, but for a different ROCm version or further options, consult the `PyTorch <https://pytorch.org/get-started/locally/>`__ install guide.
+   The commands below assume **ROCm 7.14** and **CUDA 13.2**, the versions of the pre-built wheels, but for a different version or further options, consult the `PyTorch <https://pytorch.org/get-started/locally/>`__ install guide.
 
-To install **PyTorch with ROCm** 7.1 GPU support, in a Python environment using ``pip``:
-
-.. code-block:: bash
-
-   pip install torch torchvision --index-url https://download.pytorch.org/whl/rocm7.1
-
-To install **PyTorch with CUDA** 13.0 GPU support:
+To install **PyTorch with ROCm** 7.14 GPU support, in a Python environment using ``pip``:
 
 .. code-block:: bash
 
-   pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu130
+   pip install torch torchvision --index-url https://download.pytorch.org/whl/rocm7.14
+
+Linux ROCm also has a second source of PyTorch: AMD's own builds (TheRock), the same builds as on
+Windows, for ROCm 10.2. They bring the ROCm runtime with them as Python packages, so the machine needs
+only the AMD GPU driver, not a ROCm installation. The ``device-all`` extra installs the GPU kernels
+for every supported architecture; ``device-<arch>`` (for example ``device-gfx942`` for the Instinct
+MI300X) installs a single one:
+
+.. code-block:: bash
+
+   pip install "torch[device-all]==2.15.0+rocm10.2.0" "torchvision[device-all]==0.29.2+rocm10.2.0" --index-url https://stable.repo.amd.com/rocm/whl-next/
+
+With this PyTorch, the universal wheel also needs the matching ROCm SDK to compile its kernels, as
+on Windows (see *AMD GPUs Supported by the Pre-built ROCm Wheels* below).
+
+To install **PyTorch with CUDA** 13.2 GPU support:
+
+.. code-block:: bash
+
+   pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu132
 
 If neither of these combinations is available on your system, you may install without GPU support:
 
@@ -157,12 +234,13 @@ If neither of these combinations is available on your system, you may install wi
 Install ONNX Runtime
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-ONNX Runtime version >=1.22.2 and <=1.28.0 is required.
+ONNX Runtime version >=1.22.2 and <=1.31.1 is required.
 
 Windows
 """""""
 .. note::
-   ROCm support on Windows is under active development and will be made available in a future release.
+   ONNX Runtime publishes no ROCm package for Windows. With an AMD GPU on Windows, install the CPU
+   package below.
 
 To install **ONNX Runtime with CUDA** 13.X GPU support, in a Python environment using ``pip``:
 
@@ -257,13 +335,17 @@ flavors, hosted on **different package indexes**:
     so the *Compile Fast Quantization Kernels* and *Compile Custom Operators Library* steps below are
     unnecessary.
 
-  Pre-built CPU and CUDA wheels are published for both Linux and Windows; ROCm 7.1 and ROCm 7.2 wheels
-  are Linux-only. All pre-built wheels target Python 3.11–3.13.
+  Pre-built wheels are published for the platforms and PyTorch versions in *Supported Platforms*
+  above: CPU on Linux and Windows, CUDA 13.2 on Linux, CUDA 12.6 on Windows, ROCm 7.14 on Linux, and
+  ROCm 10.2 on Linux and Windows (with PyTorch from AMD's index, see *Install PyTorch with GPU
+  Support* above),
+  each for Python 3.11–3.14.
 
 Because the two flavors live on different indexes, the one you get depends on which index you install
 from. A plain ``pip install amd-quark`` pulls the universal wheel from PyPI. To get a pre-built wheel,
 point ``pip`` at the AMD package index. When in doubt, the universal wheel from PyPI is
-the safe, preferred choice.
+the safe, preferred choice. With AMD's ROCm 10.2 PyTorch (on Windows, or on Linux) it also needs the
+ROCm SDK (see *AMD GPUs Supported by the Pre-built ROCm Wheels* below).
 
 .. The container below is a static fallback for renderers that strip the interactive
    ``raw:: html`` widget (e.g. GitHub's file viewer, which sanitizes embedded HTML/CSS/JS).
@@ -284,16 +366,21 @@ the safe, preferred choice.
         - Command
       * - Universal (PyPI) — recommended, any OS / Python / accelerator
         - ``pip install amd-quark``
+      * - Universal (PyPI), ROCm 10.2 (PyTorch from AMD's package index, Linux or Windows)
+        - ``pip install "rocm[devel]==10.2.0" --index-url https://stable.repo.amd.com/rocm/whl-next/``,
+          then ``rocm-sdk init``, then ``pip install amd-quark``
       * - Pre-built, CPU
         - ``pip install amd-quark --extra-index-url https://pypi.amd.com/quark/cpu/simple``
-      * - Pre-built, CUDA 12.8
-        - ``pip install amd-quark --extra-index-url https://pypi.amd.com/quark/cu128/simple``
-      * - Pre-built, ROCm 7.1 (Linux only)
-        - ``pip install amd-quark --extra-index-url https://pypi.amd.com/quark/rocm71/simple``
-      * - Pre-built, ROCm 7.2 (Linux only)
-        - ``pip install amd-quark --extra-index-url https://pypi.amd.com/quark/rocm72/simple``
+      * - Pre-built, CUDA 13.2 (Linux only)
+        - ``pip install amd-quark --extra-index-url https://pypi.amd.com/quark/cu132/simple``
+      * - Pre-built, CUDA 12.6 (Windows only)
+        - ``pip install amd-quark --extra-index-url https://pypi.amd.com/quark/cu126/simple``
+      * - Pre-built, ROCm 7.14 (Linux only)
+        - ``pip install amd-quark --extra-index-url https://pypi.amd.com/quark/rocm714/simple``
+      * - Pre-built, ROCm 10.2 (PyTorch from AMD's package index, Linux and Windows)
+        - ``pip install amd-quark --extra-index-url https://pypi.amd.com/quark/rocm102/simple``
 
-   Pre-built wheels require PyTorch 2.10+ and Python 3.11–3.13; otherwise use the universal
+   Pre-built wheels require PyTorch 2.10+ and Python 3.11–3.14; otherwise use the universal
    wheel.
 
 .. raw:: html
@@ -304,6 +391,53 @@ the safe, preferred choice.
         not load those assets (e.g. GitHub's file viewer) show only the static
         fallback table above, instead of unstyled markup or raw CSS/JS text. -->
    <div class="qk-selector" id="qk-selector"></div>
+
+
+AMD GPUs Supported by the Pre-built ROCm Wheels
+"""""""""""""""""""""""""""""""""""""""""""""""
+
+The pre-built ROCm wheels contain compiled GPU code for exactly the GPU architectures below, which
+are the ones the matching PyTorch build supports. To find the architecture of your GPU, run:
+
+.. code-block:: bash
+
+   python -c "import torch; print(torch.cuda.get_device_properties(0).gcnArchName.split(':')[0])"
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 15 60
+
+   * - Pre-built wheel
+     - OS
+     - GPU architectures
+   * - ROCm 10.2
+     - Linux
+     - ``gfx908``, ``gfx90a``, ``gfx942``, ``gfx950``, ``gfx1010``, ``gfx1011``, ``gfx1012``,
+       ``gfx1030``, ``gfx1031``, ``gfx1032``, ``gfx1033``, ``gfx1034``, ``gfx1035``, ``gfx1036``,
+       ``gfx1100``, ``gfx1101``, ``gfx1102``, ``gfx1103``, ``gfx1150``, ``gfx1151``, ``gfx1152``,
+       ``gfx1153``, ``gfx1200``, ``gfx1201``, ``gfx1250``
+   * - ROCm 7.14
+     - Linux
+     - Every architecture PyTorch's ROCm 7.14 build supports: ``torch.cuda.get_arch_list()`` lists
+       them
+   * - ROCm 10.2
+     - Windows
+     - ``gfx908``, ``gfx90a``, ``gfx1010``, ``gfx1011``, ``gfx1012``, ``gfx1030``, ``gfx1031``,
+       ``gfx1032``, ``gfx1033``, ``gfx1034``, ``gfx1035``, ``gfx1036``, ``gfx1100``, ``gfx1101``,
+       ``gfx1102``, ``gfx1103``, ``gfx1150``, ``gfx1151``, ``gfx1152``, ``gfx1153``, ``gfx1200``,
+       ``gfx1201``
+
+For a GPU that is not listed, use the universal wheel, which compiles the kernels for your GPU the
+first time they are imported. With AMD's ROCm 10.2 PyTorch (on Windows, or on Linux), that
+compilation also needs the ROCm SDK that matches your PyTorch, installed from the same index and
+unpacked once:
+
+.. code-block:: bash
+
+   pip install "rocm[devel]==10.2.0" --index-url https://stable.repo.amd.com/rocm/whl-next/
+   rocm-sdk init
+
+The pre-built ROCm 10.2 wheel needs neither.
 
 
 Install Quark + Quark Examples from Download
@@ -410,6 +544,7 @@ Previous Versions of AMD Quark
 
 **Note**: The following links are for older versions of AMD Quark, before the package distribution name was renamed to ``amd-quark``.
 
+-  `quark_0.14.zip <https://download.amd.com/opendownload/Quark/amd_quark-0.14.zip>`__
 -  `quark_0.13.zip <https://download.amd.com/opendownload/Quark/amd_quark-0.13.zip>`__
 -  `quark_0.12.zip <https://download.amd.com/opendownload/Quark/amd_quark-0.12.zip>`__
 -  `quark_0.11.zip <https://download.amd.com/opendownload/Quark/amd_quark-0.11.zip>`__

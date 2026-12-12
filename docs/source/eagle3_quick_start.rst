@@ -138,10 +138,10 @@ Requirements
   ``root_squash`` note above):
 
   - **~120 GB** for the cache (``QUARK_EAGLE3_CACHE``, default
-    ``~/.cache/amd-quark/eagle3``) plus the output directory: model (~16 GB for
+    ``amd-quark/eagle3`` under ``.cache`` in your home directory) plus the output directory: model (~16 GB for
     Qwen3-8B), on-policy data, and checkpoints (~13 GB each). Setup reports
     available space before downloading.
-  - **~36 GB** under the Docker storage root (usually ``/var/lib/docker``) for
+  - **~36 GB** under the Docker storage root (the "Docker Root Dir" reported by ``docker info``) for
     the image. Often a different filesystem, so the check above misses it.
 
 No CUDA or NVIDIA hardware is required. Dependencies (TorchSpec, MIT licensed;
@@ -271,14 +271,18 @@ The commands below spell out the default ``Qwen/Qwen3-8B`` target. Export
 ``MODEL_NAME``, and ``MODEL_SLUG`` from it, so substitute those into the literal
 paths below too.
 
+Every container sees each host directory at the same path it has on the host
+(``-v "$PWD":"$PWD"``), so a path you build on the host is valid inside the
+container as well.
+
 .. code-block:: bash
 
    # 0) derive the draft architecture from the target's config.json
-   docker run --rm -v "$PWD/models":/models -v "$PWD":/workspace -w /workspace --entrypoint python3 quark-specdec-rocm:latest \
-       scripts/make_draft_config.py --target /models/Qwen3-8B --out runtime/draft_config.json
+   docker run --rm -v "$PWD/models":"$PWD/models" -v "$PWD":"$PWD" -w "$PWD" --entrypoint python3 quark-specdec-rocm:latest \
+       scripts/make_draft_config.py --target "$PWD/models/Qwen3-8B" --out runtime/draft_config.json
 
    # 1) prompts + on-policy data: 8 target serves (GPU0-7) regenerate responses
-   docker run --rm -v "$PWD":/workspace -w /workspace --entrypoint python3 quark-specdec-rocm:latest \
+   docker run --rm -v "$PWD":"$PWD" -w "$PWD" --entrypoint python3 quark-specdec-rocm:latest \
        scripts/prepare_prompts.py --n 150000 --out data/prompts.jsonl
    for i in 0 1 2 3 4 5 6 7; do GPUS=$i bash scripts/serve_target.sh qsd-gen-$i $((8000+i)) 1; done
    bash scripts/gen_data.sh data/prompts.jsonl data/onpolicy_all.jsonl \
@@ -286,10 +290,10 @@ paths below too.
    # (then split into data/onpolicy_{train,eval}.jsonl)
 
    # 2) cold-start EAGLE-3 training (4 vLLM extraction + 4 FSDP, streaming)
-   bash scripts/train.sh /workspace/runtime/active_config.yaml qsd-train
+   bash scripts/train.sh "$PWD/runtime/active_config.yaml" qsd-train
 
    # 3) convert best checkpoint -> vLLM draft (LlamaForCausalLMEagle3)
-   DRAFT_CONFIG=/workspace/runtime/draft_config.json \
+   DRAFT_CONFIG="$PWD/runtime/draft_config.json" \
        bash scripts/convert.sh training/checkpoints/iter_XXXXXXX release/draft_hf
 
    # 4) serve baseline + spec, measure speedup + AL
@@ -400,7 +404,7 @@ directly.
 Generated at run time and Git-ignored in a source-tree run: ``TorchSpec/``,
 ``models/``, ``data/``, ``training/``, ``runtime/``, ``release/``, and
 ``cache/``. The installed CLI keeps reusable dependencies and on-policy data
-under ``~/.cache/amd-quark/eagle3`` and per-run artifacts under
+under ``amd-quark/eagle3`` in the per-user ``.cache`` directory and per-run artifacts under
 ``training.output_dir``.
 
 Troubleshooting
@@ -411,7 +415,7 @@ Troubleshooting
   <hf-id>`` first, and use the same ``--base_model`` on the run command.
 - ``cannot reach the docker daemon`` -- start Docker and make sure your user is in
   the ``docker`` group.
-- ``the container cannot write to ...``, ``Permission denied: '/models/<model>'``,
+- ``the container cannot write to ...``, ``Permission denied: '<models dir>/<model>'``,
   or ``error while creating mount source path`` -- the cache or output directory
   is on a share the container's root cannot write (typically NFS with
   ``root_squash``). Move both to local disk; see the note under `Quick start`_.
@@ -429,7 +433,8 @@ Troubleshooting
   ``quark-specdec-rocm:latest`` is reused as-is, so a pruned tag does not
   affect machines that already built the image.
 - ``/dev/kfd or /dev/dri is missing`` -- the host has no ROCm GPU access, so
-  containers will not see GPUs.
+  containers will not see GPUs. If your host exposes GPUs another way (for example a
+  CDI device), set ``QSD_DOCKER_GPU_ARGS`` to the ``docker run`` flags to use instead.
 - A serve "did not become ready" -- check ``docker logs <name>`` (for example
   ``qsd-gen-0`` or ``qsd-base``); this is usually an out-of-memory condition or a
   bad ``--max-model-len``.

@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 300" width="1000" height="300" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#4A5568"/>
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#C8102E"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1000" height="300" rx="14" fill="#FFFFFF"/>
+
+  <text x="20" y="30" font-size="15" font-weight="bold" fill="#4A5568">Inside a quantized layer during QAT</text>
+  <text x="440" y="30" font-size="13" fill="#4A5568">forward pass</text>
+  <line x1="530" y1="26" x2="570" y2="26" stroke="#4A5568" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="600" y="30" font-size="13" fill="#C8102E">backward pass</text>
+  <line x1="700" y1="26" x2="740" y2="26" stroke="#C8102E" stroke-width="2" stroke-dasharray="6,4" marker-end="url(#arrow-red)"/>
+
+  <!-- Fake quantizer frame -->
+  <rect x="196" y="58" width="384" height="112" rx="12" fill="none" stroke="#A0AEC0" stroke-width="1.5" stroke-dasharray="5,4"/>
+  <text x="391" y="76" text-anchor="middle" font-size="12" font-style="italic" fill="#718096">fake quantizer (quantize, then dequantize)</text>
+
+  <!-- W -->
+  <rect x="20" y="86" width="150" height="70" rx="10" fill="#EBF4FF" stroke="#2B6CB0" stroke-width="2"/>
+  <text x="95" y="114" text-anchor="middle" font-size="16" font-weight="bold" fill="#1A365D">W</text>
+  <text x="95" y="136" text-anchor="middle" font-size="12" fill="#1A365D">full-precision weights</text>
+
+  <line x1="170" y1="121" x2="208" y2="121" stroke="#4A5568" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- Quantize -->
+  <rect x="212" y="86" width="170" height="70" rx="10" fill="#F7FAFC" stroke="#4A5568" stroke-width="2"/>
+  <text x="297" y="114" text-anchor="middle" font-size="15" font-weight="bold" fill="#1A202C">Quantize</text>
+  <text x="297" y="136" text-anchor="middle" font-size="11.5" fill="#2D3748">q = clamp(round(W/s) + z)</text>
+
+  <line x1="382" y1="121" x2="396" y2="121" stroke="#4A5568" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- Dequantize -->
+  <rect x="400" y="86" width="170" height="70" rx="10" fill="#F7FAFC" stroke="#4A5568" stroke-width="2"/>
+  <text x="485" y="114" text-anchor="middle" font-size="15" font-weight="bold" fill="#1A202C">Dequantize</text>
+  <text x="485" y="136" text-anchor="middle" font-size="12" fill="#2D3748">Ŵ = s · (q − z)</text>
+
+  <line x1="570" y1="121" x2="616" y2="121" stroke="#4A5568" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="599" y="113" text-anchor="middle" font-size="13" font-weight="bold" fill="#4A5568">Ŵ</text>
+
+  <!-- Layer -->
+  <rect x="620" y="86" width="140" height="70" rx="10" fill="#F7FAFC" stroke="#4A5568" stroke-width="2"/>
+  <text x="690" y="114" text-anchor="middle" font-size="15" font-weight="bold" fill="#1A202C">Layer</text>
+  <text x="690" y="136" text-anchor="middle" font-size="12" fill="#2D3748">y = x Ŵᵀ</text>
+  <line x1="690" y1="50" x2="690" y2="82" stroke="#4A5568" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="700" y="62" font-size="12" fill="#4A5568">activations x</text>
+
+  <line x1="760" y1="121" x2="806" y2="121" stroke="#4A5568" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="783" y="113" text-anchor="middle" font-size="13" font-weight="bold" fill="#4A5568">…</text>
+
+  <!-- Loss -->
+  <rect x="810" y="86" width="170" height="70" rx="10" fill="#FFFFF0" stroke="#B7791F" stroke-width="2"/>
+  <text x="895" y="114" text-anchor="middle" font-size="15" font-weight="bold" fill="#744210">Loss L</text>
+  <text x="895" y="136" text-anchor="middle" font-size="12" fill="#744210">sees the quantization error</text>
+
+  <!-- Backward -->
+  <path d="M 895 156 L 895 210 L 99 210 L 99 162" fill="none" stroke="#C8102E" stroke-width="2" stroke-dasharray="6,4" marker-end="url(#arrow-red)"/>
+  <text x="690" y="231" text-anchor="middle" font-size="13" fill="#C8102E">∂L/∂Ŵ</text>
+  <text x="391" y="231" text-anchor="middle" font-size="13" font-weight="bold" fill="#C8102E">straight-through estimator: ∂Ŵ/∂W ≈ 1</text>
+  <text x="391" y="250" text-anchor="middle" font-size="12" fill="#C8102E">round() is treated as the identity (with clipped_ste=True, clipped values get no gradient)</text>
+  <text x="99" y="231" text-anchor="middle" font-size="13" fill="#C8102E">∂L/∂W</text>
+
+  <text x="20" y="284" font-size="13" fill="#2D3748">The optimizer updates the full-precision W (and s, z when they are learned), and the next forward pass quantizes the updated W.</text>
+</svg>
