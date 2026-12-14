@@ -544,6 +544,7 @@ Previous Versions of AMD Quark
 
 **Note**: The following links are for older versions of AMD Quark, before the package distribution name was renamed to ``amd-quark``.
 
+-  `quark_0.14.zip <https://download.amd.com/opendownload/Quark/amd_quark-0.14.zip>`__
 -  `quark_0.13.zip <https://download.amd.com/opendownload/Quark/amd_quark-0.13.zip>`__
 -  `quark_0.12.zip <https://download.amd.com/opendownload/Quark/amd_quark-0.12.zip>`__
 -  `quark_0.11.zip <https://download.amd.com/opendownload/Quark/amd_quark-0.11.zip>`__
