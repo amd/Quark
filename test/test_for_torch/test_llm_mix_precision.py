@@ -68,6 +68,46 @@ class TestIsNativeMode:
 
 
 class TestGetSupportedSchemes:
+    @pytest.mark.parametrize(
+        ("model", "target", "roofline_model", "expected"),
+        [
+            ("mi300x", "mi300", "mi300x", ["native", "fp8", "ptpc_fp8"]),
+            ("mi325x", "mi325", "mi325x", ["native", "fp8", "ptpc_fp8"]),
+            ("MI350X", "mi355", "mi355x", ["native", "ptpc_fp8", "mxfp4"]),
+            ("mi355x", "mi355", "mi355x", ["native", "ptpc_fp8", "mxfp4"]),
+        ],
+    )
+    def test_model_support_and_defaults(self, model, target, roofline_model, expected):
+        from quark.experimental.torch.mix_precision import (
+            get_default_search_modes,
+            get_hardware_info,
+            get_supported_schemes,
+        )
+        from quark.experimental.torch.mix_precision.config import HardwareTarget, MixPrecisionConfig
+
+        info = get_hardware_info(model)
+        assert info.quantization_target == target
+        assert info.roofline_gpu_type == roofline_model
+        assert get_default_search_modes(model) == expected
+        assert get_default_search_modes(HardwareTarget(target)) == expected
+        assert ("mxfp6_e2m3" in get_supported_schemes(model)) is (target == "mi355")
+        assert MixPrecisionConfig(hardware=model).hardware_target.value == target
+
+    def test_queries_return_independent_lists(self):
+        from quark.experimental.torch.mix_precision import get_default_search_modes, get_supported_schemes
+
+        get_supported_schemes("mi355").clear()
+        get_default_search_modes("mi355").append("mxfp6_e2m3")
+        assert "mxfp6_e2m3" in get_supported_schemes("mi355")
+        assert "mxfp6_e2m3" not in get_default_search_modes("mi355")
+
+    @pytest.mark.parametrize("hardware", ["mi350", "mi355xx", "unknown"])
+    def test_unknown_hardware_rejected(self, hardware):
+        from quark.experimental.torch.mix_precision import get_hardware_info
+
+        with pytest.raises(ValueError, match="Unknown hardware"):
+            get_hardware_info(hardware)
+
     def test_mi300_excludes_mxfp4(self):
         from quark.experimental.torch.mix_precision.config import HardwareTarget, get_supported_schemes
 
@@ -220,7 +260,13 @@ class TestMixPrecisionPublicApi:
     def test_package_exports_only_high_level_api(self):
         import quark.experimental.torch.mix_precision as mix_precision
 
-        assert mix_precision.__all__ == ["MixPrecisionConfig", "MixPrecisionQuantizer"]
+        assert mix_precision.__all__ == [
+            "MixPrecisionConfig",
+            "MixPrecisionQuantizer",
+            "get_hardware_info",
+            "get_supported_schemes",
+            "get_default_search_modes",
+        ]
 
     def test_quantizer_accepts_user_config(self):
         from quark.experimental.torch.mix_precision import MixPrecisionConfig, MixPrecisionQuantizer
@@ -967,6 +1013,43 @@ class TestFileToFileSearchSpace:
 
 
 class TestConfigSearcher:
+    @pytest.mark.parametrize(
+        ("hardware", "expected"),
+        [
+            (None, ["native", "fp8", "ptpc_fp8", "mxfp4", "mxfp4_fp8"]),
+            ("mi350x", ["native", "ptpc_fp8", "mxfp4"]),
+            ("mi355", ["native", "ptpc_fp8", "mxfp4"]),
+        ],
+    )
+    def test_hardware_default_layer_modes(self, hardware, expected):
+        from quark.experimental.torch.mix_precision.searcher import ConfigSearcher
+
+        searcher = ConfigSearcher(hardware=hardware, available_partitions={"self_attn", "dense_mlp"})
+        assert searcher.partition_modes["self_attn"] == expected
+        configs = searcher.generate_sorted_configs()
+        assert configs
+        assert {mode for config in configs for mode in (config["self_attn_mode"], config["dense_mlp_mode"])} == set(
+            expected
+        )
+
+    @pytest.mark.parametrize("hardware", ["mi350x", "mi355x", "mi355"])
+    @pytest.mark.parametrize("mode", ["fp8", "mxfp4_fp8", "mxfp6_e2m3"])
+    def test_explicit_non_default_modes_remain_available(self, hardware, mode):
+        from quark.experimental.torch.mix_precision.config import MixPrecisionConfig
+        from quark.experimental.torch.mix_precision.searcher import ConfigSearcher
+
+        config = MixPrecisionConfig(hardware=hardware, search_modes=["ptpc_fp8", mode])
+        config.validate()
+        searcher = ConfigSearcher(
+            config._build_search_config(),
+            hardware=config.hardware_target,
+            available_partitions={"self_attn", "dense_mlp"},
+        )
+        assert any(
+            mode in (candidate["self_attn_mode"], candidate["dense_mlp_mode"])
+            for candidate in searcher.generate_sorted_configs()
+        )
+
     def test_generates_configs_for_mi300(self):
         from quark.experimental.torch.mix_precision.config import HardwareTarget
         from quark.experimental.torch.mix_precision.searcher import ConfigSearcher
@@ -1096,12 +1179,13 @@ class TestSourceAwareSearchSpace:
         assert searcher.partition_modes["kv_cache"] == ["native", "fp8"]
 
     def test_per_partition_only_filters_quantized_partitions(self):
-        from quark.experimental.torch.mix_precision.config import HardwareTarget
+        from quark.experimental.torch.mix_precision.config import ALL_QUANT_MODES, HardwareTarget, ModuleSearchConfig
         from quark.experimental.torch.mix_precision.searcher import ConfigSearcher
 
         # routed_moe source is MXFP4 (w4); self_attn source is unquantized (bf16) so it is
         # absent from the map and must keep its higher-precision targets.
         searcher = ConfigSearcher(
+            search_config=ModuleSearchConfig(layer_modes=list(ALL_QUANT_MODES)),
             hardware=HardwareTarget.MI355,
             available_partitions={"self_attn", "routed_moe"},
             source_weight_bitwidth={"routed_moe": 4},
@@ -1489,6 +1573,43 @@ class TestRooflineSearchOrder:
 
 
 class TestHardwareRooflinePolicy:
+    def test_malformed_request_does_not_match(self):
+        from quark.experimental.torch.mix_precision import MixPrecisionConfig, MixPrecisionQuantizer
+
+        quantizer = MixPrecisionQuantizer(MixPrecisionConfig())
+        for saved in (None, [], ["search_modes"], {"search_modes": None}):
+            assert not quantizer._search_request_matches(saved)
+
+    def test_request_records_effective_default_modes(self):
+        from quark.experimental.torch.mix_precision import MixPrecisionConfig, MixPrecisionQuantizer
+
+        quantizer = MixPrecisionQuantizer(MixPrecisionConfig(hardware="mi355"))
+        assert quantizer._search_request()["search_modes"] == ["native", "ptpc_fp8", "mxfp4"]
+
+    @pytest.mark.parametrize(("hardware", "compatible"), [("mi300", True), ("mi325", True), ("mi355", False)])
+    def test_legacy_default_preparation_compatibility(self, monkeypatch, hardware, compatible):
+        from quark.experimental.torch.mix_precision import MixPrecisionConfig, MixPrecisionQuantizer
+
+        quantizer = MixPrecisionQuantizer(MixPrecisionConfig(hardware=hardware))
+        legacy_request = quantizer._search_request()
+        legacy_request["search_modes"] = None
+        preparation = {
+            "model_path": "/model",
+            "source_stamp": [],
+            "request": legacy_request,
+            "input_runtime_args": [],
+        }
+        monkeypatch.setattr(
+            "quark.experimental.torch.mix_precision.checkpoint_metadata.checkpoint_source_stamp", lambda _: []
+        )
+        monkeypatch.setattr(quantizer, "_bind_search_preparation", lambda saved: saved)
+        if compatible:
+            assert quantizer.prepare_search("/model", prepared_search=preparation, require_match=True) is preparation
+        else:
+            with pytest.raises(ValueError, match="Prepared search does not match"):
+                quantizer.prepare_search("/model", prepared_search=preparation, require_match=True)
+        assert legacy_request["search_modes"] is None
+
     @pytest.mark.parametrize(
         ("hardware", "gpu_type", "anchor_mode", "other_layer_mode"),
         [
@@ -3909,6 +4030,164 @@ class TestAliasPreservingLayerReplacement:
 
 
 class TestVllmAliasConfigResolution:
+    @staticmethod
+    def _fallback_moe_type(vllm_plugin, monkeypatch):
+        from quark.torch.quantization.model_transformation import LAYER_TO_QUANT_LAYER_MAP
+
+        moe_type = vllm_plugin.vllm_fused_moe_layer.FusedMoE
+        monkeypatch.setitem(LAYER_TO_QUANT_LAYER_MAP, moe_type, vllm_plugin.QuantVLLMFusedMoE)
+        return moe_type
+
+    @pytest.mark.parametrize(
+        "selection", ["exact", "aliased", "ambiguous", "module_type", "projection", "declared_mapper"]
+    )
+    def test_expert_wildcard_selects_only_an_unambiguous_supported_module(self, selection, vllm_plugin, monkeypatch):
+        from quark.experimental.torch.mix_precision.config import get_layer_config
+        from quark.experimental.torch.plugin.fakequant_worker import _bind_source_configs_for_vllm
+        from quark.torch.quantization.config.config import QConfig
+
+        moe_type = self._fallback_moe_type(vllm_plugin, monkeypatch)
+        source_parent = "model.language_model.blocks.2.mlp[0]"
+        runtime_parent = "language_model.model.blocks.2.mlp[0]"
+        first, second = f"{runtime_parent}.wrapper.inner.experts", f"{runtime_parent}.other.experts"
+        modules = {first: moe_type(), second: moe_type()}
+        for path in (
+            "language_model.model.blocks.3.mlp.wrapper.experts",
+            "other.blocks.2.mlp.wrapper.experts",
+            f"{runtime_parent.replace('[0]', '0')}.wrapper.experts",
+            f"{runtime_parent}.shared_experts.wrapper.experts",
+            f"{runtime_parent}.wrapper.experts.inner.experts",
+            f"{runtime_parent}.wrapper.blocks.1.experts",
+            f"{runtime_parent}.wrapper.experts.runner",
+        ):
+            modules[path] = moe_type()
+        expected_names = [first, second]
+        if selection == "aliased":
+            modules[second] = modules[first]
+        elif selection == "exact":
+            exact = f"{runtime_parent}.experts"
+            modules[exact] = moe_type()
+            expected_names = [exact]
+        elif selection == "module_type":
+            modules[first], modules[second] = nn.Linear(8, 8), nn.Linear(8, 8)
+        projection = "unknown_projection" if selection == "projection" else "gate_up_proj"
+        mapper = SimpleNamespace(apply_list=lambda names: names) if selection == "declared_mapper" else None
+        recipe = get_layer_config("mxfp4")
+        config = QConfig(global_quant_config=recipe)
+        inventory = [(f"{source_parent}.experts.0.{projection}", ("torch.nn.modules.linear.Linear",))]
+        if selection in {"ambiguous", "module_type", "projection", "declared_mapper"}:
+            error = (
+                "Ambiguous wildcard runtime mapping" if selection == "ambiguous" else "No quantizable runtime mapping"
+            )
+            with pytest.raises(ValueError, match=error):
+                _bind_source_configs_for_vllm(config, modules, inventory, mapper)
+        else:
+            bound, kv_targets = _bind_source_configs_for_vllm(config, modules, inventory)
+            assert bound == dict.fromkeys(expected_names, recipe)
+            assert kv_targets == set()
+            assert set(config.exclude) == set(modules) - set(bound)
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_expert_wildcard_does_not_merge_distinct_source_groups(self, reverse, vllm_plugin, monkeypatch):
+        from quark.experimental.torch.mix_precision.config import get_layer_config
+        from quark.experimental.torch.plugin.fakequant_worker import _bind_source_configs_for_vllm
+        from quark.torch.quantization.config.config import QConfig
+
+        moe_type = self._fallback_moe_type(vllm_plugin, monkeypatch)
+        sources = ["model.experts.layers.0.experts.0.gate_proj", "model.experts.layers.0.wrapper.experts.0.gate_proj"]
+        if reverse:
+            sources.reverse()
+        with pytest.raises(ValueError, match="Different source expert groups"):
+            _bind_source_configs_for_vllm(
+                QConfig(global_quant_config=get_layer_config("mxfp4")),
+                {"model.experts.layers.0.wrapper.experts": moe_type()},
+                [(name, ("torch.nn.modules.linear.Linear",)) for name in sources],
+            )
+
+    @pytest.mark.parametrize(
+        "wrapper,policy",
+        [
+            ("", "mxfp4"),
+            ("wrapper.", "mxfp4"),
+            ("", "ptpc_fp8"),
+            ("wrapper.", "ptpc_fp8"),
+            ("wrapper.", "native"),
+            ("wrapper.", "excluded"),
+        ],
+    )
+    def test_fused_expert_binding_preserves_uniform_recipes(self, wrapper, policy, vllm_plugin, monkeypatch):
+        from quark.experimental.torch.mix_precision.config import get_layer_config
+        from quark.experimental.torch.plugin.fakequant_worker import _bind_source_configs_for_vllm
+        from quark.torch.quantization.config.config import QConfig, QLayerConfig
+
+        moe_type = self._fallback_moe_type(vllm_plugin, monkeypatch)
+        prefixes = [f"model.layers.{layer}.mlp" for layer in range(2)]
+        modules = {f"{prefix}.{wrapper}experts": moe_type() for prefix in prefixes}
+        sources = [
+            f"{prefix}.experts.{expert}.{projection}"
+            for prefix in prefixes
+            for expert in range(2)
+            for projection in ("gate_up_proj", "down_proj")
+        ]
+        recipe = get_layer_config("mxfp4")
+        config = QConfig(global_quant_config=recipe)
+        if policy == "excluded":
+            config.exclude = [sources[2]]
+        elif policy != "mxfp4":
+            config.layer_quant_config[sources[2]] = get_layer_config(policy) or QLayerConfig()
+        inventory = [(name, ("torch.nn.modules.linear.Linear",)) for name in sources]
+        if policy != "mxfp4":
+            with pytest.raises(ValueError, match="Fused runtime layer cannot express source recipes"):
+                _bind_source_configs_for_vllm(config, modules, inventory)
+        else:
+            assert _bind_source_configs_for_vllm(config, modules, inventory) == (dict.fromkeys(modules, recipe), set())
+            assert config.exclude == []
+
+    @pytest.mark.parametrize("expert_mode", ["native", "ptpc_fp8", "mxfp4"])
+    def test_gemma4_experts_bind_to_moe_container_preserving_dense_and_router_policy(
+        self, expert_mode, vllm_plugin, monkeypatch
+    ):
+        from quark.experimental.torch.mix_precision.config import get_layer_config
+        from quark.experimental.torch.plugin.fakequant_worker import _bind_source_configs_for_vllm
+        from quark.torch.quantization.config.config import QConfig, QLayerConfig
+
+        source_prefix = "model.language_model.layers.0"
+        runtime_prefix = "language_model.model.layers.0"
+        runtime_names = [
+            f"{runtime_prefix}.{suffix}"
+            for suffix in ("moe.experts", "mlp.gate_up_proj", "mlp.down_proj", "router.proj")
+        ]
+        modules = {name: nn.Linear(8, 8, bias=False) for name in runtime_names}
+        modules[runtime_names[0]] = self._fallback_moe_type(vllm_plugin, monkeypatch)()
+        source_names = [
+            f"{source_prefix}.experts.{expert}.{projection}"
+            for expert in range(2)
+            for projection in ("gate_proj", "up_proj", "down_proj")
+        ]
+        source_names.extend(f"{source_prefix}.mlp.{projection}" for projection in ("gate_proj", "up_proj", "down_proj"))
+        source_names.append(f"{source_prefix}.router.proj")
+        dense_recipe = get_layer_config("ptpc_fp8")
+        expert_recipe = get_layer_config(expert_mode) or QLayerConfig()
+        config = QConfig(
+            global_quant_config=dense_recipe,
+            layer_quant_config=dict.fromkeys(source_names[:6], expert_recipe),
+            exclude=["*router*"],
+        )
+
+        expected, kv_targets = _bind_source_configs_for_vllm(
+            config, modules, [(name, ("torch.nn.modules.linear.Linear",)) for name in source_names]
+        )
+
+        assert expected == {
+            **({runtime_names[0]: expert_recipe} if expert_mode != "native" else {}),
+            runtime_names[1]: dense_recipe,
+            runtime_names[2]: dense_recipe,
+        }
+        assert kv_targets == set()
+        assert runtime_names[3] in config.exclude
+        if expert_mode == "native":
+            assert runtime_names[0] in config.exclude
+
     @pytest.mark.parametrize(
         "packed,policy",
         [

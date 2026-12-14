@@ -84,7 +84,7 @@ class _NumpyCalibrationReader:
     """Minimal calibration data reader backed by pre-generated numpy arrays.
 
     Mimics the interface expected by Quark's ModelQuantizer:
-    ``get_next()`` returns a dict and ``reset_iter()`` rewinds.
+    ``get_next()`` returns a dict and ``rewind()`` restarts from the first image.
 
     Args:
         input_name: Name of the ONNX model input tensor.
@@ -104,7 +104,7 @@ class _NumpyCalibrationReader:
         self._index += 1
         return {self.input_name: batch}
 
-    def reset_iter(self) -> None:
+    def rewind(self) -> None:
         """Rewind the reader to the first image."""
         self._index = 0
 
@@ -586,7 +586,7 @@ def test_mx6_deep_quantization_export(exported_onnx_path: Path, tmp_path: Path, 
         for parameter_input in fc.inputs[1:]:
             parameter = runner.get_graph_parameter(parameter_input.op.inputs[0].id)
             assert parameter.requires_grad
-    reader.reset_iter()
+    reader.rewind()
     result = DeepQModelQuantizer(quant_config=config).quantize_model(
         model_input=quantized,
         calibration_data_reader=reader,

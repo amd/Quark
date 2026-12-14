@@ -299,7 +299,10 @@ class CorePins:
     @staticmethod
     def harness(env: EnvSpec) -> Pin:
         """The evaluator and its venv: ``lock`` by the digest of the lock the venv was built from,
-        ``unpinned`` for an interpreter of the user's own."""
+        ``unpinned`` for an interpreter of the user's own, and for a backend that runs with an
+        image's own packages the image by its digest, which the run supplies once it pulled it."""
+        if env.image is not None:
+            return Pin.digest(image=env.image)
         venv = env.managed_venv
         if venv is not None:
             return Pin.lock(venv.lock_digest)

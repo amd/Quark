@@ -167,7 +167,7 @@ def test_every_logger_is_the_one_the_cli_console_shows():
 _EMBEDDED = """
 import json, sys
 sys.path.insert(0, sys.argv[1])
-from quark.eval import EvalRequest, Evaluator
+from quark.eval import EvalRequest, Evaluator, SubprocessRuntimeSpec
 import logging
 records = []
 handler = logging.Handler()
@@ -178,7 +178,7 @@ from quark.eval import docker_runtime
 docker_runtime.log.info("pulling an image")
 ev = Evaluator()
 adapter = ev.registry.resolve("echo")
-request = EvalRequest.for_backend("echo", ["hellaswag"], output_dir=sys.argv[2])
+request = EvalRequest.for_backend("echo", ["hellaswag"], runtime=SubprocessRuntimeSpec(), output_dir=sys.argv[2])
 plan = ev.plan(request)
 import quark.eval.upstream
 print(json.dumps({

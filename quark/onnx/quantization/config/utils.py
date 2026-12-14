@@ -27,7 +27,8 @@ def is_qlayer_config(obj: object) -> bool:
 
 
 def is_algo_config(obj: object) -> bool:
-    return callable(getattr(obj, "_get_config", None))
+    """Whether ``obj`` is an entry of ``algo_config``: an algorithm's config, or a deprecated ``LegacyAlgoConfig``."""
+    return isinstance(obj, BaseAlgoConfig) or callable(getattr(obj, "_get_config", None))
 
 
 def dump_enum(e: Enum) -> str:
@@ -129,16 +130,17 @@ def config_to_dict(obj: Any) -> Any:
     if isinstance(obj, dict):
         return {dump_class_key(k): config_to_dict(v) for k, v in obj.items()}
 
-    if is_algo_config(obj):
-        return dump_algo_config(obj)
-
-    # A registered algorithm's config, which `QConfig.algo_config` holds alongside the legacy ones.
-    # It carries its own serializer, and this has to run before the two branches below: the generic
-    # one drops fields whose value is None, and `is_qtensor_config` claims anything with a
-    # `data_type` attribute -- a plausible field name on an algorithm config, and not the tensor
-    # spec that branch would rewrite it as. Either one changes settings across a save/load.
+    # An algorithm's config carries its own serializer, and this has to run before the branches
+    # below: the generic one drops fields whose value is None, and `is_qtensor_config` claims
+    # anything with a `data_type` attribute -- a plausible field name on an algorithm config, and
+    # not the tensor spec that branch would rewrite it as. Either one changes settings across a
+    # save/load.
     if isinstance(obj, BaseAlgoConfig):
         return obj.to_dict()
+
+    # A deprecated `LegacyAlgoConfig`, which is not a dataclass and is read off its constructor.
+    if is_algo_config(obj):
+        return dump_algo_config(obj)
 
     if is_qtensor_config(obj):
         res = {}

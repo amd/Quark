@@ -36,6 +36,34 @@ def test_kernel_capability_reports_incomplete_attempt():
     assert summary["kernel_optimization"]["status"] == "incomplete"
 
 
+@pytest.mark.parametrize("final_gain", [1.85, 2.1])
+def test_auto_target_report_distinguishes_stopping_from_full_prediction(tmp_path, final_gain):
+    spec, ckpt = populated_checkpoint(tmp_path)
+    spec = replace(spec, target_gain=None, performance_mode="optimize")
+    spec.runtime.performance_target = {
+        "gain": 2.0 / 1.1,
+        "source": "roofline_auto",
+        "decision": "skipped",
+        "reason": "predicted remaining gain <= 10%",
+        "roofline": {"gain": 2.0, "method": "profile_roofline", "scope": "decode"},
+    }
+    ckpt.save_runtime(spec)
+    ckpt.state["performance_measurements"] = [
+        {"role": "quant_only", "baseline_tps": 100, "quantized_tps": 185, "gain": 1.85},
+        {"role": "final_abba", "baseline_tps": 100, "final_tps": final_gain * 100, "gain": final_gain},
+    ]
+    breakdown = build_session_breakdown(spec, ckpt.state, DeployPackage(status="success"))
+    final = build_final_summary(breakdown)
+    assert final["performance"]["target_gain"] == pytest.approx(1.818181818)
+    assert final["performance"]["target_source"] == "roofline_auto"
+    assert final["performance"]["roofline"]["scope"] == "decode"
+    assert final["performance"]["quant_only_gain"] == 1.85
+    assert final["performance"]["final_gain"] == final_gain
+    for text in (render_final_markdown(final), render_session_markdown(breakdown)):
+        assert "2.000x" in text and "roofline_auto" in text
+        assert ("full roofline prediction has not been reached" in text) is (final_gain < 2.0)
+
+
 @pytest.mark.parametrize(
     "score,stale_field", [(None, "profile_hash"), (float("nan"), "source"), (0.99, "gsm8k_num_samples")]
 )
@@ -751,6 +779,14 @@ def test_accuracy_only_report_marks_performance_not_requested(tmp_path):
     assert final["performance"]["status"] == "not_requested"
     assert final["performance"]["target_met"] is None
     assert "- Performance: `not_requested`." in render_final_markdown(final)
+    for metric in (
+        "Measurement baseline TPS",
+        "Final TPS",
+        "Direct measured multiplier",
+        "Final gain",
+        "Quantization-only gain",
+    ):
+        assert f"| {metric} | not_requested |" in render_final_markdown(final)
     assert "- Status: `not_requested`" in render_session_markdown(breakdown)
 
 
@@ -1228,6 +1264,8 @@ def test_final_summary_counts_only_active_retained_patches(tmp_path):
     assert breakdown["final"]["performance"]["final_tps"] == 200.0
     assert breakdown["final"]["performance"]["final_gain"] == 2.0
     assert breakdown["final"]["performance"]["measurement_role"] == "final_abba"
+    assert final["performance"]["roofline"] is None
+    assert "Roofline estimate: Unavailable" in render_final_markdown(final)
 
 
 @patch(

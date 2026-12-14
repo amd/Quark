@@ -2,7 +2,6 @@ accelerate
 addict
 compressed-tensors>=0.19.0
 datasets
-easydict
 einops
 evaluate>=0.4.0
 gguf>=0.10.0

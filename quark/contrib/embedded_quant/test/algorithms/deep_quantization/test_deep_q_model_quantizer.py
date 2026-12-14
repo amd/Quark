@@ -66,11 +66,11 @@ def _make_reader(
     def _get_next() -> Any:
         return next(state["it"])
 
-    def _reset_iter() -> None:
+    def _rewind() -> None:
         state["it"] = iter(batches + [None])
 
     reader.get_next.side_effect = _get_next
-    reader.reset_iter.side_effect = _reset_iter
+    reader.rewind.side_effect = _rewind
     return reader
 
 
@@ -142,23 +142,23 @@ class TestGetInputName:
     def test_returns_data_reader_input_name(self) -> None:
         inner = MagicMock()
         inner.input_name = "inner_input"
-        reader = MagicMock(spec=["data_reader", "get_next", "reset_iter"])
+        reader = MagicMock(spec=["data_reader", "get_next", "rewind"])
         reader.data_reader = inner
         assert DeepQModelQuantizer._get_input_name(reader) == "inner_input"
 
     def test_falls_back_to_get_next(self) -> None:
-        reader = MagicMock(spec=["get_next", "reset_iter"])
+        reader = MagicMock(spec=["get_next", "rewind"])
         reader.get_next.return_value = {"dynamic_input": np.zeros((1, 3, 4, 4))}
         assert DeepQModelQuantizer._get_input_name(reader) == "dynamic_input"
 
     def test_raises_if_get_next_returns_none(self) -> None:
-        reader = MagicMock(spec=["get_next", "reset_iter"])
+        reader = MagicMock(spec=["get_next", "rewind"])
         reader.get_next.return_value = None
         with pytest.raises(ValueError, match="Cannot determine input name"):
             DeepQModelQuantizer._get_input_name(reader)
 
     def test_raises_if_get_next_returns_non_dict(self) -> None:
-        reader = MagicMock(spec=["get_next", "reset_iter"])
+        reader = MagicMock(spec=["get_next", "rewind"])
         reader.get_next.return_value = np.zeros((1, 3, 4, 4))
         with pytest.raises(ValueError, match="Cannot determine input name"):
             DeepQModelQuantizer._get_input_name(reader)
@@ -291,7 +291,7 @@ class TestRunEquivalenceCheck:
         with patch(self._PATCH):
             q._run_equivalence_check(MagicMock(), _make_model(), reader)
 
-        reader.reset_iter.assert_called()
+        reader.rewind.assert_called()
 
     def test_input_array_forwarded(self) -> None:
         """The input_array passed to check_iriz_graph_equivalence must match
@@ -430,7 +430,7 @@ class TestApplyDeepQuantization:
 
         We verify this by checking that the iterator passed to
         run_deep_quantization yields data from the beginning — i.e. that
-        reset_iter was called before the iterator consumed any item.
+        rewind was called before the iterator consumed any item.
         """
         arr = np.zeros((1, 3, 4, 4), dtype=np.float32)
         reader = _make_reader([arr])
@@ -439,10 +439,10 @@ class TestApplyDeepQuantization:
 
         call_order: list[str] = []
 
-        _ = reader.reset_iter.side_effect
+        _ = reader.rewind.side_effect
 
-        def track_reset() -> None:
-            call_order.append("reset_iter")
+        def track_rewind() -> None:
+            call_order.append("rewind")
 
         def track_get_next() -> dict[str, np.ndarray] | None:
             call_order.append("get_next")
@@ -451,14 +451,14 @@ class TestApplyDeepQuantization:
                 return {"input": arr}
             return None
 
-        reader.reset_iter.side_effect = track_reset
+        reader.rewind.side_effect = track_rewind
         reader.get_next.side_effect = track_get_next
 
         with patch(self._BUILD, return_value=MagicMock()), patch(self._RUN, return_value=iriz_graph):
             DeepQModelQuantizer()._apply_deep_quantization(iriz_graph, algo, reader)
 
-        # reset_iter must have been called at least once
-        assert "reset_iter" in call_order
+        # rewind must have been called at least once
+        assert "rewind" in call_order
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -581,7 +581,7 @@ class TestQuantizeModel:
         reader = MagicMock()
         reader.input_name = "input"
         reader.get_next.return_value = None
-        reader.reset_iter.return_value = None
+        reader.rewind.return_value = None
 
         q = DeepQModelQuantizer()
         q._run_equivalence_check = MagicMock()

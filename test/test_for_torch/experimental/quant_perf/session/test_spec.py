@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import pytest
 from test_for_torch.experimental.quant_perf.testing import mock_vllm_parser as _mock_vllm_parser  # noqa: F401
 
+from quark.experimental.torch.mix_precision.vllm_args import VllmArgs
 from quark.experimental.torch.quant_perf.session.spec import (
     SCHEMA_VERSION,
     Checkpoint,
@@ -38,10 +39,34 @@ def make_spec(tmp_path: Path, **overrides) -> Spec:
         isl=128,
         osl=128,
         quant_strategy=None,
+        roofline_method="op_roofline",
         session_dir=str(tmp_path),
     )
     defaults.update(overrides)
     return Spec(**defaults)
+
+
+@pytest.mark.parametrize("framework,method", [("vllm", "profile_roofline"), ("atom", "op_roofline")])
+def test_direct_spec_roofline_default_and_roundtrip(framework, method):
+    spec = Spec(
+        model_dir="m",
+        base_model="b",
+        framework=framework,
+        gpu_type="mi300x",
+        gpu_arch="MI300X",
+        isl=128,
+        osl=128,
+        quant_strategy=None,
+    )
+
+    assert spec.roofline_method == method
+    assert spec.to_dict()["roofline_method"] == method
+    assert Spec.from_dict(spec.to_dict()) == spec
+
+
+def test_atom_profile_roofline_search_is_rejected(tmp_path):
+    with pytest.raises(ValueError, match="requires the vllm inference framework"):
+        make_spec(tmp_path, roofline_method="profile_roofline")
 
 
 def test_spec_round_trip(tmp_path):
@@ -64,6 +89,41 @@ def test_spec_round_trip(tmp_path):
     )
     restored = Spec.from_dict(spec.to_dict())
     assert restored == spec
+
+
+@pytest.mark.parametrize(
+    "profiler_args",
+    [
+        ["--profiler-config", '{"max_iterations": 4, "torch_profiler_with_stack": false}'],
+        ['--profiler-config={"max_iterations":4}'],
+        ["--profiler-config.max_iterations", "4", "--profiler-config.torch_profiler_with_stack=false"],
+        ["--profiler_config.max_iterations=4"],
+    ],
+)
+def test_profiler_arguments_are_scoped_and_overridable(tmp_path, profiler_args, mock_vllm_parser):
+    engine_args = ["--tensor-parallel-size", "8", "--kv-cache-dtype=auto"]
+    values = {"tensor_parallel_size": 8, "kv_cache_dtype": "auto"}
+    spec = make_spec(tmp_path, framework="vllm", vllm_extra_args=[*engine_args, *profiler_args])
+    mock_vllm_parser((engine_args, values), (spec.expanded_vllm_args, values))
+
+    assert spec.search_vllm_args == engine_args
+    assert spec.inference_vllm_args == engine_args
+    assert spec.profiling_vllm_args == spec.expanded_vllm_args
+    restored = Spec.from_dict(spec.to_dict())
+    assert restored.profiling_vllm_args == spec.profiling_vllm_args
+    request = VllmArgs(
+        [*engine_args, *profiler_args],
+        defaults={"profiler_config": {"obsolete": True}, "seed": 1},
+        overrides={"profiler_config": {"max_iterations": 8, "profiler": "torch"}},
+    )
+    expected_json = '{"max_iterations": 8, "profiler": "torch"}'
+    assert request.to_cli() == ["--seed", "1", *engine_args, "--profiler-config", expected_json]
+
+
+@pytest.mark.parametrize("args", [["--profiler-config"], ["--profiler-config", "--enforce-eager"]])
+def test_profiler_argument_requires_its_own_value(tmp_path, args):
+    with pytest.raises(ValueError, match="profiler.*value"):
+        make_spec(tmp_path, vllm_extra_args=args)
 
 
 @pytest.mark.parametrize(
@@ -182,15 +242,33 @@ def test_native_kv_uses_cached_hub_config(tmp_path, monkeypatch):
     assert spec.inference_vllm_args == ["--kv-cache-dtype=fp8_ds_mla"]
 
 
-def test_spec_from_dict_preserves_legacy_performance_behavior(tmp_path):
-    data = make_spec(tmp_path).to_dict()
+@pytest.mark.parametrize("framework", ["atom", "vllm"])
+def test_spec_from_dict_preserves_legacy_performance_behavior(tmp_path, framework):
+    data = make_spec(tmp_path, framework=framework).to_dict()
     data.pop("performance_mode", None)
+    data.pop("roofline_method")
     data["target_gain"] = 1.2
 
     restored = Spec.from_dict(data)
 
     assert restored.performance_mode == "optimize"
     assert restored.target_gain == 1.2
+    assert restored.roofline_method == "op_roofline"
+
+
+def test_automatic_target_roundtrip_preserves_requested_target(tmp_path):
+    spec = make_spec(tmp_path, performance_mode="optimize")
+    spec.runtime.performance_target = {"gain": 1.818181818, "source": "roofline_auto", "roofline": {"gain": 2.0}}
+    checkpoint = Checkpoint.fresh(spec)
+    checkpoint.save_runtime(spec)
+    restored = Checkpoint.load(tmp_path)
+    loaded = Spec.from_dict(restored.state["run_spec"], runtime_context=restored.state["runtime_context"])
+
+    assert loaded.target_gain is None
+    assert loaded.effective_target_gain == pytest.approx(1.818181818)
+    restored.invalidate_evidence("runtime changed")
+    assert "performance_target" not in restored.state["runtime_context"]
+    assert restored.state["day0"]["history"][-1]["runtime_context"]["performance_target"]["source"] == "roofline_auto"
 
 
 def test_spec_from_dict_ignores_unknown_fields(tmp_path):

@@ -23,7 +23,7 @@ from pathlib import Path
 from subprocess import Popen
 from typing import Any, Literal, TextIO, cast
 
-from quark.experimental.torch.mix_precision.vllm_args import parse_vllm_args
+from quark.experimental.torch.mix_precision.vllm_args import parse_vllm_args, split_vllm_config_args
 from quark.experimental.torch.quant_perf.session.persistence import write_json_atomic
 from quark.experimental.torch.quant_perf.session.state import SessionState
 
@@ -132,6 +132,7 @@ class RuntimeContext:
     package_worktrees: dict[str, str] = field(default_factory=dict)
     checkpoint_adapter_path: str = ""
     checkpoint_adapter_hash: str = ""
+    performance_target: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {key: value for key, value in asdict(self).items() if value not in ("", None, {}, [])}
@@ -185,15 +186,15 @@ class Spec:
     exclude_layers: list[str] | None = None
     file2file_export: bool = False  # export mixed-precision candidates through the shard-wise public API
     day0_support: bool = False  # permit bounded discovery for unsupported new models
-    roofline_method: str = "op_roofline"
-    layer_precision_candidates: list[str] | None = None  # None = auto: search every scheme the GPU
-    # target supports EXCEPT mxfp6_e2m3 (arch-aware, resolved in search.py:
-    # gfx942 -> native/fp8/ptpc_fp8; gfx950 -> + mxfp4/mxfp4_fp8). Explicit
-    # CLI candidates restrict quantized modes or re-add mxfp6_e2m3; native is
-    # always retained as the mixed-precision fallback.
+    roofline_method: str | None = None
+    layer_precision_candidates: list[str] | None = None  # None = shared hardware defaults:
+    # MI300/MI325 -> native/fp8/ptpc_fp8; MI350/MI355 -> native/ptpc_fp8/mxfp4.
+    # Explicit CLI candidates can select other supported modes, including
+    # mxfp6_e2m3; native is always retained as the mixed-precision fallback.
     kv_cache_precision_candidates: list[str] = field(default_factory=lambda: ["native", "fp8"])
     max_search_candidates: int = 20  # mix_precision_search candidate limit; 0 exhausts
     # the generated search space and disables search-decision early stopping.
+    initial_search_config: dict[str, str] | None = field(default=None, kw_only=True)
     search_timeout_s: float = 43200.0  # total isolated mixed-precision search/export wall-clock budget
     search_gpu_memory_utilization: float | None = None  # override shared vLLM memory for search only
 
@@ -275,7 +276,9 @@ class Spec:
     # whose deliverable is validated as a runtime candidate.
     geak_mode: str = "kernel"
     geak_e2e_timeout_s: float = 43200.0  # wall-clock budget of one e2e_workflow run.
-    kernel_optimizer: str = "geak"  # geak: kernel_workflow; claude: one Claude Code session per kernel
+    # geak: kernel_workflow; claude: one Claude Code session per kernel. The CLI defaults to
+    # claude in kernel mode; this stays geak so specs saved before the option existed resume as they ran.
+    kernel_optimizer: str = "geak"
     kernel_optimizer_model: str = "claude-opus-5-5"  # Claude model for kernel_optimizer="claude"
     # Also used by Landing (atom_adapter/vllm_adapter) as the starting physical
     # GPU index for ROCR_VISIBLE_DEVICES -- a real E2E run on a shared 8-GPU
@@ -296,6 +299,9 @@ class Spec:
     runtime: RuntimeContext = field(default_factory=RuntimeContext, compare=False, repr=False)
 
     def __post_init__(self) -> None:
+        if self.roofline_method is None:
+            default_method = "profile_roofline" if self.framework == "vllm" else "op_roofline"
+            object.__setattr__(self, "roofline_method", default_method)
         if self.fusion_max_turns < 0:
             raise ValueError("fusion_max_turns must be nonnegative")
         if self.fusion_max_delivery_retries < 0:
@@ -316,6 +322,7 @@ class Spec:
             or self.retry_accuracy_gate
             or self.retry_perfopt
             or self.layer_precision_candidates is not None
+            or self.initial_search_config is not None
             or self.search_gsm8k_num_samples is not None
         ):
             raise ValueError(
@@ -323,15 +330,23 @@ class Spec:
             )
         if self.search_gpu_memory_utilization is not None and not 0 < self.search_gpu_memory_utilization <= 1:
             raise ValueError("search_gpu_memory_utilization must be finite and in (0, 1]")
+        if self.initial_search_config is not None:
+            from quark.experimental.torch.mix_precision.config import normalize_initial_config
+
+            if self.quant_strategy or self.skip_quantization:
+                raise ValueError("initial_search_config requires mixed-precision search")
+            try:
+                initial = normalize_initial_config(self.initial_search_config)
+            except ValueError as error:
+                raise ValueError(f"initial_search_config: {error}") from error
+            object.__setattr__(self, "initial_search_config", initial)
         if self.roofline_method not in ("op_roofline", "profile_roofline"):
             raise ValueError("roofline_method must be op_roofline or profile_roofline")
-        if self.roofline_method == "profile_roofline" and self.framework != "vllm":
-            raise ValueError("profile_roofline currently requires the vllm inference framework")
-        if self.roofline_method == "profile_roofline" and set(self.kv_cache_precision_candidates) not in (
-            {"native"},
-            {"native", "fp8"},
-        ):
-            raise ValueError("profile_roofline KV search supports native or native+fp8")
+        if self.roofline_method == "profile_roofline" and not (self.quant_strategy or self.skip_quantization):
+            if self.framework != "vllm":
+                raise ValueError("profile_roofline currently requires the vllm inference framework")
+            if set(self.kv_cache_precision_candidates) not in ({"native"}, {"native", "fp8"}):
+                raise ValueError("profile_roofline KV search supports native or native+fp8")
         if self.skip_quantization and self.quant_strategy:
             raise ValueError("skip_quantization cannot be combined with quant_strategy")
         if self.skip_quantization and self.framework not in {"atom", "vllm"}:
@@ -377,6 +392,15 @@ class Spec:
         if self.performance_mode is not None:
             return self.performance_mode
         return "optimize" if self.target_gain is not None else "off"
+
+    @property
+    def effective_target_gain(self) -> float | None:
+        """The execution target; automatic resolution leaves the original request intact."""
+        if self.effective_performance_mode != "optimize":
+            return None
+        if self.target_gain is not None:
+            return self.target_gain
+        return (self.runtime.performance_target or {}).get("gain")
 
     @property
     def baseline_repair_enabled(self) -> bool:
@@ -555,7 +579,7 @@ class Spec:
 
     def _moe_backend_args(self) -> tuple[list[str], str]:
         """Separate the legacy global MoE option from shared vLLM arguments."""
-        tokens = self.expanded_vllm_args
+        tokens, _ = split_vllm_config_args(self.expanded_vllm_args, {"profiler_config"})
         remaining: list[str] = []
         backend = ""
         index = 0
@@ -577,6 +601,12 @@ class Spec:
             backend = value
             index += 1
         return remaining, backend
+
+    @property
+    def profiling_vllm_args(self) -> list[str]:
+        """Add native profiler options only to profiling worker requests."""
+        _, tokens = split_vllm_config_args(self.expanded_vllm_args, {"profiler_config"})
+        return [*self.inference_vllm_args, *tokens]
 
     def _resolve_moe_backend(self, phase: str) -> str:
         _, legacy = self._moe_backend_args()
@@ -692,6 +722,7 @@ class Spec:
             restored["eval_profile"] = EvalProfile.from_dict(restored["eval_profile"])
         if "performance_mode" not in restored:
             restored["performance_mode"] = "optimize" if restored.get("target_gain") is not None else "off"
+        restored.setdefault("roofline_method", "op_roofline")
         return cls(
             **restored,
             runtime=RuntimeContext.from_dict(runtime_context or data),
@@ -1064,6 +1095,7 @@ class Checkpoint:
         prior["independent_export_attempted"] = day0.pop("independent_export_attempted", None)
         day0.pop("independent_export_error", None)
         prior.update(reason=reason, runtime_context=dict(self.state.get("runtime_context") or {}))
+        self.state.get("runtime_context", {}).pop("performance_target", None)
         if search:
             prior["mix_precision_search"] = self.state.get("mix_precision_search")
             artifact = str(self.state.get("quant_ckpt_dir") or "")

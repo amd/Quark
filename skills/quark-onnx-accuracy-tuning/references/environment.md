@@ -27,7 +27,7 @@ Maintainer source paths (provenance, not runtime paths): `requirements.txt`,
 python3 - <<'PY'
 import importlib.metadata as md, shutil, sys
 print("python", sys.version.split()[0], sys.executable)
-variants = ["onnxruntime", "onnxruntime-gpu", "onnxruntime-rocm", "onnxruntime_rocm"]
+variants = ["onnxruntime", "onnxruntime-gpu", "onnxruntime_rocm"]  # md normalizes names; list each once
 found = []
 for name in ("amd-quark", "onnx", "numpy", "optuna", "torch", *variants):
     try:

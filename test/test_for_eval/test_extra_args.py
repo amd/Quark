@@ -64,7 +64,10 @@ def _argv_lines(err):
 def test_extra_args_cannot_shadow_typed_or_owned_options(backend, token, message):
     adapter = BackendRegistry().resolve(backend)
     with pytest.raises(ValueError, match=message):
-        adapter.check(Workload(backend=backend, tasks=["simple_python"], extra_args=[token, "x"]), None)
+        adapter.check(
+            Workload(runtime={"kind": "subprocess"}, backend=backend, tasks=["simple_python"], extra_args=[token, "x"]),
+            None,
+        )
 
 
 @pytest.mark.parametrize(
@@ -78,11 +81,19 @@ def test_extra_args_cannot_shadow_typed_or_owned_options(backend, token, message
 )
 def test_options_args_do_not_cover_pass_the_check(backend, tokens):
     adapter = BackendRegistry().resolve(backend)
-    adapter.check(Workload(backend=backend, tasks=["simple_python"], extra_args=tokens), None)
+    adapter.check(
+        Workload(runtime={"kind": "subprocess"}, backend=backend, tasks=["simple_python"], extra_args=tokens), None
+    )
 
 
 def test_appended_in_order_to_the_lm_eval_command_with_a_warning(tmp_path):
-    wl = {"backend": "lm-eval", "tasks": ["t"], "args": {"limit": 2}, "extra_args": ["--brand_new_flag", "7"]}
+    wl = {
+        "runtime": {"kind": "subprocess"},
+        "backend": "lm-eval",
+        "tasks": ["t"],
+        "args": {"limit": 2},
+        "extra_args": ["--brand_new_flag", "7"],
+    }
     err = _dry_run(_request(tmp_path, wl))
     [argv] = _argv_lines(err)
     assert argv.endswith("--limit 2 --brand_new_flag 7")
@@ -92,15 +103,31 @@ def test_appended_in_order_to_the_lm_eval_command_with_a_warning(tmp_path):
 
 def test_nemo_gets_them_on_its_one_run_and_bfcl_on_generate_only(tmp_path, monkeypatch):
     monkeypatch.setattr(NemoBackend, "unsupported_hosts", {})  # the command, as it is where nel runs
-    nemo = {"backend": "nemo", "tasks": ["gsm8k", "mmlu"], "extra_args": ["--new-nemo-flag"]}
-    bfcl = {"backend": "bfcl", "tasks": ["simple_python"], "extra_args": ["--new-bfcl-flag"]}
+    nemo = {
+        "runtime": {"kind": "subprocess"},
+        "backend": "nemo",
+        "tasks": ["gsm8k", "mmlu"],
+        "extra_args": ["--new-nemo-flag"],
+    }
+    bfcl = {
+        "runtime": {"kind": "subprocess"},
+        "backend": "bfcl",
+        "tasks": ["simple_python"],
+        "extra_args": ["--new-bfcl-flag"],
+    }
     nemo_line, generate, evaluate = _argv_lines(_dry_run(_request(tmp_path, nemo, bfcl)))
     assert nemo_line.endswith("eval run nemo_eval.yaml --new-nemo-flag")
     assert generate.endswith("--new-bfcl-flag") and "--new-bfcl-flag" not in evaluate
 
 
 def test_evalscope_gets_them_on_its_one_evalscope_eval_with_a_warning(tmp_path):
-    wl = {"backend": "evalscope", "tasks": ["gsm8k", "mmlu"], "args": {"limit": 2}, "extra_args": ["--no-collect-perf"]}
+    wl = {
+        "runtime": {"kind": "subprocess"},
+        "backend": "evalscope",
+        "tasks": ["gsm8k", "mmlu"],
+        "args": {"limit": 2},
+        "extra_args": ["--no-collect-perf"],
+    }
     err = _dry_run(_request(tmp_path, wl))
     [argv] = _argv_lines(err)
     assert " eval --model " in argv and argv.endswith("--limit 2 --no-collect-perf")
@@ -108,13 +135,13 @@ def test_evalscope_gets_them_on_its_one_evalscope_eval_with_a_warning(tmp_path):
 
 
 def test_no_warning_without_extra_args(tmp_path):
-    err = _dry_run(_request(tmp_path, {"backend": "lm-eval", "tasks": ["t"]}))
+    err = _dry_run(_request(tmp_path, {"runtime": {"kind": "subprocess"}, "backend": "lm-eval", "tasks": ["t"]}))
     assert "UNVALIDATED" not in err
 
 
 def test_a_backend_without_a_main_command_rejects_them_before_anything_runs(tmp_path, caplog):
-    good = {"backend": "lm-eval", "tasks": ["t"]}
-    echo = {"backend": "echo", "tasks": ["t"], "extra_args": ["--x"]}
+    good = {"runtime": {"kind": "subprocess"}, "backend": "lm-eval", "tasks": ["t"]}
+    echo = {"runtime": {"kind": "subprocess"}, "backend": "echo", "tasks": ["t"], "extra_args": ["--x"]}
     with caplog.at_level("INFO", logger="quark_eval"), pytest.raises(ConfigError, match="'echo' takes no extra_args"):
         Evaluator().run(_request(tmp_path, good, echo))
     assert not (tmp_path / "out").exists()  # no workload ran
@@ -122,7 +149,12 @@ def test_a_backend_without_a_main_command_rejects_them_before_anything_runs(tmp_
 
 
 def test_the_warning_is_a_python_warning_on_the_plan_and_the_run(tmp_path):
-    wl = {"backend": "lm-eval", "tasks": ["t"], "extra_args": ["--brand_new_flag", "7"]}
+    wl = {
+        "runtime": {"kind": "subprocess"},
+        "backend": "lm-eval",
+        "tasks": ["t"],
+        "extra_args": ["--brand_new_flag", "7"],
+    }
     with pytest.warns(UnvalidatedArgsWarning, match="2 extra_args passed to the backend UNVALIDATED"):
         plan = Evaluator().plan(_request(tmp_path, wl))
     [warning] = plan.warnings

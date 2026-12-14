@@ -5,7 +5,7 @@
 [![Documentation](https://img.shields.io/badge/Documentation-latest-brightgreen.svg?style=flat)](https://quark.docs.amd.com/latest/)
 [![version](https://img.shields.io/pypi/v/amd-quark?label=Release)](https://pypi.org/project/amd-quark/)
 [![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
-[![license](https://img.shields.io/badge/python-3.13-green)](https://www.python.org/)
+[![license](https://img.shields.io/badge/python-3.14-green)](https://www.python.org/)
 
 [PyTorch Examples](https://quark.docs.amd.com/latest/pytorch/pytorch_examples.html) |
 [ONNX Examples](https://quark.docs.amd.com/latest/onnx/onnx_examples.html) |
@@ -34,7 +34,7 @@
 |                        | `nn.BatchNorm2d`, `nn.BatchNorm3d`, `nn.LeakyReLU`, `nn.AvgPool2d`, `nn.AdaptiveAvgPool2d`                                          | see [Full List](https://quark.docs.amd.com/latest/onnx/user_guide_supported_optype_datatype.html) |
 | Pre-Quant Optimization | SmoothQuant, QuaRot                                                                                                                 | QuaRot, SmoothQuant, CLE                                |
 | Quantization Algorithm | AWQ, GPTQ, Qronos                                                                                                                   | AdaQuant, AdaRound, GPTQ, Bias Correction                                                                  |
-| Export Format          | ONNX, JSON-Safetensors, GGUF(Q4_1)                                                                                                  | N/A                                                                                       |
+| Export Format          | ONNX, JSON-Safetensors, [GGUF](https://quark.docs.amd.com/latest/pytorch/export/quark_export_gguf.html)                                                                                                  | N/A                                                                                       |
 | Operating  Systems     | Linux {ROCm, CUDA, CPU}, Windows {CPU}                                                                                              | Linux {ROCm, CUDA, CPU}, Windows {CUDA, CPU}                                                    |
 
 ## Model Support Table
@@ -45,7 +45,6 @@
 | LLM Post Training Quantization (PTQ)  | [Model Support](examples/torch/language_modeling/llm_ptq/example_quark_torch_llm_ptq.rst)         |
 | LLM Quantization Aware Training (QAT) | [Model Support](examples/torch/language_modeling/llm_qat/example_quark_torch_llm_qat.rst)         |
 | Vision Model Quantization             | [Model Support](examples/torch/vision/model_support.md)                                           |
-| Quark for ONNX                        | [Model Support](examples/onnx/model_support.md)                                                   |
 
 ## Installation
 
@@ -55,7 +54,7 @@ Official releases of AMD Quark are available on PyPI https://pypi.org/project/am
 pip install amd-quark
 ```
 
-This pulls the **universal wheel** from PyPI, the recommended default for most users. AMD Quark also publishes optional **pre-built wheels** (for PyTorch 2.10+, Python 3.11–3.13) on the AMD package index, which ship pre-compiled C++ extensions so no C++ compiler or first-run kernel compilation is needed. To install one, point `pip` at the matching index:
+This pulls the **universal wheel** from PyPI, the recommended default for most users. AMD Quark also publishes optional **pre-built wheels** (for PyTorch 2.10+, Python 3.11–3.14) on the AMD package index, which ship pre-compiled C++ extensions so no C++ compiler or first-run kernel compilation is needed. To install one, point `pip` at the matching index:
 
 ```shell
 pip install amd-quark --extra-index-url https://pypi.amd.com/quark/cpu/simple     # CPU (Linux, Windows)
@@ -113,6 +112,17 @@ The examples folder also contain integrations of other quantizers under [example
 
 * [Brevitas Integration](examples/torch/extensions/brevitas/example_quark_torch_brevitas.rst)
 * [Integration with AMD Pytorch-light (APL)](examples/torch/extensions/pytorch_light/example_quark_torch_pytorch_light.rst).
+
+## Evaluation
+
+Quark Eval (`quark.eval`) measures the accuracy of a model, quantized or not, with existing evaluators such as lm-evaluation-harness, NeMo Evaluator and EvalScope, behind one command line, one input schema and one result schema. Each evaluator runs in its own virtual environment, so their dependencies never conflict with Quark's or with each other's.
+
+```bash
+pip install "amd-quark[eval]"
+quark-cli eval --help
+```
+
+* [📖Quark Eval documentation](https://quark.docs.amd.com/latest/eval/index.html)
 
 ## Agent Skills
 

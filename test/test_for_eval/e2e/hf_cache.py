@@ -16,6 +16,7 @@ the entries the cases read are copied from it into HF_HOME first.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -23,10 +24,24 @@ from pathlib import Path
 from huggingface_hub import snapshot_download
 from huggingface_hub.errors import LocalEntryNotFoundError
 
-# lm-eval's lambada_openai and gsm8k tasks and NeMo's gsm8k benchmark load these with
-# `datasets`, which offline needs the hub files and its prepared cache ($HF_HOME/datasets).
-DATASETS = {"EleutherAI/lambada_openai": "default", "openai/gsm8k": "main"}
+from quark_eval.backends.swebench import _DATASETS as SWE_BENCH_DATASETS
+
+# lm-eval's lambada_openai and gsm8k tasks, NeMo's gsm8k benchmark and EvalScope's gsm8k and ifbench
+# load these with `datasets`, which offline needs the hub files and its prepared cache ($HF_HOME/datasets).
+DATASETS = {"EleutherAI/lambada_openai": "default", "openai/gsm8k": "main", "allenai/IFBench_test": "default"}
+# The swe-bench cases read SWE-bench Lite at the commit the backend pins. They need only the
+# hub files: the backend prepares its own copy next to the run.
+SNAPSHOTS = [SWE_BENCH_DATASETS["lite"]]
 SEED = "Seed it with AMD-NeuralOpt/Quark's 'Seed HF model cache' workflow."
+
+
+def prepared_name(repo: str) -> str:
+    """The directory `datasets` prepares ``repo`` in: ``<owner>___<name>``, the name snake-cased as
+    `datasets` writes it (``allenai/IFBench_test`` is ``allenai___if_bench_test``)."""
+    owner, name = repo.split("/")
+    name = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", name)
+    name = re.sub(r"([a-z\d])([A-Z])", r"\1_\2", name)
+    return f"{owner}___{name.replace('-', '_').lower()}"
 
 
 def prepared_datasets() -> Path:
@@ -41,7 +56,9 @@ def copy_from(source: Path, model_id: str) -> None:
     entries = {source / "hub" / f"models--{model_id.replace('/', '--')}": hub}
     for repo in DATASETS:
         entries[source / "hub" / f"datasets--{repo.replace('/', '--')}"] = hub
-        entries[source / "datasets" / repo.replace("/", "___")] = prepared_datasets()
+        entries[source / "datasets" / prepared_name(repo)] = prepared_datasets()
+    for repo, _ in SNAPSHOTS:
+        entries[source / "hub" / f"datasets--{repo.replace('/', '--')}"] = hub
     for entry, into in entries.items():
         if not entry.is_dir():
             sys.exit(f"{entry} is not there.\n{SEED}")
@@ -56,12 +73,14 @@ def main() -> None:
         model = snapshot_download(model_id, revision=revision)
         for repo in DATASETS:
             snapshot_download(repo, repo_type="dataset")
+        for repo, revision in SNAPSHOTS:
+            snapshot_download(repo, revision=revision, repo_type="dataset")
     except LocalEntryNotFoundError as exc:
         sys.exit(f"{exc}\n{SEED}")
     if os.environ.get("HF_HUB_OFFLINE", "").lower() in ("1", "true"):
         prepared = prepared_datasets()
         for repo, config in DATASETS.items():
-            if not (prepared / repo.replace("/", "___") / config).is_dir():
+            if not (prepared / prepared_name(repo) / config).is_dir():
                 sys.exit(f"no prepared `datasets` cache for {repo} ({config}) under {prepared}.")
     print(model)
 

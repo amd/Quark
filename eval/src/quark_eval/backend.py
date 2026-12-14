@@ -10,9 +10,12 @@ imports a backend package; it shells into the backend's interpreter by path.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import UnionType
@@ -23,6 +26,7 @@ from pydantic_core import ErrorDetails
 
 from .command import Command
 from .endpoint import ClientNetwork, HostNetwork
+from .env_compare import DeclaresResultEnv
 from .envs import (
     Accelerator,
     InterpreterOverride,
@@ -32,7 +36,7 @@ from .envs import (
     dist_version,
     override_var,
 )
-from .errors import ConfigError, PinError
+from .errors import ConfigError, FieldError, PinError, QuarkEvalWarning
 from .host import Host, HostSupport
 from .pins import Layer, Pin
 
@@ -65,10 +69,21 @@ class EnvSpec:
     packages: tuple[str, ...] = ()
     """Every evaluator distribution an override interpreter must have installed (``package`` when
     empty): ``BackendInfo.packages``."""
+    image: str | None = None
+    """The container image the backend runs in, with the image's own Python and packages
+    (``workloads[].runtime: {kind: docker, environment: image}``); ``python`` is then the image's
+    ``python`` on its ``PATH``, which nothing on this machine runs. None for a process of this
+    machine."""
 
     def __post_init__(self) -> None:
         if not self.packages and self.package is not None:
             self.packages = (self.package,)
+
+    @property
+    def own(self) -> bool:
+        """Whether this is an interpreter of the user's own (a ``QUARK_EVAL_<BACKEND>_PYTHON``): not
+        quark-eval's venv, and not an image's python."""
+        return not self.managed and self.image is None
 
     @property
     def managed(self) -> bool:
@@ -78,15 +93,19 @@ class EnvSpec:
         return self.managed_venv is not None
 
     def ensure(self) -> Path:
-        """Build the backend's venv if it is not ready yet, and return its interpreter."""
+        """Build the backend's venv if it is not ready yet, and return its interpreter. Nothing to
+        build for an ``image``: its runner prepares the image."""
+        if self.image is not None:
+            return self.python
         return self._cache.ensure(self.backend, self.python, self.lock, self.accelerator, self.packages)
 
     def check_override(self) -> None:
         """Fail, without running anything, when this is an interpreter other than the managed
         venv (a ``QUARK_EVAL_<BACKEND>_PYTHON`` override) that cannot be the one a run uses
         (``InterpreterOverride.check_static``). What needs it run is checked when a run starts;
-        the managed venv is built then."""
-        if not self.managed:
+        the managed venv is built then. An ``image``'s interpreter is the image's own: nothing on
+        this machine can check it."""
+        if not self.managed and self.image is None:
             InterpreterOverride(override_var(self.backend), self.python, self.packages).check_static()
 
     def dist_version(self, dist: str) -> str:
@@ -107,19 +126,29 @@ class EnvSpec:
         return self.cache if self.cache is not None else VenvCache.default()
 
 
-@dataclass
+@dataclass(kw_only=True)
 class Capabilities:
     """What a backend requires — used to validate a request up front, at the boundary,
     before any expensive work (env setup, model load, subprocess).
 
-    v1 declares only the one requirement the broker enforces today: ``needs_url``. Other
-    capability checks (e.g. loglikelihood support, repeat runs) are properties of the
+    It declares what the broker enforces today: ``needs_url``, and whether the backend's own
+    containers carry the run's ``containers.labels``. Other capability checks (e.g.
+    loglikelihood support, repeat runs) are properties of the
     *resolved run* (backend x model-type x task), not static backend facts, so they are
     validated in ``build_invocation`` when a backend actually needs to reject a config —
     not modeled as speculative backend-level flags here.
+
+    ``creates_containers`` has no default: every backend says whether it starts containers,
+    since one that does without saying so would leave containers without the run's labels
+    (a scheduler that removes unlabelled containers, Spur's, would remove them mid-run).
     """
 
+    creates_containers: bool
+    """The backend starts containers of its own (a sandbox, a judge server). Required."""
     needs_url: bool = False
+    honors_container_labels: bool = False
+    """Each container the backend starts carries the run's ``containers.labels``. A run that sets
+    them refuses a backend that creates containers without them, so no container goes unlabelled."""
 
 
 @dataclass
@@ -166,6 +195,43 @@ class Invocation:
     cwd: Path = field(default_factory=Path.cwd)
     output_glob: str = ""
     env: dict[str, str] = field(default_factory=dict)  # env applied to every phase
+    warnings: list[QuarkEvalWarning] = field(default_factory=list)
+    """What the backend has to say about this workload before it runs (a dataset it was not
+    validated for). The plan records them in ``Plan.warnings`` and issues them, like its own;
+    a backend never calls ``warnings.warn`` while it plans."""
+
+    def argv_sha256(self, served_at: Mapping[str, str] | None = None) -> str:
+        """SHA-256 of the command that runs: every phase's argv, in order and as run (``extra_args``
+        and extension flags included), and the files quark-eval writes for it, which an argv such
+        as ``nel eval run nemo_eval.yaml`` only names. A run records it as ``backend.argv_sha256``,
+        and ``PlannedWorkload.argv_sha256`` is the same hash before it runs.
+
+        ``served_at`` maps where a server quark-eval launches is reached (its base,
+        ``http://host:port``) to a placeholder that stands for it, which the hash takes in its
+        place. quark-eval picks that host and port, not the user: a ``port: auto`` server is on
+        another port every run, and on another node when the run is placed elsewhere, while the
+        command is the same. An address the config gives (an ``api`` service's URL) is left as
+        it is: another address is another command.
+
+        Args:
+            served_at: Base URL to placeholder (``EvalRequest.served_at``). A base matches only
+                as a whole: ``http://h:80001`` is not taken for ``http://h:8000``.
+
+        Returns:
+            The hex digest. Without ``served_at`` it is the hash of the command exactly as run.
+        """
+        replace = [(re.compile(re.escape(base) + r"(?!\d)"), token) for base, token in (served_at or {}).items()]
+
+        def stable(text: str) -> str:
+            for pattern, token in replace:
+                text = pattern.sub(token, text)
+            return text
+
+        digest = hashlib.sha256()
+        for phase in self.phases:
+            files = sorted((str(path), stable(text)) for path, text in phase.generated_files.items())
+            digest.update(json.dumps([[stable(arg) for arg in phase.argv], files]).encode())
+        return digest.hexdigest()
 
 
 @dataclass(frozen=True)
@@ -242,13 +308,6 @@ def _type_words(annotation: Any) -> str:
     return _WORDS.get(annotation, getattr(annotation, "__name__", str(annotation)))
 
 
-def _is_union_tag(part: int | str) -> bool:
-    """Pydantic's location tag for a union member: ``int``, ``literal['a','b']``, ``dict[str,int]``."""
-    return isinstance(part, str) and (
-        part in {"int", "float", "str", "bool"} or part.startswith(("literal[", "list[", "dict["))
-    )
-
-
 class NativeSchema(BaseModel):
     """A closed, strict schema whose keys are an evaluator's own names: a backend's ``args``
     (``BackendArgs``), or a part of them that mirrors one of the evaluator's own config models.
@@ -256,12 +315,15 @@ class NativeSchema(BaseModel):
     ``upstream`` says where those names come from in the pinned evaluator, so
     ``UpstreamCheck`` (in the ``upstream`` module) can compare them with it. ``refused`` maps the names
     quark-eval will not pass (it sets them itself, or they would break the run) to the reason
-    shown to the user."""
+    shown to the user. ``sections`` lists the schemas of values that are not fields of their own
+    (the ``key=value`` entries of a list, say): the schema's validator checks those values
+    against them, and ``UpstreamCheck`` compares them with the evaluator like nested fields."""
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True, use_attribute_docstrings=True)
 
     upstream: ClassVar[tuple[Upstream, ...]] = ()
     refused: ClassVar[dict[str, str]] = {}
+    sections: ClassVar[tuple[type[NativeSchema], ...]] = ()
 
     @model_validator(mode="before")
     @classmethod
@@ -332,36 +394,24 @@ class BackendArgs(NativeSchema):
 
     @classmethod
     def parse(cls: type[_A], wl: Workload) -> _A:
-        """Validate ``wl.args``; a ``ConfigError`` names every bad key. Validators see the
-        workload's tasks as ``info.context["tasks"]``."""
+        """Validate ``wl.args``; a ``ConfigError`` names every bad key, and lists them in its
+        ``errors``, with paths from the workload (``args.model``). Validators see the workload's
+        tasks as ``info.context["tasks"]``."""
         try:
             return cls.model_validate(wl.args, context={"tasks": wl.tasks})
         except ValidationError as exc:
-            problems: dict[str, list[str]] = {}
-            for err in exc.errors():
-                key, message = cls._describe(err)
-                problems.setdefault(key, []).append(message)
-            lines = [cls._line(key, messages) for key, messages in problems.items()]
-            raise ConfigError(f"{wl.backend}: invalid args:\n" + "\n".join(f"  {line}" for line in lines)) from None
+            errors = FieldError.of(exc, wl.args, under="args", describe=cls._describe)
+            raise ConfigError.of(errors, header=f"{wl.backend}: invalid args:", whole="args") from None
 
     @classmethod
-    def _describe(cls, err: ErrorDetails) -> tuple[str, str]:
-        # A value matching no member of a union fails once per member, under the member's tag.
-        key = ".".join(str(part) for part in err["loc"] if not _is_union_tag(part))
+    def _describe(cls, err: ErrorDetails) -> str:
         if err["type"] == "extra_forbidden":
+            key = ".".join(str(part) for part in err["loc"])
             names = cls.native_names()
             hint = key.replace("_", "-")
             near = f" (did you mean {hint!r}?)" if hint != key and hint in names else ""
-            return key, f"not an option of this backend{near}; supported: {', '.join(names) or 'none'}"
-        return key, err["msg"].removeprefix("Value error, ")
-
-    @staticmethod
-    def _line(key: str, messages: list[str]) -> str:
-        unique = list(dict.fromkeys(messages))
-        if len(unique) > 1 and all(m.startswith("Input should be ") for m in unique):
-            unique = ["Input should be " + " or ".join(m.removeprefix("Input should be ") for m in unique)]
-        message = "; ".join(unique)
-        return f"args.{key}: {message}" if key else message
+            return f"not an option of this backend{near}; supported: {', '.join(names) or 'none'}"
+        return FieldError.message_of(err)
 
     def flags(self, *exclude: str) -> list[str]:
         """The set fields as native flags, skipping the field names in ``exclude``.
@@ -395,7 +445,7 @@ class BackendArgs(NativeSchema):
         return argv
 
 
-class BackendAdapter(HostSupport, ABC):
+class BackendAdapter(HostSupport, DeclaresResultEnv, ABC):
     """The broker's plugin contract for an evaluation backend.
 
     Subclass it and implement the abstract methods; a subclass missing one cannot be
@@ -413,6 +463,11 @@ class BackendAdapter(HostSupport, ABC):
     unsupported_hosts: ClassVar[dict[str, str]] = {}
     """The hosts (``Host.name``) the evaluator does not run on, each with the reason; a workload
     for this backend fails there before anything runs (``HostSupport``)."""
+    unsupported_runtimes: ClassVar[dict[str, str]] = {}
+    """The ``workloads[].runtime`` kinds the backend cannot run in, each with the reason; a
+    workload that names one fails before anything runs. A backend that starts containers of its own
+    on the host's docker daemon cannot run in a container itself (mounting the daemon's socket into
+    it would give it root on the host): it sets ``{"docker": "<why>"}``."""
     args_model: ClassVar[type[BackendArgs]] = BackendArgs
     """The schema of the workload's ``args``; the default accepts none."""
     info: ClassVar[BackendInfo] = BackendInfo(summary="")
@@ -424,8 +479,10 @@ class BackendAdapter(HostSupport, ABC):
     """The layers only a backend knows that this one uses: any of ``Layer.BENCHMARK`` (its dataset
     or tasks), ``Layer.AGENT`` (the software of an agent benchmark) and ``Layer.IMAGES`` (the
     containers its harness starts). Every backend declares it, ``frozenset()`` for one with none of
-    them; a layer it does not use is absent from a result, never ``unpinned``. The core fills
-    harness, server, model and extensions itself (``CorePins``)."""
+    them; a layer it does not use is absent from a result, never ``unpinned``. A layer only some
+    workloads use (swe-bench's agent, which a gold run leaves out) is declared, and ``pins`` gives
+    ``None`` for it where a workload does not use it. The core fills harness, server, model and
+    extensions itself (``CorePins``)."""
 
     def describe(self) -> dict[str, Any]:
         """Everything ``quark-eval <backend> info`` shows: the backend's ``info``, its packages as
@@ -463,6 +520,7 @@ class BackendAdapter(HostSupport, ABC):
             "needs_url": self.capabilities().needs_url,
             "accelerated": self.accelerated,
             "unsupported_hosts": dict(self.unsupported_hosts),
+            "unsupported_runtimes": dict(self.unsupported_runtimes),
             "python": {"path": str(env.python), "source": source, "ready": ready},
             "notes": list(self.info.notes),
             "args": self.args_model.describe(),
@@ -531,7 +589,7 @@ class BackendAdapter(HostSupport, ABC):
     def capabilities(self) -> Capabilities: ...
 
     @abstractmethod
-    def pins(self, request: EvalRequest, wl: Workload) -> dict[Layer, Pin]:
+    def pins(self, request: EvalRequest, wl: Workload) -> Mapping[Layer, Pin | None]:
         """How each layer in ``layers`` is pinned for ``wl``, before anything runs (also on a dry
         run), as a ``Pin`` each: ``Pin.lock``, ``Pin.ref``, ``Pin.digest``, ``Pin.recorded(reason)``
         or ``Pin.unpinned(reason)``. The answer can depend on the workload (a dataset with or
@@ -540,11 +598,13 @@ class BackendAdapter(HostSupport, ABC):
         whose value only the run knows is declared without it, and its value comes back from
         ``parse_output`` in ``BackendRun.observed_pins``, which may also report a weaker kind than
         declared (``recorded`` or ``unpinned``, with the reason) for what the run could not pin
-        after all, never a stronger one. Return exactly the layers in ``layers``; do not record
-        what the core records (the interpreter, a server)."""
+        after all, never a stronger one. Return exactly the layers in ``layers``, ``None`` for one
+        this workload does not use (it is then absent from the result); do not record what the core
+        records (the interpreter, a server)."""
 
     def declared_pins(self, request: EvalRequest, wl: Workload) -> dict[Layer, Pin]:
-        """:py:meth:`pins`, checked: the backend declares ``layers`` and returns exactly those.
+        """:py:meth:`pins`, checked: the backend declares ``layers`` and returns exactly those; the
+        layers it gives ``None``, which this workload does not use, are left out.
 
         Raises:
             PinError: when it does not, or declares a layer a backend cannot.
@@ -564,7 +624,7 @@ class BackendAdapter(HostSupport, ABC):
                 f"backend '{self.name}' declares layers {sorted(layer.value for layer in declared)} "
                 f"but pins() returned {sorted(layer.value for layer in found)}"
             )
-        return found
+        return {layer: pin for layer, pin in found.items() if pin is not None}
 
     @abstractmethod
     def build_invocation(self, request: EvalRequest, wl: Workload, workdir: Path) -> Invocation: ...

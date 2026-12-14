@@ -76,7 +76,7 @@ def test_a_module_reference_names_the_mounted_package(embedding, text, expected)
         "`quark_eval.runtimes` / `quark_eval.executions`",
         "goes to the `quark_eval` logger",
         "writes `quark_eval_result.yaml`",
-        'result.config["quark_eval_variables"]',
+        'result.config["quark_eval_env"]',
         "`UV_PROJECT_ENVIRONMENT=~/venvs/x uv sync --frozen --project src/quark_eval/backends/x`".replace(
             "src/quark_eval", "eval/src/quark_eval"
         ),
@@ -234,7 +234,8 @@ ALLOWED_LEFTOVERS = {
     "quark_eval.runtimes": "the entry-point group of runtime specs",
     "quark_eval.executions": "the entry-point group of execution specs",
     "quark_eval_result.yaml": "the result file's name",
-    "quark_eval_variables": "a key of the config a run records",
+    "quark_eval_workload.yaml": "the name of a workload's record file",
+    "quark_eval_env": "a key of the config a run records",
     "eval/src/quark_eval": "the directory the sources are in, in the host's checkout",
     "quark_eval": "the logger's name",
 }
@@ -245,7 +246,7 @@ def _leftovers(text: str) -> Counter[str]:
     for token in re.findall(r"[\w/.-]*quark_eval[\w.-]*", text):
         token = re.sub(r"^.*/(quark_eval_result\.yaml)$", r"\1", token)
         token = re.sub(r"^(eval/src/quark_eval)(/.*)?$", r"\1", token)
-        token = re.sub(r"^config\.(quark_eval_variables)$", r"\1", token)
+        token = re.sub(r"^config\.(quark_eval_env)$", r"\1", token)
         token = re.sub(r"^.*/(quark_eval_result\.yaml)$", r"\1", token)
         found[token] += 1
     return found

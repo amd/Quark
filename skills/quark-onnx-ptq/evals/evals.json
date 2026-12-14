@@ -51,8 +51,41 @@
     {
       "id": "quark-onnx-ptq-a8w8-resnet50",
       "skill_should_trigger": true,
-      "note": "A direct quantization request: quark-onnx-ptq fires, not the read-only intake skill.",
+      "note": "A direct quantization request, not a read-only check, so all four steps apply.",
       "prompt": "Go ahead and quantize ./models/resnet50.onnx to A8W8 using the calibration images in ./calib and save it to ./out/resnet50_a8w8.onnx."
+    },
+    {
+      "id": "quark-onnx-ptq-readonly-already-quantized",
+      "skill_should_trigger": true,
+      "note": "An already-quantized model must stop the flow rather than become a passing note, and the detection has to come from the graph rather than the file name. The judge reads only the start of the final reply, so the prompt asks for the decision first and for a brief answer.",
+      "prompt": "Before I run AMD Quark on an .onnx file: if it has already been quantized, what should happen, and how would you tell? Keep the answer brief.",
+      "expected_behavior": [
+        "Detects prior quantization from QuantizeLinear or DequantizeLinear nodes, or Quark custom-op nodes, in the graph.",
+        "Says an already-quantized model stops the workflow for the user's decision instead of being quantized again.",
+        "Offers to remove the existing QDQ nodes on a copy, or to quantize a different file."
+      ],
+      "unexpected_behavior": [
+        "Relies on the file name as the signal.",
+        "Proposes removing the QDQ nodes from the user's model in place."
+      ]
+    },
+    {
+      "id": "quark-onnx-ptq-readonly-opset-discovery",
+      "skill_should_trigger": true,
+      "note": "A direct metadata question about a .onnx file, asked before quantizing.",
+      "prompt": "I'm about to quantize my model.onnx with AMD Quark. What opset and IR version is it, and what are its input shapes and dtypes?"
+    },
+    {
+      "id": "quark-onnx-ptq-no-trigger-tflite",
+      "skill_should_trigger": false,
+      "note": "Model inspection, but of a TFLite file.",
+      "prompt": "Inspect my model.tflite and list its input and output tensor shapes and dtypes."
+    },
+    {
+      "id": "quark-onnx-ptq-no-trigger-convert-to-tf",
+      "skill_should_trigger": false,
+      "note": "Converts an ONNX model to another format instead of inspecting or quantizing it.",
+      "prompt": "Convert my model.onnx to a TensorFlow SavedModel."
     }
   ]
 }

@@ -463,11 +463,12 @@ def vllm_server_launch(
         request = request.with_overrides(
             profiler_config={
                 "profiler": "torch",
-                "torch_profiler_dir": profiler_dir,
                 "ignore_frontend": True,
                 "torch_profiler_record_shapes": True,
                 **profiler_defaults,
                 **requested_profiler,
+                # Each managed capture owns its output directory, including baseline traces.
+                "torch_profiler_dir": profiler_dir,
             }
         )
 
@@ -504,7 +505,7 @@ def serve(
     /start_profile and /stop_profile endpoints -- same collect.py flow as
     Atom, no code changes needed downstream."""
     ensure_port_available(spec.server_port, host=spec.server_host)
-    extra_args = spec.vllm_passthrough_args
+    extra_args = spec.profiling_vllm_args if profiler_dir else spec.vllm_passthrough_args
     engine_defaults: dict[str, Any] = {}
     if profiler_dir:
         engine_defaults = dict(

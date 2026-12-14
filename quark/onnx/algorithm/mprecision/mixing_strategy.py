@@ -79,17 +79,18 @@ class MixingStrategy:
         updates the op_type/domain of every node that references it so that all users
         remain consistent with the new dtype. ``"unshare"`` gives the promoted pair
         its own copy of the initializer and leaves the original shared one untouched.
-    :param dict[str, Any] extra_options: Extra options for the mixing strategy.
-        The options used in the mixing strategy are:
-        - **bool** ``"WeightSymmetric"``: Whether to use symmetric quantization for weight.
-        - **bool** ``"ActivationSymmetric"``: Whether to use symmetric quantization for activation.
+    :param bool | None weight_symmetric: Whether to use symmetric quantization for weight.
+        ``None`` (default) leaves it to each tensor's spec.
+    :param bool | None activation_symmetric: Whether to use symmetric quantization for activation.
+        ``None`` (default) leaves it to each tensor's spec.
     """
 
     def __init__(
         self,
         target_layer_config: QLayerConfig | dict[QLayerConfig, list[str]] | list[QLayerConfig],
         shared_param_mode: str = "propagate",
-        extra_options: dict[str, Any] = {},
+        weight_symmetric: bool | None = None,
+        activation_symmetric: bool | None = None,
     ) -> None:
         self._target_config_list: list[QLayerConfig] = []
 
@@ -122,7 +123,8 @@ class MixingStrategy:
         self._load_specs_from_config(self._target_config_list[0])
 
         self._shared_param_mode = shared_param_mode
-        self._extra_options = extra_options
+        self._weight_symmetric = weight_symmetric
+        self._activation_symmetric = activation_symmetric
 
     @property
     def target_config_list(self) -> list[QLayerConfig]:
@@ -781,9 +783,9 @@ class MixingStrategy:
             base = getattr(spec, "symmetric", None)
             override: bool | None = base
             if role == "weight":
-                override = self._extra_options.get("WeightSymmetric", None)
+                override = self._weight_symmetric
             elif role == "activation":
-                override = self._extra_options.get("ActivationSymmetric", None)
+                override = self._activation_symmetric
             else:
                 override = None  # bias: always defer to spec
             return override if override is not None else base

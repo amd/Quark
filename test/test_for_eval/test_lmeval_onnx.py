@@ -23,7 +23,7 @@ from quark_eval import envs
 from quark_eval.backends.lmeval import LmEvalBackend
 from quark_eval.backends.lmeval.models.onnx import _LAUNCHER
 from quark_eval.config import EvalRequest, OnnxEngine, OnnxGenaiEngine
-from quark_eval.orchestrator import RunOrchestrator, _argv_sha256
+from quark_eval.orchestrator import RunOrchestrator
 
 LOCK = Path(LmEvalBackend.lock)
 
@@ -55,7 +55,15 @@ def _request(tmp_path, engine, args=None):
         {
             "services": {"m": {"engine": engine}},
             "output_dir": str(tmp_path / "out"),
-            "workloads": [{"backend": "lm-eval", "service": "m", "tasks": ["t"], "args": args or {}}],
+            "workloads": [
+                {
+                    "runtime": {"kind": "subprocess"},
+                    "backend": "lm-eval",
+                    "service": "m",
+                    "tasks": ["t"],
+                    "args": args or {},
+                }
+            ],
         }
     )
 
@@ -260,7 +268,7 @@ def test_two_onnx_runs_of_the_same_tasks_get_different_argv_hashes(tmp_path, mon
 
     def command_hash(engine):
         request = _request(tmp_path, engine)
-        return _argv_sha256(backend.build_invocation(request, request.workloads[0], tmp_path))
+        return backend.build_invocation(request, request.workloads[0], tmp_path).argv_sha256()
 
     assert command_hash({"type": "onnxruntime", "model": "/exports/a", "provider": "cpu"}) != command_hash(other)
 

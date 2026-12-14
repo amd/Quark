@@ -27,6 +27,8 @@ from quark.torch.algorithm.common import (
     BaseHessianAlgorithm,
     BaseHessianProcessor,
     get_column_quantizer,
+    hessian_collect_forward_context,
+    is_batched_moe_expert_ids,
     safe_cholesky,
     safe_cholesky_inverse,
 )
@@ -451,8 +453,15 @@ def fasterquant_inner_eager(
 
 
 def gguf_encoder_weighted(dtype: Dtype, importance_weighting: bool | None, layer_name: str) -> bool:
-    """Whether GPTQ weights the encoder of a GGUF layer by diag(H). Q4_0, Q4_1, Q5_0 and Q5_1 weight each value with
-    statistics of its whole row, which an encoding block by block cannot reproduce, so they stay unweighted."""
+    """Whether GPTQ weights the encoder of a GGUF layer by diag(H).
+
+    Q4_0, Q4_1, Q5_0 and Q5_1 use whole-row statistics only when weighted, so GPTQ encodes them unweighted.
+    """
+    if dtype == Dtype.gguf_q2_0_imatrix:
+        raise ValueError(
+            f"GPTQ does not support {dtype.value} for layer '{layer_name}': its encoder uses whole-row statistics "
+            "even without an importance matrix, so blockwise encoding cannot be replayed."
+        )
     gguf_format = get_gguf_format(dtype.value.removeprefix("gguf_"))
     if importance_weighting is False and gguf_format.requires_importance:
         raise ValueError(
@@ -480,6 +489,9 @@ class GPTQ(BaseHessianAlgorithm):
         if QUARK_GPTQ_DEBUG:
             self.inp1 = inp
             self.out1 = out
+        if is_batched_moe_expert_ids(inp, expert_idx):
+            self._add_batch_quantized_experts(inp, expert_idx)
+            return
         if len(inp.shape) == 2:
             inp = inp.unsqueeze(0)
         tmp = inp.shape[0]
@@ -507,6 +519,28 @@ class GPTQ(BaseHessianAlgorithm):
         self.nsamples[idx] += tmp
         inp = torch.sqrt(2 / self.nsamples[idx]) * inp.float()
         self.H[idx] += inp.matmul(inp.t())
+
+    def _add_batch_quantized_experts(self, inp: torch.Tensor, expert_ids: torch.Tensor) -> None:
+        """``H[e] += (2/n_e) X_e X_e^T`` for every active expert, updating ``H`` in place.
+
+        Matches the scalar-``expert_idx`` path operation for operation: ``tmp`` is 1 per
+        expert per forward (batch dim after unsqueeze), not the token count, and the
+        input is scaled by ``sqrt(2/n_e)`` before the Gram product. Tokens are sorted by
+        expert once and each ``H[e]`` is updated through a view, so the extra memory is
+        one reordered copy of ``inp`` plus one ``[T_e, K]`` slice, independent of the
+        number of active experts and of how skewed the routing is.
+        """
+        assert self.H is not None
+        unique, counts = torch.unique(expert_ids, sorted=True, return_counts=True)
+        if unique.numel() == 0:
+            return
+        order = torch.argsort(expert_ids, stable=True)
+        grouped = inp.index_select(0, order.to(device=inp.device))
+        for e, x_e in zip(unique.tolist(), torch.split(grouped, counts.tolist()), strict=True):
+            self.H[e] *= self.nsamples[e] / (self.nsamples[e] + 1)
+            self.nsamples[e] += 1
+            x_e = torch.sqrt(2 / self.nsamples[e]) * x_e.float()
+            self.H[e].addmm_(x_e.t(), x_e)
 
     def add_batch_nonquantized(self, inp: torch.Tensor, out: torch.Tensor, name: str) -> None:
         raise ValueError("We don't need it for GPTQ")
@@ -548,6 +582,17 @@ class GPTQ(BaseHessianAlgorithm):
         if not batched:
             W = W.unsqueeze(0)
             H = H.unsqueeze(0)
+
+        # An expert no calibration token was routed to has an all-zero H, which would mark every column dead and zero
+        # its whole weight. Identity H reduces GPTQ to round-to-nearest for it instead.
+        cold = (self.nsamples.reshape(-1) == 0).to(H.device)
+        if cold.any():
+            eye = torch.eye(H.shape[-1], device=H.device, dtype=H.dtype)
+            H[cold] = eye
+            logger.warning(
+                f"{int(cold.sum())} of {cold.numel()} experts received no calibration tokens; "
+                "quantizing them with round-to-nearest instead of zeroing their weights."
+            )
 
         H_diag = torch.diagonal(H, dim1=-2, dim2=-1)
         dead = H_diag == 0
@@ -819,15 +864,16 @@ class GptqProcessor(BaseHessianProcessor):
             hook = grouped_inner_layers[name].register_forward_hook(add_batch_quantized_hook(name))
             hook_handles.append(hook)
 
-        block_forward(
-            layer,
-            self.module_kwargs,
-            num_batches,
-            current_layer_device,
-            layer_inputs,
-            [],
-            cache_examples_on_gpu=True,
-        )
+        with hessian_collect_forward_context(layer, grouped_inner_layers):
+            block_forward(
+                layer,
+                self.module_kwargs,
+                num_batches,
+                current_layer_device,
+                layer_inputs,
+                [],
+                cache_examples_on_gpu=True,
+            )
 
         for hook in hook_handles:
             hook.remove()

@@ -185,6 +185,13 @@ void BFPFixNeuronKernel::Compute(OrtKernelContext* context) {
   std::vector<int64_t> dimensions =
     input_value.GetTensorTypeAndShapeInfo().GetShape();
 
+  // CUDA rejects the zero-block launches and null-pointer copies an empty
+  // tensor would cause.
+  if (input_value.GetTensorTypeAndShapeInfo().GetElementCount() == 0) {
+    ctx.GetOutput(0, dimensions);
+    return;
+  }
+
   auto input_dtype = input_value.GetTensorTypeAndShapeInfo().GetElementType();
   is_fp16_input_ = (input_dtype == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16);
 
@@ -267,18 +274,31 @@ void BFPFixNeuronKernel::Compute(OrtKernelContext* context) {
     // same buffer as the read-only input tensor, so mutating input_tensor and
     // then memcpy-ing into the output slot would be a no-op on those elements.
     size_t n = input_tensor.GetTensorTypeAndShapeInfo().GetElementCount();
-    Ort::AllocatorWithDefaultOptions allocator;
+    Buffer b(n * 4);
+    tmp_buffers_.push_back(b);
     auto temp_tensor = Ort::Value::CreateTensor<float>(
-      allocator, dimensions.data(), dimensions.size()
+      input_tensor.GetTensorMemoryInfo(), (float*)b.get_data_ptr(), n,
+      dimensions.data(), dimensions.size()
     );
-    memcpy(
-      temp_tensor.GetTensorMutableData<float>(),
-      input_tensor.GetTensorData<float>(), n * 4
+#ifdef USE_CUDA
+    cudaMemcpy(
+      b.get_data_ptr(), input_tensor.GetTensorData<float>(), n * 4,
+      cudaMemcpyKind::cudaMemcpyDeviceToDevice
     );
+#else
+    memcpy(b.get_data_ptr(), input_tensor.GetTensorData<float>(), n * 4);
+#endif
     to_bfloat(
       temp_tensor, static_cast<int>(convert_to_bfloat_with_rounding_mode_)
     );
+#ifdef USE_CUDA
+    cudaDeviceSynchronize();
+#endif
     write_output(temp_tensor);
+    for (Buffer buf : tmp_buffers_) {
+      buf.release();
+    }
+    tmp_buffers_.clear();
     return;
   }
   // Cast float to bfloat16

@@ -17,14 +17,15 @@ services:
       # The image provides the engine. For a reproducible run, name it by digest:
       # rocm/vllm@sha256:<digest>
       image: rocm/vllm:rocm10.1.0_ubuntu24.04_py3.14-pytorch_2.13.0_vllm-0.29.0
-      env:
-        HIP_VISIBLE_DEVICES: "0"              # CUDA_VISIBLE_DEVICES on NVIDIA
-      args: ["--shm-size", "16g"]             # any other `docker run` option
+      gpus: [0]                               # indices among the GPUs quark-eval sees
+      shm_size: 16g                           # a /dev/shm of its own, in place of the host's
+      # volumes: ["/data/eval:/data/eval:ro"]  # more files: host:container[:ro|rw]
 
 output_dir: ./results/vllm_docker
 
 workloads:
   - backend: lm-eval
+    runtime: { kind: subprocess }
     service: model
     tasks: [gsm8k]
     args: { limit: 50 }

@@ -12,6 +12,7 @@ import json
 import os
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from functools import cache
 from typing import Any
 
 import torch
@@ -36,6 +37,7 @@ from quark.experimental.torch.plugin.vllm_plugin import (
     VLLM_LAYER_PATTERN_MAP,
     VLLM_MOE_EXPERTS_PATTERN,
     QKVOutputObserverQuantizer,
+    QuantVLLMFusedMoE,
     adapt_kv_cache_pattern_for_vllm,
     adapt_layer_patterns_for_vllm,
     calibrate_moe_weight_params,
@@ -1023,6 +1025,34 @@ def _bind_source_configs_for_vllm(
         packed_relations.setdefault(packed, set()).update(members)
     packed_members: dict[tuple[str, str], list[str]] = {}
     source_targets: dict[str, set[int]] = {}
+    fallback_targets: set[int] = set()
+
+    @cache
+    def expert_fallback(containers: tuple[str, ...]) -> set[int]:
+        # Allow inserted wrappers while retaining the source parent and expert role.
+        # Cache by container, so individual expert projections share the lookup.
+        matches: set[int] = set()
+        for container in containers:
+            parent = container.removesuffix(".experts")
+            for path, module in named_modules.items():
+                if (
+                    not path.startswith(parent + ".")
+                    or not path.endswith(".experts")
+                    or not _is_routed_expert_pattern(path)
+                ):
+                    continue
+                wrappers = path[len(parent) + 1 :].split(".")[:-1]
+                if not wrappers or any(part.isdecimal() or part == "experts" for part in wrappers):
+                    continue
+                wrapper = LAYER_TO_QUANT_LAYER_MAP.get(type(module))
+                if wrapper is not None and issubclass(wrapper, QuantVLLMFusedMoE):
+                    matches.add(id(module))
+        if len(matches) > 1:
+            raise ValueError(f"Ambiguous wildcard runtime mapping for source experts: {containers}")
+        if matches:
+            logger.warning("[QUARK] Using scoped expert wildcard mapping: %s", containers)
+        return matches
+
     for name, module in named_modules.items():
         aliases.setdefault(id(module), []).append(name)
     for name, types in source_modules:
@@ -1082,6 +1112,9 @@ def _bind_source_configs_for_vllm(
             if declared and runtime_name in named_modules and id(named_modules[runtime_name]) not in declared:
                 raise ValueError(f"Contradictory exact and packed runtime mapping for source projection: {name}")
             matches.update(declared or {id(named_modules[alias]) for alias in candidates if alias in named_modules})
+            if not matches and weight_name_mapper is None:
+                matches.update(expert_fallback(tuple(alias for alias in candidates if alias.endswith(".experts"))))
+                fallback_targets.update(matches)
         source_targets[name] = matches
         for packed, related_projections in packed_relations.items():
             if projections.intersection(related_projections):
@@ -1121,6 +1154,14 @@ def _bind_source_configs_for_vllm(
     kv_targets: set[str] = set()
     for identity, assignments in groups.items():
         paths = aliases[identity]
+        if identity in fallback_targets:
+            source_groups = {
+                source.removesuffix(".experts").rsplit(".experts.", 1)[0]
+                for source, _, _ in assignments
+                if _is_routed_expert_pattern(source)
+            }
+            if len(source_groups) > 1:
+                raise ValueError(f"Different source expert groups share a wildcard runtime target: {paths[0]}")
         layers = [layer for _, layer, _ in assignments]
         layer = layers[0]
         is_qkv = any(path.endswith(("qkv_proj", "query_key_value")) for path in paths)

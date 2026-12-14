@@ -87,6 +87,7 @@ class SourceResolution:
     builder_symbol: str = ""
     launcher_source_file: str = ""
     launcher_symbol: str = ""
+    companion_source_files: tuple[str, ...] = ()
     live_call_seam: str = ""
     build_module: str = ""
     compiler: str = ""
@@ -150,6 +151,7 @@ class SourceResolution:
             "builder_symbol": self.builder_symbol,
             "launcher_source_file": self.launcher_source_file,
             "launcher_symbol": self.launcher_symbol,
+            "companion_source_files": list(self.companion_source_files),
             "live_call_seam": self.live_call_seam,
             "build_module": self.build_module,
             "compiler": self.compiler,
@@ -716,6 +718,7 @@ def _provenance_resolution(
                 resolution,
                 launcher_source_file=(resolution.launcher_source_file or rule_resolution.launcher_source_file),
                 launcher_symbol=(resolution.launcher_symbol or rule_resolution.launcher_symbol),
+                companion_source_files=(resolution.companion_source_files or rule_resolution.companion_source_files),
                 live_call_seam=(resolution.live_call_seam or rule_resolution.live_call_seam),
                 build_module=(resolution.build_module or rule_resolution.build_module),
             )
@@ -944,6 +947,10 @@ def _rule_resolution(
         if rule.relative_launcher
         else None
     )
+    companions = [
+        _aiter_path(repo, relative) if role == "kernel" else Path(repo) / relative
+        for relative in rule.relative_companions
+    ]
     return SourceResolution(
         mapping_kind=MappingKind.EDITABLE_SOURCE,
         source_file=str(source),
@@ -952,6 +959,7 @@ def _rule_resolution(
         source_symbol=rule.source_symbol,
         builder_symbol=rule.builder_symbol,
         launcher_source_file=(str(launcher) if launcher is not None and launcher.is_file() else ""),
+        companion_source_files=tuple(str(path) for path in companions if path.is_file()),
         live_call_seam=rule.live_call_seam,
         build_module=rule.build_module,
         compiler=rule.compiler,

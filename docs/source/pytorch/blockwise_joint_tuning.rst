@@ -45,9 +45,9 @@ Two parameter groups are optimized with separate ``AdamW`` settings and separate
 
 - **Weights** -- modules selected by ``trainable_modules``, learning rate
   ``weight_lr``, weight decay ``weight_decay``.
-- **Quantization parameters** (``scale`` / ``zero_point``) -- modules selected
-  by ``quant_trainable_modules``, learning rate ``qparam_lr``, weight decay
-  ``qparam_weight_decay``.
+- **Quantization parameters** (``scale`` / ``zero_point``) -- parameters
+  selected by both ``trainable_modules`` and ``quant_trainable_modules``,
+  learning rate ``qparam_lr``, weight decay ``qparam_weight_decay``.
 
 To bound memory, only the block currently being tuned is moved to the GPU; all
 other blocks stay on CPU. During training the active block is cast to FP32 and
@@ -114,19 +114,23 @@ entry point, which -- unlike the regular ``algo_config`` algorithms -- takes
      - Cosine schedule floor: each group anneals to ``lr / min_lr_factor``.
    * - ``max_grad_norm``
      - 0.3
-     - Gradient-norm clipping threshold.
+     - Gradient-norm clipping threshold. Not applied yet: the joint tuning
+       loop does not clip gradients, so this value has no effect.
    * - ``model_decoder_layers``
      - ``""``
      - Attribute path to the list of decoder blocks to tune
        (for example ``"model.layers"``).
    * - ``trainable_modules``
      - ``[]``
-     - Substring filters selecting which modules' **weights** are trainable.
-       Empty means match all modules in the block.
+     - Substring filters on module names selecting which modules are
+       trainable. They apply to the **weights** and to the **quantization
+       parameters**. Empty means match all modules in the block.
    * - ``quant_trainable_modules``
      - ``[]``
-     - Substring filters selecting which modules' **quantization parameters**
-       are trainable. Empty means match all.
+     - Substring filters on the names of the **quantization parameters**,
+       applied in addition to ``trainable_modules``: a quantization parameter
+       is trained only if it matches both lists. Empty means no additional
+       filtering.
 
 Usage
 ~~~~~
@@ -181,3 +185,9 @@ Notes and limitations
   block-level activations scale with the number of calibration samples.
 - **Placement.** Joint tuning is intended to run **after** weight quantization
   (for example PTQ weight-only INT4), not before.
+- **Quantization scheme.** Only per-group weight quantization is supported.
+  The bit width and group size are read from the first quantized ``nn.Linear``
+  of each block and applied to every ``nn.Linear`` in that block; a
+  ``ValueError`` is raised if no layer provides a group size. The ``scale`` /
+  ``zero_point`` values from PTQ are not reused: they are initialized again
+  from the minimum and maximum of each weight group.

@@ -13,7 +13,7 @@ import torch.nn as nn
 from testing_algorithms_utils import LLAMA_LINEARS, tiny_llama
 from transformers import MixtralConfig, MixtralForCausalLM
 
-from quark.common.utils.testing_utils import PatchEverywhere, skip_if_no_gpu, torch_device
+from quark.common.utils.testing_utils import skip_if_no_gpu, torch_device
 from quark.torch import ModelQuantizer
 from quark.torch.algorithm.blockwise_tuning.blockwise_utils import block_forward
 from quark.torch.algorithm.gptq.gptq import GPTQ, GptqProcessor
@@ -85,7 +85,7 @@ def _encoded_kept_weight(layer: nn.Linear) -> torch.Tensor:
 
 @pytest.mark.parametrize(
     ("dtype", "importance_weighting"),
-    [(d, None) for d in MODEL_LEVEL_GGUF_DTYPES] + [(Dtype.gguf_iq2_s, False)],
+    [(d, None) for d in MODEL_LEVEL_GGUF_DTYPES if d != Dtype.gguf_q2_0_imatrix] + [(Dtype.gguf_iq2_s, False)],
     ids=lambda value: getattr(value, "value", str(value)),
 )
 def test_kept_float_weight_reencodes_to_the_gptq_blocks(dtype: Dtype, importance_weighting: bool | None) -> None:
@@ -247,6 +247,17 @@ def test_unsupported_configurations_fail_before_the_calibration_inputs_are_cache
         _quantize(tiny_llama(intermediate_size), dtype, **kwargs)
 
 
+@pytest.mark.parametrize("importance_weighting", [None, False, True])
+def test_gptq_rejects_q2_0_imatrix_before_calibration_is_cached(
+    monkeypatch: pytest.MonkeyPatch, importance_weighting: bool | None
+) -> None:
+    monkeypatch.setattr(
+        "quark.torch.algorithm.common.init_blockwise_algo", lambda *args: pytest.fail("calibration inputs cached")
+    )
+    with pytest.raises(ValueError, match=r"GPTQ does not support gguf_q2_0_imatrix.*whole-row statistics"):
+        _quantize(tiny_llama(), Dtype.gguf_q2_0_imatrix, importance_weighting=importance_weighting)
+
+
 @pytest.mark.parametrize("algo_config", [GPTAQConfig, QronosConfig], ids=["gptaq", "qronos"])
 def test_the_other_hessian_algorithms_reject_the_gguf_formats_early(
     monkeypatch: pytest.MonkeyPatch, algo_config: type[GPTAQConfig] | type[QronosConfig]
@@ -265,12 +276,11 @@ def test_the_other_hessian_algorithms_reject_the_gguf_formats_early(
         ModelQuantizer(config).quantize_model(tiny_llama(), _calibration())
 
 
-@pytest.mark.parametrize("experts_selected", [False, True], ids=["experts-not-selected", "experts-selected"])
 def test_fused_moe_experts_are_rejected_before_the_calibration_inputs_are_cached(
-    monkeypatch: pytest.MonkeyPatch, experts_selected: bool
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """With `QUARK_FUSED_MOE_ALGO=1` the experts of a MoE layer keep one 3-D weight, which the GGUF formats do not
-    encode: rejected before any algorithm runs, also when GPTQ does not select them."""
+    """The experts of a MoE layer that the GPTQ family keeps packed hold one 3-D weight, which the GGUF formats do not
+    encode: rejected before any algorithm runs."""
     monkeypatch.setattr(
         "quark.torch.algorithm.common.init_blockwise_algo", lambda *args: pytest.fail("calibration inputs cached")
     )
@@ -286,11 +296,13 @@ def test_fused_moe_experts_are_rejected_before_the_calibration_inputs_are_cached
         num_experts_per_tok=2,
     )
     model = MixtralForCausalLM(config).eval().to(torch_device)
-    experts = ["mlp.experts.gate_up_proj", "mlp.experts.down_proj"] if experts_selected else []
-    with PatchEverywhere("QUARK_FUSED_MOE_ALGO", True, module_name_prefix="quark"):
-        preprocess_for_quantization(model)
-        with pytest.raises(ValueError, match="'model.layers.0.mlp.experts.gate_up_proj' holds MoE experts fused"):
-            _quantize(model, Dtype.gguf_q4_k, inside_layer_modules=LLAMA_LINEARS[:4] + experts)
+    experts = ["mlp.experts.gate_up_proj", "mlp.experts.down_proj"]
+    gptq_config = GPTQConfig(inside_layer_modules=LLAMA_LINEARS[:4] + experts, model_decoder_layers="model.layers")
+    preprocess_for_quantization(
+        model, quant_config=QConfig(global_quant_config=QLayerConfig(), algo_config=[gptq_config])
+    )
+    with pytest.raises(ValueError, match="'model.layers.0.mlp.experts.gate_up_proj' holds MoE experts fused"):
+        _quantize(model, Dtype.gguf_q4_k, inside_layer_modules=LLAMA_LINEARS[:4] + experts)
 
 
 class _Doubled:

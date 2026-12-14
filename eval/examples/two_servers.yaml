@@ -1,0 +1,47 @@
+# lm-eval gsm8k on two servers quark-eval starts for the run, a vLLM one and an SGLang one, each in a
+# container of its vendor image. `candidate` depends_on `reference`: the vLLM server is started, and
+# answers its readiness check, before the SGLang one starts; both are up while the workloads run,
+# and they are stopped in the reverse order.
+#
+#   quark-eval run --config examples/two_servers.yaml --dry-run
+#
+# Both servers hold their GPU memory for the whole run: here each has a GPU of its own.
+# See docs/source/services.md ("Several servers in one run") for the order and what depends_on means.
+api_version: quark-eval/v1
+
+services:
+  reference:
+    engine:
+      type: vllm
+      model: Qwen/Qwen3-0.6B                  # an HF id (from the shared HF cache) or a local directory
+      args: ["--max-model-len", "8192", "--seed", "0"]
+    runtime:
+      kind: docker
+      image: rocm/vllm:rocm10.1.0_ubuntu24.04_py3.14-pytorch_2.13.0_vllm-0.29.0
+      gpus: [0]                               # its own GPU, among those this process sees
+      shm_size: 16g
+  candidate:
+    depends_on: [reference]                   # started once `reference` is ready, stopped before it
+    engine:
+      type: sglang
+      model: Qwen/Qwen3-0.6B
+      args: ["--tp-size", "1"]
+    runtime:
+      kind: docker
+      image: lmsysorg/sglang-rocm:v0.5.20-rocm720-mi35x-20260922
+      gpus: [1]
+      shm_size: 16g
+
+output_dir: ./results/two_servers
+
+workloads:
+  - backend: lm-eval
+    runtime: { kind: subprocess }
+    service: reference
+    tasks: [gsm8k]
+    args: { limit: 50 }
+  - backend: lm-eval
+    runtime: { kind: subprocess }
+    service: candidate
+    tasks: [gsm8k]
+    args: { limit: 50 }

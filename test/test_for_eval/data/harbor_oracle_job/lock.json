@@ -1,0 +1,77 @@
+{
+    "schema_version": 3,
+    "created_at": "2026-11-16T20:13:50.031007Z",
+    "harbor": {
+        "version": "0.25.0",
+        "git_commit_hash": "00dc6a7003be8202e4e5ef6ac79c347c1b26033f",
+        "is_editable": false
+    },
+    "n_concurrent_trials": 1,
+    "retry": {
+        "max_retries": 0,
+        "exclude_exceptions": [
+            "VerifierOutputParseError",
+            "RewardFileEmptyError",
+            "AgentTimeoutError",
+            "VerifierTimeoutError",
+            "AgentAuthenticationError",
+            "ApiUsageLimitError",
+            "ModelNotFoundError",
+            "UnsupportedModelParametersError",
+            "RewardFileNotFoundError",
+            "AgentSafetyRefusalError"
+        ],
+        "wait_multiplier": 1.0,
+        "min_wait_sec": 1.0,
+        "max_wait_sec": 60.0
+    },
+    "trials": [
+        {
+            "schema_version": 2,
+            "task": {
+                "name": "hello",
+                "type": "local",
+                "digest": "sha256:4e1e65b2e18556042bd3ad126211e04e618fc36838a79adbbd6490e9e5ac6782",
+                "source": "harbor_dataset",
+                "path": "/repo/tests/e2e/harbor_dataset/hello"
+            },
+            "install_only": false,
+            "timeout_multiplier": 1.0,
+            "agent": {
+                "name": "oracle",
+                "model_name": "hosted_vllm/tiny",
+                "skip_model_parsing": false,
+                "skills": [],
+                "resume_trajectory": false,
+                "extra_allowed_hosts": [],
+                "kwargs": {},
+                "env": {
+                    "OPENAI_BASE_URL": "http://unused/v1",
+                    "OPENAI_API_BASE": "http://unused/v1",
+                    "HOSTED_VLLM_API_BASE": "http://unused/v1",
+                    "HOSTED_VLLM_API_KEY": "****",
+                    "OPENAI_API_KEY": "****",
+                    "MSWEA_API_KEY": "****"
+                },
+                "mcp_servers": []
+            },
+            "bridge_inputs": {},
+            "skills": [],
+            "environment": {
+                "type": "docker",
+                "force_build": false,
+                "delete": true,
+                "stream": false,
+                "cpu_enforcement_policy": "auto",
+                "memory_enforcement_policy": "auto",
+                "extra_docker_compose": [],
+                "kwargs": {},
+                "extra_allowed_hosts": []
+            },
+            "verifier": {
+                "disable": false,
+                "environment_mode": "shared"
+            }
+        }
+    ]
+}

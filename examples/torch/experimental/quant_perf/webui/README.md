@@ -13,7 +13,7 @@ The server runs the real pipeline by default. Developers can use [mock mode](#mo
 
 ## Prerequisites
 
-Set up the Quant-Perf environment first: follow steps 1–3 of the [Quant-Perf Quick Start](../../../../../quark/experimental/torch/quant_perf/QUICKSTART.md) (start the vLLM ROCm container, install Claude Code, install Quark with the `quant_perf` extra). The [Quant-Perf README](../../../../../quark/experimental/torch/quant_perf/README.md#installation) covers the runtime components and environment variables in detail. Then install the UI dependencies in the same container:
+Set up the Quant-Perf environment first: follow steps 1–3 of the [Quant-Perf Quick Start](../../../../../quark/experimental/torch/quant_perf/QUICKSTART.md) (start the vLLM ROCm container, install Claude Code, install Quark with the `quant_perf` extra and check GPU profiling). Follow step 4 for `optimize` runs. The [Quant-Perf README](../../../../../quark/experimental/torch/quant_perf/README.md#installation) covers the runtime components and environment variables in detail. Then install the UI dependencies in the same container:
 
 ```bash
 pip install fastapi uvicorn claude-agent-sdk
@@ -72,7 +72,7 @@ ssh -L 8090:localhost:8090 <gpu-host>
 
 ## Complete example: accuracy-only search
 
-This run reproduces scenario 1 of the [Quant-Perf Quick Start](../../../../../quark/experimental/torch/quant_perf/QUICKSTART.md#scenario-1-accuracy-only) from the UI: search at most 5 MXFP4 / PTPC-FP8 configurations of `Qwen3.5-35B-A3B` on one MI350X GPU and accept at most 5% relative GSM8K loss.
+This run uses the [accuracy-only mode](../../../../../quark/experimental/torch/quant_perf/README.md#accuracy-only) from the UI: search at most 5 MXFP4 / PTPC-FP8 configurations of `Qwen3.5-35B-A3B` on one MI350X GPU and accept at most 5% relative GSM8K loss.
 
 1. Start the server (`python -m webui --model-root /models`) and open the printed URL.
 2. Fill in the form:
@@ -92,7 +92,7 @@ This run reproduces scenario 1 of the [Quant-Perf Quick Start](../../../../../qu
    | GPUs | `0` (tensor parallel 1) |
    | Agent model / autonomy | defaults (`claude-opus-5-5`, `full`) |
 
-3. Check the **Command** tab. It shows the same command as the Quick Start, with `--session-dir <runs-dir>/<run-id>/session`:
+3. Check the **Command** tab. It shows the accuracy-only command for these settings, with `--session-dir <runs-dir>/<run-id>/session`:
 
    ```bash
    quark-quant-perf \

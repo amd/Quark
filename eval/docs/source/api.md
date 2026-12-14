@@ -37,10 +37,24 @@ Auto-generated from docstrings. The [Python API](python_api.md) page shows how t
    :members:
 ```
 
+## GPUs per vendor — `quark_eval.gpus`
+
+```{eval-rst}
+.. automodule:: quark_eval.gpus
+   :members:
+```
+
 ## Backend contract — `quark_eval.backend`
 
 ```{eval-rst}
 .. automodule:: quark_eval.backend
+   :members:
+```
+
+## Running a phase — `quark_eval.phase_runner`
+
+```{eval-rst}
+.. automodule:: quark_eval.phase_runner
    :members:
 ```
 
@@ -55,6 +69,13 @@ Auto-generated from docstrings. The [Python API](python_api.md) page shows how t
 
 ```{eval-rst}
 .. automodule:: quark_eval.planning
+   :members:
+```
+
+## Planned servers — `quark_eval.planned_server`
+
+```{eval-rst}
+.. automodule:: quark_eval.planned_server
    :members:
 ```
 
@@ -83,6 +104,13 @@ Auto-generated from docstrings. The [Python API](python_api.md) page shows how t
 
 ```{eval-rst}
 .. automodule:: quark_eval.orchestrator
+   :members:
+```
+
+## Resume — `quark_eval.resume`
+
+```{eval-rst}
+.. automodule:: quark_eval.resume
    :members:
 ```
 

@@ -80,7 +80,6 @@ In some workflows you may want to quantize the model first—applying custom pos
                       batch_size=1,
                       num_iterations=1000,
                       learning_rate=0.1)
-    finetuning_options = adaround_config.get_options()
 
     use_external_data_format = False
 
@@ -89,7 +88,7 @@ In some workflows you may want to quantize the model first—applying custom pos
         quantized_model_path,
         finetuning_data_reader,
         use_external_data_format,
-        finetuning_options,
+        config=adaround_config,
     )
 
     onnx.save(finetuned_model, finetuned_model_path)

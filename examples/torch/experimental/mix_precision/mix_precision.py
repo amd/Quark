@@ -86,7 +86,7 @@ def parse_args() -> argparse.Namespace:
         default=None,
         metavar="MODE",
         help=(
-            "Quantization modes to search (default: all modes supported by --hardware). "
+            "Quantization modes to search (default: hardware-supported subset, excluding mxfp6_e2m3). "
             "Example: --search_configs native ptpc_fp8 mxfp4"
         ),
     )

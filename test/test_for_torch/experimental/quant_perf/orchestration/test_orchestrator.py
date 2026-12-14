@@ -36,6 +36,7 @@ from quark.experimental.torch.quant_perf.pipeline.benchmarking import (
     input_checkpoint_anchor_config,
 )
 from quark.experimental.torch.quant_perf.pipeline.retention import CandidateRetentionService
+from quark.experimental.torch.quant_perf.repair.source_router import resolve_repair_target
 from quark.experimental.torch.quant_perf.runtime.recovery import (
     build_accuracy_fingerprint,
     classify_failure,
@@ -91,6 +92,7 @@ def make_spec(tmp_path: Path, **overrides) -> Spec:
         isl=128,
         osl=128,
         quant_strategy="fp8",
+        roofline_method="op_roofline",
         performance_mode="optimize",
         target_gain=1.2,
         session_dir=str(tmp_path),
@@ -280,6 +282,41 @@ def _throughput_measurement(tps, relative_mad=0.002, stable=True):
         warmup_tps=tps - 2.0,
         stable=stable,
     )
+
+
+@pytest.mark.parametrize(
+    "gain,status", [(1.85, "success"), (1.82, "success"), (1.80, "perf_below_target"), (0.99, "perf_below_target")]
+)
+@pytest.mark.parametrize("available", [False, True])
+def test_auto_target_controls_optimization_entry(tmp_path, gain, status, available):
+    from test_for_torch.experimental.quant_perf.testing import roofline_search_state
+
+    spec = make_spec(
+        tmp_path, gpu_type="mi355x", gpu_arch="MI355X", quant_strategy=None, target_gain=None, isl=1024, osl=1024
+    )
+    checkpoint = Checkpoint.fresh(spec)
+    checkpoint.state.update(roofline_search_state("op_roofline"))
+    orchestrator = Orchestrator(perfopt=MagicMock() if available else None)
+    orchestrator._run_perfopt_and_validate_candidates = MagicMock(return_value=(PerfResult([], gain), [], gain, 0.01))
+    with patch(
+        "quark.experimental.torch.quant_perf.evaluation.throughput.throughput_benchmark",
+        side_effect=[100.0, gain * 100.0],
+    ) as measure:
+        package = orchestrator._complete_after_accuracy(spec, checkpoint, MagicMock(), "/quant", 0.01)
+    assert measure.call_count == 2
+    assert package.status == status
+    assert spec.target_gain is None
+    assert spec.effective_target_gain == pytest.approx(1.818181818)
+    decision = "skipped" if status == "success" else "entered" if available else "unavailable"
+    assert checkpoint.state["runtime_context"]["performance_target"]["decision"] == decision
+    assert orchestrator._run_perfopt_and_validate_candidates.call_count == int(available and status != "success")
+    if status == "success":
+        assert "remaining" in package.message and "10%" in package.message
+    checkpoint.state["stage"] = "perfopt"
+    spec.runtime.performance_target["gain"] = 2.5
+    assert orchestrator.benchmark_coordinator.reuse_matching_quantized_throughput_pair(
+        spec, checkpoint
+    ) == pytest.approx((100.0, gain * 100.0, gain))
 
 
 @patch("quark.experimental.torch.quant_perf.orchestration.orchestrator.AccuracyGate")
@@ -1558,6 +1595,9 @@ def test_accuracy_repair_verifies_with_full_gate_and_reuses_result(
     repair_service = MagicMock()
 
     def repair(request):
+        target = resolve_repair_target(request)
+        assert target.role == "framework"
+        assert target.repo == request.framework_repo
         assert callable(request.verifier)
         passed, failure = request.verifier()
         assert passed is True
@@ -2734,8 +2774,12 @@ def test_server_always_stopped_even_on_perf_fail(mock_run_ptq, mock_landing, moc
         gain=0.5,
     )
 
-    Orchestrator(perfopt=perfopt).run(make_spec(tmp_path, target_gain=1.2))
+    quark_repo = _git_repo(tmp_path / "quark")
+    with patch("quark.experimental.torch.quant_perf.config.quark_root", return_value=str(quark_repo)):
+        Orchestrator(perfopt=perfopt).run(make_spec(tmp_path, target_gain=1.2))
 
+    mock_run_ptq.assert_awaited_once()
+    perfopt.generate_optimization_candidates.assert_called()
     server.stop.assert_called_once()
 
 

@@ -40,6 +40,12 @@ _SOURCE_SUFFIXES = {
     ".ll",
     ".json",
 }
+_PER_CALL_WORKLOAD_FIELDS = {
+    "decode_step",
+    "min_sequence_length",
+    "max_sequence_length",
+    "total_sequence_length",
+}
 
 
 def parse_analysis_answer(answer: str) -> dict[str, Any]:
@@ -58,17 +64,38 @@ def parse_analysis_answer(answer: str) -> dict[str, Any]:
 def render_packet(packet: dict[str, Any]) -> str:
     """Present source text and a compact index of the lossless native calls."""
     metadata = {key: value for key, value in packet.items() if key != "sources"}
+    source_catalog: dict[str, Any] = {}
+    for source in packet.get("source_catalog", []):
+        path = Path(source)
+        directory = source_catalog
+        for part in path.parts[:-1]:
+            directory = directory.setdefault(part, {})
+        directory.setdefault(".", []).append(path.name)
+    if source_catalog:
+        metadata["source_catalog"] = source_catalog
     if packet.get("schema_version") == 2:
         index: dict[str, dict[str, Any]] = {}
         for event in packet["events"]:
             context = [
                 {**scope, "info": {key: value for key, value in scope["info"].items() if key != "invocation"}}
                 for scope in event["contexts"]
+                if scope["kind"] != "quark_roofline_workload"
             ]
             header = {
                 "kernel": event["kernel"],
                 "geometry": event["geometry"],
-                "workload": {key: value for key, value in event["workload"].items() if key != "decode_step"},
+                "workload": {
+                    key: value
+                    for key, value in event["workload"].items()
+                    if key not in _PER_CALL_WORKLOAD_FIELDS and key != "sequence_lengths"
+                },
+                "per_call_workload_fields": sorted(
+                    key
+                    for key, value in event["workload"].items()
+                    if key in _PER_CALL_WORKLOAD_FIELDS
+                    and isinstance(value, int | float)
+                    and not isinstance(value, bool)
+                ),
                 "contexts": context,
                 "launch_name": event["launch_name"],
                 "overlapping": event["timeline_weight"] == 0,
@@ -94,7 +121,7 @@ def render_packet(packet: dict[str, Any]) -> str:
             "Display index only; every native call and its duration remain separate in packet.json. "
             "Select calls by exact kernel, steps, ordinals and optional geometry; durations are not analysis inputs."
         )
-    sections = [json.dumps(metadata, indent=2)]
+    sections = [json.dumps(metadata, separators=(",", ":"))]
     sections.extend(
         f"\n<source path={json.dumps(path)}>\n{text}\n</source>" for path, text in packet["sources"].items()
     )
@@ -226,14 +253,18 @@ def trace_packet(request: dict[str, Any]) -> dict[str, Any]:
             supplied = request.get("event_workloads", {}).get(f"{step}/{row['name']}/{ordinal}")
             if supplied is not None and not isinstance(supplied, dict):
                 raise ValueError("Prepared KV workload must be a field dictionary")
-            workload = {"batch_size": batch, "decode_step": step}
+            launch = launches[row["args"]["correlation"]]
+            native_contexts = launch_contexts[id(launch)]
+            recorded = [scope["info"] for scope in native_contexts if scope["kind"] == "quark_roofline_workload"]
+            if len(recorded) > 1:
+                raise ValueError("Ambiguous native workload attribution")
+            workload = {"batch_size": batch, "decode_step": step, **(recorded[0] if recorded else {})}
             if any(key in (supplied or {}) and supplied[key] != value for key, value in workload.items()):
                 raise ValueError("Prepared KV workload conflicts with native batch/step")
             workload.update(supplied or {})
             geometry = {key: row.get("args", {}).get(key) for key in ("device", "grid", "block", "stream")}
             stream = document_id([geometry["device"], geometry["stream"]])
             stream_kernel = document_id([stream, row["name"]])
-            launch = launches[row["args"]["correlation"]]
             weight = 0.0 if id(row) in overlapping else factor
             events.append(
                 {
@@ -251,7 +282,7 @@ def trace_packet(request: dict[str, Any]) -> dict[str, Any]:
                     "stream_sequence_index": stream_sequences[stream],
                     "launch_name": launch.get("name", ""),
                     "launch_correlation": row["args"]["correlation"],
-                    "contexts": launch_contexts[id(launch)],
+                    "contexts": native_contexts,
                 }
             )
             stream_ordinals[stream_kernel] += 1
@@ -343,7 +374,7 @@ def analyze_request(
                 system=system,
                 user=prompt,
                 model=model,
-                max_tokens=16384,
+                max_tokens=32768,
                 round_id=turn,
                 usage=usage,
             )
@@ -419,7 +450,11 @@ def _profile_kv_analysis_request(profile: Any, options: dict[str, Any]) -> dict[
     from dataclasses import asdict
 
     from quark.experimental.torch.mix_precision.utils import _KV_PROJ_PATTERNS
-    from quark.experimental.torch.roofline.hardware import HW_ACHIEVABLE_TFLOPS, HW_HBM_BW_GBPS
+    from quark.experimental.torch.roofline.hardware import (
+        HW_ACHIEVABLE_TFLOPS,
+        HW_HBM_BW_GBPS,
+        instruction_issue_rates,
+    )
 
     source_roots = []
     for option, module_name in (("framework_repo", profile.runtime["framework"]), ("kernel_repo", "aiter")):
@@ -433,10 +468,12 @@ def _profile_kv_analysis_request(profile: Any, options: dict[str, Any]) -> dict[
     table = HW_ACHIEVABLE_TFLOPS[profile.scenario.gpu_type]
     request = {
         "source_roots": source_roots,
+        "source_paths": [str(Path(__file__).parents[2] / "roofline" / "_vllm_profile.py")],
         "runtime": profile.runtime,
         "scenario": asdict(profile.scenario),
         "rates": {
             "hbm_bytes_per_s": HW_HBM_BW_GBPS[profile.scenario.gpu_type] * 1e9,
+            **instruction_issue_rates(profile.runtime),
             **{name + "_flops_per_s": value * 1e12 for name, value in table.items()},
         },
         "target_kv_dtype": "fp8",
@@ -449,7 +486,7 @@ def _profile_kv_analysis_request(profile: Any, options: dict[str, Any]) -> dict[
     }
     model_config = Path(options["model_path"]) / "config.json"
     if model_config.is_file():
-        request["source_paths"] = [str(model_config)]
+        request["source_paths"].append(str(model_config))
     return request
 
 

@@ -71,6 +71,8 @@ def test_prequant_linear_converted_to_nn_linear() -> None:
         config_torch_dtype=torch.float32,
     )
     config = JsonExporterConfig(weight_format="fake_quantized")
+    # Dequantization is opt-in. A missing QConfig (skip quantization) must not take this path.
+    quant_config = type("QC", (), {"keep_prequantized_layers": False})()
     received_dtype: torch.dtype | None = None
 
     def fake_dequantize(module: nn.Module, dtype: torch.dtype | None = None) -> nn.Linear:
@@ -94,7 +96,9 @@ def test_prequant_linear_converted_to_nn_linear() -> None:
             side_effect=fake_dequantize,
         ),
     ):
-        processed = ModelPostProcessor(model, config, custom_mode="default", output_quant=False).get_processed_model()
+        processed = ModelPostProcessor(
+            model, config, custom_mode="default", output_quant=False, quantization_config=quant_config
+        ).get_processed_model()
 
     assert isinstance(processed.prequant, nn.Linear)
     assert received_dtype == torch.bfloat16
@@ -173,6 +177,24 @@ def test_model_post_processor_routes_to_preserve_when_keep_flag_set() -> None:
 
     preserve_mock.assert_called_once()
     dequant_mock.assert_not_called()
+
+
+def test_model_post_processor_leaves_prequantized_layers_without_a_quant_config() -> None:
+    """--skip_quantization exports with no QConfig and must not dequantize or rewrap FP8 layers."""
+    model = ModelWithPrequant(model_dtype=torch.bfloat16)
+    original = model.prequant
+    config = JsonExporterConfig(weight_format="real_quantized")
+
+    with (
+        patch("quark.torch.export.main_export.model_post_process.preserve_prequantized_layers") as preserve_mock,
+        patch("quark.torch.export.main_export.model_post_process.dequantize_prequantized_linears") as dequant_mock,
+    ):
+        processed = ModelPostProcessor(model, config, custom_mode="quark", output_quant=False).get_processed_model()
+
+    preserve_mock.assert_not_called()
+    dequant_mock.assert_not_called()
+    assert processed.prequant is original
+    assert processed.prequant.weight.dtype == torch.float8_e4m3fn
 
 
 def test_export_cache_reclaim_synchronizes_each_used_cuda_device() -> None:

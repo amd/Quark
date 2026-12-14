@@ -50,11 +50,20 @@ from quark.torch.export.onnx import convert_model_to_uint4_int4, export_onnx_mod
 from quark.torch.export.safetensors import _load_weights_from_safetensors, export_hf_model
 from quark.torch.export.utils import (
     _build_quantized_model,
+    _checkpoint_names_to_module_names,
     _convert_quantized_model,
+    _exports_checkpoint_names,
     _fix_loaded_weights_key_mismatch,
     _fix_state_dict_key_on_save,
+    _fused_quantizer_renamings,
     _handle_multi_device_loading,
+    _import_conversions,
+    _is_fused_quantizer_renaming,
+    _keeps_module_names,
+    _plain_pattern,
+    _recorded_expert_fusion,
     _untie_parameters,
+    _use_module_layer_names,
     get_state_dict_for_export,
     restore_aux_files,
 )
@@ -75,9 +84,14 @@ if is_gguf_available_and_minimum_version():
         ConfigDrivenModelWriter,
         register_architecture_configs,
     )
+    from quark.torch.export.gguf_export.gguf_model_writer import GGUF_DTYPE_TO_GGML_TYPE
 if is_transformers_available():
     from transformers import PreTrainedModel
     from transformers.modeling_utils import _get_tied_weight_keys
+if is_transformers_available() and is_transformers_version_higher_or_equal("4.99"):
+    from transformers.core_model_loading import WeightRenaming
+else:
+    WeightRenaming = None  # type: ignore[assignment]
 if is_accelerate_available():
     from accelerate import dispatch_model
     from accelerate.hooks import add_hook_to_module
@@ -134,6 +148,129 @@ def _warn_if_awq_export_keys_are_corrupted() -> None:
         "correctly. This is a tracked regression (huggingface/transformers#46650); if you "
         "need a correct AWQ checkpoint, export on transformers<5.6 for now."
     )
+
+
+# ``from_pretrained`` records a rename such as ``block_sparse_moe`` -> ``mlp`` for every module.
+# Reversing it renames dense MLP and vision ``mlp`` tensors too, so it is narrowed to the MoE blocks.
+_SEGMENT_RENAME = re.compile(r"\\\.(\w+)\\\.")
+
+
+def _like(conversion: Any, recorded: Any) -> Any:
+    """Give ``conversion`` the scope of the recorded conversion it replaces."""
+    conversion.scope_prefix = recorded.scope_prefix
+    conversion.base_model_prefix = recorded.base_model_prefix
+    return conversion
+
+
+def _moe_block_members(
+    model: nn.Module, conversions: list[Any], container: str, block_name: str
+) -> tuple[list[str], list[str]]:
+    """Return the sub-module and tensor names that sit directly in a MoE block in the checkpoint.
+
+    A MoE block is a module called ``block_name`` that has a ``container`` child (the experts). A
+    tensor that another recorded rename moves into a sub-module (``\\.e_score_correction_bias`` ->
+    ``\\.gate\\.e_score_correction_bias`` for MiniMax-M3) sits directly in the block in the checkpoint.
+    """
+    modules: set[str] = set()
+    tensors: set[str] = set()
+    for name, module in model.named_modules():
+        if name.rsplit(".", 1)[-1] == block_name and container in module._modules:
+            modules.update(child for child, _ in module.named_children())
+            tensors.update(
+                tensor for tensor, _ in (*module.named_parameters(recurse=False), *module.named_buffers(recurse=False))
+            )
+    for conversion in conversions:
+        sources = getattr(conversion, "_original_source_patterns", None) or []
+        targets = getattr(conversion, "_original_target_patterns", None) or []
+        if isinstance(conversion, WeightRenaming) and len(sources) == len(targets) == 1:
+            leaf = _plain_pattern(sources[0])
+            if any(_plain_pattern(targets[0]) == f"{module}.{leaf}" for module in modules):
+                tensors.add(leaf)
+    return sorted(modules), sorted(tensors)
+
+
+def _scope_recorded_moe_renames(model: nn.Module, conversions: list[Any]) -> list[Any]:
+    """Keep a recorded ``{moe}`` -> ``{block}`` rename from matching dense and vision MLP tensors on save.
+
+    The tensors that sit directly in a MoE block are read from the model, and the block is found
+    through the experts container of the recorded expert fusion. Without a recorded fusion the
+    conversions are returned unchanged. The scope is by name: a dense MLP whose sub-module has the
+    same name as one in a MoE block is still renamed.
+    """
+    container, _ = _recorded_expert_fusion(conversions)
+    if WeightRenaming is None or not container:
+        return list(conversions)
+
+    scoped: list[Any] = []
+    for conversion in conversions:
+        sources = getattr(conversion, "_original_source_patterns", None)
+        targets = getattr(conversion, "_original_target_patterns", None)
+        source = _SEGMENT_RENAME.fullmatch(sources[0]) if sources and len(sources) == 1 else None
+        target = _SEGMENT_RENAME.fullmatch(targets[0]) if targets and len(targets) == 1 else None
+        if not (isinstance(conversion, WeightRenaming) and source and target):
+            scoped.append(conversion)
+            continue
+        # Dots stay escaped in the target so the reversed pattern cannot treat them as wildcards.
+        # A module name is followed by ``.``, so ``gate`` matches ``gate.weight`` and not ``gate_proj``.
+        modules, tensors = _moe_block_members(model, conversions, container, target.group(1))
+        renames = [(rf"\.{source.group(1)}\.({'|'.join(modules)})\.", rf"\.{target.group(1)}\.\1\.")] if modules else []
+        renames += [(rf"\.{source.group(1)}\.{name}", rf"\.{target.group(1)}\.{name}") for name in tensors]
+        if not renames:
+            scoped.append(conversion)
+            continue
+        scoped.extend(_like(WeightRenaming(*pair), conversion) for pair in renames)
+    return scoped
+
+
+def _scope_fake_quantized_conversions(model: nn.Module) -> None:
+    """Narrow the recorded MoE rename for ``fake_quantized`` export, which keeps the recorded conversions.
+
+    Without it, ``save_pretrained`` writes a dense or vision ``mlp`` back as ``block_sparse_moe`` too.
+    """
+    conversions = getattr(model, "_weight_conversions", None) or []
+    if not _keeps_module_names(model) and _exports_checkpoint_names(conversions):
+        model._weight_conversions = _scope_recorded_moe_renames(model, conversions)
+
+
+def _use_awq_weight_conversions(model: nn.Module) -> None:
+    """Export AWQ with module names, as on main.
+
+    The recorded conversions are dropped, not extended: the fused dense converter cannot be reversed
+    together with the AWQ renames. Reversed with them, its keys come out unprefixed (transformers 5.16.1)
+    or as checkpoint names with unsplit scales (5.22.2).
+    """
+    model._weight_conversions = list(QUARK_AWQ_WEIGHT_CONVERSIONS)
+
+
+def _extend_weight_conversions(model: nn.Module, quark_conversions: list[Any]) -> None:
+    """Append Quark suffix renames after the conversions ``from_pretrained`` recorded.
+
+    When import can undo every recorded conversion (see ``_exports_checkpoint_names``), they are
+    kept and ``save_pretrained`` writes the original checkpoint names. The recorded MoE rename is
+    narrowed so a dense or vision ``mlp`` is not written back as ``block_sparse_moe``. Any other
+    model keeps only the Quark suffix renames and is exported with its module names. So does a model
+    quantized on the functional path: it exports each fused expert as ``{experts}.{i}.gate_up_proj``,
+    which has no name in the checkpoint. A model listed in ``MODULE_NAME_EXPORT_MODEL_TYPES`` keeps
+    module names too.
+    """
+    quark_ids = {id(conversion) for conversion in quark_conversions}
+    recorded = [
+        c
+        for c in getattr(model, "_weight_conversions", None) or []
+        if id(c) not in quark_ids and not _is_fused_quantizer_renaming(c)
+    ]
+    if (
+        _keeps_module_names(model)
+        or not _exports_checkpoint_names(recorded)
+        or hasattr(model, "functional_quantization_targets")
+    ):
+        model._weight_conversions = list(quark_conversions)
+        return
+    model._weight_conversions = [
+        *_scope_recorded_moe_renames(model, recorded),
+        *quark_conversions,
+        *_fused_quantizer_renamings(recorded),
+    ]
 
 
 class BaseExporter(ABC):
@@ -296,11 +433,13 @@ class SafetensorsExporter(BaseExporter):
 
                 if self.custom_mode == "awq":
                     _warn_if_awq_export_keys_are_corrupted()
-                    processed_model._weight_conversions = QUARK_AWQ_WEIGHT_CONVERSIONS
+                    _use_awq_weight_conversions(processed_model)
                 else:
-                    processed_model._weight_conversions = QUARK_WEIGHT_CONVERSIONS
+                    _extend_weight_conversions(processed_model, QUARK_WEIGHT_CONVERSIONS)
             else:
                 processed_model._fix_state_dict_key_on_save = staticmethod(_fix_state_dict_key_on_save)
+        elif is_transformers_version_higher_or_equal("4.99"):
+            _scope_fake_quantized_conversions(processed_model)
 
         export_state_dict = get_state_dict_for_export(processed_model)
         if hasattr(processed_model, "functional_quantization_targets"):
@@ -731,6 +870,14 @@ class GgufExporter(BaseExporter):
         # weights right before they are encoded (and undone right after), see _pre_encoding_hook.
         pre_encoded_rules, prepare_weights = self._pre_encoding_hook()
         builder = NativeModelInfoBuilder(model=self.model, config=temp_config, prepare_weights=prepare_weights)
+        for module in self.model.modules():
+            if builder._is_gguf_weight(module) and getattr(module, "weight", None) is not None:
+                dtype = module.weight_qspec.dtype
+                if dtype not in GGUF_DTYPE_TO_GGML_TYPE:
+                    raise ValueError(
+                        f"Exporting {dtype.value} requires gguf-py from llama.cpp a946eb541a6d or newer. "
+                        "Run `pip install ./gguf-py` in the llama.cpp checkout."
+                    )
         info = builder.build_model_info(params_dict)
         if self._unaligned_modules:
             logger.warning(
@@ -1039,9 +1186,29 @@ class SafetensorsImporter(BaseImporter):
         # Load weights from file, on cpu device.
         checkpoint_weights = _load_weights_from_safetensors(self.model_dir)
 
+        # A checkpoint exported with the original checkpoint names is mapped back to the module names.
+        names = {
+            name
+            for name, _ in chain(
+                self.model.named_modules(),
+                self.model.named_parameters(remove_duplicate=False),
+                self.model.named_buffers(remove_duplicate=False),
+            )
+            if name
+        }
+        conversions = _import_conversions(self.model)
+        converted_weights = _checkpoint_names_to_module_names(checkpoint_weights, conversions, names)
+        _use_module_layer_names(model_config.quantization_config, conversions, names)
+        names_restored = converted_weights.keys() != checkpoint_weights.keys()
+        checkpoint_weights = converted_weights
+
         # For some transformer models, the huggingface checkpoint keys are different from the model.state_dict keys.
         # So we need to convert the checkpoint keys to model.state_dict keys using the _checkpoint_conversion_mapping attribute.
-        if hasattr(self.model, "_checkpoint_conversion_mapping") and len(self.model._checkpoint_conversion_mapping) > 0:
+        if (
+            not names_restored
+            and hasattr(self.model, "_checkpoint_conversion_mapping")
+            and len(self.model._checkpoint_conversion_mapping) > 0
+        ):
             checkpoint_conversion_mapping = self.model._checkpoint_conversion_mapping
             converted_weights = {}
             for name, param in checkpoint_weights.items():

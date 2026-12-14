@@ -14,7 +14,11 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from quark.common.utils.log import ScreenLogger
-from quark.experimental.torch.autoround.wrapper import _WrapperLinearBase, make_wrapper
+from quark.experimental.torch.autoround.wrapper import (
+    _WrapperLinearBase,
+    check_weight_quantizer_supported,
+    make_wrapper,
+)
 from quark.torch.algorithm.blockwise_tuning.blockwise_utils import block_batch_forward, block_forward
 from quark.torch.algorithm.processor import BaseAlgoProcessor
 from quark.torch.algorithm.utils.module import get_device, get_nested_attr_from_module, move_to_device
@@ -25,15 +29,27 @@ from quark.torch.algorithm.utils.prepare import (
     reset_model_kv_cache,
 )
 from quark.torch.algorithm.utils.utils import clear_memory
+from quark.torch.quantization.tensor_quantize import FakeQuantizeBase
 
 if TYPE_CHECKING:
     from quark.torch.quantization.config.config import AutoRoundConfig
 
 logger = ScreenLogger(__name__)
 
-__all__ = ["AutoRoundProcessor", "optimize_wrappers_signed_sgd"]
+__all__ = ["AutoRoundProcessor", "AutoRoundQuantProcessor", "optimize_wrappers_signed_sgd"]
 
 CPU = torch.device("cpu")
+
+
+@torch.no_grad()
+def _calibrate_weight_quantizer(linear: nn.Module) -> None:
+    """Compute ``linear``'s weight scale/zero_point from its current weight, as
+    ``ModelQuantizer._calibrate_all_params`` would later (which then skips it as calibrated)."""
+    weight_quantizer = linear.weight_quantizer
+    weight_quantizer.enable_observer()
+    weight_quantizer.disable_fake_quant()
+    linear.get_quant_weight(linear.weight)
+    weight_quantizer.disable_observer()
 
 
 def _set_nested_module(root: nn.Module, attr_path: str, value: nn.Module) -> None:
@@ -174,6 +190,13 @@ class AutoRoundProcessor(BaseAlgoProcessor):
     ``weight_quantizer`` through ``make_wrapper`` — ``WrapperLinearInt`` for INT4,
     ``WrapperLinearMXFP4`` for OCP microscaling FP4), then propagates the quantized block
     outputs to the next block.
+
+    ``fp_model`` may be ``model`` itself (see :class:`AutoRoundQuantProcessor`): every fake
+    quantizer must then be disabled, so a block's forward before it is tuned is its
+    full-precision forward, and the weight quantizers are calibrated block by block here.
+
+    Only floating-point source weights are supported: a model loaded from a pre-quantized
+    checkpoint (e.g. FP8) is refused, since the wrappers tune the stored weight as it is.
     """
 
     def __init__(
@@ -183,6 +206,12 @@ class AutoRoundProcessor(BaseAlgoProcessor):
         algo_config: AutoRoundConfig,
         data_loader: DataLoader[torch.Tensor],
     ) -> None:
+        prequantized = [name for name, m in model.named_modules() if getattr(m, "is_prequantized", False)]
+        if prequantized:
+            raise NotImplementedError(
+                f"AutoRound does not support pre-quantized source weights (e.g. an FP8 checkpoint), found "
+                f"{len(prequantized)} such linears, e.g. '{prequantized[0]}'. Load a floating-point checkpoint."
+            )
         self.fp_model = fp_model
         self.model = model
         self.config = algo_config
@@ -196,6 +225,11 @@ class AutoRoundProcessor(BaseAlgoProcessor):
             self.model, self.model_decoder_layers, self.data_loader
         )
         self.modules_fp = get_model_layers(self.fp_model, self.model_decoder_layers)
+
+    @property
+    def shares_fp_model(self) -> bool:
+        """Whether one model serves as both the reconstruction target and the model being tuned."""
+        return self.fp_model is self.model
 
     def _wrap_block(self, block: nn.Module) -> dict[str, _WrapperLinearBase]:
         """Wrap each configured linear with a wrapper (dispatched by ``make_wrapper`` on the
@@ -212,6 +246,12 @@ class AutoRoundProcessor(BaseAlgoProcessor):
                 linear = get_nested_attr_from_module(block, name)
             except AttributeError:
                 continue
+            # Excluded from quantization (e.g. via QConfig.exclude): left as a plain linear.
+            if getattr(linear, "weight_quantizer", None) is None:
+                continue
+            check_weight_quantizer_supported(linear, name)
+            if self.shares_fp_model:
+                _calibrate_weight_quantizer(linear)
             wrapper = make_wrapper(linear, enable_minmax_tuning=self.config.enable_minmax_tuning)
             _set_nested_module(block, name, wrapper)
             wrappers[name] = wrapper
@@ -250,18 +290,23 @@ class AutoRoundProcessor(BaseAlgoProcessor):
         target_outputs: list[torch.Tensor],
     ) -> None:
         wrappers = self._wrap_block(block)
-        self.last_block_mse = optimize_wrappers_signed_sgd(
-            block,
-            wrappers,
-            self.module_kwargs,
-            layer_inputs,
-            target_outputs,
-            device,
-            self.config.iters,
-            self.config.lr,
-            self.config.batch_size,
-            self.config.minmax_lr if self.config.enable_minmax_tuning else None,
-        )
+        if not wrappers:
+            # Every configured linear of this block is excluded: nothing to tune.
+            return
+        # Tuning needs autograd even when called from a no_grad context (apply_advanced_quant_algo).
+        with torch.enable_grad():
+            self.last_block_mse = optimize_wrappers_signed_sgd(
+                block,
+                wrappers,
+                self.module_kwargs,
+                layer_inputs,
+                target_outputs,
+                device,
+                self.config.iters,
+                self.config.lr,
+                self.config.batch_size,
+                self.config.minmax_lr if self.config.enable_minmax_tuning else None,
+            )
         self._freeze_block(block, wrappers)
 
     def apply(self) -> None:
@@ -290,7 +335,8 @@ class AutoRoundProcessor(BaseAlgoProcessor):
         fp_layer_outputs: list[torch.Tensor] = []
 
         forward_pass_use_cache = reset_model_kv_cache(self.model, use_cache=False)
-        fp_forward_pass_use_cache = reset_model_kv_cache(self.fp_model, use_cache=False)
+        if not self.shares_fp_model:
+            fp_forward_pass_use_cache = reset_model_kv_cache(self.fp_model, use_cache=False)
 
         # tuning on gpu, other blocks in cpu
         for i in range(len(self.modules)):
@@ -319,7 +365,9 @@ class AutoRoundProcessor(BaseAlgoProcessor):
                 cache_examples_on_gpu,
             )
 
-            layer_fp = move_to_device(layer_fp, CPU if force_layer_back_to_cpu else cur_layer_device)
+            # A shared block must stay on its tuning device: it is tuned next.
+            if not self.shares_fp_model:
+                layer_fp = move_to_device(layer_fp, CPU if force_layer_back_to_cpu else cur_layer_device)
 
             # optimize V (signed-SGD) then bake the quantized weights
             self._autoround_block(layer, cur_layer_device, layer_inputs, fp_layer_outputs)
@@ -346,7 +394,52 @@ class AutoRoundProcessor(BaseAlgoProcessor):
             clear_memory()
 
         reset_model_kv_cache(self.model, use_cache=forward_pass_use_cache)
-        reset_model_kv_cache(self.fp_model, use_cache=fp_forward_pass_use_cache)
+        if not self.shares_fp_model:
+            reset_model_kv_cache(self.fp_model, use_cache=fp_forward_pass_use_cache)
 
         del self.fp_model
         clear_memory()
+
+
+class AutoRoundQuantProcessor(AutoRoundProcessor):
+    """AutoRound entry for ``ModelQuantizer.quantize_model`` (``get_processor("autoround")``).
+
+    ``apply_advanced_quant_algo`` builds processors as ``(model, algo_config, data_loader)``
+    after disabling every fake quantizer and before calibration, so ``model`` itself is the
+    full-precision reference: each block's target is computed before that block is tuned, and
+    its uncalibrated weight quantizers are calibrated right before wrapping. No reference copy
+    of the model is made.
+
+    Input and output quantizers are disabled too, so for weight-plus-activation schemes (e.g.
+    ``int4_wa_64``, ``mxfp4``, ``mxfp4_fp8``) and KV-cache quantization the rounding is tuned without
+    activation quantization, unlike in ``blockwise_tuning_algo``. Offloaded models (weights on the
+    ``meta`` device) are not supported.
+    """
+
+    def __init__(
+        self,
+        model: nn.Module,
+        algo_config: AutoRoundConfig,
+        data_loader: DataLoader[torch.Tensor],
+    ) -> None:
+        if any(isinstance(m, FakeQuantizeBase) and m.fake_quant_enabled for m in model.modules()):
+            raise ValueError(
+                "AutoRoundQuantProcessor uses `model` as its own full-precision reference, so every fake "
+                "quantizer must be disabled (as apply_advanced_quant_algo does). Use AutoRoundProcessor "
+                "with a separate full-precision model otherwise."
+            )
+        if any(p.is_meta for p in model.parameters()):
+            raise NotImplementedError(
+                "AutoRound does not support offloaded models (parameters on the meta device). Load the "
+                "model without CPU/disk offload."
+            )
+        if any(
+            getattr(m, "_input_quantizer", None) is not None or getattr(m, "_output_quantizer", None) is not None
+            for m in model.modules()
+        ):
+            logger.warning(
+                "AutoRound tunes the weight rounding with activation quantization disabled, so with "
+                "activation or KV-cache quantization the result differs from blockwise_tuning_algo, which "
+                "tunes with the activations quantized."
+            )
+        super().__init__(model, model, algo_config, data_loader)

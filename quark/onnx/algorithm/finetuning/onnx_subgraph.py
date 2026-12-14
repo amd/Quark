@@ -17,6 +17,7 @@ from onnx import NodeProto, TensorProto, numpy_helper
 from onnxruntime.quantization.onnx_model import ONNXModel
 
 from quark.common.utils.log import ScreenLogger, log_errors
+from quark.onnx.quantization.config.algorithm import FastFinetuneConfig
 from quark.onnx.quantization.quant_utils import (
     extract_sub_model,
     get_batch_size,
@@ -48,7 +49,8 @@ class Subgraph:
         quant_model: str | Path | onnx.ModelProto,
         use_external_data_format: bool,
         data_reader: Any,
-        extra_options: dict[str, Any],
+        config: FastFinetuneConfig,
+        quantize_bias: bool = True,
     ) -> None:
         # Get the float and quantized model
         self.float_model = float_model if isinstance(float_model, onnx.ModelProto) else onnx.load(float_model)
@@ -56,22 +58,22 @@ class Subgraph:
         self.use_external_data_format = use_external_data_format
         self.data_reader = data_reader
 
-        # Get parameters from extra options
-        self.data_size = extra_options.get("FastFinetune", {}).get("DataSize", float("inf"))
-        self.output_qdq = extra_options.get("FastFinetune", {}).get("OutputQDQ", False)
-        self.target_ops = extra_options.get("FastFinetune", {}).get("TargetOpType", TARGET_OPS)
-        self.quantize_bias = extra_options.get("QuantizeBias", True)
-        self.dynamic_batch = extra_options.get("FastFinetune", {}).get("DynamicBatch", False)
-        self.parallel = extra_options.get("FastFinetune", {}).get("Parallel", False)
-        self.mem_opt_level = extra_options.get("FastFinetune", {}).get("MemOptLevel", 1)
+        # The arguments of the algorithm, and whether the quantizer quantized the biases
+        self.data_size = config.data_size
+        self.output_qdq = config.output_qdq
+        self.target_ops = config.target_op_type
+        self.quantize_bias = quantize_bias
+        self.dynamic_batch = config.dynamic_batch
+        self.parallel = config.parallel
+        self.mem_opt_level = config.mem_opt_level
         self.temp_dir: tempfile.TemporaryDirectory[str] | None = None
 
-        self.ort_infer_device = extra_options.get("FastFinetune", {}).get("InferDevice", "cpu").lower()
+        self.ort_infer_device = config.infer_device.lower()
         self.providers, self.provider_options = self.onnx_execution_providers()
         self.device = self.providers[0][: -len("ExecutionProvider")]
         self.origin_launch_mode: str | None = None
         if "CUDAExecutionProvider" in self.providers:  # pragma: no cover - requires real GPU (CUDA EP)
-            torch_devices = extra_options.get("FastFinetune", {}).get("OptimDevice", "cpu").lower()
+            torch_devices = config.optim_device.lower()
             if torch_devices.startswith("cuda") and len(torch_devices) > 6:
                 # Multiple devices will be used for fine-tuning using data parallelism,
                 # to prevent thread deadlocks, here we cannot set CUDA_LAUNCH_BLOCKING to 1.

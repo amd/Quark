@@ -102,7 +102,9 @@ class TestQuarkEvalCli(unittest.TestCase):
         import tempfile
 
         with tempfile.TemporaryDirectory() as out_dir:
-            code, out, err = run_eval("echo", "run", "--tasks", "hellaswag", "--dry-run", "-o", out_dir)
+            code, out, err = run_eval(
+                "echo", "run", "--runtime", "subprocess", "--tasks", "hellaswag", "--dry-run", "-o", out_dir
+            )
         self.assertEqual(code, 0, err)
         self.assertIn("dry-run", out)
 

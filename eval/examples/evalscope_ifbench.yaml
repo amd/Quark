@@ -1,0 +1,32 @@
+# IFBench (300 single-turn prompts with verifiable constraints) on a served reasoning model, scored by
+# EvalScope's built-in `ifbench` (a port of AllenAI's checker; see docs/source/evalscope.md#ifbench).
+# Not leaderboard-comparable: the port can read up to ~0.3 points below the official checker.
+# The settings below are the eval team's protocol, not adapter defaults.
+api_version: quark-eval/v1
+
+services:
+  model:
+    engine:
+      type: api              # serve the model with its reasoning parser, e.g. vllm serve --reasoning-parser <parser>
+      url: http://localhost:8000/v1
+      id: MiniMax-M3.1-Flash # the served model name; sent as evalscope --model
+
+output_dir: ./results/evalscope_ifbench
+
+workloads:
+  - backend: evalscope
+    runtime: { kind: subprocess }
+    service: model
+    tasks: [ifbench]
+    args:
+      dataset-hub: huggingface
+      dataset-args:
+        ifbench: { primary_metric: prompt_level_loose }   # EvalScope's own headline is prompt_level_strict
+      repeats: 5             # mean@5
+      eval-batch-size: 32    # lower it if the server queues or preempts requests
+      generation-config:     # the model card's sampling: replace temperature / top_p with the served model's
+        temperature: 1.0
+        top_p: 0.95
+        max_tokens: 200000
+        timeout: 7200        # seconds per request
+        stream: true

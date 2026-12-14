@@ -25,6 +25,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
+from quark.experimental.torch.mix_precision import get_default_search_modes, get_hardware_info
+from quark.experimental.torch.mix_precision.checkpoint_metadata import checkpoint_source_stamp
 from quark.experimental.torch.mix_precision.vllm_args import VLLM_ARGS_VERSION, decode_benchmark_args, parse_vllm_args
 from quark.experimental.torch.quant_perf.evaluation.preparation import DEADLINE_ENV, prepared_executor_backend
 from quark.experimental.torch.quant_perf.quantize.artifacts import validate_quant_checkpoint
@@ -48,25 +50,6 @@ _GEMMA4_NATIVE_EXCLUDES = (
     "*router*",
 )
 
-_GPU_TYPE_TO_QUARK_HARDWARE = {
-    "mi300x": "mi300",
-    "mi325x": "mi325",
-    "mi350x": "mi355",
-    "mi355x": "mi355",
-}
-
-_DEFAULT_LAYER_MODES = {
-    "mi300": ["native", "fp8", "ptpc_fp8"],
-    "mi325": ["native", "fp8", "ptpc_fp8"],
-    "mi355": [
-        "native",
-        "fp8",
-        "ptpc_fp8",
-        "mxfp4",
-        "mxfp4_fp8",
-    ],
-}
-
 
 def _mix_precision_api() -> SimpleNamespace:
     """Load only Quark's supported mix-precision public surface."""
@@ -82,23 +65,20 @@ def _mix_precision_api() -> SimpleNamespace:
 
 def _hardware_target(gpu_type: str) -> str:
     try:
-        return _GPU_TYPE_TO_QUARK_HARDWARE[gpu_type.lower()]
-    except KeyError as exc:
-        raise ValueError(f"Unknown gpu_type {gpu_type!r}. Known types: {list(_GPU_TYPE_TO_QUARK_HARDWARE)}") from exc
+        return get_hardware_info(gpu_type).quantization_target
+    except ValueError as exc:
+        raise ValueError(f"Unknown gpu_type {gpu_type!r}") from exc
 
 
 def _resolve_layer_precision_candidates(
     explicit: list[str] | None,
-    hardware: str | object,
+    hardware: str | Enum,
 ) -> list[str]:
     if explicit:
         return list(explicit) if "native" in explicit else ["native", *explicit]
-    normalized = str(getattr(hardware, "value", hardware)).lower().rstrip("x")
-    if normalized in {"mi350", "mi355"}:
-        normalized = "mi355"
     try:
-        return list(_DEFAULT_LAYER_MODES[normalized])
-    except KeyError as exc:
+        return list(get_default_search_modes(hardware))
+    except ValueError as exc:
         raise ValueError(f"Unsupported Quark hardware target {hardware!r}") from exc
 
 
@@ -250,6 +230,11 @@ def _build_mix_precision_config_kwargs(spec: Spec | Any) -> dict[str, Any]:
         "calib_seq_len": int(spec.calib_seqlen),
         "exclude_patterns": _effective_exclude_patterns(spec),
         "max_configs": (None if int(spec.max_search_candidates) == 0 else int(spec.max_search_candidates)),
+        **(
+            {"initial_config": spec.initial_search_config}
+            if getattr(spec, "initial_search_config", None) is not None
+            else {}
+        ),
         "early_stop": False,
         "search_modes": _resolve_layer_precision_candidates(
             spec.layer_precision_candidates,
@@ -260,9 +245,18 @@ def _build_mix_precision_config_kwargs(spec: Spec | Any) -> dict[str, Any]:
         "hf_trust_remote_code": bool(getattr(spec, "hf_trust_remote_code", True)),
         "checkpoint_adapter_path": getattr(getattr(spec, "runtime", None), "checkpoint_adapter_path", ""),
         "use_model_weight_name_mapper": bool(getattr(spec, "day0_support", False)),
+        "roofline_method": getattr(spec, "roofline_method", "op_roofline"),
+        "roofline_scenario": {
+            "gpu_type": get_hardware_info(hardware).roofline_gpu_type,
+            "num_gpus": spec.tp,
+            "batch_size": spec.bench_concurrency,
+            "isl": spec.isl,
+            "osl": spec.osl,
+            "include_prefill": False,
+            "kv_cache_dtype": "auto",
+        },
         **(
             {
-                "roofline_method": "profile_roofline",
                 "roofline_profile_dir": str(Path(spec.session_dir) / "baseline_roofline"),
                 "roofline_runtime_args": profile_args,
                 "roofline_runtime_env": profile_env,
@@ -282,15 +276,6 @@ def _build_mix_precision_config_kwargs(spec: Spec | Any) -> dict[str, Any]:
                     if _kv_cache_quant(spec.kv_cache_precision_candidates)
                     else {}
                 ),
-                "roofline_scenario": {
-                    "gpu_type": {"mi300": "mi300x", "mi325": "mi325x", "mi355": "mi355x"}[hardware],
-                    "num_gpus": spec.tp,
-                    "batch_size": spec.bench_concurrency,
-                    "isl": spec.isl,
-                    "osl": spec.osl,
-                    "include_prefill": False,
-                    "kv_cache_dtype": "auto",
-                },
             }
             if getattr(spec, "roofline_method", "op_roofline") == "profile_roofline"
             else {}
@@ -497,7 +482,7 @@ def can_resume_failed_search(spec: Spec, state: dict[str, Any]) -> bool:
     return (
         search.get("status") == "failed"
         and has_resumable_search_candidate(state)
-        and search.get("config") == _plain(_build_mix_precision_config_kwargs(spec))
+        and _same_search_request(search.get("config") or {}, _build_mix_precision_config_kwargs(spec))
         and search.get("runtime_args") == _search_runtime_args(spec)
     )
 
@@ -620,17 +605,50 @@ def advance_search_candidate(
     return None
 
 
+def _find_search_candidate(search: dict[str, Any], config: dict[str, Any]) -> tuple[int, dict[str, Any]] | None:
+    return next(
+        (
+            (index, row)
+            for index, row in enumerate(search.get("candidate_queue") or [])
+            if isinstance(row, dict) and row.get("config") == config
+        ),
+        None,
+    )
+
+
 def accept_current_search_candidate(
     state: dict[str, Any],
     *,
     attempt: dict[str, Any],
 ) -> None:
+    """Record acceptance for the evaluated recipe, including a repaired prior export."""
     search_state = _search_state(state)
     entry = _current_candidate(search_state)
+    candidate = attempt.get("candidate")
+    if isinstance(candidate, dict) and (entry is None or entry.get("config") != candidate):
+        matched = _find_search_candidate(search_state, candidate)
+        if matched is None:
+            return
+        search_state["candidate_cursor"], entry = matched
     if entry is None:
         return
     entry["status"] = "accepted"
     entry["real_gate"] = _plain(attempt)
+
+
+def _accepted_archived_accuracy_attempt(archived: dict[str, Any]) -> dict[str, Any] | None:
+    """Identify an archived export without reusing its runtime acceptance."""
+    validation = archived.get("accuracy_validation")
+    attempt = (archived.get("accuracy_attempts") or [{}])[-1]
+    candidate = attempt.get("candidate")
+    if (
+        (validation is not None and validation.get("passed") is not True)
+        or attempt.get("passed") is not True
+        or not isinstance(candidate, dict)
+        or _find_search_candidate(archived.get("mix_precision_search") or {}, candidate) is None
+    ):
+        return None
+    return attempt
 
 
 def _search_accuracy_gap(
@@ -824,7 +842,7 @@ def _export_current_candidate(
         )
 
     if quantizer is None:
-        config = api.MixPrecisionConfig(**search_state["config"])
+        config = api.MixPrecisionConfig(**_search_preparation_config(spec, search_state))
         quantizer = api.MixPrecisionQuantizer(config)
     preparation = prepare_module_search(spec, ckpt, quantizer=quantizer, require_match=True)
     search_state.setdefault("export", preparation.get("export_route") or {})
@@ -900,20 +918,48 @@ def _export_current_candidate(
 def prepare_module_search(
     spec: Spec, ckpt: Checkpoint, *, quantizer: Any = None, require_match: bool = False
 ) -> dict[str, Any]:
+    """Restore and prepare atomically, without keeping a failed restored export."""
+    previous_search = deepcopy(ckpt.state.get("mix_precision_search") or {})
+    previous_candidate = deepcopy(ckpt.state.get("best_candidate"))
+    previous_checkpoint = ckpt.state.get("quant_ckpt_dir")
+    restored = _restore_archived_search(spec, ckpt)
+    try:
+        return _prepare_module_search(spec, ckpt, quantizer=quantizer, require_match=require_match)
+    except BaseException:
+        if restored:
+            ckpt.state["mix_precision_search"] = previous_search
+            ckpt.state["best_candidate"] = previous_candidate
+            ckpt.state["quant_ckpt_dir"] = previous_checkpoint
+            ckpt.save()
+        raise
+
+
+def _prepare_module_search(
+    spec: Spec, ckpt: Checkpoint, *, quantizer: Any = None, require_match: bool = False
+) -> dict[str, Any]:
     """Persist one preparation plan, without constructing an inference engine."""
     runtime_args = _search_runtime_args(spec)
-    if quantizer is None:
-        api = _mix_precision_api()
-        quantizer = api.MixPrecisionQuantizer(api.MixPrecisionConfig(**_build_mix_precision_config_kwargs(spec)))
-    runtime_args = _search_context_args(spec, quantizer.config, runtime_args)
     search_state = ckpt.state.setdefault("mix_precision_search", {})
     preparation = load_search_preparation(ckpt.state)
+    finished = search_state.get("status") in {"completed", "partial_timeout"} or can_resume_failed_search(
+        spec, ckpt.state
+    )
+    config_kwargs = _search_preparation_config(spec, search_state)
+    if quantizer is None:
+        api = _mix_precision_api()
+        quantizer = api.MixPrecisionQuantizer(api.MixPrecisionConfig(**config_kwargs))
+    if finished:
+        if getattr(spec, "roofline_method", "op_roofline") == "profile_roofline":
+            _validate_profile_search_resume(spec, search_state)
+        runtime_args = preparation["input_runtime_args"]
+    else:
+        runtime_args = _search_context_args(spec, quantizer.config, runtime_args)
     try:
         prepared = quantizer.prepare_search(
-            spec.base_model,
+            preparation["model_path"] if finished else spec.base_model,
             runtime_args,
             prepared_search=preparation,
-            require_match=require_match,
+            require_match=require_match or finished,
             allow_checkpoint_metadata=bool(getattr(spec, "day0_support", False)),
         )
     except Exception as error:
@@ -921,12 +967,16 @@ def prepare_module_search(
             raise StageError(
                 "quantize", str(error), code="structure_unavailable", diagnostic=traceback.format_exc()
             ) from error
-        if require_match and preparation and isinstance(error, ValueError):
+        if (require_match or finished) and preparation and isinstance(error, ValueError):
             raise StageError("quantize", str(error), code="stale_search_preparation") from error
         raise
+    if search_state.get("result") and preparation and not _same_preparation(preparation, prepared):
+        raise StageError("quantize", "Finished search preparation request changed", code="stale_search_preparation")
     if prepared is not preparation or not (search_state.get("preparation") or {}).get("sha256"):
         preparation = prepared
         _persist_preparation(ckpt, preparation, spec.session_dir)
+    else:
+        ckpt.save()
     return preparation
 
 
@@ -1033,81 +1083,171 @@ def _export_artifact_plan(
     return str(destination)
 
 
+def _same_search_request(saved: dict[str, Any], current: dict[str, Any]) -> bool:
+    """Compare a finished recipe without its runtime evidence and generated paths."""
+
+    if not isinstance(saved, dict) or not isinstance(current, dict):
+        return False
+
+    def recipe(config: dict[str, Any]) -> dict[str, Any]:
+        result = deepcopy(_plain(config))
+        for key in ("roofline_runtime_env", "roofline_profile_dir"):
+            result.pop(key, None)
+        if result.get("roofline_kv_analysis_options"):
+            result["roofline_kv_analysis_options"].pop("output_dir", None)
+        return result
+
+    return recipe(saved) == recipe(current)
+
+
+def _same_preparation(previous: dict[str, Any], current: dict[str, Any]) -> bool:
+    return (
+        Path(previous["model_path"]).resolve() == Path(current["model_path"]).resolve()
+        and ("source_stamp" not in previous or previous["source_stamp"] == current.get("source_stamp"))
+        and ("request" not in previous or _same_search_request(previous["request"], current.get("request") or {}))
+    )
+
+
+def _search_preparation_config(spec: Spec, search: dict[str, Any]) -> dict[str, Any]:
+    config = _build_mix_precision_config_kwargs(spec)
+    finished = search.get("status") in {"completed", "partial_timeout"} or can_resume_failed_search(
+        spec, {"mix_precision_search": search}
+    )
+    if finished:
+        if search.get("vllm_args_version") != VLLM_ARGS_VERSION:
+            raise StageError("quantize", "Saved search argument format changed", code="search_state_version_mismatch")
+        if not _same_search_request(search.get("config") or {}, config) or search.get(
+            "runtime_args"
+        ) != _search_runtime_args(spec):
+            raise StageError("quantize", "Finished search request changed", code="stale_search_preparation")
+        preparation = load_search_preparation({"mix_precision_search": search})
+        if not preparation:
+            raise StageError("quantize", "Finished search preparation is missing", code="stale_search_preparation")
+        if Path(preparation["model_path"]).resolve() != Path(spec.base_model).resolve():
+            raise StageError("quantize", "Finished search source model changed", code="stale_search_preparation")
+        # Bind historical scoring inputs, including sessions refreshed by older builds.
+        # Only a new search consumes the current inference runtime for scoring.
+        # Runtime repairs may change rankings or make previously filtered candidates viable.
+        # Resume keeps the historical queue; evaluating those changes requires a new search.
+        request = preparation.get("request") or {}
+        for key in ("roofline_runtime_env", "roofline_profile_dir", "roofline_kv_analysis_options"):
+            if key in request:
+                config[key] = deepcopy(request[key])
+    return config
+
+
+def _restore_archived_search(spec: Spec, ckpt: Checkpoint) -> bool:
+    """Restore matching finished evidence; historical gates identify weights only."""
+    current = ckpt.state.get("mix_precision_search") or {}
+    if (
+        current.get("status") == "running"
+        or not getattr(spec, "retry_accuracy_gate", False)
+        or any(ckpt.state.get(key) for key in ("quant_ckpt_dir", "best_candidate", "accuracy_attempts"))
+    ):
+        return False
+    config = _build_mix_precision_config_kwargs(spec)
+    args = _search_runtime_args(spec)
+    day0 = ckpt.state.get("day0") or {}
+    binding = (day0.get("bindings") or {}).get("search")
+    for archived in reversed(day0.get("history") or []):
+        search = archived.get("mix_precision_search") or {}
+        result = search.get("result") or {}
+        if search.get("termination_reason") == "user_requested_winner_export":
+            return False
+        complete = bool(result.get("total_configs_evaluated")) and (
+            len(result.get("all_results") or []) == result["total_configs_evaluated"]
+        )
+        if (
+            search.get("vllm_args_version") != VLLM_ARGS_VERSION
+            or not _same_search_request(search.get("config") or {}, config)
+            or search.get("runtime_args") != args
+            or (
+                current.get("result")
+                and any(
+                    current.get(key) != search.get(key)
+                    for key in ("result", "config", "runtime_args", "preparation", "status")
+                )
+            )
+            or not (
+                (search.get("status") == "completed" and complete)
+                or (
+                    search.get("status") == "failed"
+                    and has_resumable_search_candidate(archived)
+                    and (complete or (binding and archived.get("search_binding") == binding))
+                )
+            )
+        ):
+            continue
+        previous = load_search_preparation(archived)
+        if (
+            not previous.get("model_path")
+            or Path(previous["model_path"]).resolve() != Path(spec.base_model).resolve()
+            or ("source_stamp" in previous and previous["source_stamp"] != checkpoint_source_stamp(spec.base_model))
+        ):
+            continue
+        restored = deepcopy(search)
+        attempt = _accepted_archived_accuracy_attempt(archived)
+        matched = _find_search_candidate(restored, attempt["candidate"]) if attempt is not None else None
+        candidate = matched[1] if matched is not None else _current_candidate(restored)
+        checkpoint = str(archived.get("quant_ckpt_dir") or "")
+        if (
+            checkpoint
+            and candidate
+            and (candidate.get("status") in {"exported", "accepted"} or matched is not None)
+            and validate_quant_checkpoint(checkpoint)["status"] == "success"
+        ):
+            if matched is not None:
+                restored["candidate_cursor"] = matched[0]
+            candidate["status"] = "exported"
+            candidate.pop("real_gate", None)
+            restored["checkpoint_reuse"] = {"path": checkpoint, "reason": "finished_search_export_restored"}
+            ckpt.state["best_candidate"] = deepcopy(candidate["config"])
+            ckpt.state["quant_ckpt_dir"] = checkpoint
+        ckpt.state["mix_precision_search"] = restored
+        ckpt.record_phase_event(
+            "accuracy_resume",
+            "finished_search_restored",
+            screening_runtime_changed=archived.get("search_binding") != binding,
+        )
+        return True
+    return False
+
+
 def _reuse_finished_search_checkpoint(spec: Spec, ckpt: Checkpoint) -> str | None:
     """Restore finished screening or a selected export without reopening scoring."""
+    previous_search = deepcopy(ckpt.state.get("mix_precision_search") or {})
+    previous_candidate = deepcopy(ckpt.state.get("best_candidate"))
+    previous_checkpoint = ckpt.state.get("quant_ckpt_dir")
+    if _restore_archived_search(spec, ckpt):
+        previous = load_search_preparation(ckpt.state)
+        try:
+            preparation = prepare_module_search(spec, ckpt)
+        except BaseException:
+            ckpt.state["mix_precision_search"] = previous_search
+            ckpt.state["best_candidate"] = previous_candidate
+            ckpt.state["quant_ckpt_dir"] = previous_checkpoint
+            ckpt.save()
+            raise
+        if not _same_preparation(previous, preparation):
+            ckpt.state["mix_precision_search"] = previous_search
+            ckpt.state["best_candidate"] = previous_candidate
+            ckpt.state["quant_ckpt_dir"] = previous_checkpoint
+            return None
+        return ckpt.state.get("quant_ckpt_dir") or None
     if not getattr(spec, "retry_accuracy_gate", False) or (ckpt.state.get("mix_precision_search") or {}).get("result"):
         return None
     day0 = ckpt.state.get("day0") or {}
-    history = day0.get("history") or []
-    search_binding = (day0.get("bindings") or {}).get("search")
-
-    config = _plain(_build_mix_precision_config_kwargs(spec))
-    runtime_args = _search_runtime_args(spec)
-
-    def finished_screening(entry: dict[str, Any]) -> bool:
-        search = entry.get("mix_precision_search") or {}
-        result = search.get("result") or {}
-        complete_records = bool(result.get("total_configs_evaluated")) and (
-            len(result.get("all_results") or []) == result["total_configs_evaluated"]
-        )
-        return bool(
-            search.get("vllm_args_version") == VLLM_ARGS_VERSION
-            and search.get("config") == config
-            and search.get("runtime_args") == runtime_args
-            and (
-                (search.get("status") == "completed" and complete_records)
-                or (
-                    search.get("status") == "failed"
-                    and has_resumable_search_candidate(entry)
-                    and (complete_records or (search_binding and entry.get("search_binding") == search_binding))
-                )
-            )
-        )
-
     archived = next(
         (
             entry
-            for entry in reversed(history)
+            for entry in reversed(day0.get("history") or [])
             if (entry.get("mix_precision_search") or {}).get("termination_reason") == "user_requested_winner_export"
-            or finished_screening(entry)
         ),
         None,
     )
     if archived is None:
         return None
     preparation = prepare_module_search(spec, ckpt)
-    search = archived.get("mix_precision_search") or {}
-    if search.get("termination_reason") != "user_requested_winner_export":
-        previous = load_search_preparation(archived)
-        if any(previous.get(key) != preparation.get(key) for key in ("model_path", "source_stamp", "request")):
-            return None
-        restored = deepcopy(search)
-        restored["preparation"] = deepcopy(ckpt.state["mix_precision_search"]["preparation"])
-        candidate = _current_candidate(restored)
-        checkpoint = str(archived.get("quant_ckpt_dir") or "")
-        # Candidate status identifies the exported recipe independently of acceptance.
-        # Rejected candidates keep their cursor; missing artifacts are re-exported.
-        if (
-            checkpoint
-            and candidate
-            and candidate.get("status") in {"exported", "accepted"}
-            and validate_quant_checkpoint(checkpoint)["status"] == "success"
-        ):
-            candidate["status"] = "exported"
-            candidate.pop("real_gate", None)
-            restored["checkpoint_reuse"] = {"path": checkpoint, "reason": "finished_search_export_restored"}
-            ckpt.state["best_candidate"] = deepcopy(candidate["config"])
-            ckpt.state["quant_ckpt_dir"] = checkpoint
-        else:
-            checkpoint = ""
-        ckpt.state["mix_precision_search"] = restored
-        ckpt.record_phase_event(
-            "accuracy_resume",
-            "finished_search_restored",
-            screening_runtime_changed=archived.get("search_binding") != search_binding,
-        )
-        ckpt.save()
-        return checkpoint or None
     previous_preparation = archived.get("preparation") or {}
     previous_args = previous_preparation.get("input_runtime_args")
     current_args = preparation.get("input_runtime_args")
@@ -1187,9 +1327,8 @@ def _reuse_finished_search_checkpoint(spec: Spec, ckpt: Checkpoint) -> str | Non
 
 
 def _validate_profile_search_resume(spec: Spec, search_state: dict[str, Any]) -> None:
-    """Require the original scoring evidence to match the current deployment."""
+    """Validate historical scoring evidence without requiring the current inference runtime."""
     from quark.experimental.torch.roofline import RooflineScenario
-    from quark.experimental.torch.roofline.collect import profile_runtime_identity
     from quark.experimental.torch.roofline.profile import PerformanceProfile
 
     context = search_state.get("result", {}).get("roofline_context", {})
@@ -1199,30 +1338,25 @@ def _validate_profile_search_resume(spec: Spec, search_state: dict[str, Any]) ->
         profile = PerformanceProfile.load(context["profile_path"])
         if profile.artifact_id != context["profile_id"]:
             raise ValueError("Saved search profile was replaced")
-        current = _build_mix_precision_config_kwargs(spec)
-        if current.get("roofline_kv_analysis_provider"):
-            from quark.experimental.torch.quant_perf.evaluation.kv_cache_analysis import validate_profile_kv_analysis
+        saved = search_state["config"]
+        if saved.get("roofline_kv_analysis_provider"):
+            from quark.experimental.torch.roofline.kv_cache import document_id
 
-            kv_prediction = validate_profile_kv_analysis(profile, options=current["roofline_kv_analysis_options"])
-            if kv_prediction["profile_id"] != profile.artifact_id or kv_prediction["packet_id"] != context.get(
+            directory = Path(saved["roofline_kv_analysis_options"]["output_dir"])
+            packet = json.loads((directory / "packet.json").read_text())
+            if packet.get("profile_id") != profile.artifact_id or document_id(packet) != context.get(
                 "kv_cache_analysis_packet_id"
             ):
                 raise ValueError("Saved search KV source analysis was replaced")
-        scenario = RooflineScenario(**current["roofline_scenario"])
-        profile.validate_compatibility(
-            spec.base_model,
-            scenario,
-            runtime=profile_runtime_identity(
-                spec.base_model,
-                scenario,
-                current["roofline_runtime_args"],
-                runtime_env=current["roofline_runtime_env"],
-            ),
-        )
+            for name in ("native_trace", "native_annotations"):
+                evidence = json.loads(Path(packet[f"{name}_path"]).read_text())
+                if document_id(evidence) != packet[f"{name}_id"]:
+                    raise ValueError("Saved search KV native evidence was replaced")
+        profile.validate_compatibility(spec.base_model, RooflineScenario(**saved["roofline_scenario"]))
     except (KeyError, OSError, TypeError, ValueError) as error:
         raise StageError(
             "quantize",
-            f"Saved profile ranking is incompatible with this run: {error}; use a new session for a new search",
+            f"Saved profile scoring evidence is invalid: {error}",
             code="search_profile_changed",
         ) from error
 
@@ -1258,8 +1392,6 @@ def run_module_search(
                 "search backend or runtime arguments changed; use a new session for a new search",
                 code="search_runtime_changed",
             )
-        if getattr(spec, "roofline_method", "op_roofline") == "profile_roofline":
-            _validate_profile_search_resume(spec, search_state)
         if resume_failed_search:
             # Screening finished before postprocessing failed. Preserve the saved
             # evidence and failure reason; do not spend the search budget again.

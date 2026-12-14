@@ -18,23 +18,29 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import json
+import os
+import posixpath
 import re
 import warnings
 from abc import ABC, abstractmethod
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal, TypeAlias, TypeVar, Union, get_args
+from urllib.parse import urlsplit
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, field_validator, model_validator
 
+from . import interpolation
 from .command import Command
-from .endpoint import Endpoint, InProcessEndpoint, Loopback, ServedEndpoint, ServerNotUp
+from .endpoint import ClientNetwork, Endpoint, InProcessEndpoint, Loopback, ServedEndpoint, ServerNotUp
+from .env_compare import ComparedEnv
 from .envs import override_var
-from .errors import ConfigError, OverrideReplacedWarning
-from .overrides import Change, Overrides, OverridesLike, Secrets, Source
+from .errors import ConfigError, FieldError, OverrideReplacedWarning
+from .overrides import Change, Overrides, OverridesLike, Secrets, Setters, Source
 
 API_VERSION = "quark-eval/v1"
 RESULT_FILE = "quark_eval_result.yaml"
@@ -42,7 +48,133 @@ RESULT_FILE = "quark_eval_result.yaml"
 
 
 class StrictConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    # An error does not quote the input it failed on: an engine's api_key or a runtime's env may be in it.
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+
+CONTAINER_LABEL_PREFIX = "quark-eval."
+"""The label keys quark-eval sets on its own containers (``quark-eval.service``,
+``quark-eval.owner``) start with this; a config cannot set one."""
+
+
+def check_container_labels(labels: dict[str, str], field: str) -> dict[str, str]:
+    """``labels`` (the config's ``field``), when each can be passed to ``docker run --label``
+    as written.
+
+    Raises:
+        ValueError: for a key that is empty, holds ``=`` or starts with ``quark-eval.``, or a
+            value that holds a line break.
+    """
+    for key, value in labels.items():
+        if not key or "=" in key:
+            raise ValueError(f"{field} key {key!r} must not be empty or hold '='.")
+        if key.startswith(CONTAINER_LABEL_PREFIX):
+            raise ValueError(
+                f"{field} key {key!r} must not start with {CONTAINER_LABEL_PREFIX!r}: quark-eval sets those itself."
+            )
+        if "\n" in value or "\r" in value:
+            raise ValueError(f"{field} value of {key!r} must not hold a line break.")
+    return labels
+
+
+def check_no_secret_in_labels(masked: Mapping[interpolation.Path, str]) -> None:
+    """A container label is not private: its value is on the ``docker run`` command line (``ps``),
+    on the container for everyone who can reach the daemon (``docker inspect``), in the plan and
+    in the result. So a label that takes a variable named like a secret is refused, before
+    anything shows its value; ``runtime.env`` is how a secret reaches the container. ``masked``
+    is what ``interpolation.expand`` found: each value that took such a variable, by path.
+
+    Raises:
+        ConfigError: naming the label, its value shown with the secret masked.
+    """
+    for path, recorded in masked.items():
+        run_wide = path[:-1] == ("containers", "labels")
+        of_a_service = len(path) == 5 and path[0] == "services" and path[2:4] == ("runtime", "labels")
+        if run_wide or of_a_service:
+            raise ConfigError(
+                f"{interpolation.render(path)} takes a variable named like a secret ({recorded!r}), and a "
+                "container label is not private: it shows in ps, in docker inspect and in the result. "
+                "Pass a secret to the container in runtime.env."
+            )
+
+
+@dataclass(frozen=True)
+class Mount:
+    """One bind mount of a container: a host path, where the container sees it, and whether the
+    container may write there. The two paths are separate values, so the container need not see
+    a path where the host has it."""
+
+    host: str
+    container: str
+    mode: str = "rw"
+    """``rw``, or ``ro`` for a mount the container may only read."""
+    source: str = "runtime.volumes"
+    """Who mounts it: ``runtime.volumes``, or what quark-eval mounts itself (``the model``)."""
+
+    @classmethod
+    def parse(cls, entry: str) -> Mount:
+        """A ``runtime.volumes`` entry, ``host:container[:ro|rw]``; ``rw`` when it names no mode.
+
+        Args:
+            entry: The entry as the config writes it.
+
+        Returns:
+            The mount, its container path normalised (``/data/`` is ``/data``) and its source
+            ``runtime.volumes``.
+
+        Raises:
+            ValueError: when ``entry`` is not of that form, or a path is not absolute (a bare host
+                name is a Docker volume, which Docker creates empty).
+        """
+        # TODO(QUARK-1687): a Windows host path (C:\data) has a colon of its own and is not absolute
+        # by "/"; the docker runtime refuses Windows hosts until then.
+        parts = entry.split(":")
+        if len(parts) == 2:
+            parts.append("rw")
+        if len(parts) != 3 or not parts[0] or not parts[1] or parts[2] not in ("ro", "rw"):
+            raise ValueError(f"runtime.volumes entry {entry!r} is not host:container[:ro|rw].")
+        host, container, mode = parts
+        if not container.startswith("/"):
+            raise ValueError(
+                f"runtime.volumes entry {entry!r} mounts at {container!r}: the container path must be absolute."
+            )
+        if not host.startswith("/"):
+            raise ValueError(
+                f"runtime.volumes entry {entry!r} mounts {host!r}: the host path must be absolute. Docker "
+                "takes a bare name for a volume of its own, which it creates empty."
+            )
+        return cls(host, "/" + posixpath.normpath(container).lstrip("/"), mode)
+
+    def record(self) -> dict[str, str]:
+        """The mount as a result's provenance keeps it."""
+        return {"host": self.host, "container": self.container, "mode": self.mode, "source": self.source}
+
+    @property
+    def volume(self) -> str:
+        """The mount as ``docker run --volume`` takes it, with its mode spelled out."""
+        return f"{self.host}:{self.container}:{self.mode}"
+
+
+class ContainersConfig(StrictConfig):
+    """What every container a run creates carries, whichever service or backend creates it.
+
+    Example:
+        .. code-block:: yaml
+
+            containers:
+              labels: { spur_job_id: "${SPUR_JOB_ID}", team: quark }
+    """
+
+    labels: dict[str, str] = Field(default_factory=dict)
+    """Labels (``docker run --label``) for every container of the run: the docker runtime's
+    server container and the one it probes the image with. A service's ``runtime.labels`` wins
+    for the same key. Use ``${VAR}`` to take a value from the environment, but not a secret: a
+    label is not private (``check_no_secret_in_labels``)."""
+
+    @field_validator("labels")
+    @classmethod
+    def _check_labels(cls, labels: dict[str, str]) -> dict[str, str]:
+        return check_container_labels(labels, "containers.labels")
 
 
 _Spec = TypeVar("_Spec", bound=BaseModel)
@@ -100,9 +232,26 @@ class Engine(StrictConfig):
         return "quark-eval starts no process for it"
 
 
+class HealthPath(BaseModel):
+    """An engine whose readiness quark-eval checks with a GET on a path of its server."""
+
+    health_path: str | None = None
+    """The path that answers 200 once the server is ready to serve; None: the engine's own
+    (``/health`` for vLLM; for an ``api`` service, the models route of its API, ``/v1/models``)."""
+
+    @field_validator("health_path")
+    @classmethod
+    def _check_health_path(cls, path: str | None) -> str | None:
+        if path is not None and not path.startswith("/"):
+            raise ValueError(f"engine.health_path {path!r} must be a path on the server, starting with '/'.")
+        return path
+
+
 @engines.register
-class ApiEngine(Engine):
-    """An OpenAI-compatible endpoint someone else runs; quark-eval only connects to it."""
+class ApiEngine(HealthPath, Engine):
+    """An endpoint someone else runs; quark-eval only connects to it. When another service
+    ``depends_on`` it, quark-eval checks once that it is ready (``health_path``) before that
+    service starts or its workloads run."""
 
     type: Literal["api"] = "api"
     url: str = Field(min_length=1)
@@ -118,7 +267,7 @@ class ApiEngine(Engine):
         return "it is a server you run yourself, so quark-eval starts no process for it"
 
 
-class ServedEngine(Engine):
+class ServedEngine(HealthPath, Engine):
     """A model server quark-eval launches and reaches by URL (vllm, sglang). Its ``runtime``
     says how: ``docker`` runs it from an image; ``subprocess`` from a virtualenv quark-eval builds."""
 
@@ -132,22 +281,20 @@ class ServedEngine(Engine):
     """Seconds the server has, from its launch, to load the model and answer its readiness check (a
     readiness setting, not a server flag). Preparing the launch (building a venv, pulling an image)
     does not count."""
-    health_path: str | None = None
-    """The path polled for readiness (a GET that answers 200 once the model is loaded); None: the
-    engine's own (``/health`` for vLLM)."""
+    monitor_interval: float = Field(30.0, gt=0, le=86400)
+    """Seconds between the checks of the server while a workload runs on it (its process or
+    container still runs, and its health path answers). At most a day."""
+    monitor_failures: int = Field(3, ge=1)
+    """How many checks in a row must fail before the server counts as lost and the workload on it
+    is stopped; fewer are a short outage, which is recorded and warned about. With
+    ``monitor_interval``, how long a server may be unreachable: raise either for a server that
+    stops answering while it is busy."""
     args: list[str] = Field(default_factory=list)
     """Server flags, appended verbatim (``--tensor-parallel-size 2``, …). The flags quark-eval
     generates from typed fields (for vLLM ``--model``, ``--served-model-name``, ``--host``,
     ``--port``, ``--api-key``) are rejected when the server is launched; set the field instead."""
     api_key: str | None = None
     """A key the server requires on every request; the workloads send it."""
-
-    @field_validator("health_path")
-    @classmethod
-    def _check_health_path(cls, path: str | None) -> str | None:
-        if path is not None and not path.startswith("/"):
-            raise ValueError(f"engine.health_path {path!r} must be a path on the server, starting with '/'.")
-        return path
 
     @classmethod
     def python_override_refusal(cls) -> str | None:
@@ -236,23 +383,44 @@ class PytorchEngine(InProcessEngine):
 class Runtime(StrictConfig):
     """Base of every ``runtime`` spec; ``kind`` selects the subclass."""
 
+    inherits_host_env: ClassVar[bool]
+    """Whether what runs this way gets this machine's environment (a child process, or the backend's
+    own process), so its environment variables can change its results (``ComparedEnv``); each kind
+    declares it. A container gets only what its config gives it."""
+
 
 @runtimes.register
 class InProcessRuntimeSpec(Runtime):
     """The evaluation backend loads the model in its own process; nothing is launched."""
 
     kind: Literal["in_process"] = "in_process"
+    inherits_host_env: ClassVar[bool] = True
 
 
 class ServedRuntimeSpec(Runtime):
     """Base of the runtime specs that launch a model server (subprocess, docker): what they share."""
 
     env: dict[str, str] = Field(default_factory=dict)
-    """Extra environment for the server (for docker, the container's). Pin its devices here
-    (``HIP_VISIBLE_DEVICES`` / ``CUDA_VISIBLE_DEVICES``); quark-eval sets none itself."""
+    """Extra environment for the server (for docker, the container's). With :py:attr:`gpus` set, it
+    may not set the variables that select them (``HIP_VISIBLE_DEVICES``, ``CUDA_VISIBLE_DEVICES``)."""
     port: Annotated[int, Field(ge=1, le=65535)] | Literal["auto"] = "auto"
     """The server's port (for docker, the same inside and outside the container); ``auto`` picks a
     free one."""
+    gpus: list[Annotated[int, Field(ge=0)]] | None = None
+    """The GPUs the server gets, by their index among the GPUs the quark-eval process sees (in the
+    order HIP enumerates them on ROCm, the driver on NVIDIA), counted after the ``*_VISIBLE_DEVICES``
+    it inherits, as a CUDA or HIP program counts them (with ``HIP_VISIBLE_DEVICES=4,5``, ``[0]``
+    is GPU 4); None, every one of them. See :py:mod:`.gpus` for how each vendor's GPUs
+    reach a container or a process."""
+
+    @field_validator("gpus")
+    @classmethod
+    def _check_gpus(cls, gpus: list[int] | None) -> list[int] | None:
+        if gpus is not None and not gpus:
+            raise ValueError("runtime.gpus is empty: list the GPUs to use, or leave it out for every GPU.")
+        if gpus is not None and len(set(gpus)) != len(gpus):
+            raise ValueError(f"runtime.gpus {gpus} names a GPU more than once.")
+        return gpus
 
 
 @runtimes.register
@@ -266,10 +434,11 @@ class SubprocessRuntimeSpec(ServedRuntimeSpec):
 
             runtime:
               kind: subprocess
-              env: { HIP_VISIBLE_DEVICES: "0,1" }
+              gpus: [0, 1]
     """
 
     kind: Literal["subprocess"] = "subprocess"
+    inherits_host_env: ClassVar[bool] = True
 
 
 _PUBLISH_REASON = (
@@ -296,20 +465,42 @@ class DockerRuntimeSpec(ServedRuntimeSpec):
             runtime:
               kind: docker
               image: rocm/vllm:rocm10.1.0_ubuntu24.04_py3.14-pytorch_2.13.0_vllm-0.29.0
-              env: { HIP_VISIBLE_DEVICES: "0,1" }
-              args: ["--shm-size", "16g"]
+              gpus: [0, 1]
+              volumes: ["/data/eval:/data/eval:ro"]
+              shm_size: 16g
+              args: ["--cap-add", "SYS_PTRACE"]
 
     Raises:
         ValueError: when ``args`` sets an option in :py:attr:`reserved`, in long form, short form
-            or inside a cluster of short options (``-itd``).
+            or inside a cluster of short options (``-itd``); when a ``volumes`` entry is not a
+            mount (:py:meth:`Mount.parse`) or two of them mount the same container path; when
+            ``shm_size`` is not a size Docker takes, or ``args`` sets ``--ipc`` next to it.
     """
 
-    kind: Literal["docker"]
+    kind: Literal["docker"] = "docker"
+    inherits_host_env: ClassVar[bool] = False  # only the GPU selection and runtime.env, both config
     image: str
     """The image to run, e.g. ``rocm/vllm:<tag>``; pulled when it is not present."""
     args: list[str] = Field(default_factory=list)
-    """Extra ``docker run`` options (``--shm-size 16g``, ``-v /data:/data:ro``, …), placed before
-    the image. The ones quark-eval sets itself are rejected; see :py:attr:`reserved`."""
+    """Extra ``docker run`` options (``--cap-add SYS_PTRACE``, ``--ulimit nofile=65536``, …), placed
+    before the image. The ones quark-eval sets itself, or has a field for, are rejected; see
+    :py:attr:`reserved`."""
+    labels: dict[str, str] = Field(default_factory=dict)
+    """Labels for this service's containers, on top of the run's ``containers.labels``; for a key
+    both set, this one wins and the run warns. Keys starting with ``quark-eval.`` are quark-eval's."""
+    environment: Literal["image", "managed"] = "image"
+    """For a workload's runtime only (a server runs the image's own engine): which packages the
+    evaluation backend runs with. ``image``: the image's own Python and packages, which must already
+    hold the evaluator (not reproducible: the run says so). ``managed``: a venv built from the
+    backend's lock inside the image."""
+    volumes: list[str] = Field(default_factory=list)
+    """Host paths to mount into the container, each ``host:container[:ro|rw]`` (``rw`` when it
+    names no mode), on top of the ones quark-eval mounts itself. Both paths are absolute, and a
+    container path takes one mount."""
+    shm_size: str | None = None
+    """The size of a ``/dev/shm`` of the container's own, in Docker's size syntax (``16g``), in
+    place of the host's (``--ipc host``): Docker ignores the size in the host's IPC namespace, so
+    ``args`` may not set ``--ipc`` next to it."""
 
     reserved: ClassVar[dict[str, str]] = {
         "--name": "quark-eval names the container",
@@ -324,16 +515,29 @@ class DockerRuntimeSpec(ServedRuntimeSpec):
         "--env-file": "set runtime.env instead",
         "--interactive": "quark-eval writes the container's environment to the docker CLI's stdin",
         "--sig-proxy": "quark-eval stops the server gracefully through the docker CLI, which must forward SIGTERM",
+        "--label": "set runtime.labels or containers.labels instead",
+        "--label-file": "set runtime.labels or containers.labels instead",
+        "--gpus": "set runtime.gpus instead",
+        "--device": "set runtime.gpus instead",
+        "--runtime": "set runtime.gpus instead",
+        "--privileged": "it passes every device of the machine, which undoes runtime.gpus and a Spur job's confinement",
+        "--volume": "set runtime.volumes instead",
+        "--mount": "set runtime.volumes instead",
+        "--shm-size": "set runtime.shm_size instead",
     }
     """``docker run`` options quark-eval sets, each with why ``args`` may not."""
     _shorthands: ClassVar[dict[str, str]] = {
         "d": "--detach",
         "e": "--env",
         "i": "--interactive",
+        "l": "--label",
         "p": "--publish",
         "P": "--publish-all",
+        "v": "--volume",
     }
     _shorthands_with_value: ClassVar[frozenset[str]] = frozenset("acehlmpuvw")
+    # A size as `docker run --shm-size` reads it: 16g, 512m, 1.5g, 16GiB, 67108864 (bytes).
+    _size: ClassVar[re.Pattern[str]] = re.compile(r"(\d+(?:\.\d+)?) ?[kmgtp]?i?b?", re.IGNORECASE)
     # The long options of `docker run` that take no value; every other one takes the next argument
     # as its value unless it is written ``--opt=value``.
     _boolean_options: ClassVar[frozenset[str]] = frozenset(
@@ -380,6 +584,69 @@ class DockerRuntimeSpec(ServedRuntimeSpec):
         for option, arg in self._parsed_options():
             if option in self.reserved:
                 raise ValueError(f"runtime.args must not set {option} ({arg!r}): {self.reserved[option]}.")
+        return self
+
+    @field_validator("labels")
+    @classmethod
+    def _check_labels(cls, labels: dict[str, str]) -> dict[str, str]:
+        return check_container_labels(labels, "runtime.labels")
+
+    @field_validator("volumes")
+    @classmethod
+    def _check_volumes(cls, volumes: list[str]) -> list[str]:
+        mounted: dict[str, str] = {}
+        for entry in volumes:
+            container = Mount.parse(entry).container
+            if container in mounted:
+                raise ValueError(
+                    f"runtime.volumes mounts {container} twice ({mounted[container]!r} and {entry!r}): a "
+                    "container path takes one mount."
+                )
+            mounted[container] = entry
+        return volumes
+
+    def user_mounts(self) -> list[Mount]:
+        """The mounts ``runtime.volumes`` asks for."""
+        return [Mount.parse(entry) for entry in self.volumes]
+
+    def missing_volume(self, path: str | os.PathLike[str], mode: str = "ro", also: Iterable[Mount] = ()) -> str | None:
+        """Whether a container of this runtime sees ``path`` where this machine has it: the
+        ``runtime.volumes`` entry that would mount it, or None when a mount at the same path holds
+        it already (one of ``runtime.volumes``, or of ``also``, what quark-eval mounts itself),
+        read-write when ``mode`` is ``rw``. The one rule for every path a backend in a container
+        reads: quark-eval's own inputs and the ones a backend's arguments name.
+
+        Args:
+            path: An absolute path of this machine; the entry suggested mounts it as it is.
+            mode: ``ro`` for a path the container only reads, ``rw`` for one it writes.
+            also: The mounts quark-eval adds itself (the output directory).
+
+        Returns:
+            ``"<path>:<path>:<mode>"`` to add to ``runtime.volumes``, or None.
+        """
+        target = Path(os.path.normpath(os.path.abspath(path)))
+        for mount in (*self.user_mounts(), *also):
+            if mount.host != mount.container or (mode == "rw" and mount.mode != "rw"):
+                continue
+            if target.is_relative_to(Path(os.path.normpath(mount.host))):
+                return None
+        return f"{target}:{target}:{mode}"
+
+    @model_validator(mode="after")
+    def _check_shm_size(self) -> DockerRuntimeSpec:
+        if self.shm_size is None:
+            return self
+        size = self._size.fullmatch(self.shm_size)
+        if not size or not float(size[1]):  # Docker takes 0 for "the default", 64m
+            raise ValueError(
+                f"runtime.shm_size {self.shm_size!r} is not a size above 0 as Docker writes them: a number "
+                "and a unit, k, m, g or t (16g, 512m, 1.5g)."
+            )
+        if "--ipc" in self.options:
+            raise ValueError(
+                "runtime.args must not set --ipc with runtime.shm_size set: Docker ignores the size in a "
+                "shared IPC namespace."
+            )
         return self
 
     @model_validator(mode="after")
@@ -442,6 +709,48 @@ class LocalExecutionSpec(Execution):
         return ServerAddress(bind_host="127.0.0.1", reach_host="127.0.0.1")
 
 
+# Above load_plugins(): a plugin's import reaches servers.py, which imports this.
+class ServiceGraph:
+    """The services' ``depends_on`` edges: each service to the services that must be ready before
+    it is started or used.
+
+    Args:
+        depends_on: Each service's ``depends_on``, by service name; every name it lists is a key.
+    """
+
+    def __init__(self, depends_on: Mapping[str, Iterable[str]]) -> None:
+        self._edges = {name: list(needed) for name, needed in depends_on.items()}
+
+    @classmethod
+    def of(cls, services: Mapping[str, ServiceConfig]) -> ServiceGraph:
+        """The graph of ``services``' ``depends_on``."""
+        return cls({name: svc.depends_on for name, svc in services.items()})
+
+    def order(self, roots: Iterable[str]) -> list[str]:
+        """``roots`` and every service they reach along the edges, in a topological order: each
+        after the ones it depends on. Without edges it is ``roots`` without its repeats (graphlib
+        hands out the ready nodes in the order they were given). Raises ``graphlib.CycleError`` when
+        the reached services have a cycle.
+        """
+        reached = dict.fromkeys(roots)  # in the order given, without repeats
+        pending = list(reached)
+        while pending:
+            for needed in self._edges.get(pending.pop(), ()):
+                if needed not in reached:
+                    reached[needed] = None
+                    pending.append(needed)
+        return list(TopologicalSorter({node: self._edges.get(node, []) for node in reached}).static_order())
+
+    def needs(self, name: str) -> list[str]:
+        """Every service ``name`` depends on, directly or through another, in a topological order;
+        not ``name`` itself."""
+        return [node for node in self.order([name]) if node != name]
+
+    def needed(self, roots: Iterable[str]) -> set[str]:
+        """The services some service of ``roots``, or one they reach, depends on."""
+        return {needed for node in self.order(roots) for needed in self._edges.get(node, ())}
+
+
 def load_plugins() -> None:
     """Register out-of-tree specs: importing an entry point's module runs its decorators."""
     for group in ("quark_eval.engines", "quark_eval.runtimes", "quark_eval.executions"):
@@ -473,6 +782,19 @@ class ServiceConfig(StrictConfig):
     engine: EngineSpec
     runtime: RuntimeSpec | None = None
     execution: ExecutionSpec | None = None
+    depends_on: list[str] = Field(default_factory=list)
+    """The services that must be ready before this one is started or used, by name. A service
+    quark-eval launches is started and waited for, as when a workload uses it; an ``api`` service
+    is checked once (``engine.health_path``). A run launches the services its workloads use and
+    every service they reach along these edges, in a topological order, and stops them in the
+    reverse. An in-process model cannot be one: it exists only inside its own workload's process."""
+
+    @model_validator(mode="after")
+    def _check_depends_on(self) -> ServiceConfig:
+        repeated = sorted(name for name, count in Counter(self.depends_on).items() if count > 1)
+        if repeated:
+            raise ValueError(f"depends_on names {repeated} more than once; name each service once")
+        return self
 
     @model_validator(mode="after")
     def _check_service_path(self) -> ServiceConfig:
@@ -494,6 +816,14 @@ class ServiceConfig(StrictConfig):
             )
         if self.execution is None:
             self.execution = LocalExecutionSpec()
+        return self
+
+    @model_validator(mode="after")
+    def _environment_is_a_workloads_choice(self) -> ServiceConfig:
+        if isinstance(self.runtime, DockerRuntimeSpec) and self.runtime.environment != "image":
+            raise ValueError(
+                "runtime.environment applies to a workload's runtime: a server runs the image's own engine"
+            )
         return self
 
     @property
@@ -536,7 +866,9 @@ class ServiceConfig(StrictConfig):
         address is known once its server starts (``EvalRequest.with_endpoints``)."""
         if isinstance(self.engine, ApiEngine):
             engine = self.engine
-            return ServedEndpoint(url=engine.url, model=engine.id, source=engine.source, api_key=engine.api_key)
+            return ServedEndpoint(
+                url=engine.url, model=engine.id, source=engine.source, api_key=engine.api_key, engine=engine.type
+            )
         if isinstance(self.engine, InProcessEngine):
             return InProcessEndpoint(self.engine)
         return None
@@ -586,12 +918,18 @@ class Workload(BaseModel):
         main command, for an option its ``args`` do not cover yet (a new upstream flag).
         quark-eval does not validate them and warns on every run that uses them; a token
         naming an option ``args`` covers, or one quark-eval sets itself, is rejected.
-    :param env: Environment variables for the backend's process (e.g. lm-eval humaneval
-        needs ``HF_ALLOW_CODE_EVAL: "1"``). Set on top of quark-eval's own environment and
-        win over any the adapter sets.
+    :param runtime: How the backend itself runs, required: ``{kind: subprocess}`` runs it in
+        its managed venv, a process of this machine; ``{kind: docker, image: ...}`` runs it in a
+        container of that image (QUARK-1663). A ``kind`` takes the fields it defines and refuses
+        the others, so a field left over from another kind is an error, not ignored;
+        ``-O 'workloads[id=x].runtime.image=...'`` reaches it like any other node. Its ``env``
+        is the backend's environment (e.g. lm-eval humaneval needs ``HF_ALLOW_CODE_EVAL: "1"``),
+        set on top of quark-eval's own environment and of what the adapter sets
+        (:py:attr:`backend_env`); a workload's own ``env`` is refused, so each value has one
+        place.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)  # its env, its runtime's env
 
     backend: str
     id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$", max_length=_ID_MAX)
@@ -599,7 +937,57 @@ class Workload(BaseModel):
     tasks: list[str] = Field(default_factory=list)
     args: dict[str, Any] = Field(default_factory=dict)
     extra_args: list[str] = Field(default_factory=list)
-    env: dict[str, str] = Field(default_factory=dict)
+    runtime: RuntimeSpec
+
+    BACKEND_RUNTIME_FIELDS: ClassVar[dict[str, frozenset[str]]] = {
+        "subprocess": frozenset({"kind", "env"}),
+        "docker": frozenset({"kind", "image", "env", "environment", "gpus", "volumes", "shm_size", "labels"}),
+    }
+    """The fields of a runtime a backend's runtime honors, by kind. Any other field of the spec is
+    refused when it is set: a server's ``port`` and docker ``args``, and a field added for servers
+    (``gpus``, ``labels``, ``volumes``, ``shm_size``) until a backend's runtime honors it, so it is
+    never ignored."""
+    _NOT_FOR_A_BACKEND: ClassVar[dict[str, str]] = {
+        "port": "a backend serves nothing",
+        "args": "its docker runtime takes typed fields",
+        "gpus": "a backend run as a subprocess gets the GPUs of the process that runs it",
+    }
+
+    @model_validator(mode="before")
+    @classmethod
+    def _check_runtime_given(cls, data: Any) -> Any:
+        """``runtime`` says how the backend runs, so a workload states it; and its ``env`` is the
+        backend's environment, so a workload's own ``env`` is refused rather than merged."""
+        if not isinstance(data, dict):
+            return data
+        which = f"workload '{data.get('id') or data.get('backend', '?')}'"
+        if "env" in data:
+            keys = ", ".join(sorted(data["env"])) if isinstance(data["env"], dict) else "env"
+            raise ValueError(f"{which}: env ({keys}) is not a workload field: set it in runtime.env.")
+        if data.get("runtime") is None:
+            raise ValueError(
+                f"{which}: runtime is required: {{kind: subprocess}} runs the backend in its managed venv, "
+                "{kind: docker, image: <image>} in a container of the image."
+            )
+        return data
+
+    @model_validator(mode="after")
+    def _check_runtime(self) -> Workload:
+        """A backend runs as a subprocess or in a container; the fields of a server's runtime that
+        mean nothing for it are refused rather than ignored."""
+        runtime = self.runtime
+        kind = getattr(runtime, "kind", None)
+        if kind not in self.BACKEND_RUNTIME_FIELDS:
+            raise ValueError(f"runtime.kind {kind!r} cannot run a backend: use subprocess or docker")
+        # By value, not by what was set: a request re-validated from its own dump (an override on it,
+        # a snapshot) carries every field, defaults included.
+        for name, info in type(runtime).model_fields.items():
+            if name in self.BACKEND_RUNTIME_FIELDS[kind]:
+                continue
+            if getattr(runtime, name) != info.get_default(call_default_factory=True):
+                why = self._NOT_FOR_A_BACKEND.get(name, "quark-eval does not apply it to a backend")
+                raise ValueError(f"runtime.{name} does not apply to a workload: {why}")
+        return self
 
     @field_validator("id")
     @classmethod
@@ -615,6 +1003,12 @@ class Workload(BaseModel):
         return value
 
     @property
+    def backend_env(self) -> dict[str, str]:
+        """The environment the config sets for the backend's process: ``runtime.env``, on top of
+        quark-eval's own environment and of what the adapter sets."""
+        return dict(getattr(self.runtime, "env", None) or {})
+
+    @property
     def name(self) -> str:
         """The workload's ``id``, which validating its ``EvalRequest`` sets for every workload."""
         if self.id is None:
@@ -626,11 +1020,16 @@ class Workload(BaseModel):
 class SnapshotHistory:
     """What a snapshot records about the run that wrote it, read back when it is re-run: the
     changes (``_provenance``), carried forward into the re-run's own snapshot, and the
-    interpreters that replaced the managed venvs (``_interpreters``), compared with the re-run's
-    but never applied. A config that is not a snapshot has neither."""
+    interpreters that replaced the managed venvs (``_interpreters``) and the environment variables
+    that change results (``_env``), each compared with the re-run's but never applied. A
+    config that is not a snapshot has none of them."""
 
     changes: tuple[dict[str, Any], ...] = ()
     interpreters: Mapping[str, str] = field(default_factory=dict)
+    env: Mapping[str, str] | None = None
+    """The environment variables that change results (``_env``), as the snapshot's run had
+    them: compared with the re-run's. None for a snapshot written before they were recorded: nothing
+    to compare."""
 
     @classmethod
     def pop_from(cls, data: dict[str, Any], config: str | Path) -> SnapshotHistory:
@@ -641,7 +1040,18 @@ class SnapshotHistory:
         interpreters = data.pop("_interpreters", None) or {}
         if not isinstance(interpreters, dict) or not all(isinstance(v, str) for v in interpreters.values()):
             raise ConfigError(f"Config file {config}: _interpreters must map names to interpreter paths")
-        return cls(tuple(changes), {str(name): path for name, path in interpreters.items()})
+        env = data.pop("_env", None)
+        if env is not None and (not isinstance(env, dict) or not all(isinstance(v, str) for v in env.values())):
+            raise ConfigError(f"Config file {config}: _env must map variable names to their values")
+        return cls(
+            tuple(changes),
+            {str(name): path for name, path in interpreters.items()},
+            None if env is None else {str(name): value for name, value in env.items()},
+        )
+
+
+# A served engine's monitor settings at their defaults: what a config written before they existed means.
+_MONITOR_DEFAULTS = {name: ServedEngine.model_fields[name].default for name in ("monitor_interval", "monitor_failures")}
 
 
 class EvalRequest(BaseModel):
@@ -654,7 +1064,9 @@ class EvalRequest(BaseModel):
     the top apply to every workload.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    # A validation error would otherwise quote the input it failed on, a service's api_key or an
+    # env's HF_TOKEN included, and the command line prints that error.
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     api_version: str = API_VERSION
     """Versioned contract tag (same key on input and output)."""
@@ -669,6 +1081,13 @@ class EvalRequest(BaseModel):
     directory per workload."""
     ext: str | None = None
     """Path to a quark_ext/ custom-extension directory to register into the backend(s)."""
+    containers: ContainersConfig | None = None
+    """What every container the run creates carries (``labels``), whichever service creates it."""
+    compare_env: list[str] | None = None
+    """Prefixes of environment variables, besides the ones the run's components declare, that a re-run
+    of the run's snapshot compares: for a library only you know (``AITER_``, ``MIOPEN_``). Upper case
+    letters, digits and ``_``; each prefix once. The same environment reaches every process of the
+    run, so there is one list, not one per service."""
 
     WORKLOADS_DIR: ClassVar[str] = "workloads"
     """The directory of ``output_dir`` that holds one working directory per workload, apart from
@@ -686,6 +1105,7 @@ class EvalRequest(BaseModel):
     _given: dict[str, Any] | None = PrivateAttr(default=None)
     _base: dict[str, Any] | None = PrivateAttr(default=None)
     _overrides: Overrides = PrivateAttr(default_factory=Overrides)
+    _setters: Setters = PrivateAttr(default_factory=Setters)
     _changes: list[Change] = PrivateAttr(default_factory=list)
     # The fields the one-backend form's caller set (``tasks``, ``service``, …) and what set them,
     # so an override that replaces one says so; and the warnings building the request raised.
@@ -694,6 +1114,10 @@ class EvalRequest(BaseModel):
     _history: SnapshotHistory = PrivateAttr(default_factory=lambda: SnapshotHistory())
     # Endpoints of the launched services, supplied by their runtimes; kept apart from the config.
     _endpoints: dict[str, Endpoint] = PrivateAttr(default_factory=dict)
+    _network: ClientNetwork | None = PrivateAttr(default=None)
+    # The string values that took a variable named like a secret (``${HF_TOKEN}``), by path, as
+    # the snapshot records them (see ``interpolation``).
+    _masked: dict[interpolation.Path, str] = PrivateAttr(default_factory=dict)
 
     def endpoint_for(self, workload: Workload) -> Endpoint | None:
         """Where ``workload``'s backend reaches its model: the endpoint its service's runtime
@@ -708,12 +1132,29 @@ class EvalRequest(BaseModel):
         name = self.service_name_for(workload)
         if svc is None or name is None:
             return None
-        if name in self._endpoints:
-            return self._endpoints[name]
-        endpoint = svc.endpoint
+        endpoint = self._endpoints.get(name) or svc.endpoint
         if endpoint is None:
             raise ServerNotUp(name, svc.engine.type)
+        if self._network is not None and isinstance(endpoint, ServedEndpoint):
+            return self._network.resolve(endpoint)
         return endpoint
+
+    def _reached_from(self, network: ClientNetwork) -> EvalRequest:
+        """This request as a backend that runs in ``network`` reaches its models: every endpoint on
+        this machine at the name that network gives it (``ClientNetwork.resolve``), so the commands
+        built from it work there. A workload whose backend runs in a container is built from one.
+
+        Args:
+            network: The network the backend's process runs in (``DockerBridgeNetwork`` for a
+                container on Docker's bridge network).
+
+        Returns:
+            A copy of this request whose :py:meth:`endpoint_for` resolves through ``network``; the
+            config and every other field are unchanged.
+        """
+        request = self.model_copy()
+        request._network = network
+        return request
 
     def with_endpoints(self, endpoints: dict[str, Endpoint]) -> EvalRequest:
         """This request, with the endpoints the runtimes of its launched services supplied, by
@@ -731,6 +1172,15 @@ class EvalRequest(BaseModel):
         request = self.model_copy()
         request._endpoints = {**self._endpoints, **endpoints}
         return request
+
+    @field_validator("compare_env")
+    @classmethod
+    def _compare_env_are_prefixes(cls, value: list[str] | None) -> list[str] | None:
+        if value is not None and not value:
+            raise ValueError("it lists no prefix: leave compare_env out")
+        if value is not None:
+            ComparedEnv.user_patterns(value)
+        return value
 
     @model_validator(mode="after")
     def _assign_workload_ids(self) -> EvalRequest:
@@ -751,15 +1201,51 @@ class EvalRequest(BaseModel):
     @model_validator(mode="after")
     def _check_request(self) -> EvalRequest:
         """What a request needs as a whole, however it was built (a file, Python, overrides):
-        a workload, this build's ``api_version``, and a service for each workload that names
-        one, or can pick one."""
+        a workload, this build's ``api_version``, a service for each workload that names
+        one, or can pick one, and a ``depends_on`` graph that has a topological order."""
         if not self.workloads:
             raise ValueError("No workloads specified: 'workloads' must have at least one entry.")
         if self.api_version != API_VERSION:
             raise ValueError(f"Unsupported api_version {self.api_version!r}; this build supports {API_VERSION!r}.")
         for wl in self.workloads:
             self.service_for(wl)  # a dangling or ambiguous reference fails here, before any backend runs
+        self._check_dependencies()
         return self
+
+    def _check_dependencies(self) -> None:
+        """``depends_on`` is an acyclic graph over the services: every edge ends at a defined
+        service that is not an in-process model (nothing outside its own workload's process can
+        wait for or reach one), and there is no cycle (a service naming itself is one). An ``api``
+        service's ``engine.health_path`` is only read when a service depends on it. Checked for
+        every service, used or not."""
+        for name, svc in self.services.items():
+            for needed in svc.depends_on:
+                if needed not in self.services:
+                    raise ValueError(
+                        f"service {name!r} depends_on unknown service {needed!r}; "
+                        f"defined services: {sorted(self.services)}."
+                    )
+                if self.services[needed].in_process:
+                    raise ValueError(
+                        f"service {name!r} depends_on {needed!r}, an in-process model: it runs inside its own "
+                        f"workload's process, so there is nothing to wait for or reach; remove {needed!r} from "
+                        "its depends_on."
+                    )
+        graph = ServiceGraph.of(self.services)
+        try:
+            graph.order(self.services)
+        except CycleError as exc:
+            cycle = " -> ".join(reversed(exc.args[1]))  # graphlib lists it dependency first
+            raise ValueError(
+                f"depends_on has a cycle: {cycle}. Remove one of these names from a depends_on to break it."
+            ) from None
+        depended_on = graph.needed(self.services)
+        for name, svc in self.services.items():
+            if isinstance(svc.engine, ApiEngine) and svc.engine.health_path is not None and name not in depended_on:
+                raise ValueError(
+                    f"service {name!r} sets engine.health_path, which is used only when another service "
+                    f"depends_on it, and none does; remove it, or add {name!r} to a depends_on."
+                )
 
     @staticmethod
     def workload_ids(workloads: list[tuple[str, str | None]]) -> list[str]:
@@ -797,6 +1283,33 @@ class EvalRequest(BaseModel):
         if workload.service is not None or len(self.services) != 1:
             return workload.service
         return next(iter(self.services))
+
+    def served_at(self, workload: Workload, networks: Iterable[ClientNetwork] = ()) -> dict[str, str]:
+        """Where the server quark-eval launches for ``workload`` is reached (its URL's
+        ``scheme://host:port``), mapped to the placeholder ``<server:NAME>`` that
+        ``Invocation.argv_sha256`` takes instead: the plan's placeholder endpoint and the run's
+        live one map to the same token, and so does the address each of the backend's client
+        networks reaches it at (a container's ``host.docker.internal:<port>``). Empty for a
+        workload whose service quark-eval does not launch: an ``api`` service's URL is the
+        user's, and part of the command.
+
+        Args:
+            workload: A workload of this request.
+            networks: The networks its backend's clients run in (``BackendAdapter.client_networks``).
+
+        Returns:
+            ``{"<scheme>://<host>:<port>": "<server:NAME>"}`` for a workload bound to a server
+            quark-eval launches, else ``{}``.
+        """
+        name, svc = self.service_name_for(workload), self.service_for(workload)
+        if name is None or svc is None or not svc.managed:
+            return {}
+        endpoint = self.endpoint_for(workload)
+        if not isinstance(endpoint, ServedEndpoint):
+            return {}
+        token = f"<server:{name}>"
+        bases = [endpoint.url, *(network.resolve(endpoint).url for network in networks)]
+        return {f"{url.scheme}://{url.netloc}": token for url in map(urlsplit, bases)}
 
     def backends(self) -> list[str]:
         """Return the backend ids targeted by this request, in order."""
@@ -854,12 +1367,12 @@ class EvalRequest(BaseModel):
         backend: str,
         tasks: Iterable[str] = (),
         *,
+        runtime: Runtime,
         config: str | Path | None = None,
         id: str | None = None,
         service: ServiceConfig | str | None = None,
         args: dict[str, Any] | None = None,
         extra_args: list[str] | None = None,
-        env: dict[str, str] | None = None,
         output_dir: str | Path | None = None,
         ext: str | Path | None = None,
         overrides: OverridesLike = None,
@@ -867,10 +1380,13 @@ class EvalRequest(BaseModel):
     ) -> EvalRequest:
         """One workload of ``backend`` running ``tasks``: what ``quark-eval <backend> run`` runs.
 
-        ``service`` is the model it uses: a ``ServiceConfig``, added as the service ``main``, or
-        the name of a service ``config`` defines. ``config`` may set shared fields and services
-        but not its own ``workloads``: load such a config whole, with ``load``. ``overrides``
-        then apply on top, as in ``load``."""
+        ``runtime`` is how the backend runs, required as in a config: ``SubprocessRuntimeSpec()``
+        in its managed venv, ``DockerRuntimeSpec(image=...)`` in a container of the image; its
+        ``env`` is the backend's environment. ``service`` is the model it uses: a
+        ``ServiceConfig``, added as the service ``main``, or the name of a service ``config``
+        defines. ``config`` may set shared fields and services but not its own ``workloads``:
+        load such a config whole, with ``load``. ``overrides`` then apply on top, as in
+        ``load``."""
         given, history = cls._read(config)
         if "workloads" in given:
             raise ConfigError(
@@ -879,13 +1395,23 @@ class EvalRequest(BaseModel):
                 f"('{Command.of('run --config')}', EvalRequest.load), or drop the config and pass the tasks."
             )
         base = dict(given)
-        workload: dict[str, Any] = {"backend": backend, "tasks": list(tasks)}
+        # The fields the caller set, as a config file would give them, and the kind that selects them.
+        dumped_runtime = runtime.model_dump(
+            mode="json", by_alias=True, exclude_none=True, include=runtime.model_fields_set
+        )
+        workload: dict[str, Any] = {
+            "backend": backend,
+            "tasks": list(tasks),
+            "runtime": {"kind": getattr(runtime, "kind", None), **dumped_runtime},
+        }
         claims = _Claims(source)
         claims.add("workloads[0].backend", "backend", f"'{Command.of(f'{backend} run')}'")
+        claims.add("workloads[0].runtime", "runtime")
         if workload["tasks"]:
             claims.add("workloads[0].tasks", "tasks")
         if isinstance(service, ServiceConfig):
-            dumped = service.model_dump(mode="json", by_alias=True, exclude_none=True)
+            # The fields the caller set, as a config file would give them: what the changes record.
+            dumped = service.model_dump(mode="json", by_alias=True, exclude_none=True, include=service.model_fields_set)
             base["services"] = {**base.get("services", {}), cls.MAIN_SERVICE: dumped}
             workload["service"] = cls.MAIN_SERVICE
             claims.add(f"services.{cls.MAIN_SERVICE}", "service")
@@ -893,7 +1419,7 @@ class EvalRequest(BaseModel):
             workload["service"] = service
         if service is not None:
             claims.add("workloads[0].service", "service")
-        for key, value in (("id", id), ("args", args), ("extra_args", extra_args), ("env", env)):
+        for key, value in (("id", id), ("args", args), ("extra_args", extra_args)):
             if value is not None:
                 workload[key] = value
                 claims.add(f"workloads[0].{key}", key)
@@ -909,7 +1435,7 @@ class EvalRequest(BaseModel):
         are against the same config file, so ``load(f, overrides=a).with_overrides(b)`` is the
         request ``quark-eval run -C f -O a -O b`` runs, with the same ``changes``."""
         if self._base is None:  # built directly in Python: start from what it holds
-            given = base = self.model_dump(mode="json", by_alias=True, exclude_none=True)
+            given = base = interpolation.escape(self.model_dump(mode="json", by_alias=True, exclude_none=True))
         else:
             given, base = self._given or {}, self._base
         return self._build(
@@ -941,16 +1467,23 @@ class EvalRequest(BaseModel):
         earlier_warnings = earlier_warnings or []
         # Overrides applied before (``with_overrides`` re-applies them) said what they replaced then.
         replaced: list[OverrideReplacedWarning] = []
-        data = overrides.apply(base, claims, replaced, notice_from=notice_from)
+        setters = Setters()
+        data = overrides.apply(base, claims, replaced, notice_from=notice_from, setters=setters)
         # The schema's order, so the changes list the same however the request was built.
         order = list(cls.model_fields)
         data = dict(sorted(data.items(), key=lambda item: order.index(item[0]) if item[0] in order else len(order)))
+        # ``${VAR}`` takes its value now, after the overrides (so one can use a variable) and
+        # before validation (so the value is checked); the changes below show it as written.
+        expanded = interpolation.expand(data, os.environ)
+        check_no_secret_in_labels(expanded.masked)  # before validation, whose errors can quote a value
         try:
-            request = cls.model_validate(data)
+            request = cls.model_validate(expanded.data)
         except ValidationError as exc:
-            error, hint = ConfigError.from_validation(exc), overrides.quote_hint(exc.errors())
-            raise (ConfigError(f"{error}{hint}") if hint else error) from None
+            errors = FieldError.of(exc, expanded.data, set_by=setters.of)
+            raise ConfigError.of(errors, header="invalid config:") from None
         request._given, request._base, request._overrides = given, base, overrides
+        request._setters = setters
+        request._masked = expanded.masked
         request._claims, request._warnings = dict(claims or {}), [*earlier_warnings, *replaced]
         for warning in replaced:
             warnings.warn(warning, stacklevel=3)
@@ -992,10 +1525,25 @@ class EvalRequest(BaseModel):
         """The fields the overrides set or changed, against the config file."""
         return list(self._changes)
 
+    def set_by(self, path: str) -> str | None:
+        """The override that set the field at ``path`` (``workloads[0].args.model``), or the flag
+        of the one-backend form (``--tasks``), as it is shown (an ``-O`` as typed, its secrets
+        masked); None when the field comes from the config, or is not set. An override of a field
+        above sets the fields below it."""
+        return self._setters.of(path)
+
     @property
     def earlier_changes(self) -> list[dict[str, Any]]:
         """The ``_provenance`` of the snapshot this request was loaded from, if it was."""
         return list(self._history.changes)
+
+    @property
+    def earlier_env(self) -> dict[str, str] | None:
+        """The ``_env`` of the snapshot this request was loaded from: the environment variables that
+        change results, as its run had them (a secret's as ``set``); None when it is not a snapshot,
+        or one written before they were recorded."""
+        env = self._history.env
+        return None if env is None else dict(env)
 
     @property
     def earlier_interpreters(self) -> dict[str, str]:
@@ -1003,29 +1551,62 @@ class EvalRequest(BaseModel):
         backend or engine name, its run used instead of the managed venvs."""
         return dict(self._history.interpreters)
 
-    def _effective(self) -> tuple[dict[str, Any], list[str]]:
-        """This request as the snapshot records it, and the paths of the secrets it leaves out."""
+    def _effective(self) -> tuple[dict[str, Any], list[str], list[str]]:
+        """This request as the snapshot records it, the paths of the secrets it leaves out, and
+        the paths of the values whose secret-named ``${VAR}`` it records as ``***``."""
         body = self.model_dump(mode="json", by_alias=True, exclude_none=True)  # an unset field stays unset
-        return body, Secrets.drop(body)
+        masked = interpolation.mask(body, self._masked)
+        return body, Secrets.drop(body), masked
+
+    @staticmethod
+    def _drop_service_defaults(service: dict[str, Any]) -> None:
+        """What leaving out a service's empty ``depends_on``, or its ``monitor_*`` at their defaults, means."""
+        if not service.get("depends_on"):
+            service.pop("depends_on", None)
+        engine = service.get("engine") or {}
+        for name, default in _MONITOR_DEFAULTS.items():
+            if engine.get(name) == default:
+                del engine[name]
 
     def config_hash(self) -> str:
         """``sha256:<hex>`` of the effective config as the snapshot records it, without its
-        ``_provenance`` and ``_interpreters``, and without ``output_dir``, which says where a run
-        writes, not what it evaluates: the same evaluation hashes the same, from the file or
-        through ``-O``."""
-        body, _ = self._effective()
+        ``_provenance``, ``_interpreters`` and ``_env``, and without ``output_dir``, which says
+        where a run writes, not what it evaluates, and ``compare_env``, which says what a re-run
+        compares: the same evaluation hashes the same, from the file or through ``-O``, and in
+        whatever environment. A docker runtime's ``environment: image``, or its empty ``labels`` or
+        ``volumes``, and a service's empty ``depends_on`` hash as if left out, which a config
+        written before those fields existed means; so does a served engine's ``monitor_interval``
+        or ``monitor_failures`` left at its default. All are judged on the snapshot's body,
+        secrets left out, so a request and its own snapshot hash the same."""
+        body, _, _ = self._effective()
         body.pop("output_dir", None)
+        body.pop("compare_env", None)  # what a re-run compares says nothing about what was evaluated
+        for service in body.get("services", {}).values():
+            self._drop_service_defaults(service)
+        for holder in (*body.get("services", {}).values(), *body.get("workloads", [])):
+            runtime = holder.get("runtime") or {}
+            if runtime.get("kind") == "docker" and runtime.get("environment") == "image":
+                del runtime["environment"]
+            if runtime.get("kind") == "docker" and runtime.get("labels") == {}:
+                del runtime["labels"]
+            if runtime.get("kind") == "docker" and runtime.get("volumes") == []:
+                del runtime["volumes"]
         canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         return f"sha256:{hashlib.sha256(canonical.encode()).hexdigest()}"
 
-    def snapshot(self, interpreters: Mapping[str, str] | None = None) -> str:
+    def snapshot(self, interpreters: Mapping[str, str] | None = None, env: Mapping[str, str] | None = None) -> str:
         """The effective config, as ``write_snapshot`` writes it."""
-        body, dropped = self._effective()
+        body, dropped, masked = self._effective()
+        # A value is recorded as it was used: ``${`` in it (from a variable, or a ``$${``) is
+        # written ``$${``, so loading the snapshot does not expand it again.
+        body = interpolation.escape(body)
         provenance = [*self._history.changes, *(change.record() for change in self._changes)]
         if provenance:
             body["_provenance"] = provenance
         if interpreters:
             body["_interpreters"] = dict(interpreters)
+        if env is not None:  # empty is a recording too: none were set
+            body["_env"] = dict(env)
         header = [
             "# The effective config of this run: the input config with every override applied and",
             "# validated (_provenance lists the changes). Re-run it with",
@@ -1033,20 +1614,33 @@ class EvalRequest(BaseModel):
         ]
         if dropped:
             header.append(f"# Secrets are not written; add them back to re-run: {', '.join(dropped)}.")
+        if masked:
+            mask = interpolation.MASK
+            header.append(f"# {mask} stands for a secret ${{VAR}}; put its value back to re-run: {', '.join(masked)}.")
         if interpreters:
             header.append("# _interpreters ran instead of the managed venvs; to re-run the same way, set")
             header.append(f"# {', '.join(override_var(name) for name in interpreters)} to them again.")
+        if env is not None:
+            header.append("# _env holds the environment variables that change results, as this run had them;")
+            header.append("# a re-run warns when one differs (a secret's value is not written: it says set).")
         return "\n".join(header) + "\n" + yaml.safe_dump(body, sort_keys=False)
 
-    def write_snapshot(self, output_dir: Path, interpreters: Mapping[str, str] | None = None) -> Path:
+    def write_snapshot(
+        self,
+        output_dir: Path,
+        interpreters: Mapping[str, str] | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> Path:
         """Write the effective config into ``output_dir``: this request as validated (so
         ``quark-eval run --config`` re-runs it), with the changes of the snapshot it was loaded
         from (if it was) and then what the overrides changed under ``_provenance``.
         ``interpreters`` are the Pythons, by backend or engine name, that ran instead of
-        quark-eval's managed venvs; they go under ``_interpreters``. Secrets are not written."""
+        quark-eval's managed venvs; they go under ``_interpreters``. ``env`` holds the environment
+        variables that change results, as the run had them (``ComparedEnv``), under ``_env``.
+        Secrets are not written."""
         path = output_dir / self.SNAPSHOT
         output_dir.mkdir(parents=True, exist_ok=True)
-        path.write_text(self.snapshot(interpreters), encoding="utf-8")
+        path.write_text(self.snapshot(interpreters, env), encoding="utf-8")
         return path
 
 
@@ -1054,7 +1648,11 @@ class _Claims:
     """The fields ``EvalRequest.for_backend``'s caller set, each with what set it as the caller
     knows it: the command line's flag, or the keyword argument."""
 
-    _FLAGS: ClassVar[dict[str, str]] = {"tasks": "--tasks", "service": "--model-url / --model-id / --model-source"}
+    _FLAGS: ClassVar[dict[str, str]] = {
+        "tasks": "--tasks",
+        "service": "--model-url / --model-id / --model-source",
+        "runtime": "--runtime / --runtime-image",
+    }
 
     def __init__(self, source: Source) -> None:
         self.source = source

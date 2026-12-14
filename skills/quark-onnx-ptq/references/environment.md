@@ -19,7 +19,7 @@ rather than trusting any version written here.
 
 ## What the workflow needs
 
-- Python 3.11 to 3.13.
+- Python 3.11 to 3.14.
 - `onnx`, and exactly one `onnxruntime` variant.
 - `amd-quark`. CLI mode additionally needs `amd-quark[cli]`, which installs the
   `quark-cli` entry point along with `torchvision`, `timm`, `transformers`, and
@@ -28,8 +28,10 @@ rather than trusting any version written here.
   import. Any BFP, MX, MXFP, or Extended preset depends on that compile
   succeeding, both to quantize and to run the result.
 
-Current source pins `onnx>=1.21.0,<=1.22.0` and `onnxruntime>=1.22.2,<=1.28.0`.
-Read the installed metadata rather than assuming these are still current.
+Compare the installed `onnx` and `onnxruntime` with the ranges the installed
+`amd-quark` declares, which the script below prints, rather than with a range
+from memory. `onnx` is a base requirement; `onnxruntime` is declared only by the
+`cli` extra, and its range applies to every variant.
 
 ## Exactly one onnxruntime variant
 
@@ -44,13 +46,15 @@ treat two installed variants as a blocking finding rather than a warning.
 ```bash
 python3 - <<'PY'
 import importlib.metadata as md
+import re
 import shutil
 import sys
 
 print("Python:", sys.version.split()[0])
 print("interpreter:", sys.executable)
 
-variants = ["onnxruntime", "onnxruntime-gpu", "onnxruntime-rocm", "onnxruntime_rocm"]
+# importlib.metadata normalizes names, so list each variant once.
+variants = ["onnxruntime", "onnxruntime-gpu", "onnxruntime_rocm"]
 installed = []
 for name in ("onnx", "amd-quark", *variants, "torchvision", "timm", "transformers"):
     try:
@@ -63,6 +67,13 @@ for name in ("onnx", "amd-quark", *variants, "torchvision", "timm", "transformer
 
 if len(installed) > 1:
     print("BLOCKING: multiple onnxruntime variants installed:", installed)
+
+try:
+    declared = [line for line in md.requires("amd-quark") or []
+                if re.split(r"[^\w.-]", line, maxsplit=1)[0].lower() in {"onnx", "onnxruntime"}]
+    print("amd-quark declares:", declared)
+except md.PackageNotFoundError:
+    pass
 
 print("quark-cli:", shutil.which("quark-cli") or "MISSING")
 

@@ -30,12 +30,13 @@ from typing import Any, cast
 import click
 
 from .command import Command
-from .config import EvalRequest
+from .config import DockerRuntimeSpec, EvalRequest, Runtime, SubprocessRuntimeSpec
 from .envs import CachedVenv, EnvStatus
-from .errors import QuarkEvalError, QuarkEvalWarning
+from .errors import ConfigError, QuarkEvalError, QuarkEvalWarning
 from .evaluator import Evaluator
 from .host import Host
 from .overrides import Override, OverrideError, Overrides
+from .result import BackendRun
 
 
 class ExitCode(IntEnum):
@@ -46,6 +47,7 @@ class ExitCode(IntEnum):
     ERROR = 1
     USAGE = 2
     FAILED = 3
+    INTERRUPTED = 4
 
     @property
     def meaning(self) -> str:
@@ -57,6 +59,9 @@ class ExitCode(IntEnum):
             "an option that would change nothing (--tasks without a backend, say).",
             ExitCode.FAILED: "The run finished, but one or more workloads failed: the result file was written "
             "and has status: failed and the error for each.",
+            ExitCode.INTERRUPTED: "The run finished, but a workload was interrupted by the loss of its model "
+            "server (status: interrupted, no score): infrastructure, not the model; rerun it. Wins over 3 when "
+            "both happen. A Ctrl-C is still 1.",
         }[self]
 
     @classmethod
@@ -88,7 +93,9 @@ class _Console:
 
     @classmethod
     @contextmanager
-    def attached(cls) -> Iterator[None]:
+    def attached(cls, overrides: Iterable[str] = ()) -> Iterator[None]:
+        """Show the API's logs, warnings and errors while the block runs. A ``ConfigError`` that
+        a value of one of the ``-O`` texts ``overrides`` caused, read as YAML, says how to quote it."""
         logger = logging.getLogger("quark_eval")
         handler, level = cls._Handler(), logger.level
         logger.addHandler(handler)
@@ -99,7 +106,10 @@ class _Console:
                 warnings.showwarning = cls._show
                 yield
         except QuarkEvalError as exc:
-            raise click.ClickException(str(exc)) from exc
+            # Field errors come from a request the -O built, so the -O parse (an OverrideError has none).
+            fields = exc.errors if isinstance(exc, ConfigError) else ()
+            hint = Overrides.parse(overrides).quote_hint(fields) if fields else ""
+            raise click.ClickException(f"{exc}{hint}") from exc
         finally:
             logger.removeHandler(handler)
             logger.setLevel(level)
@@ -175,10 +185,38 @@ class _ServicesAsRun:
         return used
 
 
+def _runtime(backend: str | None, kind: str | None, image: str | None) -> Runtime | None:
+    """The backend's runtime ``--runtime`` and ``--runtime-image`` say, for ``<backend> run``, where
+    ``--runtime`` is required; None for ``run``, which refuses both: a config's workloads say their
+    own. A flag that would change nothing is an error, never ignored."""
+    if backend is None:
+        if kind is not None or image is not None:
+            raise click.UsageError(
+                f"--runtime and --runtime-image apply to '{Command.of('<backend> run')}'. A config's workloads say "
+                "their own runtime; change it with -O 'workloads[id=<id>].runtime.kind=docker' and "
+                "-O 'workloads[id=<id>].runtime.image=<image>'."
+            )
+        return None
+    if kind is None:
+        raise click.UsageError(
+            "--runtime is required: subprocess runs the backend in its managed venv, docker (with "
+            "--runtime-image) in a container of the image."
+        )
+    if kind == "docker":
+        if image is None:
+            raise click.UsageError("--runtime docker needs --runtime-image: the image the backend runs in.")
+        return DockerRuntimeSpec(image=image)
+    if image is not None:
+        raise click.UsageError(f"--runtime-image applies to --runtime docker: --runtime {kind} runs no image.")
+    return SubprocessRuntimeSpec()
+
+
 def _request(
     backend: str | None,
     *,
     config: str | None,
+    runtime: str | None,
+    runtime_image: str | None,
     tasks: str | None,
     model_url: str | None,
     model_id: str | None,
@@ -191,6 +229,7 @@ def _request(
     ``EvalRequest.load`` for ``run``. A flag that would change nothing is an error, never
     ignored: ``--tasks`` without a backend, and ``--model-*`` when no workload uses the service
     they set or that service is not an ``api`` one."""
+    spec = _runtime(backend, runtime, runtime_image)
     if backend is None and tasks is not None:  # given, even as ''
         raise click.UsageError(
             f"--tasks applies to '{Command.of('<backend> run')}'. A config's workloads keep their own tasks; "
@@ -220,20 +259,33 @@ def _request(
                 f"-O 'services.{names[0]}.engine.url=<url>'."
             )
     overrides = _uniform_flags(model_url, model_id, model_source, output_dir, ext) + typed
-    if backend is None:
+    if backend is None or spec is None:
         return EvalRequest.load(config, overrides=overrides, source="cli")
     return EvalRequest.for_backend(
-        backend, _split(tasks), config=config, service=main if model else None, overrides=overrides, source="cli"
+        backend,
+        _split(tasks),
+        runtime=spec,
+        config=config,
+        service=main if model else None,
+        overrides=overrides,
+        source="cli",
     )
 
 
 # Shared option decorators for the run verbs.
-_NO_EMPTY = ("model_url", "model_id", "model_source", "output_dir", "ext")
+_NO_EMPTY = ("runtime_image", "model_url", "model_id", "model_source", "output_dir", "ext")
 
 
 def _run_options(f: Callable[..., None]) -> Callable[..., None]:
     opts = [
         click.option("--config", "-C", type=click.Path(exists=True), help="YAML config file."),
+        click.option(
+            "--runtime",
+            type=click.Choice(["subprocess", "docker"]),
+            help="How the backend runs (<backend> run only, required): subprocess, in its managed venv, or "
+            "docker, in a container of --runtime-image.",
+        ),
+        click.option("--runtime-image", help="The image the backend runs in, with --runtime docker."),
         click.option("--tasks", "-t", help="Comma-separated task list (single-backend sugar)."),
         click.option("--model-url", help="OpenAI-compatible served endpoint URL."),
         click.option("--model-id", help="Model identifier (HF repo / served model name)."),
@@ -241,6 +293,15 @@ def _run_options(f: Callable[..., None]) -> Callable[..., None]:
         click.option("--output-dir", "-o", help="Output directory."),
         click.option("--ext", help="Path to a quark_ext/ custom-extension dir."),
         click.option("--dry-run", is_flag=True, help="Print resolved plan + native argv; don't run."),
+        click.option(
+            "--fresh",
+            is_flag=False,
+            flag_value=_ALL,
+            default=None,
+            metavar="[ID,...]",
+            help="Run these workloads (comma-separated ids; alone: all of them) from scratch, even if they "
+            "finished in an earlier run in the same output_dir. Without it, a finished workload is reused.",
+        ),
         click.option("--backend-plugin", help="Load an external adapter 'module:Class'."),
         click.option(
             "--override",
@@ -264,30 +325,59 @@ def _refuse_empty(options: dict[str, str | None]) -> None:
             raise click.UsageError(f"{flag} is empty, so it would change nothing: give it a value or leave it out.")
 
 
+_ALL = "*"  # --fresh given alone
+
+
+def _fresh(value: str | None) -> bool | list[str]:
+    if value is None:
+        return False
+    if value == _ALL:
+        return True
+    ids = [id.strip() for id in value.split(",") if id.strip()]
+    if not ids:
+        raise click.UsageError("--fresh is empty: give workload ids, or --fresh alone for all of them.")
+    return ids
+
+
+def _not_ready(run: BackendRun) -> str:
+    """`` (its dependency, service 'X', was not ready)`` for a run that never ran because a service
+    its service depends on was not ready (its ``provenance.depends_on`` record has a
+    ``start_error``); empty otherwise."""
+    for name, record in (run.provenance.get("depends_on") or {}).items():
+        if isinstance(record, dict) and "start_error" in record:
+            return f" (its dependency, service '{name}', was not ready)"
+    return ""
+
+
 def _execute(backend: str | None, *, dry_run: bool, backend_plugin: str | None, **flags: Any) -> None:
+    fresh = _fresh(flags.pop("fresh", None))
     _refuse_empty(
         {
             "--backend-plugin": backend_plugin,
             **{f"--{name.replace('_', '-')}": flags[name] for name in _NO_EMPTY if name in flags},
         }
     )
-    with _Console.attached():
+    with _Console.attached(flags["override"]):
         ev = Evaluator(plugins=[backend_plugin] if backend_plugin else [])
         if backend is None and ev.plugin_backends and flags["config"] is None:
             backend = ev.plugin_backends[0]  # `run --backend-plugin` without a config runs that backend
         request = _request(backend, **flags)
         _check_plugins_used(ev, request.backends())
         if dry_run:
-            click.echo(ev.plan(request).commands())
+            click.echo(ev.plan(request, fresh=fresh).commands())
             return
-        result = ev.run(request)
+        result = ev.run(request, fresh=fresh)
+    for runs, what in ((result.failed, "failed"), (result.interrupted, "were interrupted (their server was lost)")):
+        if runs:
+            ids = ", ".join(f"{run.id}{_not_ready(run)}" for run in runs)
+            click.echo(
+                f"{_Console.prefix()}{len(runs)} of {len(result.runs)} workload(s) {what}: {ids}; "
+                f"their errors are under runs[] in {result.path}",
+                err=True,
+            )
+    if result.interrupted:
+        click.get_current_context().exit(ExitCode.INTERRUPTED)
     if result.failed:
-        ids = ", ".join(str(run.id) for run in result.failed)
-        click.echo(
-            f"{_Console.prefix()}{len(result.failed)} of {len(result.runs)} workload(s) failed: {ids}; "
-            f"their errors are under runs[] in {result.path}",
-            err=True,
-        )
         click.get_current_context().exit(ExitCode.FAILED)
 
 

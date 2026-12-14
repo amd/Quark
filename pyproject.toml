@@ -22,6 +22,7 @@ classifiers = [
     'Programming Language :: Python :: 3.11',
     'Programming Language :: Python :: 3.12',
     'Programming Language :: Python :: 3.13',
+    'Programming Language :: Python :: 3.14',
     'Topic :: Scientific/Engineering :: Artificial Intelligence',
 ]
 description = "AMD Quark is a comprehensive cross-platform toolkit designed to simplify and enhance the quantization of deep learning models. Supporting both PyTorch and ONNX models, AMD Quark empowers developers to optimize their models for deployment on a wide range of hardware backends, achieving significant performance gains without compromising accuracy."
@@ -37,7 +38,7 @@ readme = "README.md"
 # ``setup.py::_load_requires_python_spec()`` to gate cp-wheel vs universal
 # fallback. Keep in sync with ``[project].classifiers`` below and the install
 # docs (``docs/source/install.rst``, ``CONTRIBUTING.md``).
-requires-python = ">=3.11,<3.14"
+requires-python = ">=3.11,<3.15"
 
 [project.urls]
 documentation = "https://quark.docs.amd.com"
@@ -89,13 +90,12 @@ cli = [
   "onnx",
   "onnx_ir",
   "onnxruntime>=1.22.2,<=1.31.1",
-  "onnxruntime_extensions",
+  # No cp314 wheel (or sdist) as of 0.15.2.
+  "onnxruntime_extensions; python_version < '3.14'",
   "opencv-python",
   "Pillow",
   "protobuf",
   "psutil",
-  "pulp>=3.3,<4",
-  "py7zr",
   "pydantic>=2",
   "rich",
   "rouge_score",

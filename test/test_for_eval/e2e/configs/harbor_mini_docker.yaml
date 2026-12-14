@@ -1,0 +1,41 @@
+# Harbor with mini-swe-agent against a vLLM server quark-eval starts itself in a container of
+# ${IMAGE} (runtime.kind: docker), serving the tiny model. mini-swe-agent runs in the trial
+# container, on Docker's bridge network: quark-eval starts the server beyond loopback and gives the
+# agent its address as that network sees it (the host's own address on a rootless daemon). The
+# model is random, so the score is not checked; the trial must reach the verifier. The test sets
+# engine.api_key, so every request mini-swe-agent sends must carry it.
+api_version: quark-eval/v1
+services:
+  main:
+    engine:
+      type: vllm
+      model: "${MODEL}"
+      served_model_name: tiny-qwen3   # Harbor's hosted_vllm names allow no '/'
+      startup_timeout: 900
+      # A 21 MB model: a sliver of the GPU, no graph capture, seeded, as lmeval_docker's server.
+      # mini-swe-agent calls tools, which vLLM serves only with a parser.
+      args: ["--max-model-len", "8192", "--seed", "0", "--gpu-memory-utilization", "0.05", "--enforce-eager",
+             "--enable-auto-tool-choice", "--tool-call-parser", "hermes"]
+    runtime:
+      kind: docker
+      image: "${IMAGE}"
+      gpus: ${GPUS}             # [QUARK_EVAL_E2E_GPUS], on ROCm and NVIDIA alike
+      # The test adds QUARK_EVAL_E2E_DOCKER_ARGS here as runtime.args, its --label options (CI's, so
+      # its cleanup finds the container) as runtime.labels: Harbor's trial containers take no
+      # containers.labels yet, so a run that sets them refuses it.
+output_dir: ${OUT}
+workloads:
+  - backend: harbor
+    runtime: { kind: subprocess }
+    service: main
+    tasks: [./tests/e2e/harbor_dataset]
+    args:
+      n_attempts: 1
+      n_concurrent_trials: 1
+      agents:
+        - name: mini-swe-agent
+          kwargs:
+            version: "2.4.6"
+            config: { agent: { step_limit: 2 }, model: { model_kwargs: { max_tokens: 256, temperature: 0.0 } } }
+          # The install (uv, Python, mini-swe-agent and its packages) runs in the trial container.
+          override_setup_timeout_sec: 900

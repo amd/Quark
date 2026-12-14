@@ -84,6 +84,12 @@ def resolve_repair_target(request: RepairRequest) -> RepairTarget:
                 repo=kernel_repo,
                 reason="error_path",
             )
+    if request.failure_class == "accuracy_gap" and request.framework_repo:
+        return RepairTarget(
+            role="framework",
+            repo=request.framework_repo,
+            reason="framework_accuracy_gap",
+        )
     return RepairTarget(
         role="",
         repo="",

@@ -49,7 +49,9 @@ def cache(tmp_path, monkeypatch):
 
 
 def _echo(tmp_path, **workload):
-    return EvalRequest.for_backend("echo", ["hellaswag", "mmlu"], output_dir=tmp_path / "out", **workload)
+    return EvalRequest.for_backend(
+        "echo", ["hellaswag", "mmlu"], output_dir=tmp_path / "out", **workload, runtime=SubprocessRuntimeSpec()
+    )
 
 
 def test_the_public_surface_is_exactly_this():
@@ -60,18 +62,26 @@ def test_the_public_surface_is_exactly_this():
             *["API_VERSION", "Evaluator", "run", "plan"],
             *["EvalRequest", "ServiceConfig", "Workload", "Change"],
             *["ApiEngine", "VllmEngine", "SglangEngine", "PytorchEngine", "OnnxEngine"],
-            *["SubprocessRuntimeSpec", "InProcessRuntimeSpec", "LocalExecutionSpec"],
-            *["Plan", "PlannedWorkload", "QuarkResult", "BackendRun", "TaskResult", "Metric"],
+            *["SubprocessRuntimeSpec", "DockerRuntimeSpec", "InProcessRuntimeSpec", "LocalExecutionSpec"],
+            *["Plan", "PlannedServer", "PlannedWorkload", "QuarkResult", "RunStatus"],
+            *["BackendRun", "TaskResult", "Metric"],
             *["BackendDescription", "ArgDescription", "InterpreterDescription", "PackageDescription"],
             *["CachedVenv", "EnvStatus"],
             *["CleanReport", "BackendAdapter", "BackendArgs", "BackendInfo", "Capabilities", "Invocation", "Phase"],
-            *["QuarkEvalError", "ConfigError", "OverrideError", "UnknownBackendError", "PluginError"],
+            *["QuarkEvalError", "ConfigError", "FieldError", "OverrideError", "UnknownBackendError", "PluginError"],
             *["UnsupportedError", "EnvironmentBuildError", "InterpreterOverrideError", "ServerStartError"],
             *["BackendRunError", "PinError"],
             *["Layer", "Pin", "PinKind", "PinTable"],
-            *["QuarkEvalWarning", "UnvalidatedArgsWarning", "UnmanagedInterpreterWarning"],
-            *["InterpreterChangedWarning", "OutputDirInUseWarning", "EvaluatorMismatchWarning", "ServerWarning"],
-            "OverrideReplacedWarning",
+            *["QuarkEvalWarning", "UnvalidatedArgsWarning", "UnmanagedInterpreterWarning", "ImageEnvironmentWarning"],
+            *[
+                "InterpreterChangedWarning",
+                "EnvironmentChangedWarning",
+                "OutputDirInUseWarning",
+                "MovedOutputDirWarning",
+                "FreshUnusedWarning",
+                "EvaluatorMismatchWarning",
+            ],
+            *["ServerWarning", "OverrideReplacedWarning", "UnvalidatedDatasetWarning", "PartialResultWarning"],
         ]
     )
     assert all(hasattr(quark_eval, name) for name in quark_eval.__all__)
@@ -170,10 +180,12 @@ def test_errors_are_typed():
     with pytest.raises(PluginError, match="no_such_module"):
         Evaluator(plugins=["no_such_module:X"])
     with pytest.raises(ConfigError, match="invalid args"):
-        ev.plan(EvalRequest.for_backend("lm-eval", ["t"], args={"num_fewshot": "five"}))
+        ev.plan(
+            EvalRequest.for_backend("lm-eval", ["t"], args={"num_fewshot": "five"}, runtime=SubprocessRuntimeSpec())
+        )
     served = ServiceConfig(engine=SglangEngine(model="m"), runtime=SubprocessRuntimeSpec())
     with pytest.raises(UnsupportedError, match="runtime.kind: docker"):
-        ev.plan(EvalRequest.for_backend("lm-eval", ["t"], service=served))
+        ev.plan(EvalRequest.for_backend("lm-eval", ["t"], service=served, runtime=SubprocessRuntimeSpec()))
 
 
 def test_a_runtime_that_does_not_run_on_this_host_fails_the_plan_first(monkeypatch):
@@ -183,12 +195,21 @@ def test_a_runtime_that_does_not_run_on_this_host_fails_the_plan_first(monkeypat
     monkeypatch.setattr(Host, "current", staticmethod(lambda: windows))
     served = ServiceConfig(engine=VllmEngine(model="m"), runtime=SubprocessRuntimeSpec())
     with pytest.raises(ConfigError, match="runtime 'subprocess' does not run on Windows"):
-        Evaluator().plan(EvalRequest.for_backend("echo", ["t"], service=served))
+        Evaluator().plan(EvalRequest.for_backend("echo", ["t"], service=served, runtime=SubprocessRuntimeSpec()))
 
 
 def test_backends_are_described(tmp_path):
     ev = Evaluator()
-    assert [d.name for d in ev.backends()] == ["bfcl", "echo", "evalscope", "lm-eval", "nemo"]
+    assert [d.name for d in ev.backends()] == [
+        "bfcl",
+        "echo",
+        "evalscope",
+        "harbor",
+        "lm-eval",
+        "nemo",
+        "pier",
+        "swe-bench",
+    ]
     bfcl = ev.backend("bfcl")
     assert bfcl.pinned.startswith("bfcl-eval ") and bfcl.needs_url and "num-threads" in {a.name for a in bfcl.args}
     assert bfcl.to_dict() == BfclBackend().describe()
@@ -256,15 +277,17 @@ def test_a_plan_keeps_the_request_it_was_built_from(tmp_path, cache):
 
 
 def test_a_derived_request_does_not_change_the_one_it_came_from(tmp_path):
-    first = _echo(tmp_path, args={}).with_overrides({"workloads.0.env": {"A": "1"}})
-    second = first.with_overrides({"workloads.0.env.B": "2"})
-    assert second.workloads[0].env == {"A": "1", "B": "2"}
-    assert first.with_overrides({}).workloads[0].env == {"A": "1"}
+    first = _echo(tmp_path, args={}).with_overrides({"workloads.0.runtime.env": {"A": "1"}})
+    second = first.with_overrides({"workloads.0.runtime.env.B": "2"})
+    assert second.workloads[0].runtime.env == {"A": "1", "B": "2"}
+    assert first.with_overrides({}).workloads[0].runtime.env == {"A": "1"}
 
 
 def test_an_api_key_given_in_python_is_not_shown_or_written(tmp_path, cache):
     service = ServiceConfig(engine=ApiEngine(url="http://h/v1", id="M", api_key="sk-SECRET"))
-    request = EvalRequest.for_backend("echo", ["a"], service=service, output_dir=tmp_path / "out")
+    request = EvalRequest.for_backend(
+        "echo", ["a"], service=service, output_dir=tmp_path / "out", runtime=SubprocessRuntimeSpec()
+    )
     assert "sk-SECRET" not in "\n".join(str(change) for change in request.changes)
     result = Evaluator().run(request)
     assert "sk-SECRET" not in result.snapshot_path.read_text()
@@ -283,11 +306,11 @@ def test_for_backend_takes_every_workload_field(tmp_path):
         service=ServiceConfig(engine=ApiEngine(url="http://h/v1", id="M")),
         args={"num_fewshot": 0},
         extra_args=["--brand_new_flag"],
-        env={"HF_ALLOW_CODE_EVAL": "1"},
+        runtime=SubprocessRuntimeSpec(env={"HF_ALLOW_CODE_EVAL": "1"}),
         overrides={"workloads[id=gsm8k-0shot].args.limit": 5},
     )
     wl = request.workload("gsm8k-0shot")
-    assert (wl.service, wl.args, wl.extra_args, wl.env) == (
+    assert (wl.service, wl.args, wl.extra_args, wl.backend_env) == (
         "main",
         {"num_fewshot": 0, "limit": 5},
         ["--brand_new_flag"],
@@ -296,3 +319,26 @@ def test_for_backend_takes_every_workload_field(tmp_path):
     assert request.services["main"].url == "http://h/v1"
     snapshot = yaml.safe_load(request.snapshot())
     assert {c["source"] for c in snapshot["_provenance"]} == {"api"}
+
+
+def test_a_backends_own_warnings_are_in_the_plan_and_issued_once(tmp_path):
+    from quark_eval.backends.echo import EchoBackend
+    from quark_eval.errors import QuarkEvalWarning
+    from quark_eval.orchestrator import RunOrchestrator
+    from quark_eval.registry import BackendRegistry
+
+    class Warns(EchoBackend):
+        name = "warns"
+
+        def build_invocation(self, request, wl, workdir):
+            inv = super().build_invocation(request, wl, workdir)
+            inv.warnings.append(QuarkEvalWarning(f"warns: {wl.tasks[0]} was not validated"))
+            return inv
+
+    registry = BackendRegistry()
+    registry._extra["warns"] = Warns
+    request = EvalRequest.for_backend("warns", ["a"], output_dir=tmp_path / "out", runtime=SubprocessRuntimeSpec())
+    with pytest.warns(QuarkEvalWarning, match="warns: a was not validated") as caught:
+        plan = RunOrchestrator(registry).plan(request)
+    assert [str(w) for w in plan.warnings] == ["warns: a was not validated"]
+    assert len([w for w in caught if "was not validated" in str(w.message)]) == 1

@@ -10,7 +10,7 @@ build-backend = "setuptools.build_meta"
 name = "quark-ext-example"
 version = "0.1.0"
 description = "Example quark_ext bundle: a custom lm-eval metric/task and a custom NeMo scorer."
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 
 [project.entry-points."lm_eval.metrics"]
 quark_lastword = "quark_ext.lmeval.quark_lastword_metric:quark_lastword"

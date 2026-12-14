@@ -1,0 +1,12 @@
+# echo in a container of a plain Python image, with the image's own Python (QUARK-1663): the backend
+# needs no package, so any Python image runs it. The test fills in URL, MODEL, OUT and BACKEND_IMAGE.
+api_version: quark-eval/v1
+services:
+  main:
+    engine: { type: api, url: "${URL}", id: "${MODEL}" }
+output_dir: ${OUT}
+workloads:
+  - backend: echo
+    service: main
+    tasks: [a]
+    runtime: { kind: docker, image: "${BACKEND_IMAGE}", environment: image }

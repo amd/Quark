@@ -1,0 +1,18 @@
+# Pier on two DeepSWE tasks with mini-swe-agent, against a server on the docker0 address at port 443 or 80
+# (QUARK_EVAL_E2E_URL), with QUARK_EVAL_E2E_PIER_TASKS the path of DeepSWE's tasks/ folder. Needs Docker.
+# Run by hand: a task container can reach only ports 80 and 443 of the host, so no weekly runner serves it.
+api_version: quark-eval/v1
+services:
+  main:
+    engine: { type: api, url: "${URL}", id: "${MODEL}" }
+output_dir: ${OUT}
+workloads:
+  - backend: pier
+    runtime: { kind: subprocess }
+    service: main
+    tasks: ["${PIER_TASKS}"]
+    args:
+      n-tasks: 2
+      sample-seed: 0
+      n-concurrent: 2
+      agent-kwarg: [version=2.4.6]

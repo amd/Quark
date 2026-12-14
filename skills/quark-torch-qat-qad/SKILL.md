@@ -103,7 +103,7 @@ The same text is rendered in the Quark documentation under "PyTorch APIs".
 
 ## Prerequisites
 
-- Python 3.11 to 3.13, accelerator-matched PyTorch, `amd-quark`, `transformers`,
+- Python 3.11 to 3.14, accelerator-matched PyTorch, `amd-quark`, `transformers`,
   `accelerate`, and `datasets`.
 - `quark.torch.training.QATTrainer` / `QADTrainer` are placeholders that raise on
   use when `transformers` is not installed.

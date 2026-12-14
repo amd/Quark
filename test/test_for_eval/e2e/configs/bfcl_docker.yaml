@@ -13,12 +13,13 @@ services:
     runtime:
       kind: docker
       image: "${IMAGE}"
-      env:
-        ${GPU_VAR}: "${GPUS}"   # HIP_ or CUDA_VISIBLE_DEVICES, the machine's
-      # The test adds QUARK_EVAL_E2E_DOCKER_ARGS here as runtime.args (CI's container labels).
+      gpus: ${GPUS}             # [QUARK_EVAL_E2E_GPUS], on ROCm and NVIDIA alike
+      # The test adds QUARK_EVAL_E2E_DOCKER_ARGS here as runtime.args, its --label options (CI's, so
+      # its cleanup finds the container) as containers.labels.
 output_dir: ${OUT}
 workloads:
   - backend: bfcl
+    runtime: { kind: subprocess }
     service: main
     tasks: [simple_python]
     args:

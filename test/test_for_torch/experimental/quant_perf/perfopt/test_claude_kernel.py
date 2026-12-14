@@ -312,7 +312,7 @@ def test_claude_kernel_keeps_edits_to_an_allowed_launcher_outside_the_kernel_dir
         tmp_path, repo, monkeypatch, _agent(calls, side_edits=True), explicitly_allowed_files=("pkg/other.py",)
     )
 
-    assert "the kernel's launcher or config: pkg/other.py" in calls[0]["command"][-1]
+    assert "the kernel's launcher, config or companion sources: pkg/other.py" in calls[0]["command"][-1]
     assert (tmp_path / "run" / "claude" / "baseline" / "pkg/other.py").read_text() == "VALUE = 1\n"
     assert report["discarded_changes"] == ["pkg/ops/new_helper.py"]
     assert (repo / "pkg/other.py").read_text() == "VALUE = 2\n"

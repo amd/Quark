@@ -102,7 +102,7 @@ def cli_case(cli, monkeypatch, tmp_path):
             )
         ),
         "get_per_block_calib_batch_size": Mock(return_value=3),
-        "preprocess_for_quantization": Mock(side_effect=lambda model: events.append("preprocess")),
+        "preprocess_for_quantization": Mock(side_effect=lambda model, **kwargs: events.append("preprocess")),
         "_build_quant_config": Mock(return_value=SimpleNamespace()),
         "ModelQuantizer": Mock(return_value=quantizer),
         "import_model_from_safetensors": Mock(return_value=model),

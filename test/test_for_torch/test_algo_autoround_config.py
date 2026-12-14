@@ -29,14 +29,13 @@ class TestAutoRoundRegistration(unittest.TestCase):
 
         self.assertIs(_get_blockwise_processor_map()["autoround"], AutoRoundProcessor)
 
-    def test_processor_not_in_standard_quant_algo_map(self):
-        # AutoRoundProcessor needs an extra `fp_model` constructor argument that
-        # apply_advanced_quant_algo's standard QConfig/ModelQuantizer.quantize_model() path
-        # doesn't supply -- "autoround" must stay out of the shared PROCESSOR_MAP until that's
-        # wired up, or picking it through the standard path would TypeError.
-        from quark.torch.algorithm.api import PROCESSOR_MAP
+    def test_processor_registered_for_standard_quant_algo(self):
+        # The standard QConfig/ModelQuantizer.quantize_model() path (LLMTemplate, quark-cli)
+        # looks "autoround" up through get_processor with 3 constructor args (QUARK-1985).
+        from quark.experimental.torch.autoround.autoround import AutoRoundQuantProcessor
+        from quark.torch.algorithm.api import get_processor
 
-        self.assertNotIn("autoround", PROCESSOR_MAP)
+        self.assertIs(get_processor("autoround"), AutoRoundQuantProcessor)
 
 
 if __name__ == "__main__":

@@ -3,20 +3,29 @@
 # SPDX-License-Identifier: MIT
 #
 
+import copy
 import gc
 import weakref
+from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
-from quark.common.utils.import_utils import is_transformers_version_higher_or_equal
+from quark.common.utils.import_utils import is_accelerate_available, is_transformers_version_higher_or_equal
 from quark.common.utils.testing_utils import skip_if_no_gpu, slow_test, torch_device
 from quark.torch import ModelQuantizer
-from quark.torch.algorithm.common import BaseHessianAlgorithm, get_column_quantizer
+from quark.torch.algorithm.common import (
+    BaseHessianAlgorithm,
+    get_column_quantizer,
+    hessian_collect_forward_context,
+    iter_expert_token_groups,
+)
+from quark.torch.algorithm.gptq.gptq import GPTQ
 from quark.torch.quantization.config.config import (
     GPTQConfig,
+    OCP_MXFP4Spec,
     QConfig,
     QLayerConfig,
     Uint4PerChannelSpec,
@@ -29,8 +38,12 @@ from quark.torch.quantization.nn.modules.quantize_fused_experts import (
     _FUSED_EXPERT_ATTRS,
     QuantBatchedExpertLinear,
     QuantFusedExperts,
+    skip_fused_experts_compute,
 )
 from quark.torch.quantization.tensor_quantize import FakeQuantizeBase
+
+if is_accelerate_available():
+    from accelerate.hooks import AlignDevicesHook, add_hook_to_module
 
 
 def _uint4_per_channel_spec():
@@ -927,6 +940,229 @@ def test_to_quant_linears_dynamic_weight_split_with_bias():
             assert torch.equal(child.bias.data, lin.bias.data[e][s * sub_out : (s + 1) * sub_out])
 
 
+def _forward_per_expert_grouped_reference(
+    lin: QuantBatchedExpertLinear, x: torch.Tensor, expert_ids: torch.Tensor
+) -> torch.Tensor:
+    """Reference using ``forward(x[mask], expert_idx)`` grouped by expert (MoE routing shape)."""
+    out_features = lin.out_features
+    result = torch.empty(x.shape[0], out_features, dtype=x.dtype, device=x.device)
+    for e in torch.unique(expert_ids, sorted=True):
+        mask = expert_ids == e
+        result[mask] = lin.forward(x[mask], e)
+    return result
+
+
+_GEMM_RTOL = 1e-5
+_GEMM_ATOL = 1e-6
+_MOE_FWD_ATOL = 2e-5
+
+
+@pytest.mark.parametrize("n_sub", [1, 2])
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_forward_batched_matches_per_expert_forward(n_sub: int, with_bias: bool):
+    E, out, in_features = 8, 12, 7
+    cfg = QLayerConfig(weight=_uint4_per_channel_spec())
+    generator = torch.Generator().manual_seed(0)
+    lin = QuantBatchedExpertLinear(
+        E,
+        out,
+        in_features,
+        torch.device(torch_device),
+        cfg,
+        dtype=torch.float32,
+        num_sub_projections=n_sub,
+        bias=with_bias,
+    )
+    lin.weight.data.copy_(torch.randn(E, out, in_features, generator=generator))
+    if with_bias:
+        lin.bias.data.copy_(torch.randn(E, out, generator=generator))
+
+    n_tokens = 64
+    x = torch.randn(n_tokens, in_features, generator=generator).to(torch_device)
+    expert_ids = torch.randint(0, E, (n_tokens,), generator=generator).to(torch_device)
+
+    ref = _forward_per_expert_grouped_reference(lin, x, expert_ids)
+    got = lin.forward_batched(x, expert_ids)
+    assert torch.allclose(ref, got, rtol=_GEMM_RTOL, atol=_GEMM_ATOL)
+
+
+@pytest.mark.parametrize("n_sub", [1, 2])
+def test_forward_batched_matches_per_expert_with_fake_quant(n_sub: int):
+    E, out, in_features = 4, 8, 5
+    cfg = QLayerConfig(weight=_uint4_per_tensor_spec())
+    generator = torch.Generator().manual_seed(1)
+    lin = QuantBatchedExpertLinear(
+        E, out, in_features, torch.device(torch_device), cfg, dtype=torch.float32, num_sub_projections=n_sub
+    )
+    lin.weight.data.copy_(torch.randn(E, out, in_features, generator=generator))
+    lin.get_quant_weight(lin.weight)
+
+    x = torch.randn(32, in_features, generator=generator).to(torch_device)
+    expert_ids = torch.randint(0, E, (32,), generator=generator).to(torch_device)
+
+    ref = _forward_per_expert_grouped_reference(lin, x, expert_ids)
+    got = lin.forward_batched(x, expert_ids)
+    assert torch.allclose(ref, got, rtol=_GEMM_RTOL, atol=_GEMM_ATOL)
+
+
+def test_forward_batched_with_io_quantizers_matches_per_expert():
+    E, out, in_features, n_sub = 4, 8, 5, 2
+    io = Uint8PerTensorSpec(symmetric=False, scale_type="float", is_dynamic=True).to_quantization_spec()
+    cfg = QLayerConfig(input_tensors=io, output_tensors=io, weight=_uint4_per_channel_spec())
+    generator = torch.Generator().manual_seed(2)
+    lin = QuantBatchedExpertLinear(
+        E, out, in_features, torch.device(torch_device), cfg, dtype=torch.float32, num_sub_projections=n_sub
+    )
+    lin.weight.data.copy_(torch.randn(E, out, in_features, generator=generator))
+    lin.get_quant_weight(lin.weight)
+
+    x = torch.randn(24, in_features, generator=generator).to(torch_device)
+    expert_ids = torch.randint(0, E, (24,), generator=generator).to(torch_device)
+
+    ref = _forward_per_expert_grouped_reference(lin, x, expert_ids)
+    got = lin.forward_batched(x, expert_ids)
+    assert torch.allclose(ref, got, rtol=_GEMM_RTOL, atol=_GEMM_ATOL)
+
+
+def test_forward_batched_rejects_shape_mismatch():
+    E, out, in_features = 2, 4, 3
+    cfg = QLayerConfig(weight=_uint4_per_channel_spec())
+    lin = QuantBatchedExpertLinear(E, out, in_features, torch.device(torch_device), cfg, dtype=torch.float32)
+    x = torch.randn(5, in_features, device=torch_device)
+    with pytest.raises(ValueError, match="expert_ids"):
+        lin.forward_batched(x, torch.tensor([0, 1], device=torch_device))
+
+
+def test_forward_batched_fake_quant_only_active_experts():
+    E, out, in_features = 8, 6, 5
+    cfg = QLayerConfig(weight=_uint4_per_channel_spec())
+    lin = QuantBatchedExpertLinear(E, out, in_features, torch.device("cpu"), cfg, dtype=torch.float32)
+    lin.weight.data.copy_(torch.randn(E, out, in_features))
+    lin.get_quant_weight(lin.weight)
+    lin._weight_quantizer.enable_observer(False)
+
+    seen_rows: list[int] = []
+    orig = lin._weight_quantizer.fake_quantize_with_qparams
+
+    def _spy(X, scale, zero_point):
+        seen_rows.append(int(X.shape[0]))
+        return orig(X, scale=scale, zero_point=zero_point)
+
+    lin._weight_quantizer.fake_quantize_with_qparams = _spy  # type: ignore[method-assign]
+
+    x = torch.randn(16, in_features)
+    expert_ids = torch.tensor([1, 1, 4, 4, 4, 1, 7, 7, 1, 4, 7, 1, 4, 7, 1, 4])
+    unique = int(torch.unique(expert_ids).numel())
+    got = lin.forward_batched(x, expert_ids)
+    ref = _forward_per_expert_grouped_reference(lin, x, expert_ids)
+
+    assert unique * out in seen_rows
+    assert E * out not in seen_rows
+    assert torch.allclose(ref, got, rtol=_GEMM_RTOL, atol=_GEMM_ATOL)
+
+
+def test_get_quant_weight_unique_experts_matches_full_index():
+    E, out, in_features = 6, 8, 5
+    cfg = QLayerConfig(weight=_uint4_per_channel_spec())
+    lin = QuantBatchedExpertLinear(E, out, in_features, torch.device("cpu"), cfg, dtype=torch.float32)
+    lin.weight.data.copy_(torch.randn(E, out, in_features))
+    lin.get_quant_weight(lin.weight)
+    lin._weight_quantizer.enable_observer(False)
+
+    unique = torch.tensor([0, 2, 5])
+    got = lin._get_quant_weight_unique_experts(unique)
+    ref = lin.get_quant_weight(lin.weight)[unique]
+    assert torch.allclose(got, ref, rtol=_GEMM_RTOL, atol=_GEMM_ATOL)
+
+
+def test_observer_only_unique_experts_updates_scale_from_the_full_weight():
+    """Observer on and fake quant off still observes every expert.
+
+    Returning the raw active rows used to skip the observer, so scale stayed at
+    its initial value. The full ``get_quant_weight`` path observes all experts and,
+    with fake quant disabled, returns the original weight.
+    """
+    E, out, in_features = 4, 8, 5
+    cfg = QLayerConfig(weight=_uint4_per_tensor_spec())
+    generator = torch.Generator().manual_seed(0)
+    weight = torch.randn(E, out, in_features, generator=generator)
+
+    def make_linear() -> QuantBatchedExpertLinear:
+        module = QuantBatchedExpertLinear(E, out, in_features, torch.device(torch_device), cfg, dtype=torch.float32)
+        module.weight.data.copy_(weight)
+        module._weight_quantizer.enable_fake_quant(False)
+        module._weight_quantizer.enable_observer(True)
+        return module
+
+    lin = make_linear()
+    scale_before = lin._weight_quantizer.scale.detach().clone()
+    unique = torch.tensor([1, 3], device=torch_device)
+    got = lin._get_quant_weight_unique_experts(unique)
+
+    ref = make_linear()
+    expected = ref.get_quant_weight(ref.weight)[unique]
+
+    assert scale_before.numel() == 1
+    assert lin._weight_quantizer.scale.numel() == E * out
+    torch.testing.assert_close(lin._weight_quantizer.scale, ref._weight_quantizer.scale)
+    torch.testing.assert_close(lin._weight_quantizer.zero_point, ref._weight_quantizer.zero_point)
+    torch.testing.assert_close(got, expected)
+    torch.testing.assert_close(got, lin.weight.data[unique])
+
+
+def test_batched_linear_groups_tokens_without_repeating_expert_weights(monkeypatch):
+    E, out, in_features = 8, 6, 5
+    cfg = QLayerConfig(weight=_uint4_per_channel_spec())
+    lin = QuantBatchedExpertLinear(E, out, in_features, torch.device("cpu"), cfg, dtype=torch.float32)
+    lin.weight.data.copy_(torch.randn(E, out, in_features))
+    lin._weight_quantizer.enable_fake_quant(False)
+
+    x = torch.randn(16, in_features)
+    expert_ids = torch.tensor([1, 1, 4, 4, 4, 1, 7, 7, 1, 4, 7, 1, 4, 7, 1, 4])
+    unique = torch.unique(expert_ids)
+    seen: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+    orig_bmm = torch.bmm
+
+    def _spy_bmm(a, b):
+        seen.append((tuple(a.shape), tuple(b.shape)))
+        return orig_bmm(a, b)
+
+    monkeypatch.setattr(torch, "bmm", _spy_bmm)
+    got = lin.forward_batched(x, expert_ids)
+    ref = _forward_per_expert_grouped_reference(lin, x, expert_ids)
+
+    assert seen == [((len(unique), 6, in_features), (len(unique), in_features, out))]
+    assert torch.allclose(ref, got, rtol=_GEMM_RTOL, atol=_GEMM_ATOL)
+
+
+def test_forward_batched_mxfp4_fake_quant_only_active_experts():
+    E, out, in_features = 8, 32, 32
+    cfg = QLayerConfig(weight=OCP_MXFP4Spec(ch_axis=-1, is_dynamic=False).to_quantization_spec())
+    lin = QuantBatchedExpertLinear(E, out, in_features, torch.device("cpu"), cfg, dtype=torch.float32)
+    lin.weight.data.copy_(torch.randn(E, out, in_features))
+    lin.get_quant_weight(lin.weight)
+    lin._weight_quantizer.enable_observer(False)
+
+    seen_rows: list[int] = []
+    orig = lin._weight_quantizer.fake_quantize_with_qparams
+
+    def _spy(X, scale, zero_point):
+        seen_rows.append(int(X.shape[0]))
+        return orig(X, scale=scale, zero_point=zero_point)
+
+    lin._weight_quantizer.fake_quantize_with_qparams = _spy  # type: ignore[method-assign]
+
+    x = torch.randn(12, in_features)
+    expert_ids = torch.tensor([0, 0, 3, 3, 3, 0, 5, 5, 0, 3, 5, 0])
+    unique = int(torch.unique(expert_ids).numel())
+    got = lin.forward_batched(x, expert_ids)
+    ref = _forward_per_expert_grouped_reference(lin, x, expert_ids)
+
+    assert unique * out in seen_rows
+    assert E * out not in seen_rows
+    assert torch.allclose(ref, got, rtol=1e-4, atol=1e-4)
+
+
 def test_split_copies_input_and_output_quantizers_to_children():
     E, out, in_features, n_sub = 2, 8, 5, 2
     io = Uint8PerTensorSpec(symmetric=False, scale_type="float", is_dynamic=True).to_quantization_spec()
@@ -946,3 +1182,473 @@ def test_split_copies_input_and_output_quantizers_to_children():
     for child in children:
         assert child._input_quantizer is not None
         assert child._output_quantizer is not None
+
+
+def _quant_fused_experts_forward_per_expert_loop(
+    fe: QuantFusedExperts,
+    hidden_states: torch.Tensor,
+    top_k_index: torch.Tensor,
+    top_k_weights: torch.Tensor,
+) -> torch.Tensor:
+    """Pre-#6214 per-expert loop reference for ``QuantFusedExperts.forward``."""
+    num_tokens = hidden_states.shape[0]
+    hidden_dim = hidden_states.shape[-1]
+    final_hidden_states = torch.zeros(
+        num_tokens, top_k_index.shape[-1], hidden_dim, dtype=torch.float32, device=hidden_states.device
+    )
+    with torch.no_grad():
+        expert_mask = torch.nn.functional.one_hot(top_k_index, num_classes=fe.num_experts + 1)
+        expert_mask = expert_mask[..., : fe.num_experts]
+        expert_mask = expert_mask.permute(2, 1, 0)
+        expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
+    for expert_idx in expert_hit:
+        expert_idx = expert_idx[0]
+        top_k_pos, token_idx = torch.where(expert_mask[expert_idx])
+        current_state = hidden_states[token_idx]
+        gate, up = fe.gate_up_proj(current_state, expert_idx).chunk(2, dim=-1)
+        current_hidden_states = fe.act_fn(gate) * up
+        current_hidden_states = fe.down_proj(current_hidden_states, expert_idx)
+        current_hidden_states = current_hidden_states * top_k_weights[token_idx, top_k_pos, None]
+        final_hidden_states[token_idx, top_k_pos] = current_hidden_states.float()
+    return final_hidden_states.sum(dim=1).to(hidden_states.dtype)
+
+
+def test_quant_fused_experts_forward_matches_per_expert_loop():
+    E, hidden, inter, num_tokens, top_k = 8, 16, 6, 32, 2
+    cfg = QLayerConfig(weight=_uint4_per_channel_spec())
+    fe = QuantFusedExperts(
+        E, hidden, inter, torch.device("cpu"), cfg, dtype=torch.float32, act_fn=nn.functional.silu, bias=False
+    )
+    fe.gate_up_proj.weight.data.copy_(torch.randn(E, 2 * inter, hidden))
+    fe.down_proj.weight.data.copy_(torch.randn(E, hidden, inter))
+
+    torch.manual_seed(7)
+    hidden_states = torch.randn(num_tokens, hidden)
+    top_k_index = torch.randint(0, E, (num_tokens, top_k))
+    top_k_weights = torch.rand(num_tokens, top_k)
+
+    ref = _quant_fused_experts_forward_per_expert_loop(copy.deepcopy(fe), hidden_states, top_k_index, top_k_weights)
+    got = fe(hidden_states, top_k_index, top_k_weights)
+    assert torch.allclose(ref, got, rtol=_GEMM_RTOL, atol=_MOE_FWD_ATOL)
+
+
+def test_quant_fused_experts_forward_batched_fires_hooks_per_expert():
+    E, hidden, inter, num_tokens, top_k = 4, 8, 4, 16, 2
+    cfg = QLayerConfig(weight=_uint4_per_channel_spec())
+    fe = QuantFusedExperts(
+        E, hidden, inter, torch.device("cpu"), cfg, dtype=torch.float32, act_fn=nn.functional.silu, bias=False
+    )
+    fe.gate_up_proj.weight.data.copy_(torch.randn(E, 2 * inter, hidden))
+    fe.down_proj.weight.data.copy_(torch.randn(E, hidden, inter))
+
+    torch.manual_seed(8)
+    hidden_states = torch.randn(num_tokens, hidden)
+    top_k_index = torch.randint(0, E, (num_tokens, top_k))
+    top_k_weights = torch.rand(num_tokens, top_k)
+
+    seen: dict[str, set[int]] = {"gate_up_proj": set(), "down_proj": set()}
+
+    def make_hook(name: str):
+        def hook(_module: nn.Module, input: tuple[torch.Tensor, ...], _output: torch.Tensor) -> None:
+            assert len(input) == 2
+            seen[name].update(int(e) for e in input[1].reshape(-1).unique().tolist())
+
+        return hook
+
+    gate_handle = fe.gate_up_proj.register_forward_hook(make_hook("gate_up_proj"))
+    down_handle = fe.down_proj.register_forward_hook(make_hook("down_proj"))
+    try:
+        fe(hidden_states, top_k_index, top_k_weights)
+    finally:
+        gate_handle.remove()
+        down_handle.remove()
+
+    with torch.no_grad():
+        expert_mask = torch.nn.functional.one_hot(top_k_index, num_classes=E + 1)[..., :E].permute(2, 1, 0)
+        expected = set(torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero(as_tuple=False).flatten().tolist())
+
+    assert seen["gate_up_proj"] == expected
+    assert seen["down_proj"] == expected
+
+
+def test_gptq_add_batch_quantized_experts_matches_per_expert_scalar_path():
+    """Grouped ``bmm`` Hessian must match the historic per-expert ``tmp=1`` updates."""
+    E, out_f, in_f = 6, 8, 5
+    cfg = QLayerConfig(weight=_uint4_per_channel_spec())
+    lin = QuantBatchedExpertLinear(E, out_f, in_f, torch.device("cpu"), cfg, dtype=torch.float32, bias=False)
+    lin.weight.data.copy_(torch.randn(E, out_f, in_f))
+
+    torch.manual_seed(11)
+    batches = []
+    for _ in range(2):
+        n = 24
+        x = torch.randn(n, in_f)
+        ids = torch.randint(0, E, (n,))
+        y = torch.randn(n, out_f)
+        batches.append((x, y, ids))
+
+    grouped = GPTQ(lin)
+    scalar = GPTQ(copy.deepcopy(lin))
+    dummy_out_name = "experts.down_proj"
+    for x, y, ids in batches:
+        grouped.add_batch_quantized(x, y, dummy_out_name, ids)
+        for e in ids.unique().tolist():
+            mask = ids == int(e)
+            scalar.add_batch_quantized(x[mask], y[mask], dummy_out_name, ids.new_tensor(int(e)))
+
+    assert torch.equal(grouped.nsamples, scalar.nsamples)
+    assert torch.allclose(grouped.H, scalar.H, rtol=1e-5, atol=1e-5)
+    # Inactive experts stay at n=0; at least two experts were hit across batches.
+    assert int((grouped.nsamples > 0).sum()) >= 2
+
+
+def test_gptq_add_batch_quantized_experts_is_bit_exact_under_skewed_routing():
+    """The grouped update follows the scalar path's op order, so skewed routing is bit-exact."""
+    E, out_f, in_f = 8, 8, 16
+    cfg = QLayerConfig(weight=_uint4_per_channel_spec())
+    device = torch.device(torch_device)
+    lin = QuantBatchedExpertLinear(E, out_f, in_f, device, cfg, dtype=torch.float32, bias=False)
+    generator = torch.Generator().manual_seed(11)
+    lin.weight.data.copy_(torch.randn(E, out_f, in_f, generator=generator).to(device))
+
+    grouped = GPTQ(lin)
+    scalar = GPTQ(copy.deepcopy(lin))
+    dummy_out_name = "experts.down_proj"
+    for _ in range(3):
+        n = 64
+        x = torch.randn(n, in_f, generator=generator).to(device)
+        y = torch.randn(n, out_f, generator=generator).to(device)
+        ids = torch.randint(0, E, (n,), generator=generator)
+        ids[: n // 2] = 0  # one hot expert, several cold or absent ones
+        ids = ids.to(device)
+        h_before = grouped.H.clone()
+        grouped.add_batch_quantized(x, y, dummy_out_name, ids)
+        for e in ids.unique().tolist():
+            mask = ids == int(e)
+            scalar.add_batch_quantized(x[mask], y[mask], dummy_out_name, ids.new_tensor(int(e)))
+        inactive = [e for e in range(E) if e not in set(ids.tolist())]
+        for e in inactive:
+            assert torch.equal(grouped.H[e], h_before[e])
+
+    assert torch.equal(grouped.nsamples, scalar.nsamples)
+    assert torch.equal(grouped.H, scalar.H)
+
+
+def test_gptq_add_batch_quantized_experts_empty_ids_is_noop():
+    E, out_f, in_f = 3, 4, 5
+    cfg = QLayerConfig(weight=_uint4_per_channel_spec())
+    device = torch.device(torch_device)
+    lin = QuantBatchedExpertLinear(E, out_f, in_f, device, cfg, dtype=torch.float32, bias=False)
+    gptq = GPTQ(lin)
+    gptq.add_batch_quantized(
+        torch.empty(0, in_f, device=device),
+        torch.empty(0, out_f, device=device),
+        "experts.down_proj",
+        torch.empty(0, dtype=torch.long, device=device),
+    )
+    assert float(gptq.nsamples.sum()) == 0.0
+    assert float(gptq.H.abs().sum()) == 0.0
+
+
+def test_skip_fused_experts_compute_returns_zeros_and_restores():
+    E, hidden, inter, num_tokens, top_k = 4, 8, 4, 16, 2
+    cfg = QLayerConfig(weight=_uint4_per_channel_spec())
+    fe = QuantFusedExperts(
+        E, hidden, inter, torch.device("cpu"), cfg, dtype=torch.float32, act_fn=nn.functional.silu, bias=False
+    )
+    fe.gate_up_proj.weight.data.copy_(torch.randn(E, 2 * inter, hidden))
+    fe.down_proj.weight.data.copy_(torch.randn(E, hidden, inter))
+    called = {"n": 0}
+    orig = fe.gate_up_proj.forward_batched
+
+    def spy(x, expert_ids):
+        called["n"] += 1
+        return orig(x, expert_ids)
+
+    fe.gate_up_proj.forward_batched = spy  # type: ignore[method-assign]
+
+    torch.manual_seed(3)
+    hidden_states = torch.randn(num_tokens, hidden)
+    top_k_index = torch.randint(0, E, (num_tokens, top_k))
+    top_k_weights = torch.rand(num_tokens, top_k)
+
+    wrapper = fe
+    with skip_fused_experts_compute(wrapper):
+        skipped = fe(hidden_states, top_k_index, top_k_weights)
+    assert torch.equal(skipped, torch.zeros_like(hidden_states))
+    assert called["n"] == 0
+    assert fe._skip_compute is False
+
+    ran = fe(hidden_states, top_k_index, top_k_weights)
+    assert called["n"] > 0
+    assert not torch.equal(ran, torch.zeros_like(hidden_states))
+
+
+def test_hessian_collect_forward_context_skips_only_non_expert_groups():
+    E, hidden, inter = 2, 4, 4
+    cfg = QLayerConfig(weight=_uint4_per_channel_spec())
+    fe = QuantFusedExperts(
+        E, hidden, inter, torch.device("cpu"), cfg, dtype=torch.float32, act_fn=nn.functional.silu, bias=False
+    )
+    layer = nn.Module()
+    layer.add_module("experts", fe)
+
+    with hessian_collect_forward_context(layer, {"self_attn.q_proj": nn.Linear(4, 4)}):
+        assert fe._skip_compute is True
+    assert fe._skip_compute is False
+
+    with hessian_collect_forward_context(layer, {"mlp.experts.gate_up_proj": fe.gate_up_proj}):
+        assert fe._skip_compute is False
+
+
+def test_forward_batched_offload_hook_materializes_and_restores_meta_weights(monkeypatch: pytest.MonkeyPatch):
+    """``forward_batched`` bypasses the ``forward`` wrapper accelerate installs.
+
+    The hook has to load meta weights for the GEMM and put them back afterward, including
+    when the GEMM raises.
+    """
+    pytest.importorskip("accelerate")
+
+    torch.manual_seed(0)
+    num_experts, out_features, in_features = 3, 4, 5
+    layer = QuantBatchedExpertLinear(
+        num_experts,
+        out_features,
+        in_features,
+        torch.device("cpu"),
+        QLayerConfig(weight=_uint4_per_channel_spec()),
+        dtype=torch.float32,
+        bias=True,
+    )
+    layer.weight.data.normal_()
+    layer.bias.data.normal_()
+    layer._weight_quantizer.disable_observer()
+    layer._weight_quantizer.disable_fake_quant()
+
+    x = torch.randn(6, in_features)
+    expert_ids = torch.tensor([0, 2, 2, 1, 0, 1])
+    expected = layer.forward_batched(x, expert_ids).clone()
+
+    add_hook_to_module(layer, AlignDevicesHook(execution_device=torch.device("cpu"), offload=True))
+    assert layer.weight.device.type == "meta"
+    assert layer.bias.device.type == "meta"
+
+    actual = layer.forward_batched(x, expert_ids)
+
+    assert layer.weight.device.type == "meta"
+    assert layer.bias.device.type == "meta"
+    torch.testing.assert_close(actual, expected)
+
+    def fail_linear(x: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
+        del x, expert_ids
+        raise RuntimeError("gemm failed")
+
+    monkeypatch.setattr(layer, "_batched_linear", fail_linear)
+    with pytest.raises(RuntimeError, match="gemm failed"):
+        layer.forward_batched(x, expert_ids)
+    assert layer.weight.device.type == "meta"
+    assert layer.bias.device.type == "meta"
+
+
+def test_forward_batched_hooks_accept_kwargs_and_replace_output():
+    """``forward_batched`` is not ``forward``, so hooks are dispatched by hand.
+
+    A ``with_kwargs=True`` hook takes ``(module, args, kwargs, output)``. A returned
+    tensor replaces the GEMM output, matching ``nn.Module.__call__``.
+    """
+    E, out, in_features = 4, 6, 5
+    cfg = QLayerConfig(weight=_uint4_per_channel_spec())
+    generator = torch.Generator().manual_seed(0)
+    lin = QuantBatchedExpertLinear(E, out, in_features, torch.device(torch_device), cfg, dtype=torch.float32)
+    lin.weight.data.copy_(torch.randn(E, out, in_features, generator=generator))
+    lin._weight_quantizer.disable_observer()
+    lin._weight_quantizer.disable_fake_quant()
+
+    x = torch.randn(8, in_features, generator=generator).to(torch_device)
+    expert_ids = torch.randint(0, E, (8,), generator=generator).to(torch_device)
+    expected = lin.forward_batched(x, expert_ids).clone()
+
+    seen: dict[str, object] = {}
+
+    def kwargs_hook(
+        module: nn.Module,
+        args: tuple[torch.Tensor, ...],
+        kwargs: dict[str, object],
+        output: torch.Tensor,
+    ) -> None:
+        del module, output
+        seen["n_args"] = len(args)
+        seen["kwargs"] = kwargs
+        seen["expert_ids"] = args[1].clone()
+
+    def replace_hook(module: nn.Module, args: tuple[torch.Tensor, ...], output: torch.Tensor) -> torch.Tensor:
+        del module, args
+        return output + 1
+
+    kwargs_handle = lin.register_forward_hook(kwargs_hook, with_kwargs=True)
+    replace_handle = lin.register_forward_hook(replace_hook)
+    try:
+        got = lin.forward_batched(x, expert_ids)
+    finally:
+        kwargs_handle.remove()
+        replace_handle.remove()
+
+    assert seen["n_args"] == 2
+    assert seen["kwargs"] == {}
+    assert torch.equal(seen["expert_ids"], expert_ids)
+    torch.testing.assert_close(got, expected + 1)
+
+
+def test_iter_expert_token_groups_passes_unbatched_inputs_through():
+    inp, out = torch.randn(3, 4), torch.randn(3, 5)
+    for expert_idx in (None, torch.tensor(2)):
+        [(got_inp, got_out, got_idx)] = iter_expert_token_groups(inp, out, expert_idx)
+        assert got_inp is inp
+        assert got_out is out
+        assert got_idx is expert_idx
+
+
+def test_iter_expert_token_groups_splits_batched_ids_by_expert():
+    inp = torch.arange(10.0).reshape(5, 2)
+    ids = torch.tensor([2, 0, 2, 1, 0])
+
+    groups = iter_expert_token_groups(inp, None, ids)
+
+    assert [int(e) for _, _, e in groups] == [0, 1, 2]
+    assert all(out is None for _, out, _ in groups)
+    assert [x.tolist() for x, _, _ in groups] == [[[2.0, 3.0], [8.0, 9.0]], [[6.0, 7.0]], [[0.0, 1.0], [4.0, 5.0]]]
+
+
+def test_slice_qparams_for_experts_handles_each_buffer_layout():
+    E, out = 4, 3
+    cfg = QLayerConfig(weight=_uint4_per_channel_spec())
+    lin = QuantBatchedExpertLinear(E, out, 5, torch.device("cpu"), cfg, dtype=torch.float32)
+    unique = torch.tensor([1, 3])
+
+    def sliced(scale, zero_point):
+        return lin._slice_qparams_for_experts(SimpleNamespace(scale=scale, zero_point=zero_point), unique, out)
+
+    # Dynamic quantizers keep no qparams, so there is nothing to slice.
+    assert sliced(None, None) is None
+
+    # A single scale is shared by every expert and is returned as is.
+    for scale in (torch.tensor(0.5), torch.tensor([0.5])):
+        zero_point = torch.tensor(1.0)
+        got_scale, got_zero_point = sliced(scale, zero_point)
+        assert got_scale is scale
+        assert got_zero_point is zero_point
+
+    # One qparam per output row of every expert: [E * out].
+    scale = torch.arange(E * out, dtype=torch.float32)
+    got_scale, got_zero_point = sliced(scale, scale + 100)
+    rows = torch.tensor([3, 4, 5, 9, 10, 11])
+    assert torch.equal(got_scale, scale[rows])
+    assert torch.equal(got_zero_point, scale[rows] + 100)
+
+    # One qparam row per expert: [E, ...].
+    scale = torch.arange(E * 2, dtype=torch.float32).reshape(E, 2)
+    got_scale, got_zero_point = sliced(scale, scale + 100)
+    assert torch.equal(got_scale, scale[unique])
+    assert torch.equal(got_zero_point, scale[unique] + 100)
+    # A zero point that is not laid out per expert is left alone.
+    shared_zero_point = torch.tensor(7.0)
+    got_scale, got_zero_point = sliced(scale, shared_zero_point)
+    assert torch.equal(got_scale, scale[unique])
+    assert got_zero_point is shared_zero_point
+    assert sliced(scale, None)[1] is None
+
+    # Any other layout cannot be sliced per expert.
+    assert sliced(torch.arange(5.0), None) is None
+
+
+def test_get_quant_weight_unique_experts_returns_raw_rows_when_frozen():
+    E, out, in_features = 5, 8, 6
+    cfg = QLayerConfig(weight=_uint4_per_channel_spec())
+    lin = QuantBatchedExpertLinear(E, out, in_features, torch.device("cpu"), cfg, dtype=torch.float32)
+    lin.weight.data.copy_(torch.randn(E, out, in_features))
+    lin._weight_quantizer.frozen_params = True
+    unique = torch.tensor([0, 3])
+
+    assert torch.equal(lin._get_quant_weight_unique_experts(unique), lin.weight[unique])
+
+
+def test_get_quant_weight_unique_experts_per_expert_tensor_slices_expert_scales():
+    E, out, in_features, n_sub = 5, 8, 6, 2
+    cfg = QLayerConfig(weight=_uint4_per_tensor_spec())
+    lin = QuantBatchedExpertLinear(
+        E, out, in_features, torch.device("cpu"), cfg, dtype=torch.float32, num_sub_projections=n_sub
+    )
+    lin.weight.data.copy_(torch.randn(E, out, in_features))
+    lin.get_quant_weight(lin.weight)
+    lin._weight_quantizer.enable_observer(False)
+    unique = torch.tensor([0, 3, 4])
+
+    got = lin._get_quant_weight_unique_experts(unique)
+
+    torch.testing.assert_close(got, lin.get_quant_weight(lin.weight)[unique])
+    assert not torch.equal(got, lin.weight[unique])
+
+
+def test_get_quant_weight_unique_experts_falls_back_to_the_full_weight_for_unsliceable_qparams(monkeypatch):
+    E, out, in_features = 5, 8, 6
+    cfg = QLayerConfig(weight=_uint4_per_tensor_spec())
+    lin = QuantBatchedExpertLinear(E, out, in_features, torch.device("cpu"), cfg, dtype=torch.float32)
+    lin.weight.data.copy_(torch.randn(E, out, in_features))
+    lin.get_quant_weight(lin.weight)
+    lin._weight_quantizer.enable_observer(False)
+    full = torch.arange(E * out * in_features, dtype=torch.float32).reshape(E, out, in_features)
+    monkeypatch.setattr(lin, "_slice_qparams_for_experts", lambda *args, **kwargs: None)
+    monkeypatch.setattr(lin, "get_quant_weight", lambda x: full)
+    unique = torch.tensor([1, 4])
+
+    assert torch.equal(lin._get_quant_weight_unique_experts(unique), full[unique])
+
+
+def test_get_quant_weight_unique_experts_dynamic_weight_quantizes_the_subset():
+    E, out, in_features = 5, 8, 6
+    spec = Uint4PerChannelSpec(ch_axis=0, symmetric=False, scale_type="float", is_dynamic=True).to_quantization_spec()
+    lin = QuantBatchedExpertLinear(
+        E, out, in_features, torch.device("cpu"), QLayerConfig(weight=spec), dtype=torch.float32
+    )
+    lin.weight.data.copy_(torch.randn(E, out, in_features))
+    unique = torch.tensor([0, 2])
+
+    got = lin._get_quant_weight_unique_experts(unique)
+
+    # A dynamic quantizer derives its qparams from the tensor it is given, so the subset is exact.
+    torch.testing.assert_close(got, lin.get_quant_weight(lin.weight)[unique])
+    assert not torch.equal(got, lin.weight[unique])
+
+
+def test_batched_expert_linear_casts_the_weight_to_the_activation_dtype():
+    E, out, in_features = 4, 6, 5
+    cfg = QLayerConfig(weight=_uint4_per_channel_spec())
+    lin = QuantBatchedExpertLinear(E, out, in_features, torch.device("cpu"), cfg, dtype=torch.float32)
+    lin.weight.data.copy_(torch.randn(E, out, in_features))
+    lin._weight_quantizer.enable_fake_quant(False)
+    x = torch.randn(7, in_features).to(torch.bfloat16)
+    expert_ids = torch.tensor([0, 2, 2, 3, 0, 3, 2])
+
+    got_batched = lin.forward_batched(x, expert_ids)
+    got_single = lin.forward(x[:3], torch.tensor(2))
+
+    assert got_batched.dtype == torch.bfloat16
+    assert got_single.dtype == torch.bfloat16
+    expected = torch.stack([x[i].float() @ lin.weight[int(e)].t() for i, e in enumerate(expert_ids)])
+    torch.testing.assert_close(got_batched.float(), expected, rtol=5e-2, atol=5e-2)
+    torch.testing.assert_close(got_single.float(), x[:3].float() @ lin.weight[2].t(), rtol=5e-2, atol=5e-2)
+
+
+def test_quant_fused_experts_forward_without_valid_routes_returns_zeros():
+    config = QLayerConfig(weight=_uint4_per_channel_spec())
+    fused, hidden_states, top_k_index, top_k_weights = _fused_experts_with_routing(
+        config, torch.bfloat16, top_k=2, num_tokens=8
+    )
+    # ``num_experts`` is the sentinel for a dropped route: no expert is active for any token.
+    top_k_index = torch.full_like(top_k_index, fused.num_experts)
+
+    out = fused(hidden_states, top_k_index, top_k_weights)
+
+    assert out.shape == hidden_states.shape
+    assert out.dtype == hidden_states.dtype
+    assert not out.any()

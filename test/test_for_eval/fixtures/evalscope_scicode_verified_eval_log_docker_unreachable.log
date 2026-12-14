@@ -1,0 +1,158 @@
+2026-11-19 17:53:18 - evalscope - INFO: Running with native backend
+2026-11-19 17:53:18 - evalscope - INFO: Dump task config to /tmp/guardwork/local/out-negative/workloads/evalscope/runs/20261119_175318/configs/task_config.yaml
+2026-11-19 17:53:18 - evalscope - INFO: {
+    "model_id": "tiny",
+    "model_args": {},
+    "model_task": "text_generation",
+    "chat_template": null,
+    "datasets": [
+        "scicode_verified"
+    ],
+    "dataset_args": {
+        "scicode_verified": {
+            "hf_dataset_revision": "752eb6b786b0e0d0a3b44cdb7c066c559b952658"
+        }
+    },
+    "dataset_dir": "/tmp/guardwork/local/ms-cache/datasets",
+    "dataset_hub": "huggingface",
+    "repeats": 1,
+    "eval_type": "openai_api",
+    "eval_backend": "Native",
+    "eval_config": null,
+    "limit": 1,
+    "eval_batch_size": 1,
+    "use_cache": null,
+    "rerun_review": false,
+    "work_dir": "/tmp/guardwork/local/out-negative/workloads/evalscope/runs/20261119_175318",
+    "no_timestamp": false,
+    "enable_progress_tracker": false,
+    "ignore_errors": false,
+    "debug": false,
+    "dry_run": false,
+    "seed": 42,
+    "api_url": "http://127.0.0.1:18765/v1",
+    "api_key": "**********",
+    "timeout": null,
+    "stream": null,
+    "judge": {
+        "strategy": "auto",
+        "models": [],
+        "contract": {
+            "system_prompt": null,
+            "prompt_template": null,
+            "score_mapping": null,
+            "score_type": "pattern"
+        },
+        "repeats": 1,
+        "position_swap": "auto",
+        "aggregation": "mean",
+        "min_valid_judges": 1
+    },
+    "analysis_report": false,
+    "collect_perf": true,
+    "use_sandbox": false,
+    "sandbox_type": "docker",
+    "sandbox_manager_config": {},
+    "evalscope_version": "1.15.0",
+    "model": "tiny",
+    "generation_config": {
+        "batch_size": 1,
+        "max_tokens": 16,
+        "temperature": 0.0
+    },
+    "sandbox": {
+        "enabled": true,
+        "engine": "docker",
+        "default_config": {
+            "network_enabled": false
+        },
+        "manager_config": {},
+        "pool_size": 1
+    },
+    "agent_config": null
+}
+2026-11-19 17:53:18 - evalscope - INFO: Start loading benchmark dataset: scicode_verified
+2026-11-19 17:53:19 - evalscope - INFO: SciCode-Verified dataset: {'dataset_id': 'shhu2001/SciCode-Verified', 'revision': '752eb6b786b0e0d0a3b44cdb7c066c559b952658', 'problems_test_jsonl_md5': 'e107a70b4de390c25852348c19567d33', 'test_data_cleaned_h5_md5': '32c5602f2bf08393f917f03ff0b80d40'}
+2026-11-19 17:53:19 - evalscope - WARNING: scicode_verified: 1 samples to evaluate (1 subset, --limit=1 per subset). Remove `--limit` for a formal evaluation.
+2026-11-19 17:53:19 - evalscope - INFO: Subsets of scicode_verified: ['default']
+2026-11-19 17:53:19 - evalscope - INFO: Submitting subproblem 5.1 to model (official prompt)...
+2026-11-19 17:53:19 - evalscope - INFO: Loading model for prediction...
+2026-11-19 17:53:19 - evalscope - INFO: Creating model tiny with eval_type=openai_api base_url=http://127.0.0.1:18765/v1, config={'retries': 5, 'retry_interval': 10, 'batch_size': 1, 'max_tokens': 16, 'temperature': 0.0, 'anthropic_cache_strategy': 'evaluation'}, model_args={}
+2026-11-19 17:53:20 - evalscope - INFO: Model loaded successfully.
+2026-11-19 17:53:20 - evalscope - INFO: Grading subproblem 5.1 (problem 5)...
+2026-11-19 17:53:21 - evalscope - WARNING: Unable to query docker images: Error while fetching server API version: ('Connection aborted.', FileNotFoundError(2, 'No such file or directory'))
+2026-11-19 17:53:21 - evalscope - INFO: Sandbox image prepared: scicode-verified-benchmark:551272f3a822745bf1078144 (reused=True)
+2026-11-19 17:53:21 - evalscope - INFO: SandboxService: manager started for engine=docker (total_managers=1).
+2026-11-19 17:53:21 - evalscope - INFO: SandboxService: pool initialized with 0 sandboxes (engine=docker).
+2026-11-19 17:53:21 - evalscope - ERROR: Code execution in sandbox failed: ValueError('Sandbox pool is empty, call initialize_pool first')
+Traceback (most recent call last):
+  File "/tmp/guardwork/qecache/envs/evalscope-8c545b6d6f96/lib/python3.12/site-packages/evalscope/api/mixin/code_execution_sandbox_mixin.py", line 139, in execute
+    result = AsyncioLoopRunner.run(_execute_async(), timeout=timeout + 10)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/guardwork/qecache/envs/evalscope-8c545b6d6f96/lib/python3.12/site-packages/evalscope/utils/asyncio_runtime.py", line 340, in run
+    return handle.run_sync(coro, timeout=timeout)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/guardwork/qecache/envs/evalscope-8c545b6d6f96/lib/python3.12/site-packages/evalscope/utils/asyncio_runtime.py", line 222, in run_sync
+    return future.result(timeout=timeout)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/concurrent/futures/_base.py", line 456, in result
+    return self.__get_result()
+           ^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/concurrent/futures/_base.py", line 401, in __get_result
+    raise self._exception
+  File "/tmp/guardwork/qecache/envs/evalscope-8c545b6d6f96/lib/python3.12/site-packages/evalscope/api/mixin/code_execution_sandbox_mixin.py", line 136, in _execute_async
+    return await self._pool_handle.execute_tool(tool_name, parameters)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/guardwork/qecache/envs/evalscope-8c545b6d6f96/lib/python3.12/site-packages/evalscope/api/sandbox/service.py", line 69, in execute_tool
+    return await self._service._run(self._manager.execute_tool_in_pool(tool_name, parameters))
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/guardwork/qecache/envs/evalscope-8c545b6d6f96/lib/python3.12/site-packages/evalscope/api/sandbox/service.py", line 171, in _run
+    return await asyncio.shield(asyncio.wrap_future(future))
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/guardwork/qecache/envs/evalscope-8c545b6d6f96/lib/python3.12/site-packages/ms_enclave/sandbox/manager/local_manager.py", line 418, in execute_tool_in_pool
+    raise ValueError('Sandbox pool is empty, call initialize_pool first')
+ValueError: Sandbox pool is empty, call initialize_pool first
+2026-11-19 17:53:21 - evalscope - INFO: Graded subproblem 5.1: FAIL, per_env {}, seconds {}
+2026-11-19 17:53:21 - evalscope - INFO: Evaluating[scicode_verified] 100%| 1/1 [Elapsed: 00:01 < Remaining: 00:00,  1.65s/it]
+2026-11-19 17:53:21 - evalscope - INFO: scicode_verified: predictions complete, aggregating scores...
+2026-11-19 17:53:21 - evalscope - INFO: Aggregating scores for subset: default
+2026-11-19 17:53:21 - evalscope - INFO: Generating report...
+2026-11-19 17:53:21 - evalscope - INFO:
+scicode_verified report table:
+┌─────────┬──────────────────┬────────────────────────────────────────────┬──────────┬───────┬─────────┐
+│ Model   │ Dataset          │ Metric                                     │ Subset   │   Num │ Score   │
+├─────────┼──────────────────┼────────────────────────────────────────────┼──────────┼───────┼─────────┤
+│ tiny    │ SciCode-Verified │ Pass@k ↑ (main_problem_pass_rate:identity) │ default  │     1 │ 0%      │
+├─────────┼──────────────────┼────────────────────────────────────────────┼──────────┼───────┼─────────┤
+│ tiny    │ SciCode-Verified │ Pass@k ↑ (subproblem_pass_rate:identity)   │ default  │     1 │ 0%      │
+└─────────┴──────────────────┴────────────────────────────────────────────┴──────────┴───────┴─────────┘
+
+2026-11-19 17:53:21 - evalscope - INFO: Skipping report analysis (`analysis_report=False`).
+2026-11-19 17:53:21 - evalscope - INFO: Dump report to: /tmp/guardwork/local/out-negative/workloads/evalscope/runs/20261119_175318/reports/tiny/scicode_verified.json
+
+2026-11-19 17:53:21 - evalscope - INFO:
+scicode_verified perf table:
+Model    Dataset             Num  Avg Lat    Avg TTFT    Avg TPOT    Avg Thpt       Avg In    Avg Out
+-------  ----------------  -----  ---------  ----------  ----------  -----------  --------  ---------
+tiny     SciCode-Verified      1  0.01 s     —           —           100.9 tok/s         1          1
+
+2026-11-19 17:53:21 - evalscope - INFO: Benchmark scicode_verified evaluation finished.
+2026-11-19 17:53:21 - evalscope - INFO: Running[eval] 100%| 1/1 [Elapsed: 00:03 < Remaining: 00:00,  3.24s/benchmark]
+2026-11-19 17:53:21 - evalscope - INFO: Overall report table:
+┌─────────┬──────────────────┬────────────────────────────────────────────┬──────────┬───────┬─────────┐
+│ Model   │ Dataset          │ Metric                                     │ Subset   │   Num │ Score   │
+├─────────┼──────────────────┼────────────────────────────────────────────┼──────────┼───────┼─────────┤
+│ tiny    │ SciCode-Verified │ Pass@k ↑ (main_problem_pass_rate:identity) │ default  │     1 │ 0%      │
+├─────────┼──────────────────┼────────────────────────────────────────────┼──────────┼───────┼─────────┤
+│ tiny    │ SciCode-Verified │ Pass@k ↑ (subproblem_pass_rate:identity)   │ default  │     1 │ 0%      │
+└─────────┴──────────────────┴────────────────────────────────────────────┴──────────┴───────┴─────────┘
+
+2026-11-19 17:53:21 - evalscope - INFO: Overall perf table:
+Model    Dataset             Num  Avg Lat    Avg TTFT    Avg TPOT    Avg Thpt       Avg In    Avg Out
+-------  ----------------  -----  ---------  ----------  ----------  -----------  --------  ---------
+tiny     SciCode-Verified      1  0.01 s     —           —           100.9 tok/s         1          1
+
+2026-11-19 17:53:21 - evalscope - INFO: HTML report generated: /tmp/guardwork/local/out-negative/workloads/evalscope/runs/20261119_175318/reports/report.html
+2026-11-19 17:53:22 - evalscope - INFO: Finished evaluation for tiny on ['scicode_verified']
+2026-11-19 17:53:22 - evalscope - INFO: Output directory: /tmp/guardwork/local/out-negative/workloads/evalscope/runs/20261119_175318
+2026-11-19 17:53:22 - evalscope - INFO: SandboxService: manager stopped.

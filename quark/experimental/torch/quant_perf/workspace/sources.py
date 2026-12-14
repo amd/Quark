@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
+from quark.experimental.torch.mix_precision.vllm_args import selected_python_environment
 from quark.experimental.torch.quant_perf.session.spec import Spec
 from quark.experimental.torch.quant_perf.workspace.git import find_git_root
 from quark.experimental.torch.quant_perf.workspace.source_tree import (
@@ -102,6 +103,7 @@ class SessionRuntime:
 
 
 def activate_runtime(spec: Spec) -> SessionRuntime:
+    selected_env = selected_python_environment(spec.runtime_python or sys.executable, spec.runtime_env)
     preferred = [
         path
         for path in (
@@ -113,7 +115,7 @@ def activate_runtime(spec: Spec) -> SessionRuntime:
     ]
     existing = [
         path
-        for path in spec.runtime_env.get("PYTHONPATH", os.environ.get("PYTHONPATH", "")).split(os.pathsep)
+        for path in selected_env.get("PYTHONPATH", "").split(os.pathsep)
         if path
         and path
         not in {

@@ -19,6 +19,7 @@ from onnxruntime.transformers.onnx_model import OnnxModel
 from tqdm.auto import tqdm
 
 from quark.common.utils.log import ScreenLogger
+from quark.onnx.quantization.config.algorithm import GPTQConfig
 from quark.onnx.utils.model_utils import create_infer_session_for_onnx_model
 from quark.onnx.utils.system_utils import create_tmp_dir
 
@@ -26,14 +27,13 @@ logger = ScreenLogger(__name__)
 
 
 class GPTQ:
-    def __init__(self, weight: NDArray[Any], extra_options: dict[str, Any]) -> None:
+    def __init__(self, weight: NDArray[Any]) -> None:
         self.W = weight
         self.H = np.zeros((self.W.shape[0], self.W.shape[0]))
         self.scale: NDArray[Any] = np.zeros(1)
         self.zero: NDArray[Any] = np.zeros(1)
         self.maxq: NDArray[Any] = np.array(0)
         self.nsamples: int = 0
-        self.extra_options = extra_options
 
     def add_batch(self, inp: NDArray[np.float32]) -> None:
         tmp = inp.shape[0]
@@ -223,10 +223,16 @@ class GptqProcessor:
         float_model: ModelProto | str,
         quant_model: ModelProto | str,
         dataloader: torch.utils.data.DataLoader,  # type: ignore
-        extra_options: dict[str, Any],
+        config: GPTQConfig,
         use_external_data_format: bool = False,
         providers: list[str] = ["CPUExecutionProvider"],
+        matmul_nbits_bits: int = 4,
     ) -> None:
+        """
+        :param GPTQConfig config: The arguments of GPTQ.
+        :param int matmul_nbits_bits: The bit width ``apply_matmul4bits`` packs the weights of a
+            ``MatMulNBits`` node to. An argument of the MatMulNBits quantizer, not of GPTQ.
+        """
         self.float_model = copy.deepcopy(float_model) if isinstance(float_model, ModelProto) else onnx.load(float_model)
         self.quant_model = copy.deepcopy(quant_model) if isinstance(quant_model, ModelProto) else onnx.load(quant_model)
         self.onnx_model_float = OnnxModel(self.float_model)
@@ -242,16 +248,16 @@ class GptqProcessor:
         self.gptq_model_path = os.path.join(self.base_dir, "decoder_model_gptq.onnx")
         self.use_external_data_format = use_external_data_format
         self.providers = providers
-        self.extra_options = extra_options
 
-        self.bits = self.extra_options.get("GPTQParams", {}).get("Bits", 8)
-        self.blocksize = self.extra_options.get("GPTQParams", {}).get("BlockSize", 128)
-        self.percdamp = self.extra_options.get("GPTQParams", {}).get("PercDamp", 0.01)
-        self.groupsize = self.extra_options.get("GPTQParams", {}).get("GroupSize", -1)
-        self.actorder = self.extra_options.get("GPTQParams", {}).get("ActOrder", False)
-        self.perchannel = self.extra_options.get("GPTQParams", {}).get("PerChannel", False)
-        self.sym = self.extra_options.get("GPTQParams", {}).get("WeightSymmetric", True)
-        self.mse = self.extra_options.get("GPTQParams", {}).get("MSE", False)
+        self.bits = config.bits
+        self.blocksize = config.block_size
+        self.percdamp = config.perc_damp
+        self.groupsize = config.group_size
+        self.actorder = config.act_order
+        self.perchannel = config.per_channel
+        self.sym = config.weight_symmetric
+        self.mse = config.mse
+        self.matmul_nbits_bits = matmul_nbits_bits
 
         self.accuracy_level = 0
 
@@ -302,7 +308,7 @@ class GptqProcessor:
             quantized_per_channel_data_list = []
 
             # GPTQ process
-            gptq = GPTQ(weight_data, self.extra_options)
+            gptq = GPTQ(weight_data)
             gptq.configure(bits=8, perchannel=self.perchannel, sym=self.sym, mse=self.mse, trits=False)
             gptq.add_batch(out_dict_emd)
             quantized_weights, quantized_weights_int, scale, zero = gptq.fasterquant(
@@ -338,7 +344,7 @@ class GptqProcessor:
     def prepare_matmul4bits_node(
         self, node: NodeProto, quantized_weights: NDArray[Any], scale: NDArray[Any], zero: NDArray[Any]
     ) -> tuple[NodeProto, list[TensorProto]]:
-        bits = self.extra_options.get("MatMulNBitsParams", {}).get("Bits", 4)
+        bits = self.matmul_nbits_bits
         kwargs: dict[str, Any] = {}
         rows, cols = quantized_weights.shape
         kwargs["K"] = rows
@@ -439,7 +445,7 @@ class GptqProcessor:
             quantized_per_channel_data_list = []
 
             # GPTQ process
-            gptq = GPTQ(weight_data, self.extra_options)
+            gptq = GPTQ(weight_data)
             gptq.configure(bits=4, perchannel=self.perchannel, sym=self.sym, mse=self.mse, trits=False)
             gptq.add_batch(out_dict_emd)
             quantized_weights, quantized_weights_int, scale, zero = gptq.fasterquant(

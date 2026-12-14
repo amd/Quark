@@ -6,18 +6,20 @@ It owns the backend registry (with any plugins), the virtualenv cache and the ``
 logger, and holds no per-run state, so one instance runs any number of requests. The CLI is
 a thin layer over it: it parses flags into the same calls and prints what they return.
 
-==========================================  ===================================================
-``quark-eval run -C f [-O p=v ...]``        ``ev.run(EvalRequest.load(f, overrides={p: v}))``
-``quark-eval <backend> run --tasks a,b``    ``ev.run(EvalRequest.for_backend(backend, ["a", "b"]))``
-``... --dry-run``                           ``ev.plan(request)``
-``--backend-plugin module:Class``           ``Evaluator(plugins=["module:Class"])``
-``quark-eval ls``                           ``ev.backends()``
-``quark-eval <backend> info [--json]``      ``ev.backend(name)`` (``.to_dict()``)
-``quark-eval envs list``                    ``ev.environments()``
-``quark-eval envs clean [names] [--all]``   ``ev.clean_environments(names, everything=...)``
-``quark-eval envs build [names]``           ``ev.prepare(names)``
-``QUARK_EVAL_CACHE=dir``                    ``Evaluator(cache_dir=dir)``
-==========================================  ===================================================
+===================================================  ===========================================================
+``quark-eval run -C f [-O p=v ...]``                 ``ev.run(EvalRequest.load(f, overrides={p: v}))``
+``quark-eval <backend> run --runtime subprocess``    ``ev.run(EvalRequest.for_backend(backend, ["a", "b"],``
+``--tasks a,b``                                      ``runtime=SubprocessRuntimeSpec()))``
+``--runtime docker --runtime-image i``               ``for_backend(..., runtime=DockerRuntimeSpec(image="i"))``
+``... --dry-run``                                    ``ev.plan(request)``
+``--backend-plugin module:Class``                    ``Evaluator(plugins=["module:Class"])``
+``quark-eval ls``                                    ``ev.backends()``
+``quark-eval <backend> info [--json]``               ``ev.backend(name)`` (``.to_dict()``)
+``quark-eval envs list``                             ``ev.environments()``
+``quark-eval envs clean [names] [--all]``            ``ev.clean_environments(names, everything=...)``
+``quark-eval envs build [names]``                    ``ev.prepare(names)``
+``QUARK_EVAL_CACHE=dir``                             ``Evaluator(cache_dir=dir)``
+===================================================  ===========================================================
 """
 
 from __future__ import annotations
@@ -34,6 +36,7 @@ from .orchestrator import RunOrchestrator, log
 from .planning import Plan
 from .registry import BackendRegistry
 from .result import QuarkResult
+from .resume import Fresh
 from .servers import EngineServer
 
 
@@ -73,20 +76,31 @@ class Evaluator:
 
     # ---- runs --------------------------------------------------------------------------------
 
-    def plan(self, request: EvalRequest) -> Plan:
+    def plan(self, request: EvalRequest, *, fresh: Fresh = False) -> Plan:
         """Check every workload and build every command, running nothing and building no venv:
         ``quark-eval run --dry-run``. Raises a ``ConfigError`` (or ``UnknownBackendError``,
-        ``UnsupportedError``) for a request that cannot run; warns as a run would."""
-        with self.cache.activate():
-            return self._orchestrator.plan(request)
+        ``UnsupportedError``) for a request that cannot run; warns as a run would.
 
-    def run(self, request: EvalRequest | Plan) -> QuarkResult:
-        """Plan the request (or take a plan) and run it: ``quark-eval run``. A workload whose
-        backend fails is a failed run in the result, and the others still run
-        (``result.raise_for_failures()`` turns that into an error). Writes the effective
-        config and ``quark_eval_result.yaml`` into the request's ``output_dir``."""
+        A workload that finished in an earlier run in the same ``output_dir`` is reused, not run
+        again (``quark_eval.resume``); ``fresh`` runs the workloads it names (by id; ``True``:
+        all) from scratch instead: ``--fresh``."""
         with self.cache.activate():
-            plan = request if isinstance(request, Plan) else self._orchestrator.plan(request)
+            return self._orchestrator.plan(request, fresh)
+
+    def run(self, request: EvalRequest | Plan, *, fresh: Fresh = False) -> QuarkResult:
+        """Plan the request (or take a plan) and run it: ``quark-eval run``. A workload whose
+        backend fails, or whose launched server cannot be prepared or does not start, is a failed
+        run in the result, and the others still run (``result.raise_for_failures()`` turns that
+        into an error): a failed server start raises no ``ServerStartError`` here. Writes the
+        effective config and ``quark_eval_result.yaml`` into the request's ``output_dir``.
+        ``fresh`` is as for :py:meth:`plan`; a plan already says what it reuses."""
+        with self.cache.activate():
+            if isinstance(request, Plan):
+                if fresh:
+                    raise ValueError("fresh is decided when planning: pass it to plan(), not with a plan to run()")
+                plan = request
+            else:
+                plan = self._orchestrator.plan(request, fresh)
             return self._orchestrator.run(plan)
 
     # ---- backends ----------------------------------------------------------------------------

@@ -41,6 +41,12 @@ _KINDS = _LMEVAL_KINDS | _NEMO_KINDS
 # A metric is lm-eval's vocabulary; nemo's equivalent is a scorer. A manifest may declare
 # ``kind: metric`` targeting nemo — normalize it so backends see their own term.
 _KIND_ALIASES = {("metric", "nemo"): "scorer"}
+# The kinds a backend finds through entry points of an installed distribution, so the bundle must be
+# installed into the backend's environment; the others (task YAMLs, --bench files) are files it reads.
+_INSTALLED_KINDS = {
+    "lm-eval": frozenset({"model", "filter", "metric", "aggregation"}),
+    "nemo": frozenset({"scorer", "environment"}),
+}
 
 
 @dataclass
@@ -152,6 +158,20 @@ class ExtensionManifest:
             part in cls.IGNORED or part.endswith(".egg-info") for part in relative.parts
         )
 
+    def installed_for(self, backend: str) -> list[ExtensionEntry]:
+        """The entries ``backend`` finds through entry points of an installed distribution: the
+        bundle must be installed into its environment for them. The rest are files it reads.
+
+        Args:
+            backend: The backend's name (``lm-eval``, ``nemo``, ...).
+
+        Returns:
+            Its lm-eval model, filter, metric and aggregation entries, or its nemo scorer and
+            environment entries; none for a backend with no such kinds.
+        """
+        kinds = _INSTALLED_KINDS.get(backend, frozenset())
+        return [entry for entry in self.for_backend(backend) if entry.kind in kinds]
+
     def for_backend(self, backend: str) -> list[ExtensionEntry]:
         """Return the entries targeting ``backend`` (its own subdir plus ``shared/``).
 
@@ -160,15 +180,29 @@ class ExtensionManifest:
         out of that backend's list — callers only ever see kinds the backend understands.
         """
         out: list[ExtensionEntry] = []
-        valid = _LMEVAL_KINDS if backend == "lm-eval" else _NEMO_KINDS if backend == "nemo" else frozenset()
         for entry in self.entries:
             if backend not in entry.backends:
                 continue
             kind = _KIND_ALIASES.get((entry.kind, backend), entry.kind)
-            if kind not in valid:
+            if kind not in self.kinds(backend):
                 continue
             out.append(ExtensionEntry(entry.name, kind, entry.backends, entry.module, entry.attr, entry.path))
         return out
+
+    def unusable(self, backend: str) -> list[ExtensionEntry]:
+        """The entries that name ``backend`` with a ``kind`` it cannot load: ``for_backend`` leaves
+        them out, so a run would go ahead without them. The planner refuses them instead."""
+        return [
+            entry
+            for entry in self.entries
+            if backend in entry.backends
+            and _KIND_ALIASES.get((entry.kind, backend), entry.kind) not in self.kinds(backend)
+        ]
+
+    @staticmethod
+    def kinds(backend: str) -> frozenset[str]:
+        """The extension kinds ``backend`` loads: lm-eval's and nemo's; no other backend loads any."""
+        return _LMEVAL_KINDS if backend == "lm-eval" else _NEMO_KINDS if backend == "nemo" else frozenset()
 
 
 class ExtensionInstaller:
@@ -193,11 +227,7 @@ class ExtensionInstaller:
             return False
         # Only install when this backend actually has an entry-point-registered kind;
         # a bundle whose nemo side is purely --bench, say, needs no install for nemo.
-        needs_install = {
-            "lm-eval": {"model", "filter", "metric", "aggregation"},
-            "nemo": {"scorer", "environment"},
-        }.get(backend, set())
-        if not any(e.kind in needs_install for e in manifest.for_backend(backend)):
+        if not manifest.installed_for(backend):
             return False
         # uv-built venvs have no pip; quark-eval's own uv installs into any interpreter.
         subprocess.run(

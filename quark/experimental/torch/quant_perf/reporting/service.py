@@ -527,13 +527,16 @@ def build_session_breakdown(
         else "not_evaluated"
     )
     performance_mode = spec.effective_performance_mode
+    policy = (state.get("runtime_context") or {}).get("performance_target") or {}
+    target_gain = spec.effective_target_gain
     performance_target_met = (
         bool(
             final_gain is not None
-            and final_gain >= spec.target_gain
+            and final_gain >= target_gain
+            and state.get("performance_status") != "measurement_failed"
             and final_perf.get("final_stack_verification") in (None, "passed")
         )
-        if performance_mode == "optimize" and spec.target_gain is not None
+        if performance_mode == "optimize" and target_gain is not None
         else None
     )
     return {
@@ -662,7 +665,11 @@ def build_session_breakdown(
             "vendor_shape_evidence": dict(state.get("vendor_shape_evidence") or {}),
             "geak_e2e": dict(state.get("geak_e2e") or {}),
             "final": final_perf,
-            "target_gain": spec.target_gain,
+            "target_gain": target_gain,
+            "target_source": policy.get("source", "user" if spec.target_gain is not None else "not_requested"),
+            "roofline": policy.get("roofline"),
+            "optimization_decision": policy.get("decision"),
+            "optimization_reason": policy.get("reason"),
             "target_met": performance_target_met,
             "kernel_fusion": dict(state.get("kernel_fusion") or {}),
         },
@@ -769,6 +776,10 @@ def build_final_summary(breakdown: dict[str, Any]) -> dict[str, Any]:
             **performance,
             "status": performance_summary.get("status"),
             "target_gain": performance_summary.get("target_gain"),
+            "target_source": performance_summary.get("target_source"),
+            "roofline": performance_summary.get("roofline"),
+            "optimization_decision": performance_summary.get("optimization_decision"),
+            "optimization_reason": performance_summary.get("optimization_reason"),
             "target_met": performance_summary.get("target_met"),
             "kernel_fusion": performance_summary.get("kernel_fusion") or {},
         },
@@ -894,6 +905,23 @@ def _render_day0(day0: dict[str, Any]) -> list[str]:
     return lines
 
 
+def _render_performance_target(performance: dict[str, Any]) -> list[str]:
+    roofline = performance.get("roofline")
+    estimate = f"`{roofline['gain']:.3f}x` ({roofline['method']} / {roofline['scope']})" if roofline else "Unavailable"
+    lines = [f"- Roofline estimate: {estimate}."]
+    if performance.get("target_gain") is not None:
+        lines.append(f"- Effective target: `{performance['target_gain']:.3f}x` (`{performance.get('target_source')}`).")
+    if performance.get("optimization_decision"):
+        lines.append(
+            f"- Kernel optimization: {performance['optimization_decision']}; {performance.get('optimization_reason')}."
+        )
+    gain = performance.get("final_gain", (performance.get("final") or {}).get("final_gain"))
+    if performance.get("target_source") == "roofline_auto" and performance.get("target_met"):
+        if roofline and gain is not None and gain < roofline["gain"]:
+            lines.append("- Automatic stopping condition met; full roofline prediction has not been reached.")
+    return lines
+
+
 def render_final_markdown(final: dict[str, Any]) -> str:
     session = final.get("session") or {}
     accuracy = final.get("accuracy") or {}
@@ -904,6 +932,10 @@ def render_final_markdown(final: dict[str, Any]) -> str:
     runtime_packages = runtime.get("packages") or {}
     accelerator = runtime.get("accelerator") or {}
     performance_status = perf.get("status") or "not_completed"
+
+    def measured_metric(key: str, suffix: str = "") -> str:
+        return "not_requested" if performance_status == "not_requested" else f"{_fmt(perf.get(key))}{suffix}"
+
     if performance_status == "not_requested":
         performance_summary = "- Performance: `not_requested`."
     elif performance_status == "measurement_failed":
@@ -941,6 +973,7 @@ def render_final_markdown(final: dict[str, Any]) -> str:
         f"`{accuracy.get('prompting_strategy') or 'unknown'}` "
         f"(source `{accuracy.get('settings_source') or 'unknown'}`).",
         performance_summary,
+        *_render_performance_target(perf),
         *render_accuracy_diagnostics(accuracy.get("diagnostics", [])),
         f"- Winner export route: `{quant.get('export_route') or 'not_evaluated'}`.",
         f"- Retained kernel patches: `{opt.get('patches_retained', 0)}`.",
@@ -956,10 +989,11 @@ def render_final_markdown(final: dict[str, Any]) -> str:
         "|---|---:|",
         f"| Baseline GSM8K | {_fmt(accuracy.get('baseline'))} |",
         f"| Quantized GSM8K | {_fmt(accuracy.get('quantized'))} |",
-        f"| Measurement baseline TPS | {_fmt(perf.get('baseline_tps'))} |",
-        f"| Final TPS | {_fmt(perf.get('final_tps'))} |",
-        f"| Direct measured multiplier | {_fmt(perf.get('measured_multiplier'))}x |",
-        f"| Final gain | {_fmt(perf.get('final_gain'))}x |",
+        f"| Measurement baseline TPS | {measured_metric('baseline_tps')} |",
+        f"| Final TPS | {measured_metric('final_tps')} |",
+        f"| Direct measured multiplier | {measured_metric('measured_multiplier', 'x')} |",
+        f"| Final gain | {measured_metric('final_gain', 'x')} |",
+        f"| Quantization-only gain | {measured_metric('quant_only_gain', 'x')} |",
         f"| Kernel attempts | {opt.get('kernels_attempted', 0)} |",
         f"| Retained patches | {opt.get('patches_retained', 0)} |",
     ]
@@ -1161,6 +1195,7 @@ def render_session_markdown(breakdown: dict[str, Any]) -> str:
             "## Performance Results",
             "",
             f"- Status: `{(breakdown.get('performance') or {}).get('status') or 'not_completed'}`",
+            *_render_performance_target(breakdown.get("performance") or {}),
             "",
             "| Role | Baseline TPS | Quantized/Final TPS | Gain |",
             "|---|---:|---:|---:|",

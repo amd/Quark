@@ -43,7 +43,7 @@ import multiprocessing
 import os
 import re
 import shutil
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from types import MappingProxyType
 from typing import Any
 
@@ -65,6 +65,13 @@ from quark.torch.kernel import mx as _quark_mx
 from quark.torch.quantization.config.config import QConfig, QLayerConfig, QTensorConfig
 from quark.torch.quantization.config.template import FP4Block16ScaleE4M3Scheme, MXFP4Scheme
 from quark.torch.quantization.config.type import Dtype, QSchemeType, ScaleType
+from quark.torch.quantization.file2file.mistral import (
+    MISTRAL_INDEX_FILE,
+    MISTRAL_LARGE_4_MODEL_TYPE,
+    MISTRAL_PARAMS_FILE,
+    export_mistral_config,
+    load_mistral_model_config,
+)
 from quark.torch.quantization.file2file_rotation import RotationPlan, apply_rotation_to_tensor, build_rotation_plan
 from quark.torch.quantization.file2file_utils import (
     ShardTensorReader,
@@ -80,6 +87,7 @@ from quark.torch.utils.pack import create_pack_method
 logger = ScreenLogger(__name__)
 
 _FILE2FILE_DEFAULT_MODEL_DTYPE = torch.bfloat16
+_HF_INDEX_FILE = "model.safetensors.index.json"
 
 
 if is_triton_available():
@@ -583,9 +591,30 @@ def _get_hf_model_config(pretrained_model_path: str) -> MappingProxyType[str, An
     Returns an immutable (read-only) view of the config to prevent accidental modification.
     Use ``copy.deepcopy(config)`` if a mutable copy is needed.
     """
-    with open(os.path.join(pretrained_model_path, "config.json")) as f:
-        config = json.load(f)
+    hf_config_path = os.path.join(pretrained_model_path, "config.json")
+    params_path = os.path.join(pretrained_model_path, MISTRAL_PARAMS_FILE)
+    try:
+        with open(hf_config_path) as f:
+            config = json.load(f)
+    except FileNotFoundError:
+        if not os.path.isfile(params_path):
+            raise
+        config = None
+
+    # Let the native loader report missing sidecars and reject older exports that omitted them.
+    # With a sidecar, only opt Mistral Large 4 into native dispatch, even if both indexes exist.
+    if config is None or (
+        config.get("model_type") == MISTRAL_LARGE_4_MODEL_TYPE
+        and os.path.isfile(params_path)
+        and os.path.isfile(os.path.join(pretrained_model_path, MISTRAL_INDEX_FILE))
+    ):
+        config = load_mistral_model_config(pretrained_model_path, config)
+        config["_quark_native_mistral"] = True
     return MappingProxyType(config)
+
+
+def _get_checkpoint_index(config: Mapping[str, Any] | None) -> str:
+    return MISTRAL_INDEX_FILE if config and config.get("_quark_native_mistral") else _HF_INDEX_FILE
 
 
 def _get_model_dtype_from_hf_model_config(
@@ -769,7 +798,7 @@ def _recover_compressed_tensors_weights(
     return recovered_tensors
 
 
-def _load_weight_map(model_dir_path: str) -> dict[str, str] | None:
+def _load_weight_map(model_dir_path: str, index_name: str = _HF_INDEX_FILE) -> dict[str, str] | None:
     """
     Load weight_map from model.safetensors.index.json.
 
@@ -778,11 +807,10 @@ def _load_weight_map(model_dir_path: str) -> dict[str, str] | None:
     :return: Dictionary mapping tensor names to safetensor filenames, or None if not found.
     :rtype: dict[str, str] | None
     """
-    index_file = os.path.join(model_dir_path, "model.safetensors.index.json")
-    if os.path.exists(index_file):
+    index_file = os.path.join(model_dir_path, index_name)
+    if os.path.isfile(index_file):
         with open(index_file) as f:
-            index_data = json.load(f)
-        return index_data.get("weight_map", {})
+            return json.load(f).get("weight_map", {})
     return None
 
 
@@ -1376,6 +1404,19 @@ def _resolve_fp8_weight_block_size(hf_quant_config_dict: dict[str, Any]) -> tupl
     )
 
 
+def _validate_block_fp8_sibling_scale(f: Any, weight_name: str, scale_name: str, block_size: tuple[int, int]) -> None:
+    weight_shape = _peek_shape(f, weight_name)
+    if _peek_dtype_str(f, weight_name) != "F8_E4M3" or weight_shape is None or len(weight_shape) != 2:
+        raise ValueError(f"FP8 scale '{scale_name}' requires a 2-D E4M3 weight '{weight_name}'.")
+    expected = tuple((size + block - 1) // block for size, block in zip(weight_shape, block_size, strict=True))
+    scale_shape = _peek_shape(f, scale_name)
+    scale_dtype = _peek_dtype_str(f, scale_name)
+    if scale_dtype != "F32" or scale_shape != expected:
+        raise ValueError(
+            f"FP8 scale '{scale_name}' must be float32 with shape {expected}, got {scale_dtype} with shape {scale_shape}."
+        )
+
+
 def _recover_fp8_weights(
     safetensor_path: str,
     quant_config: QConfig,
@@ -1445,6 +1486,9 @@ def _recover_fp8_weights(
     device_str = str(device)
     keep_input_model_format_tensor_name_set = keep_original_model_state_tensor_names_set or set()
     fp8_weight_block_size = _resolve_fp8_weight_block_size(hf_quant_config_dict)
+    # A source adapter can declare a strict, single-format sibling-scale layout.
+    strict_sibling_suffix = hf_quant_config_dict.get("_quark_fp8_sibling_scale_suffix")
+    sibling_suffix = strict_sibling_suffix or _SIBLING_SCALE_SUFFIX
 
     # Fall back to a hint embedded in the source model's quantization_config
     # if the caller did not pass one explicitly. This lets model authors
@@ -1457,45 +1501,51 @@ def _recover_fp8_weights(
     with safe_open(safetensor_path, framework="pt", device=device_str) as f:  # type: ignore[no-untyped-call]
         all_keys = set(f.keys())
 
-        # Build sibling-scale names set: DeepSeek-V4 stores scales as "{base}.scale"
-        # (e.g. "layers.0.ffn.experts.0.w1.scale") rather than "{weight}_scale_inv".
-        sibling_scale_keys: set[str] = set()
-        for tensor_name in all_keys:
-            if not tensor_name.endswith("_scale_inv") and not tensor_name.endswith(".weight"):
-                parent_module_name, _, leaf_attr = tensor_name.rpartition(".")
-                if leaf_attr == "scale" and f"{parent_module_name}.weight" in all_keys:
-                    sibling_scale_keys.add(tensor_name)
-
         for weight_name in all_keys:
-            # Skip scale_inv tensors, they are used during dequantization
-            if weight_name.endswith("_scale_inv"):
-                continue
-
-            # Sibling scales are consumed or copied when processing their owning weight.
-            if weight_name in sibling_scale_keys:
-                continue
-
             scale_inv_name = f"{weight_name}_scale_inv"
-            if weight_name.endswith(".weight"):
-                weight_base_name = weight_name.removesuffix(".weight")
-                sibling_scale_name = f"{weight_base_name}.scale"
-            else:
-                sibling_scale_name = None
-
-            # Detect MXFP4 source pattern on the (weight, sibling .scale) pair:
-            # I8/U8 packed weight + F8_E8M0 scale at the 1×32 block ratio.
-            # DSV4 expert weights ship this way, need to avoid feeding
-            # the I8 bytes to the FP8 dequant kernel
-            is_mxfp4_source = (
-                sibling_scale_name is not None
-                and sibling_scale_name in all_keys
-                and _is_mxfp4_source_pattern(
-                    _peek_dtype_str(f, weight_name),
-                    _peek_dtype_str(f, sibling_scale_name),
-                    _peek_shape(f, weight_name),
-                    _peek_shape(f, sibling_scale_name),
-                )
+            sibling_scale_name = (
+                weight_name.removesuffix(".weight") + sibling_suffix if weight_name.endswith(".weight") else None
             )
+            if strict_sibling_suffix is not None:
+                # Native Mistral scales must be paired with their weights in this shard.
+                if weight_name.endswith(strict_sibling_suffix):
+                    owner = weight_name.removesuffix(strict_sibling_suffix) + ".weight"
+                    if owner not in all_keys:
+                        raise ValueError(f"FP8 scale '{weight_name}' has no matching weight in '{safetensor_path}'.")
+                    continue
+                if sibling_scale_name is None or sibling_scale_name not in all_keys:
+                    if _peek_dtype_str(f, weight_name) == "F8_E4M3":
+                        scale_shard = (weight_map or {}).get(sibling_scale_name) if sibling_scale_name else None
+                        detail = f" (indexed in '{scale_shard}')" if scale_shard is not None else ""
+                        raise ValueError(
+                            f"FP8 weight '{weight_name}' is missing a same-shard '{sibling_suffix}' scale "
+                            f"in '{safetensor_path}'{detail}."
+                        )
+                    recovered_tensors[weight_name] = f.get_tensor(weight_name)
+                    continue
+                _validate_block_fp8_sibling_scale(f, weight_name, sibling_scale_name, fp8_weight_block_size)
+                local_fp8_scale_name = sibling_scale_name
+                is_mxfp4_source = False
+            else:
+                if weight_name.endswith("_scale_inv"):
+                    continue
+                if weight_name.endswith(_SIBLING_SCALE_SUFFIX):
+                    owner = weight_name.removesuffix(_SIBLING_SCALE_SUFFIX) + ".weight"
+                    if owner in all_keys:
+                        continue
+
+                # DeepSeek-V4 can store packed MXFP4 weights with a sibling `.scale`.
+                is_mxfp4_source = (
+                    sibling_scale_name is not None
+                    and sibling_scale_name in all_keys
+                    and _is_mxfp4_source_pattern(
+                        _peek_dtype_str(f, weight_name),
+                        _peek_dtype_str(f, sibling_scale_name),
+                        _peek_shape(f, weight_name),
+                        _peek_shape(f, sibling_scale_name),
+                    )
+                )
+                local_fp8_scale_name = scale_inv_name
 
             # Keep excluded layers in original model format (e.g., FP8 weight + scale_inv)
             if keep_excluded_layers_as_original_model_state and weight_name in keep_input_model_format_tensor_name_set:
@@ -1513,9 +1563,8 @@ def _recover_fp8_weights(
                     continue
                 recovered_tensors[weight_name] = f.get_tensor(weight_name)
                 quark_scale_name = f"{weight_name}_scale"
-                if scale_inv_name in all_keys:
-                    # DeepSeek-V3 / standard FP8: scale stored as "{weight}_scale_inv"
-                    recovered_tensors[quark_scale_name] = f.get_tensor(scale_inv_name)
+                if local_fp8_scale_name in all_keys:
+                    recovered_tensors[quark_scale_name] = f.get_tensor(local_fp8_scale_name)
                 elif sibling_scale_name is not None and sibling_scale_name in all_keys:
                     # DeepSeek-V4: scale stored as "{base}.scale" alongside "{base}.weight"
                     recovered_tensors[quark_scale_name] = f.get_tensor(sibling_scale_name)
@@ -1526,7 +1575,7 @@ def _recover_fp8_weights(
                     # safe_open, so they may be on a different device than the target.
                     recovered_tensors[quark_scale_name] = scale_inv_cache[scale_inv_name].to(device)
                 continue
-            if _is_linear_weight_in_file(f, weight_name):
+            if strict_sibling_suffix is not None or _is_linear_weight_in_file(f, weight_name):
                 chunk_rows = _resolve_presharded_chunk_rows(weight_name, presharded_weights)
                 # Pass ``chunk_rows`` only when explicitly set; block size always
                 # follows the source checkpoint's FP8 layout.
@@ -1543,10 +1592,10 @@ def _recover_fp8_weights(
                     fp4_weight_count += 1
                     del weight, scale
                     _empty_cache_if_cuda(device)
-                elif scale_inv_name in all_keys:
-                    # Load weight and scale_inv from current file, dequantize
+                elif local_fp8_scale_name in all_keys:
+                    # Load the local scale and dequantize.
                     weight = f.get_tensor(weight_name)
-                    scale_inv = f.get_tensor(scale_inv_name)
+                    scale_inv = f.get_tensor(local_fp8_scale_name)
                     recovered_tensors[weight_name] = _weight_dequant_fp8(
                         weight,
                         scale_inv,
@@ -1758,7 +1807,6 @@ def _load_safetensor_with_recover(
     :return: Dictionary of tensor name to tensor with decompressed/dequantized weights.
     :rtype: dict[str, torch.Tensor]
     """
-    # Try to determine quantization method from hf_model_config
     hf_quant_config_dict = get_quantization_config(hf_model_config)
 
     if hf_quant_config_dict is not None:
@@ -2681,6 +2729,13 @@ def quantize_model_per_safetensor(
     source_weight_map: dict[str, str] | None = None
     scale_inv_cache: dict[str, torch.Tensor] | None = None
     hf_model_config = _get_hf_model_config(pretrained_model_path)
+    index_name = _get_checkpoint_index(hf_model_config)
+    is_native_mistral = index_name == MISTRAL_INDEX_FILE
+    if is_native_mistral and any(
+        _is_bf16_weight_config(layer_config)
+        for layer_config in (quant_config.global_quant_config, *quant_config.layer_quant_config.values())
+    ):
+        raise NotImplementedError("Native Mistral file-to-file does not support BF16 export.")
     model_dtype = _get_model_dtype_from_hf_model_config(hf_model_config)
 
     quant_config_dict = get_quantization_config(hf_model_config)
@@ -2767,33 +2822,24 @@ def quantize_model_per_safetensor(
         )
     active_devices = effective_devices[:active_device_count]
 
-    # Load the weight_map once here. It is used by both the FP8 cross-file
-    # scale_inv cache and the cross-shard dependency check, so loading it once
-    # avoids redundant I/O regardless of which paths are taken below.
-    source_weight_map = _load_weight_map(pretrained_model_path)
+    # Load the index once for recovery and the cross-shard dependency check.
+    source_weight_map = _load_weight_map(pretrained_model_path, index_name)
     if source_weight_map is not None:
-        logger.info(f"Loaded weight_map with {len(source_weight_map)} entries from model.safetensors.index.json")
+        logger.info(f"Loaded weight_map with {len(source_weight_map)} entries from {index_name}")
 
-    if is_fp8_model and source_weight_map is not None:
+    if is_fp8_model and not is_native_mistral and source_weight_map is not None:
         scale_inv_cache = _build_cross_file_scale_inv_cache(
             pretrained_model_path, source_weight_map, device=active_devices[0]
         )
 
-    # Cross-shard dependency check: if any module has tensors spread across
-    # multiple shards, parallel workers cannot safely quantize independently
-    # (each worker only owns a subset of shards and cannot reach the companion
-    # tensors it needs). Fall back to single-device to avoid silent data loss.
-    # The check uses the already-loaded weight_map (no extra I/O) and is
-    # format-agnostic — it catches _scale_inv, sibling .scale, weight_packed,
-    # and any future suffix without needing to enumerate them.
-    if active_device_count > 1:
-        if source_weight_map is None or _weight_map_has_cross_shard_dependency(source_weight_map):
-            logger.warning(
-                "Cross-shard tensor dependencies detected (or no index file found); "
-                "falling back to single-device quantization to ensure data completeness."
-            )
-            active_device_count = 1
-            active_devices = active_devices[:1]
+    # Some recovery paths cannot read companions from shards assigned to another worker.
+    if active_device_count > 1 and (not source_weight_map or _weight_map_has_cross_shard_dependency(source_weight_map)):
+        logger.warning(
+            "Cross-shard tensor dependencies detected (or no index file found); "
+            "falling back to single-device quantization to ensure data completeness."
+        )
+        active_device_count = 1
+        active_devices = active_devices[:1]
 
     # Shared-scale groups (``QConfig.weight_scale_groups``) need every member of a logical weight
     # (e.g. all shards of a sharded embedding, which may span many shard files) to be observed
@@ -2943,7 +2989,9 @@ def quantize_model_per_safetensor(
     )
 
 
-def _copy_json_and_py_files(src_dir: str, dst_dir: str) -> None:
+def _copy_json_and_py_files(
+    src_dir: str, dst_dir: str, *, skip_names: tuple[str, ...] = (), skip_private: bool = False
+) -> None:
     """
     Copy all non-safetensors files and directories from source to destination directory.
 
@@ -2953,11 +3001,15 @@ def _copy_json_and_py_files(src_dir: str, dst_dir: str) -> None:
 
     :param str src_dir: Source directory containing files to copy.
     :param str dst_dir: Destination directory to copy files to. Created if not exists.
+    :param tuple[str, ...] skip_names: Top-level files or directories to exclude by name.
+    :param bool skip_private: Omit top-level dot entries and the bytecode directory.
 
     :return: None
     """
     os.makedirs(dst_dir, exist_ok=True)
     for filename in os.listdir(src_dir):
+        if filename in skip_names or (skip_private and (filename.startswith(".") or filename == "__pycache__")):
+            continue
         src_path = os.path.join(src_dir, filename)
         dst_path = os.path.join(dst_dir, filename)
         # Handle directories
@@ -2973,9 +3025,9 @@ def _copy_json_and_py_files(src_dir: str, dst_dir: str) -> None:
         shutil.copy2(src_path, dst_path)
 
 
-def _export_safetensors_index(save_path: str, weight_map: dict[str, str]) -> None:
+def _export_safetensors_index(save_path: str, weight_map: dict[str, str], index_name: str = _HF_INDEX_FILE) -> None:
     """
-    Export the safetensors index file (``model.safetensors.index.json``).
+    Export the safetensors index for the selected checkpoint layout.
 
     This function creates the HuggingFace-compatible index file that maps tensor names
     to their corresponding safetensors shard files, along with metadata about total size.
@@ -2992,7 +3044,7 @@ def _export_safetensors_index(save_path: str, weight_map: dict[str, str]) -> Non
             total_size += os.path.getsize(file_path)
 
     index_data = {"metadata": {"total_size": total_size}, "weight_map": weight_map}
-    with open(os.path.join(save_path, "model.safetensors.index.json"), "w") as f:
+    with open(os.path.join(save_path, index_name), "w") as f:
         json.dump(index_data, f, ensure_ascii=False, indent=4)
 
 
@@ -3016,6 +3068,20 @@ def _remove_quantization_config(config: dict[str, Any]) -> None:
 
     for key in keys_to_delete:
         del config[key]
+
+
+def _serialize_file2file_quant_config(quant_config: QConfig) -> dict[str, Any]:
+    config = quant_config.to_dict()
+    config["export"] = {
+        "kv_cache_group": [],
+        "min_kv_scale": 0.0,
+        "pack_method": "reorder",
+        "weight_format": "real_quantized",
+        "weight_merge_groups": None,
+    }
+    # File-to-file resolves exclude to exact module names before export.
+    config["exclude"] = sorted(quant_config.exclude)
+    return config
 
 
 def _export_quant_config(
@@ -3047,18 +3113,7 @@ def _export_quant_config(
             json.dump(hf_model_config, f, ensure_ascii=False, indent=4)
         return
 
-    hf_model_config["quantization_config"] = quant_config.to_dict()
-    hf_model_config["quantization_config"]["export"] = {
-        "kv_cache_group": [],
-        "min_kv_scale": 0.0,
-        "pack_method": "reorder",
-        "weight_format": "real_quantized",
-        "weight_merge_groups": None,
-    }
-
-    # Resolve exclude to exact module names for downstream platforms
-    # that may not support regex/wildcard patterns.
-    hf_model_config["quantization_config"]["exclude"] = sorted(quant_config.exclude)
+    hf_model_config["quantization_config"] = _serialize_file2file_quant_config(quant_config)
 
     with open(os.path.join(save_path, "config.json"), "w", encoding="utf-8") as f:
         json.dump(hf_model_config, f, ensure_ascii=False, indent=4)
@@ -3345,6 +3400,22 @@ def _export_config(
 
     :return: None
     """
+    index_name = _get_checkpoint_index(hf_model_config)
+    if index_name == MISTRAL_INDEX_FILE:
+        if not isinstance(quant_config, QConfig):
+            raise NotImplementedError("Native Mistral file-to-file only supports Quark quantized output.")
+        _copy_json_and_py_files(
+            pretrained_model_path, save_path, skip_names=("config.json", _HF_INDEX_FILE, index_name), skip_private=True
+        )
+        _export_safetensors_index(save_path, weight_map, index_name)
+        exported_quant_config = _serialize_file2file_quant_config(quant_config)
+        export_mistral_config(save_path, exported_quant_config)
+        # Read the original sidecar to avoid exporting internal dispatch fields.
+        with open(os.path.join(pretrained_model_path, "config.json"), encoding="utf-8") as f:
+            source_config = json.load(f)
+        _export_quant_config(source_config, exported_quant_config, save_path)
+        return
+
     _copy_json_and_py_files(pretrained_model_path, save_path)
     _export_safetensors_index(save_path, weight_map)
     _export_quant_config(hf_model_config, quant_config, save_path)

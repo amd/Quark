@@ -1,0 +1,28 @@
+# AIME 2026 (30 competition problems, integer answers) on a served reasoning model, scored by EvalScope's
+# built-in `aime26`. See docs/source/evalscope.md#gpqa-diamond-aime26-and-mmlu-pro.
+# The settings below are the eval team's protocol (16 repeats, 200k tokens), not adapter defaults.
+api_version: quark-eval/v1
+
+services:
+  model:
+    engine:
+      type: api              # serve the model with its reasoning parser, e.g. vllm serve --reasoning-parser <parser>
+      url: http://localhost:8000/v1
+      id: MiniMax-M3.1-Flash # the served model name; sent as evalscope --model
+
+output_dir: ./results/evalscope_aime26
+
+workloads:
+  - backend: evalscope
+    runtime: { kind: subprocess }
+    service: model
+    tasks: [aime26]
+    args:
+      repeats: 16            # mean@16
+      eval-batch-size: 32    # lower it if the server queues or preempts requests
+      generation-config:     # the model card's sampling: replace temperature / top_p with the served model's
+        temperature: 1.0
+        top_p: 0.95
+        max_tokens: 200000
+        timeout: 7200        # seconds per request
+        stream: true

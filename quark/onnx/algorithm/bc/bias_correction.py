@@ -163,7 +163,8 @@ def bias_correction(
     calibration_data_reader: CachedDataReader,
     activation_type: QuantType | ExtendedQuantType,
     calibrate_method: PowerOfTwoMethod | CalibrationMethod,
-    extra_options: dict[str, Any],
+    *,
+    activation_symmetric: bool = False,
     execution_providers: list[str] = ["CPUExecutionProvider"],
 ) -> Any:
     logger.info("Start the Bias Correction processing ...")
@@ -257,11 +258,11 @@ def bias_correction(
                 logger.debug(f"the diff_mean max: {np.max(np.abs(float_quant_diff_mean * scale))}")
                 quantized_data = None
                 if calibrate_method in [PowerOfTwoMethod.NonOverflow, PowerOfTwoMethod.MinMSE]:
-                    symmetric = (
-                        False if "ActivationSymmetric" not in extra_options else extra_options["ActivationSymmetric"]
-                    )
                     *_, quantized_data = quantize_data(
-                        data=bias_data_bc, qType=bias_init.data_type, symmetric=symmetric, method=calibrate_method
+                        data=bias_data_bc,
+                        qType=bias_init.data_type,
+                        symmetric=activation_symmetric,
+                        method=calibrate_method,
                     )
                 elif calibrate_method in [CalibrationMethod.MinMax, CalibrationMethod.Percentile]:
                     # for cpu the bias is symmetry

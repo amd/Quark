@@ -236,6 +236,7 @@ def test_batched_gptaq_matches_unfused_linear_solver() -> None:
         gptaq.add_batch_nonquantized(Xo[e], dummy_out, "gate_up_proj", expert_idx=torch.tensor(e))
     H_ref = gptaq.H.clone()
     delta_ref = gptaq.delta_X_Xt.clone()
+    nsamples_ref = gptaq.nsamples.clone().reshape(-1)
 
     gptaq.quantize(
         blocksize=blocksize,
@@ -254,6 +255,8 @@ def test_batched_gptaq_matches_unfused_linear_solver() -> None:
         algo = Gptaq(linear)
         algo.H.copy_(H_ref[e])
         algo.delta_X_Xt.copy_(delta_ref[e])
+        # quantize() treats nsamples == 0 as a cold expert and replaces H with identity, so mirror the real count.
+        algo.nsamples.copy_(nsamples_ref[e])
         algo.quantize(
             blocksize=blocksize,
             percdamp=percdamp,
@@ -264,3 +267,107 @@ def test_batched_gptaq_matches_unfused_linear_solver() -> None:
         )
         Q_seq.append(linear.weight.data.detach().float())
     torch.testing.assert_close(Q_batched, torch.stack(Q_seq), rtol=0, atol=0)
+
+
+def _quantize_gptaq(gptaq: Gptaq, group_size: int) -> None:
+    gptaq.quantize(
+        blocksize=16,
+        percdamp=0.01,
+        alpha=0.25,
+        group_size=group_size,
+        actorder=False,
+        static_groups=True,
+    )
+
+
+@require_torch_higher_or_equal("2.6")
+@skip_if_no_gpu
+def test_batched_gptaq_cold_expert_is_quantized_not_zeroed() -> None:
+    """An expert no calibration token reached keeps (quantized) weights, and the others do not change."""
+    torch.manual_seed(0)
+    device = torch_device
+    E, rows, cols, group_size, n_tokens = 4, 32, 64, 32, 128
+    dead_col = 5
+
+    W_full = torch.randn(E, rows, cols, device=device)
+    Xq = [torch.randn(n_tokens, cols, device=device) for _ in range(E)]
+    Xq[1][:, dead_col] = 0  # a partially dead input channel on a warm expert
+    Xo = [Xq[e] + 0.05 * torch.randn(n_tokens, cols, device=device) for e in range(E)]
+    Xo[1][:, dead_col] = 0
+    dummy_out = torch.empty(n_tokens, rows, device=device)
+    cfg = QLayerConfig(weight=_build_weight_spec(group_size, symmetric=False))
+
+    def run(warm: list[int]) -> torch.Tensor:
+        layer = QuantBatchedExpertLinear(E, rows, cols, device, cfg).to(device)
+        layer.weight.data.copy_(W_full)
+        gptaq = Gptaq(layer)
+        for e in warm:
+            gptaq.add_batch_quantized(Xq[e], dummy_out, "gate_up_proj", expert_idx=torch.tensor(e))
+            gptaq.add_batch_nonquantized(Xo[e], dummy_out, "gate_up_proj", expert_idx=torch.tensor(e))
+        _quantize_gptaq(gptaq, group_size)
+        return layer.weight.data.clone()
+
+    Q_all_warm = run(warm=[0, 1, 2, 3])
+    Q_cold = run(warm=[0, 1, 3])  # expert 2 stays cold
+
+    cold_q = Q_cold[2]
+    assert torch.isfinite(cold_q).all()
+    assert not torch.equal(cold_q, torch.zeros_like(cold_q))
+    assert torch.allclose(cold_q, W_full[2], atol=0.5, rtol=0)
+
+    for e in (0, 1, 3):
+        torch.testing.assert_close(Q_cold[e], Q_all_warm[e], rtol=1e-4, atol=1e-4)
+    assert torch.equal(Q_cold[1][:, dead_col], torch.zeros(rows, device=device))
+
+
+@require_torch_higher_or_equal("2.6")
+@skip_if_no_gpu
+def test_unfused_gptaq_linear_without_calibration_tokens_is_quantized_not_zeroed() -> None:
+    """The per-expert ``nn.Linear`` layout (``QUARK_UNFUSED_MOE_ALGO=1``) has the same cold-expert case."""
+    torch.manual_seed(0)
+    device = torch_device
+    rows, cols, group_size = 32, 64, 32
+
+    W = torch.randn(rows, cols, device=device)
+    cfg = QLayerConfig(weight=_build_weight_spec(group_size, symmetric=False))
+    linear = QuantLinear(cols, rows, device, False, cfg).to(device)
+    linear.weight.data.copy_(W)
+
+    gptaq = Gptaq(linear)
+    assert float(gptaq.nsamples) == 0.0
+    _quantize_gptaq(gptaq, group_size)
+
+    q = linear.weight.data
+    assert torch.isfinite(q).all()
+    assert not torch.equal(q, torch.zeros_like(q))
+    assert torch.allclose(q, W, atol=0.5, rtol=0)
+
+
+def test_gptaq_batched_expert_ids_match_per_expert_collection() -> None:
+    """One ``(x [N, K], expert_ids [N])`` hook call accumulates what one call per expert does."""
+    torch.manual_seed(0)
+    E, rows, cols, n_tokens = 4, 8, 16, 40
+    cfg = QLayerConfig(weight=_build_weight_spec(group_size=8, symmetric=True))
+    layer = QuantBatchedExpertLinear(E, rows, cols, torch.device("cpu"), cfg)
+    layer.weight.data.copy_(torch.randn(E, rows, cols))
+
+    batched = Gptaq(layer)
+    per_expert = Gptaq(copy.deepcopy(layer))
+
+    x_quantized = torch.randn(n_tokens, cols)
+    x_original = x_quantized + 0.05 * torch.randn(n_tokens, cols)
+    out = torch.randn(n_tokens, rows)
+    expert_ids = torch.randint(0, E, (n_tokens,))
+    assert expert_ids.unique().numel() >= 2
+
+    batched.add_batch_quantized(x_quantized, out, "gate_up_proj", expert_idx=expert_ids)
+    batched.add_batch_nonquantized(x_original, out, "gate_up_proj", expert_idx=expert_ids)
+    for e in expert_ids.unique().tolist():
+        mask = expert_ids == e
+        per_expert.add_batch_quantized(x_quantized[mask], out[mask], "gate_up_proj", expert_idx=torch.tensor(e))
+        per_expert.add_batch_nonquantized(x_original[mask], out[mask], "gate_up_proj", expert_idx=torch.tensor(e))
+
+    assert torch.equal(batched.nsamples, per_expert.nsamples)
+    torch.testing.assert_close(batched.H, per_expert.H)
+    torch.testing.assert_close(batched.delta_X_Xt, per_expert.delta_X_Xt)
+    assert batched.delta_X_Xt.abs().sum() > 0

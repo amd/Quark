@@ -6,7 +6,11 @@ description: >
   reproducible artifacts, request execution approval, and produce a quantized
   `.onnx`. Use for CNN, transformer, and detection models targeting CPU, CUDA,
   ROCm, or AMD NPU with XINT8, A8W8, A16W8, BF16, BFP16, MX/MXFP, or another
-  Quark ONNX preset. Not for PyTorch / Hugging Face safetensors checkpoints.
+  Quark ONNX preset. Also use for read-only questions before quantizing, such
+  as "can Quark quantize this .onnx", "what opset is this", "is my model
+  NPU-compatible", or "does it already have QDQ nodes": it reads the graph
+  without loading external weights and stops after the model analysis. Not for
+  PyTorch / Hugging Face safetensors checkpoints.
 ---
 
 # Quark ONNX PTQ
@@ -17,7 +21,8 @@ Take a `.onnx` model from graph inspection through confirmed AMD Quark PTQ to a
 quantized `.onnx`. Perform intake, planning, manifest generation, execution, and
 output verification as one self-contained workflow.
 
-This skill stops at the quantized model. It does not accept PyTorch / Hugging
+This skill stops at the quantized model, or at the model analysis for a
+read-only check. It does not accept PyTorch / Hugging
 Face checkpoints, train or fine-tune a model, run end-task accuracy benchmarks,
 or modify Quark package/source files.
 
@@ -67,9 +72,14 @@ the manifest.
 
 ## Interaction Flow
 
-Always complete the following four steps in order. Show concrete facts,
-artifacts, scripts, and commands. Stop at every checkpoint and wait for the
-user.
+For a quantization request, always complete the following four steps in order.
+Show concrete facts, artifacts, scripts, and commands. Stop at every checkpoint
+and wait for the user.
+
+A request only to check whether Quark can quantize a model, or to inspect it
+before deciding, runs Step 1 alone and ends at Checkpoint 1. Intake needs only
+`onnx`. Do not ask for an output path, calibration data, or a preset; continue
+to Step 2 only if the user then asks to quantize.
 
 ### Step 1 — Model intake
 

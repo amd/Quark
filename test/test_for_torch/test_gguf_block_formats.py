@@ -25,6 +25,15 @@ from quark.torch.quantization.constants import GGUF_DTYPES, MODEL_LEVEL_GGUF_DTY
 # GGUF file. To regenerate them, call `ggml_quantize_chunk(type, weight, output, 0, 16, 1024, importance or NULL)` of a
 # llama.cpp build on the same inputs and hash `output`.
 LLAMA_CPP_BLOCKS_SHA256 = {
+    # `Q2_0` is newer than that commit: its blocks come from `ggml_quantize_chunk` of llama.cpp a946eb541a6d. The
+    # imatrix is ignored for this type, so both hashes are equal.
+    ("q2_0", "reference"): "995709c6181de87af70343f255ae442d9999dc927a309431921c693117247f63",
+    ("q2_0", "importance"): "995709c6181de87af70343f255ae442d9999dc927a309431921c693117247f63",
+    # `q2_0_imatrix` is not a llama.cpp encoder: its blocks come from `quantize_q2_0` of llama.cpp a946eb541a6d with the
+    # patch "ggml: fit Q2_0 block scales to the weights and the importance matrix" of NVIDIA/NeMo-Speech.cpp
+    # (`make_qx_quants` with levels -2..1, weighted by importance times sqrt(sigma2 + x^2)), built on the CPU.
+    ("q2_0_imatrix", "reference"): "02e8ee57e6bfff2433de2179261f381389034b6a92c9111d1f1462ce9e081bd6",
+    ("q2_0_imatrix", "importance"): "caabe98b4fc99170179a14db4817137812f22a56c03de6a655d584a8d377b2a0",
     ("iq4_nl", "reference"): "133bb819186149b7d20059c38eadce176a69f4d2c9839b0830a1a42eca009809",
     ("iq4_nl", "importance"): "ed0c10fc56548265366d47bf2047321478edcecd214e8c2602e4c98a75db891a",
     ("iq4_xs", "reference"): "b8a2aa9641d85ed985dcf48071cb5cfeda7cf3453922643e7ba2ed7ed1c15901",
@@ -67,6 +76,11 @@ GGML_TYPES = {
     "iq2_xs": GGMLQuantizationType.IQ2_XS,
     "iq2_s": GGMLQuantizationType.IQ2_S,
 }
+# The releases of the `gguf` package up to 0.19.0 have no `Q2_0`: without it, this format is not decoded by `gguf`.
+if hasattr(GGMLQuantizationType, "Q2_0"):
+    GGML_TYPES["q2_0"] = GGMLQuantizationType.Q2_0
+    # The importance-weighted Q2_0 encoder writes plain Q2_0 blocks.
+    GGML_TYPES["q2_0_imatrix"] = GGMLQuantizationType.Q2_0
 
 # The formats llama.cpp only quantizes with an importance vector (`ggml_quantize_requires_imatrix`).
 FORMATS_REQUIRING_IMPORTANCE = ["iq2_xxs", "iq2_xs"]
@@ -74,6 +88,8 @@ FORMATS_REQUIRING_IMPORTANCE = ["iq2_xxs", "iq2_xs"]
 
 # Bits of one stored element code of each format (the per-block scales are not counted).
 ELEMENT_BITS = {
+    "q2_0": 2,
+    "q2_0_imatrix": 2,
     "q4_0": 4,
     "q4_1": 4,
     "q5_0": 5,
@@ -149,7 +165,7 @@ def test_gguf_dtypes_match_block_formats() -> None:
     Verify that the GGUF dtypes enabled for model-level quantization route to the non-scaled ops and that the block
     geometry of every GGUF dtype matches its encoder.
     """
-    assert sorted(_format_name(dtype) for dtype in GGUF_DTYPES) == list_gguf_formats() == sorted(GGML_TYPES)
+    assert sorted(_format_name(dtype) for dtype in GGUF_DTYPES) == list_gguf_formats() == sorted(ELEMENT_BITS)
     for dtype in GGUF_DTYPES:
         gguf_format = get_gguf_format(_format_name(dtype))
         assert (dtype in USING_NON_SCALED_QUANT) == (dtype in MODEL_LEVEL_GGUF_DTYPES)
@@ -228,7 +244,7 @@ def test_gpu_encoding_matches_cpu(request: pytest.FixtureRequest, format_name: s
     assert torch.equal(gguf_format.dequantize(gpu_blocks).cpu(), gguf_format.dequantize(cpu_blocks))
 
 
-@pytest.mark.parametrize("format_name", sorted(GGML_TYPES))
+@pytest.mark.parametrize("format_name", sorted(ELEMENT_BITS))
 def test_importance_flags_match_llama_cpp(format_name: str) -> None:
     """
     Verify ``supports_importance`` / ``ignores_importance`` against llama.cpp: an importance vector changes the blocks

@@ -200,6 +200,7 @@ class BfclArgs(BackendArgs):
 
 class BfclBackend(BackendAdapter):
     name = _NAME
+    result_env = ("BFCL_*",)  # BFCL's own settings go by its name
     layers = frozenset({Layer.BENCHMARK})
     lock = Path(__file__).parent
     args_model = BfclArgs
@@ -230,7 +231,7 @@ class BfclBackend(BackendAdapter):
         return {Layer.BENCHMARK: Pin.lock(venv.lock_digest, source="bundled in the bfcl_eval package")}
 
     def capabilities(self) -> Capabilities:
-        return Capabilities(needs_url=True)
+        return Capabilities(creates_containers=False, needs_url=True)
 
     def check(self, wl: Workload, svc: ServiceConfig | None) -> None:
         _check_tasks(wl.tasks)

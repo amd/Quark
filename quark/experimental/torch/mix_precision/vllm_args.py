@@ -16,7 +16,7 @@ import os
 import subprocess
 import sys
 from dataclasses import asdict, dataclass, field, replace
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -41,6 +41,15 @@ def marked_json_result(result: subprocess.CompletedProcess[str], prefix: str) ->
     return json.loads(line[len(prefix) :]) if not result.returncode and line else None
 
 
+def _parse_explicit_profiler_config(value: str, *, native_type: Any) -> dict[str, Any]:
+    """Retain native validation without serializing injected profiler defaults."""
+    parsed = native_type(value)
+    requested = json.loads(value)
+    if isinstance(parsed, dict):
+        return {key: parsed[key] for key in requested}
+    return {key: getattr(parsed, key) for key in requested}
+
+
 @lru_cache(maxsize=1)
 def _load_vllm_engine_cli_parser() -> argparse.ArgumentParser:
     from vllm import EngineArgs
@@ -62,6 +71,8 @@ def _load_vllm_engine_cli_parser() -> argparse.ArgumentParser:
     # an omitted value and an explicit value equal to the native default.
     for action in parser._actions:
         action.default = argparse.SUPPRESS
+        if action.dest == "profiler_config" and action.type is not None:
+            action.type = partial(_parse_explicit_profiler_config, native_type=action.type)
     return parser
 
 
@@ -111,6 +122,30 @@ def parse_vllm_args(args: list[str], *, python_exe: str = "", env: dict[str, str
     return vars(_load_vllm_engine_cli_parser().parse_args(list(args)))
 
 
+def split_vllm_config_args(args: list[str], names: set[str]) -> tuple[list[str], list[str]]:
+    """Separate named JSON configuration flags and their dotted fields, retaining CLI syntax."""
+    flags = {"--" + name.replace("_", "-") for name in names}
+    remaining: list[str] = []
+    selected: list[str] = []
+    index = 0
+    while index < len(args):
+        token = args[index]
+        flag, separator, value = token.partition("=")
+        if flag.split(".", 1)[0].replace("_", "-") not in flags:
+            remaining.append(token)
+            index += 1
+            continue
+        selected.append(token)
+        index += 1
+        if not separator:
+            value = args[index] if index < len(args) else ""
+            selected.append(value)
+            index += 1
+        if not value or value.startswith("--"):
+            raise ValueError(f"{flag} requires a configuration value")
+    return remaining, selected
+
+
 @dataclass(frozen=True)
 class VllmArgs:
     """Portable engine request; defaults and intentional workflow overrides are explicit."""
@@ -139,8 +174,7 @@ class VllmArgs:
         return asdict(self)
 
     def to_cli(self) -> list[str]:
-        """Render workflow values around the untouched native CLI input."""
-        import json
+        """Render workflow values, replacing JSON overrides before native dotted-argument expansion."""
 
         def tokens(values: dict[str, Any]) -> list[str]:
             result = []
@@ -153,7 +187,10 @@ class VllmArgs:
                     result.extend([f"--{flag}", text])
             return result
 
-        return [*tokens(self.defaults), *self.args, *tokens(self.overrides)]
+        replaced = {name for name, value in self.overrides.items() if isinstance(value, dict | list)}
+        args, _ = split_vllm_config_args(self.args, replaced)
+        defaults = {name: value for name, value in self.defaults.items() if name not in replaced}
+        return [*tokens(defaults), *args, *tokens(self.overrides)]
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> VllmArgs:

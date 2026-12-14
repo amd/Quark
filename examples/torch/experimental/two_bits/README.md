@@ -12,7 +12,7 @@ using `--quant_algo twobitscalar` plus a config file — the same config-driven
 pattern used by every other algorithm, with no per-algorithm CLI flags. See
 `quark/experimental/torch/twobitscalar/README.md` for the algorithm.
 
-> **Requires Python 3.11–3.13** (matches Quark's `requires-python = ">=3.11,<3.14"`).
+> **Requires Python 3.11–3.14** (matches Quark's `requires-python = ">=3.11,<3.15"`).
 
 ## Config
 

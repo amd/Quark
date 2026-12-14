@@ -19,6 +19,7 @@ class VllmServer(EngineServer):
 
     engine_type = "vllm"
     command_name = "vllm"
+    result_env = ("VLLM_*",)  # vLLM's settings: attention backend, kernels, V1 engine (VLLM_ATTENTION_BACKEND)
     health_path = "/health"
     api_key_env = "VLLM_API_KEY"  # vLLM reads its key from there as from --api-key
     # One pinned vLLM release per accelerator (see the lock's pyproject.toml), not whatever is

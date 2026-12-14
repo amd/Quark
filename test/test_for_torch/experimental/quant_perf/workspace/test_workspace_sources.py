@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from ..testing import init_git_repo
+from ..testing import init_git_repo, make_spec
 from ..testing import run_git as _git
 
 
@@ -412,6 +412,47 @@ def test_activated_runtime_allows_codegen_script_sibling_imports(tmp_path, monke
 
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "42"
+
+
+@pytest.mark.parametrize("isolated", [False, True])
+def test_runtime_activation_preserves_quark_environment(tmp_path, monkeypatch, isolated):
+    import os
+    import subprocess
+    import sys
+    import sysconfig
+    import venv
+
+    import quark
+    from quark.experimental.torch.quant_perf.workspace.sources import activate_runtime
+
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setenv("PYTHONPATH", "")
+    python = Path(sys.executable)
+    expected = Path(quark.__file__).resolve()
+    if isolated:
+        directory = tmp_path / "venv"
+        venv.EnvBuilder(symlinks=True).create(directory)
+        python = directory / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        package = Path(sysconfig.get_path("purelib", scheme="venv", vars={"base": str(directory)})) / "quark"
+        package.mkdir()
+        expected = package / "__init__.py"
+        expected.write_text("")
+    spec = make_spec(tmp_path / "session")
+    spec.runtime.runtime_python = str(python)
+    overlay = tmp_path / "overlay"
+    overlay.mkdir()
+    spec.runtime.package_worktrees["overlay_pkg"] = str(overlay)
+    runtime = activate_runtime(spec)
+    assert runtime.env["PYTHONPATH"].split(os.pathsep)[0] == str(overlay)
+    result = subprocess.run(
+        [runtime.python_exe, "-c", "import importlib.util; print(importlib.util.find_spec('quark').origin)"],
+        cwd=tmp_path,
+        env=runtime.subprocess_env(),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert Path(result.stdout.strip()).resolve() == expected
 
 
 def test_runtime_origin_mismatch_is_explicit(tmp_path):

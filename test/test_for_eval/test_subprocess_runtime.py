@@ -38,12 +38,13 @@ from quark_eval.errors import (
     UnmanagedInterpreterWarning,
 )
 from quark_eval.glibc_floor import GlibcFloor
-from quark_eval.host import Host
+from quark_eval.host import Host, HostSupport
 from quark_eval.orchestrator import RunOrchestrator
 from quark_eval.process_owner import Process, ProcessOwner, ProcessState
 from quark_eval.registry import BackendRegistry
 from quark_eval.result import BackendRun
 from quark_eval.runtime import ServiceRuntime
+from quark_eval.server_monitor import ServerMonitor
 from quark_eval.server_registry import ServerRecord, ServerRegistry
 from quark_eval.servers import EngineServer, LaunchedServers, ServerRuntime
 from quark_eval.subprocess_runtime import SubprocessRuntime
@@ -147,7 +148,8 @@ def _start(tmp_path, monkeypatch, **runtime) -> SubprocessRuntime:
         "CHILD_PID_FILE": str(tmp_path / "child.pid"),
         **runtime.pop("env", {}),
     }
-    return _runtime(tmp_path, {"env": env, **runtime})
+    engine = runtime.pop("engine", None)
+    return _runtime(tmp_path, {"env": env, **runtime}, engine)
 
 
 def _alive(pid: int) -> bool:
@@ -155,6 +157,21 @@ def _alive(pid: int) -> bool:
         return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
     except OSError:
         return False
+
+
+def _stopped(pid: int, timeout: float = 10.0) -> bool:
+    """Whether ``pid`` is stopped (state ``T`` in ``/proc``) within ``timeout``. ``kill`` only queues a
+    signal: until the target runs, a SIGTERM sent after a SIGSTOP is delivered first (Linux takes the
+    lower number first) and ends it, which a loaded machine makes likely."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            if Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] in ("T", "t"):
+                return True
+        except OSError:
+            return False
+        time.sleep(0.01)
+    return False
 
 
 def _gone(pid: int, timeout: float = 5.0) -> bool:
@@ -222,6 +239,56 @@ def test_another_pythons_settings_do_not_reach_the_server_unless_runtime_env_set
     env = _runtime(tmp_path).env
     assert not {"PYTHONPATH", "PYTHONHOME", "UV_PYTHON"} & set(env) and env["HF_HOME"] == "/hf"
     assert _runtime(tmp_path, {"env": {"PYTHONHOME": "/mine"}}).env["PYTHONHOME"] == "/mine"
+
+
+def test_runtime_gpus_selects_the_servers_gpus_through_the_vendors_variables(monkeypatch, tmp_path):
+    for name in ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
+        monkeypatch.delenv(name, raising=False)
+    runtime = _runtime(tmp_path, {"gpus": [0, 2]})
+    both = {"HIP_VISIBLE_DEVICES": "0,2", "CUDA_VISIBLE_DEVICES": "0,2"}  # vLLM refuses the two differing
+    assert {key: runtime.env[key] for key in both} == both and runtime.check_static() == []
+    assert runtime.provenance()["gpus"] == [0, 2]
+    assert runtime.provenance()["gpu_env"] == both
+    monkeypatch.setenv(envs.ACCELERATOR_VAR, "cuda")
+    assert _runtime(tmp_path, {"gpus": [1]}).env["CUDA_VISIBLE_DEVICES"] == "1"
+
+
+def test_without_runtime_gpus_the_server_inherits_the_selection(monkeypatch, tmp_path):
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "3")
+    runtime = _runtime(tmp_path)
+    assert runtime.env["HIP_VISIBLE_DEVICES"] == "3" and runtime.check_static() == []
+    assert not {"gpus", "gpu_env"} & set(runtime.provenance())
+
+
+def test_runtime_gpus_counts_among_the_gpus_the_process_inherits(monkeypatch, tmp_path):
+    # As cuda:0 is GPU 4 with CUDA_VISIBLE_DEVICES=4,5: on a shared machine, never another user's GPU 0.
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "4,5")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5")
+    runtime = _runtime(tmp_path, {"gpus": [1]})
+    assert runtime.env["HIP_VISIBLE_DEVICES"] == runtime.env["CUDA_VISIBLE_DEVICES"] == "5"
+    assert runtime.check_static() == []  # nothing replaced, nothing to warn about
+    with pytest.raises(
+        ValueError, match=r"runtime.gpus \[2\] asks for GPU 2, past the 2 GPU\(s\) HIP_VISIBLE_DEVICES=4,5"
+    ):
+        HostSupport.check_all([_runtime(tmp_path, {"gpus": [2]})])
+
+
+@pytest.mark.parametrize("variable", ["HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"])
+def test_runtime_gpus_and_a_selecting_variable_in_runtime_env_is_an_error(tmp_path, variable):
+    with pytest.raises(ValueError, match=f"runtime.env must not set {variable} when runtime.gpus is set"):
+        _runtime(tmp_path, {"gpus": [0], "env": {variable: "1"}})
+    assert _runtime(tmp_path, {"env": {variable: "1"}}).env[variable] == "1"
+
+
+def test_runtime_gpus_on_a_machine_with_no_gpu_is_an_error(monkeypatch, tmp_path):
+    monkeypatch.setenv(envs.ACCELERATOR_VAR, "cpu")
+    runtime = _runtime(tmp_path, {"gpus": [0]})
+    with pytest.raises(ValueError, match=r"runtime.gpus is \[0\], but this machine is detected as cpu"):
+        HostSupport.check_all([runtime])
+    # A host the runtime does not run on at all is the first thing said: removing gpus would not help.
+    windows = type("PretendWindows", (type(Host.current()),), {"name": "Windows"})()
+    with pytest.raises(ValueError, match="runtime 'subprocess' does not run on Windows"):
+        HostSupport.check_all([runtime], windows)
 
 
 def test_an_engine_with_no_lock_says_it_does_not_run_from_a_subprocess_and_is_refused_with_its_reason(tmp_path):
@@ -612,6 +679,35 @@ def test_start_waits_for_ready_and_stop_takes_the_whole_group_down(monkeypatch, 
     runtime.stop()  # twice is fine
 
 
+def test_lost_says_why_a_started_server_no_longer_serves(monkeypatch, tmp_path):
+    runtime = _start(tmp_path, monkeypatch)
+    assert runtime.lost() == "it is not running (never started, or stopped)"
+    with runtime:
+        assert runtime.lost() is None
+        with monkeypatch.context() as patch:
+            patch.setattr(VllmServer, "is_ready", lambda self, base, engine, timeout=5.0: False)
+            assert (runtime.lost() or "").endswith("/health did not answer within 10s")
+        os.killpg(runtime._proc.pid, signal.SIGKILL)  # as the kernel's out-of-memory killer would
+        runtime._proc.wait(timeout=5)
+        assert runtime.lost() == "its process exited with code -9"
+    assert runtime.lost() == "it is not running (never started, or stopped)"
+
+
+def test_a_subprocess_server_is_watched_as_a_container_is(monkeypatch, tmp_path):
+    runtime = _start(tmp_path, monkeypatch, engine={"monitor_interval": 0.05, "monitor_failures": 2})
+    said: list[str] = []
+    with runtime, ServerMonitor(runtime, on_lost=said.append) as monitor:
+        time.sleep(0.3)  # several checks of a server that answers
+        assert monitor.outages() == [] and said == []
+        os.killpg(runtime._proc.pid, signal.SIGKILL)  # as the kernel's out-of-memory killer would
+        deadline = time.monotonic() + 10
+        while not said and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert said == ["its process exited with code -9"]  # lost at the first check that sees it
+        [outage] = monitor.outages()
+        assert outage["finished"] is None and outage["reason"] == "its process exited with code -9"
+
+
 def test_the_server_is_launched_directly_and_its_output_is_in_the_log(monkeypatch, tmp_path):
     script = _FAKE_VLLM.replace(
         "import http.server", "print('quark-eval test: serving', flush=True)\nimport http.server", 1
@@ -681,7 +777,7 @@ class _ServedBackend(BackendAdapter):
         return EnvSpec(python=Path(sys.executable))
 
     def capabilities(self):
-        return Capabilities(needs_url=True)
+        return Capabilities(creates_containers=False, needs_url=True)
 
     def build_invocation(self, request, wl, workdir):
         endpoint = request.endpoint_for(wl)
@@ -717,7 +813,7 @@ def _request(tmp_path, env=None, **engine) -> EvalRequest:
                     "runtime": {"kind": "subprocess", "env": env or {}},
                 }
             },
-            "workloads": [{"backend": "served", "service": "m", "tasks": ["t"]}],
+            "workloads": [{"runtime": {"kind": "subprocess"}, "backend": "served", "service": "m", "tasks": ["t"]}],
             "output_dir": str(tmp_path / "out"),
         }
     )
@@ -750,13 +846,26 @@ def test_a_dry_run_on_a_machine_with_no_gpu_warns_and_still_plans(monkeypatch, t
 
 
 @pytest.mark.filterwarnings("ignore::quark_eval.errors.UnmanagedInterpreterWarning")
+def test_a_dry_run_shows_the_gpus_a_server_gets_and_the_variable_that_selects_them(monkeypatch, tmp_path):
+    for name in ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
+        monkeypatch.delenv(name, raising=False)
+    request = _request(tmp_path)
+    request.services["m"].runtime.gpus = [0, 2]
+    out = RunOrchestrator(_registry()).plan(request).servers.commands()
+    assert "  gpus: [0, 2] (HIP_VISIBLE_DEVICES=0,2 CUDA_VISIBLE_DEVICES=0,2)" in out
+    assert "gpus:" not in RunOrchestrator(_registry()).plan(_request(tmp_path)).servers.commands()
+
+
+@pytest.mark.filterwarnings("ignore::quark_eval.errors.UnmanagedInterpreterWarning")
 def test_a_run_launches_the_server_for_the_workloads_and_records_the_interpreter(monkeypatch, tmp_path):
     python = _mine(monkeypatch, tmp_path)
     monkeypatch.setattr(VenvCache, "ensure", lambda self, backend, python, *a, **kw: python)
     env = {"PYTHONPATH": os.environ["QE_TEST_SITE"], "CHILD_PID_FILE": str(tmp_path / "child.pid")}
     orchestrator = RunOrchestrator(_registry())
     plan = orchestrator.plan(_request(tmp_path, env))
+    planned = plan.servers["m"]
     result = orchestrator.run(plan)
+    assert plan.servers["m"] is planned  # the run changes nothing in the plan it was given
     [run] = result.runs
     assert run.status == "completed", run.error
     assert run.provenance["reached"].startswith("http://127.0.0.1:")
@@ -767,6 +876,38 @@ def test_a_run_launches_the_server_for_the_workloads_and_records_the_interpreter
     assert _gone(int((tmp_path / "child.pid").read_text()))  # stopped with the run
     snapshot = yaml.safe_load((tmp_path / "out" / EvalRequest.SNAPSHOT).read_text())
     assert snapshot["_interpreters"]["vllm"] == str(python)  # so a re-run of it warns when it differs
+
+
+@pytest.mark.filterwarnings("ignore::quark_eval.errors.UnmanagedInterpreterWarning")
+def test_a_plan_describes_a_subprocess_server_once_and_as_the_dry_run_prints_it(monkeypatch, tmp_path):
+    python = _mine(monkeypatch, tmp_path)
+    plan = RunOrchestrator(_registry()).plan(_request(tmp_path, {"HF_TOKEN": "hf-s3cret"}))
+    server = plan.servers["m"]
+    assert (server.name, server.engine_type, server.runtime_kind) == ("m", "vllm", "subprocess")
+    assert server.runs_from == {"python": str(python), "interpreter": f"{VAR} (outside the pinned environment)"}
+    assert server.argv[server.argv.index("serve") + 1] == "/models/m" and "<auto>" in server.argv
+    assert server.probe == "GET http://127.0.0.1:<auto>/health" and server.timeout == 30.0
+    assert server.models_check == "GET http://127.0.0.1:<auto>/v1/models must list '/models/m'"
+    assert server.env == {"HF_TOKEN": "hf-s3cret"} and "HF_TOKEN=***" in str(plan)
+    # Built once, when the plan was made: reading it later, from elsewhere, gives the same object.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(envs.ACCELERATOR_VAR, "cpu")
+    assert plan.servers["m"] is server and plan.servers.commands() in str(plan)
+
+
+@pytest.mark.filterwarnings("ignore::quark_eval.errors.UnmanagedInterpreterWarning")
+def test_a_workload_on_an_auto_port_server_records_the_argv_hash_of_its_plan(monkeypatch, tmp_path):
+    # The plan is built against the placeholder <auto>, the run against the port it picked; the
+    # hash takes <server:m> in place of either, so the two agree.
+    _mine(monkeypatch, tmp_path)
+    monkeypatch.setattr(VenvCache, "ensure", lambda self, backend, python, *a, **kw: python)
+    env = {"PYTHONPATH": os.environ["QE_TEST_SITE"], "CHILD_PID_FILE": str(tmp_path / "child.pid")}
+    orchestrator = RunOrchestrator(_registry())
+    plan = orchestrator.plan(_request(tmp_path, env))
+    [run] = orchestrator.run(plan).runs
+    assert run.status == "completed", run.error
+    assert run.provenance["reached"] != "http://127.0.0.1:<auto>/v1"  # the run used a real port
+    assert run.backend["argv_sha256"] == plan.workloads[0].argv_sha256
 
 
 def test_the_override_is_warned_about_once_per_run_dry_runs_included(monkeypatch, tmp_path):
@@ -780,7 +921,7 @@ def test_the_override_is_warned_about_once_per_run_dry_runs_included(monkeypatch
     ]
     assert len(unmanaged) == 1 and f"{VAR}={python}" in str(unmanaged[0].message)
     assert sum("server" in str(w) and isinstance(w, UnmanagedInterpreterWarning) for w in plan.warnings) == 1
-    assert plan.servers.unmanaged_interpreters() == {"vllm": str(python)}
+    assert plan._launched.unmanaged_interpreters() == {"vllm": str(python)}
 
 
 @pytest.mark.filterwarnings("ignore::quark_eval.errors.UnmanagedInterpreterWarning")
@@ -788,7 +929,7 @@ def test_re_running_a_snapshot_warns_when_the_servers_interpreter_differs(monkey
     python = _mine(monkeypatch, tmp_path)
     request = _request(tmp_path)
     first = RunOrchestrator(_registry()).plan(request)
-    snapshot = request.write_snapshot(tmp_path / "snap", first.servers.unmanaged_interpreters())
+    snapshot = request.write_snapshot(tmp_path / "snap", first._launched.unmanaged_interpreters())
     again = EvalRequest.load(snapshot)
     monkeypatch.delenv(VAR)
     with pytest.warns(InterpreterChangedWarning, match=rf"ran server 'vllm' in {python}.*set {VAR}={python}"):
@@ -954,6 +1095,7 @@ def test_a_server_that_does_not_stop_on_sigterm_is_killed(monkeypatch, tmp_path)
     b = _second_runtime(tmp_path, term_timeout=0.2, kill_timeout=5)
     try:
         os.kill(a_pid, signal.SIGSTOP)  # a stopped process cannot act on SIGTERM: only SIGKILL ends it
+        assert _stopped(a_pid)  # stopped before the SIGTERM comes, so the SIGKILL is what ends it
         with pytest.warns(ServerWarning, match="stopped server 'm'"):
             b.start()
         assert _gone(a_pid) and _gone(a_child)
@@ -1096,6 +1238,7 @@ def test_no_signal_is_sent_once_the_pid_belongs_to_another_process(monkeypatch, 
     monkeypatch.setattr(Process, "state", reused_after_the_check)
     try:
         os.kill(a_pid, signal.SIGSTOP)  # SIGTERM cannot end it: only the SIGKILL that must not be sent would
+        assert _stopped(a_pid)  # stopped before the SIGTERM comes, not merely asked to stop
         with pytest.warns(ServerWarning, match=r"now belongs to another process, so no further signal was sent"):
             b.recover_orphans()
         # The stopped leader is still there: only the SIGKILL that must not be sent would have ended it.
@@ -1258,8 +1401,8 @@ def _two_services(tmp_path, workloads=("a", "b")) -> EvalRequest:
     service = {"engine": {"type": "vllm", "model": "/models/m", "startup_timeout": 30}}
     service["runtime"] = {"kind": "subprocess", "env": env}
     wls = {
-        "a": {"backend": "served", "service": "m", "tasks": ["t"]},
-        "b": {"backend": "broken", "service": "n", "tasks": ["t"]},
+        "a": {"runtime": {"kind": "subprocess"}, "backend": "served", "service": "m", "tasks": ["t"]},
+        "b": {"runtime": {"kind": "subprocess"}, "backend": "broken", "service": "n", "tasks": ["t"]},
     }
     return EvalRequest.model_validate(
         {
@@ -1415,6 +1558,23 @@ def test_only_keeps_the_servers_of_the_named_services_in_their_order(monkeypatch
     assert list(servers.only(["n", "m"]).servers) == ["m", "n"]  # in the order of first use, not of the names
 
 
+def _n_depends_on_m(tmp_path, workloads=("a", "b")) -> EvalRequest:
+    """``_two_services``, with ``n`` depending on ``m``."""
+    request = _two_services(tmp_path, workloads).model_dump(mode="json")
+    request["services"]["n"]["depends_on"] = ["m"]
+    return EvalRequest.model_validate(request)
+
+
+def test_only_keeps_the_servers_the_named_ones_depend_on(monkeypatch, tmp_path):
+    _mine(monkeypatch, tmp_path)
+    monkeypatch.setattr(VenvCache, "ensure", lambda self, backend, python, *a, **kw: python)
+    servers = LaunchedServers.for_request(_n_depends_on_m(tmp_path, ("b",)), tmp_path / "out" / "logs")
+    assert list(servers.servers) == ["m", "n"]  # "m": no workload uses it, "n" depends on it
+    assert list(servers.only({"n"}).servers) == ["m", "n"]
+    assert list(servers.only({"m"}).servers) == ["m"]  # a dependency does not bring its dependents
+    assert not servers.only(())
+
+
 def test_only_ignores_names_that_are_not_servers_and_none(monkeypatch, tmp_path):
     servers = _servers(tmp_path, monkeypatch)
     assert list(servers.only({"m", "nope", None}).servers) == ["m"]
@@ -1497,6 +1657,35 @@ def test_a_failed_backend_fails_its_workload_alone_and_its_server_is_never_start
 
 
 @pytest.mark.filterwarnings("ignore::quark_eval.errors.UnmanagedInterpreterWarning")
+def test_a_run_prepares_and_starts_a_dependency_before_its_dependent(monkeypatch, tmp_path):
+    _mine(monkeypatch, tmp_path)
+    monkeypatch.setattr(VenvCache, "ensure", lambda self, backend, python, *a, **kw: python)
+    calls: list[str] = []
+    _records_calls(monkeypatch, calls)
+    orchestrator = RunOrchestrator(_two_backends())
+    request = _two_services(tmp_path, ("a",)).model_dump(mode="json")
+    request["services"]["m"]["depends_on"] = ["n"]  # the workload is on "m"; nothing uses "n"
+    result = orchestrator.run(orchestrator.plan(EvalRequest.model_validate(request)))
+    assert [run.status for run in result.runs] == ["completed"]
+    assert calls == ["server prepare n", "server prepare m", "server start n", "server start m"]
+
+
+@pytest.mark.filterwarnings("ignore::quark_eval.errors.UnmanagedInterpreterWarning")
+def test_a_dependency_only_failed_workloads_need_is_never_prepared_or_started(monkeypatch, tmp_path):
+    _mine(monkeypatch, tmp_path)
+    monkeypatch.setattr(VenvCache, "ensure", lambda self, backend, python, *a, **kw: python)
+    calls: list[str] = []
+    _the_broken_venv(monkeypatch, calls)
+    _records_calls(monkeypatch, calls)
+    orchestrator = RunOrchestrator(_two_backends())
+    plan = orchestrator.plan(_n_depends_on_m(tmp_path, ("b",)))  # "b" is on "n", which depends on "m"
+    assert list(plan.servers) == ["m", "n"]
+    [run] = orchestrator.run(plan).runs
+    assert run.status == "failed" and "cannot build the venv" in run.error
+    assert not [call for call in calls if call.startswith("server ")]
+
+
+@pytest.mark.filterwarnings("ignore::quark_eval.errors.UnmanagedInterpreterWarning")
 def test_when_every_backend_fails_no_server_is_prepared_or_started_and_the_header_says_so(monkeypatch, tmp_path):
     _mine(monkeypatch, tmp_path)
     monkeypatch.setattr(VenvCache, "ensure", lambda self, backend, python, *a, **kw: python)
@@ -1516,7 +1705,8 @@ def test_when_every_backend_fails_no_server_is_prepared_or_started_and_the_heade
 
 
 @pytest.mark.filterwarnings("ignore::quark_eval.errors.UnmanagedInterpreterWarning")
-def test_a_server_that_cannot_be_prepared_stops_the_run_before_any_server_starts(monkeypatch, tmp_path):
+def test_a_server_that_cannot_be_prepared_fails_its_workloads_and_is_not_started(monkeypatch, tmp_path):
+    # QUARK-1735: the run goes on and writes its result; the server is never launched.
     _mine(monkeypatch, tmp_path)
     monkeypatch.setattr(VenvCache, "ensure", lambda self, backend, python, *a, **kw: python)
 
@@ -1527,14 +1717,23 @@ def test_a_server_that_cannot_be_prepared_stops_the_run_before_any_server_starts
     monkeypatch.setattr(SubprocessRuntime, "_prepare", hook)
     launched = _no_server_may_launch(monkeypatch)
     orchestrator = RunOrchestrator(_registry())
-    request = _two_services(tmp_path)
+    request = _two_services(tmp_path, workloads=("b",))
     request = request.model_copy(
-        update={"workloads": [wl.model_copy(update={"backend": "served"}) for wl in request.workloads]}
+        update={
+            "workloads": [
+                wl.model_copy(update={"runtime": SubprocessRuntimeSpec(), "backend": "served"})
+                for wl in request.workloads
+            ]
+        }
     )
-    with pytest.raises(ServerStartError, match="cannot build the vllm venv"):
-        orchestrator.run(orchestrator.plan(request))
-    assert launched == []  # server m, prepared before it, was not started either
-    assert not list((tmp_path / "out" / "logs").glob("server-*.log"))
+    result = orchestrator.run(orchestrator.plan(request))
+    [run] = result.runs
+    log_path = tmp_path / "out" / "logs" / "server-n.log"
+    assert run.status == "failed"
+    assert run.error == f"server 'n' did not start: server 'n': cannot build the vllm venv (log: {log_path})"
+    assert run.provenance["server"]["start_error"] == "server 'n': cannot build the vllm venv"
+    assert launched == []  # never started
+    assert (tmp_path / "out" / "quark_eval_result.yaml").is_file()
 
 
 # ---- review of 2b81874: orphans before preparing, a plan run twice, SIGTERM while preparing --------
@@ -1619,10 +1818,10 @@ def test_a_failed_server_prepare_names_the_server(monkeypatch, tmp_path):
         servers.prepare()
 
 
-def _sigterm_in(seconds: float) -> None:
+def _signal_in(seconds: float, signum: int) -> None:
     import threading
 
-    threading.Timer(seconds, os.kill, (os.getpid(), signal.SIGTERM)).start()
+    threading.Timer(seconds, os.kill, (os.getpid(), signum)).start()
 
 
 def _child(pid_file: Path) -> None:
@@ -1630,9 +1829,10 @@ def _child(pid_file: Path) -> None:
     subprocess.run(["sh", "-c", f'echo $$ > "{pid_file}"; exec sleep 30'], check=True)
 
 
+@pytest.mark.parametrize("signum", Host.current().stop_signals, ids=lambda s: s.name)
 @pytest.mark.parametrize("where", ["server prepare", "backend prepare"])
 @pytest.mark.filterwarnings("ignore::quark_eval.errors.UnmanagedInterpreterWarning")
-def test_a_sigterm_while_preparing_unwinds_the_run_and_leaves_no_child(monkeypatch, tmp_path, where):
+def test_a_stop_signal_while_preparing_unwinds_the_run_and_leaves_no_child(monkeypatch, tmp_path, where, signum):
     _mine(monkeypatch, tmp_path)
     monkeypatch.setattr(VenvCache, "ensure", lambda self, backend, python, *a, **kw: python)
     pid_file = tmp_path / "build.pid"
@@ -1641,42 +1841,136 @@ def test_a_sigterm_while_preparing_unwinds_the_run_and_leaves_no_child(monkeypat
     else:
         monkeypatch.setattr(EnvSpec, "ensure", lambda self: _child(pid_file) or self.python)
     launched = _no_server_may_launch(monkeypatch)
-    before = signal.getsignal(signal.SIGTERM)
+    before = signal.getsignal(signum)
     orchestrator = RunOrchestrator(_registry())
     plan = orchestrator.plan(_request(tmp_path))
-    _sigterm_in(1.5)
+    _signal_in(1.5, signum)
     with pytest.raises(SystemExit) as caught:
         orchestrator.run(plan)
-    assert caught.value.code == 128 + signal.SIGTERM
+    assert caught.value.code == 128 + signum  # 143 for SIGTERM, 129 for SIGHUP
     assert _gone(int(pid_file.read_text()))  # the build was stopped with the run
     assert launched == []
-    assert signal.getsignal(signal.SIGTERM) is before  # restored once the run unwound
+    assert signal.getsignal(signum) is before  # restored once the run unwound
     assert (tmp_path / "out" / EvalRequest.SNAPSHOT).is_file()  # written before anything ran
 
 
-def test_the_sigterm_guard_nests_and_the_outermost_restores_the_handler():
-    before = signal.getsignal(signal.SIGTERM)
-    with LaunchedServers._unwinding_on_sigterm():
-        ours = signal.getsignal(signal.SIGTERM)
+@pytest.mark.parametrize("signum", Host.current().stop_signals, ids=lambda s: s.name)
+def test_the_stop_signal_guard_nests_and_the_outermost_restores_the_handler(signum):
+    before = signal.getsignal(signum)
+    with LaunchedServers._unwinding_on_stop_signals():
+        ours = signal.getsignal(signum)
         assert ours is not before
         with LaunchedServers({}):  # the servers' own catch nests inside the run's
-            assert signal.getsignal(signal.SIGTERM) is ours
-        assert signal.getsignal(signal.SIGTERM) is ours  # the inner exit did not restore it
-    assert signal.getsignal(signal.SIGTERM) is before
+            assert signal.getsignal(signum) is ours
+        assert signal.getsignal(signum) is ours  # the inner exit did not restore it
+    assert signal.getsignal(signum) is before
 
 
-def test_a_run_that_launches_no_server_leaves_sigterm_alone(monkeypatch, tmp_path):
+@pytest.mark.parametrize("signum", Host.current().stop_signals, ids=lambda s: s.name)
+def test_the_stop_signal_guard_leaves_an_ignored_signal_ignored(signum):
+    # Under nohup SIGHUP is ignored: the run goes on when the terminal closes.
+    previous = signal.signal(signum, signal.SIG_IGN)
+    try:
+        with LaunchedServers._unwinding_on_stop_signals():
+            assert signal.getsignal(signum) is signal.SIG_IGN
+        assert signal.getsignal(signum) is signal.SIG_IGN
+    finally:
+        signal.signal(signum, previous)
+
+
+@pytest.mark.parametrize("signum", Host.current().stop_signals, ids=lambda s: s.name)
+def test_a_run_that_launches_no_server_leaves_the_stop_signals_alone(monkeypatch, tmp_path, signum):
     seen = []
     plan_run = RunOrchestrator._run_in_phases
     monkeypatch.setattr(
         RunOrchestrator,
         "_run_in_phases",
-        lambda self, plan: seen.append(signal.getsignal(signal.SIGTERM)) or plan_run(self, plan),
+        lambda self, plan: seen.append(signal.getsignal(signum)) or plan_run(self, plan),
     )
-    before = signal.getsignal(signal.SIGTERM)
+    before = signal.getsignal(signum)
     request = EvalRequest.model_validate(
-        {"workloads": [{"backend": "echo", "tasks": ["t"]}], "output_dir": str(tmp_path / "out")}
+        {
+            "workloads": [{"runtime": {"kind": "subprocess"}, "backend": "echo", "tasks": ["t"]}],
+            "output_dir": str(tmp_path / "out"),
+        }
     )
     orchestrator = RunOrchestrator(BackendRegistry())
     orchestrator.run(orchestrator.plan(request))
     assert seen == [before]
+
+
+def _patched_and_stock(tmp_path) -> EvalRequest:
+    """An A/B of vLLM: ``patched`` runs as a process here (from ``QUARK_EVAL_VLLM_PYTHON``), ``stock``
+    from an image; a workload on each."""
+    return EvalRequest.model_validate(
+        {
+            "services": {
+                "patched": {"engine": {"type": "vllm", "model": "/models/m"}, "runtime": {"kind": "subprocess"}},
+                "stock": {
+                    "engine": {"type": "vllm", "model": "/models/m"},
+                    "runtime": {"kind": "docker", "image": "example/engine:1.0"},
+                },
+            },
+            "workloads": [
+                {"runtime": {"kind": "subprocess"}, "backend": "echo", "service": name, "tasks": ["a"]}
+                for name in ("patched", "stock")
+            ],
+            "output_dir": str(tmp_path / "out"),
+        }
+    )
+
+
+def test_a_run_whose_subprocess_server_uses_the_engines_interpreter_warns_for_the_one_in_a_container(
+    monkeypatch, tmp_path
+):
+    # The variable has an effect (the patched server runs from it), so the run is not refused; the
+    # server in a container ignores it, and the plan says so rather than staying silent (QUARK-1948).
+    _mine(monkeypatch, tmp_path)
+    servers = LaunchedServers.for_request(_patched_and_stock(tmp_path), tmp_path / "logs")
+    servers.check_interpreter_overrides()  # nothing refused
+    said = [str(w) for w in servers.check_static() if isinstance(w, ServerWarning)]
+    assert (
+        "server 'stock': QUARK_EVAL_VLLM_PYTHON does not apply to it: the server runs from its image "
+        "(example/engine:1.0), not from an interpreter of this machine. It applies to 'patched' "
+        "(runtime.kind: subprocess), run as a process here."
+    ) in said
+    assert not any("server 'patched'" in w and "does not apply" in w for w in said)
+
+
+def test_the_engines_interpreter_variable_with_every_server_in_a_container_exits_1_before_any_work(
+    monkeypatch, tmp_path
+):
+    # The command line's side of the refusal: exit code 1 and the message, for a run and a dry run, and
+    # nothing written (QUARK-1948).
+    from click.testing import CliRunner
+
+    from quark_eval.cli import ExitCode, cli
+
+    config = tmp_path / "c.yaml"
+    out = tmp_path / "out"
+    config.write_text(
+        yaml.safe_dump(
+            {
+                "services": {
+                    "main": {
+                        "engine": {"type": "vllm", "model": "/models/m"},
+                        "runtime": {"kind": "docker", "image": "example/engine:1.0"},
+                    }
+                },
+                "workloads": [
+                    {"runtime": {"kind": "subprocess"}, "backend": "echo", "service": "main", "tasks": ["a"]}
+                ],
+                "output_dir": str(out),
+            }
+        )
+    )
+    monkeypatch.setenv(VAR, "/opt/my-vllm/bin/python")
+    for dry_run in ((), ("--dry-run",)):
+        result = CliRunner().invoke(cli, ["run", "-C", str(config), *dry_run])
+        assert result.exit_code == ExitCode.ERROR == 1, result.output
+        assert (
+            "Error: server 'main': QUARK_EVAL_VLLM_PYTHON is set, but the server runs from its image "
+            "(example/engine:1.0), not from an interpreter of this machine: QUARK_EVAL_VLLM_PYTHON applies to "
+            "runtime.kind: subprocess only. Unset it."
+        ) in " ".join(result.output.split())
+    assert not out.exists()

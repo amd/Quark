@@ -1,0 +1,17 @@
+# Harbor without a model: the oracle agent applies the task's reference solution, so this
+# checks Harbor's Docker plumbing and quark-eval's job.yaml and parsing, not the tiny model.
+# The test fills in URL and OUT.
+api_version: quark-eval/v1
+services:
+  main:
+    engine: { type: api, url: "${URL}", id: tiny }   # the oracle never calls it
+output_dir: ${OUT}
+workloads:
+  - backend: harbor
+    runtime: { kind: subprocess }
+    service: main
+    tasks: [./tests/e2e/harbor_dataset]
+    args:
+      n_attempts: 1
+      n_concurrent_trials: 1
+      agents: [{ name: oracle }]

@@ -12,6 +12,10 @@ selects the fastest evaluated configuration whose accuracy stays within the thre
 | MI325    | native, fp8, ptpc_fp8                                   |
 | MI355    | native, fp8, ptpc_fp8, mxfp4, mxfp4_fp8, mxfp6_e2m3   |
 
+MI350X and MI355X search `native`, `ptpc_fp8`, and `mxfp4` by default.
+Other supported modes remain available through `--search_configs` or
+`MixPrecisionConfig(search_modes=...)`.
+
 ## Environment Setup
 
 This workflow MUST run inside the vLLM ROCm container. The container provides the required vLLM + ROCm + PyTorch stack, which is much easier than setting the environment manually.

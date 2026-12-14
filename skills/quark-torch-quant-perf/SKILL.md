@@ -36,7 +36,7 @@ input and runtime validation
 → real quantized accuracy gate
 → [measure or optimize] baseline and quantized throughput
 → [optimize, when the target is missed] conditional TraceLens / vendor tuning /
-  GEAK → shared candidate verification and retention → optional small-kernel fusion
+  kernel optimization (Claude Code by default, or GEAK) → shared candidate verification and retention → optional small-kernel fusion
   authoring/local checks → shared verification with matched kernel-count and measured non-regression validation
 → FINAL reports
 ```
@@ -265,7 +265,23 @@ Performance intent:
 - Throughput measurement only → `--performance-mode measure`.
 - Optimization target → `--target-gain MULTIPLIER`; this implies
   `--performance-mode optimize`.
-- Explicit optimize without a target uses the CLI default target of `1.2`.
+- Optimize without a numeric target → `--performance-mode optimize`; omit
+  `--target-gain` and let the accepted candidate's roofline prediction resolve it.
+  The automatic target is `max(1.0, predicted_speedup / 1.10)`: skip kernel
+  optimization when measured gain meets it. Missing or incompatible predictions
+  use the legacy `1.2x` target; exported-checkpoint optimization keeps its `1.01x` default.
+- Explicit numeric targets take precedence and are never relaxed or capped.
+- Mixed-precision search defaults to `profile_roofline`, requiring vLLM and
+  PyTorch/Kineto GPU tracing with the ROCm profiling runtime, even in `off` or
+  `measure` mode. It uses the session's GPU, TP, concurrency, ISL and OSL.
+  `--roofline-method op_roofline` selects the
+  analytical method with the same workload. Profile failures remain failures.
+  Current predictions cover decode and are used directly against complete
+  generation measurements; prefill prediction is deferred. The 10% tolerance
+  is a stopping policy, not an error bound for this scope difference.
+- Performance remains `off` unless requested. Baseline profiling belongs to
+  profile-guided search; fixed PTQ/export and input-checkpoint paths do not
+  acquire profiling merely because profile scoring is the search default.
 
 Precision and backend intent:
 
@@ -292,7 +308,7 @@ evidence still match the current runtime fingerprint.
   not permission to stop an active task.
 - Do not infer current state from old warnings in logs.
 - Use `state.json`, terminal command output, and FINAL reports for conclusions.
-- A local GEAK result is not a final performance result.
+- A local Claude Code or GEAK kernel result is not a final performance result.
 - A patch is retained only after the managed correctness, accuracy, and
   end-to-end performance gates accept it.
 - Preserve unrelated user changes and dirty worktrees.

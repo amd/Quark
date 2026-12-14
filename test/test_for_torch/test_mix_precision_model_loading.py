@@ -44,20 +44,39 @@ def test_existing_output_recorder_is_preserved(monkeypatch):
 
 @pytest.mark.parametrize("trust", [False, True])
 @pytest.mark.parametrize("device", ["meta", "cpu"])
-def test_hf_trust_reaches_model_loading(monkeypatch, trust, device):
-    from unittest.mock import MagicMock
+@pytest.mark.parametrize("load_fails", [False, True])
+def test_hf_loading_preserves_trust_and_recorder_compatibility(monkeypatch, trust, device, load_fails):
+    import sys
+    from types import ModuleType
+
+    from transformers.utils import generic
 
     from quark.experimental.torch.mix_precision.run_helpers import load_transformers_model
     from quark.experimental.torch.roofline import model as roofline_model
     from quark.torch.utils import llm
 
-    loader = MagicMock(return_value=object() if device == "meta" else (object(), None))
+    recorder, expected_model = object(), object()
+    moved = ModuleType("transformers.utils.output_capturing")
+    moved.OutputRecorder = recorder
+
+    def loader(*args, **kwargs):
+        from transformers.utils.generic import OutputRecorder
+
+        assert OutputRecorder is recorder and kwargs["trust_remote_code"] is trust
+        if load_fails:
+            raise RuntimeError("legacy checkpoint loading failed")
+        return expected_model if device == "meta" else (expected_model, None)
+
     if device == "meta":
         monkeypatch.setattr(roofline_model, "load_model_skeleton", loader)
     else:
         monkeypatch.setattr(llm, "get_model", loader)
-    load_transformers_model("model", device_map=device, trust_remote_code=trust)
-    assert loader.call_args.kwargs["trust_remote_code"] is trust
+    monkeypatch.setitem(sys.modules, moved.__name__, moved)
+    monkeypatch.delattr(generic, "OutputRecorder", raising=False)
+    expectation = pytest.raises(RuntimeError, match="legacy checkpoint loading failed") if load_fails else nullcontext()
+    with expectation:
+        assert load_transformers_model("model", device_map=device, trust_remote_code=trust) is expected_model
+    assert not hasattr(generic, "OutputRecorder")
 
 
 @pytest.mark.parametrize(

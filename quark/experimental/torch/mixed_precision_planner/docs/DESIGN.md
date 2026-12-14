@@ -14,7 +14,7 @@ Update this file in the same PR whenever you change a contract described here.
 | Schemes | `native`, `fp8`, `ptpc_fp8`, `mxfp4_fp8`, `mxfp4`, `mxfp8_e4m3` |
 | Granularity | `fine` (one decision per Linear or per fused group) |
 | Sensitivity | `weight_mse`, `output_fisher`, `logit_kl` |
-| Search | `linear_programming` (`PuLP`/CBC) |
+| Search | `linear_programming` (HiGHS through `scipy.optimize.milp`) |
 | Budget scopes | `quantizable`, `searchable` |
 | Quality metrics | `ppl` (`hf`, `vllm`), `kl` (`hf`), `gsm8k` (`vllm`); every gate must pass |
 | Selection policies | `lowest_effective_bits` |
@@ -264,8 +264,9 @@ the algorithm up in `SEARCH_ALGORITHMS`, so `api` does not change.
 - Reuse the existing budget and cost accounting instead of re-implementing it.
 - Output must satisfy `CandidatesPayload` validation: every candidate is within budget, ranks are
   contiguous, ids are unique, and the recorded diversity constraint holds. Results must be deterministic
-  for a fixed `seed`.
-- `CandidatesPayload.solver_name` currently only accepts `"pulp_cbc"`. Widen it together with the new
+  for a fixed `seed`. `linear_programming` does not use the seed: HiGHS is deterministic and
+  `scipy.optimize.milp` exposes no random seed.
+- `CandidatesPayload.solver_name` currently only accepts `"scipy_highs"`. Widen it together with the new
   algorithm.
 - Put algorithm-specific knobs under `SearchConfig`, so they are fingerprinted into `candidates.json`.
 

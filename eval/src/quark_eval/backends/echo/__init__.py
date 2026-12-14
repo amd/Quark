@@ -36,6 +36,7 @@ print(f"echo: scored {len(tasks)} task(s)")
 
 class EchoBackend(BackendAdapter):
     name = "echo"
+    result_env = ()  # no model and no service: nothing in its environment changes a result
     layers = frozenset()
     lock = Path(__file__).parent
     info = BackendInfo(
@@ -49,7 +50,7 @@ class EchoBackend(BackendAdapter):
         return {}  # it scores task names, not a dataset
 
     def capabilities(self) -> Capabilities:
-        return Capabilities(needs_url=False)
+        return Capabilities(creates_containers=False, needs_url=False)
 
     def build_invocation(self, request: EvalRequest, wl: Workload, workdir: Path) -> Invocation:
         runner = workdir / "_echo_runner.py"

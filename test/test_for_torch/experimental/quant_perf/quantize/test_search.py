@@ -11,6 +11,7 @@ import json
 import shutil
 import sys
 from copy import deepcopy
+from dataclasses import fields
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -26,6 +27,7 @@ from quark.experimental.torch.quant_perf.quantize.search import (
     _hardware_target,
     _resolve_layer_precision_candidates,
     _search_runtime_args,
+    accept_current_search_candidate,
     search_prepared_executor,
 )
 from quark.experimental.torch.quant_perf.session.spec import Checkpoint, RuntimeContext, Spec, StageError
@@ -35,6 +37,138 @@ from .quant_artifact_fixtures import (
 )
 
 pytestmark = pytest.mark.usefixtures("isolated_gpu_visibility")
+
+
+@pytest.mark.parametrize(
+    "status,retry,change",
+    [
+        ("completed", False, None),
+        ("completed", True, None),
+        ("partial_timeout", False, None),
+        ("failed", False, None),
+        ("running", False, None),
+        ("incomplete_failure", True, None),
+        ("completed", False, "legacy_refresh"),
+        ("completed", False, "alias"),
+        ("completed", False, "source"),
+        ("completed", False, "request"),
+        ("completed", False, "args"),
+        ("completed", False, "version"),
+        ("completed", False, "profile"),
+        ("completed", False, "preparation"),
+        ("completed", False, "binding"),
+    ],
+)
+def test_search_resume_validates_runtime_only_before_new_search(tmp_path, monkeypatch, status, retry, change):
+    from dataclasses import asdict, replace
+
+    from test_for_torch.test_profile_roofline import baseline
+
+    from quark.experimental.torch.mix_precision.checkpoint_metadata import checkpoint_source_stamp
+    from quark.experimental.torch.mix_precision.config import MixPrecisionConfig
+    from quark.experimental.torch.mix_precision.quantizer import MixPrecisionQuantizer
+    from quark.experimental.torch.quant_perf.quantize import search
+    from quark.experimental.torch.roofline.profile import model_fingerprint
+
+    (tmp_path / "config.json").write_text("{}")
+    runtime = {**baseline().runtime, "environment": {"VLLM_CACHE_ROOT": "old-cache"}}
+    profile = replace(baseline(), model_fingerprint=model_fingerprint(str(tmp_path)), runtime=runtime)
+    profile_path = tmp_path / "baseline_roofline" / "profile.json"
+    profile_path.parent.mkdir()
+    profile.save(profile_path)
+    original_profile = profile_path.read_bytes()
+    candidate = {"self_attn_mode": "ptpc_fp8"}
+    config = {
+        "hardware": "mi355",
+        "max_configs": 4 if status == "failed" else 8,
+        "roofline_method": "profile_roofline",
+        "roofline_scenario": asdict(profile.scenario),
+        "roofline_profile_dir": str(profile_path.parent),
+        "roofline_runtime_env": runtime["environment"],
+    }
+    quantizer = MixPrecisionQuantizer(MixPrecisionConfig(**config))
+    context = {"method": "profile_roofline", "profile_id": profile.artifact_id, "profile_path": str(profile_path)}
+    preparation = {
+        "model_path": str(tmp_path),
+        "source_stamp": checkpoint_source_stamp(str(tmp_path)),
+        "request": quantizer._search_request(),
+        "input_runtime_args": [],
+        "metadata_source": "transformers",
+        "source_weight_bitwidth_by_layer": None,
+        "resolved_hf_trust_remote_code": True,
+        "export_route": {"file2file": False, "reason": None},
+        "roofline_context": context,
+    }
+    if change == "legacy_refresh":
+        preparation["request"].update(roofline_runtime_env={"VLLM_CACHE_ROOT": "refreshed-cache"})
+    elif change == "binding":
+        preparation["source_stamp"] = []
+    spec = _runtime_spec(tmp_path, retry_accuracy_gate=retry, roofline_method="profile_roofline")
+    ckpt = Checkpoint.fresh(spec)
+    result = {
+        "best_config": candidate,
+        "all_results": [
+            {"config": {"self_attn_mode": mode}, "metrics": {"gsm8k": 0.89}, "is_valid": mode == "ptpc_fp8"}
+            for mode in ("native", "ptpc_fp8", "mxfp4", "mxfp4_fp8")
+        ],
+        "total_configs_evaluated": 4,
+        "total_configs_available": 8,
+        "roofline_context": context,
+    }
+    ckpt.state["mix_precision_search"].update(
+        status="failed" if status == "incomplete_failure" else status,
+        termination_reason="search_execution_failed",
+        vllm_args_version=search.VLLM_ARGS_VERSION,
+        config=deepcopy(config),
+        runtime_args=[],
+        result=deepcopy(result),
+        candidate_queue=[{"config": candidate, "status": "pending"}],
+    )
+    search._persist_preparation(ckpt, preparation, str(tmp_path))
+    if change == "source":
+        (tmp_path / "config.json").write_text('{"changed": true}')
+    elif change == "alias":
+        alias = tmp_path / "alias"
+        alias.symlink_to(tmp_path, target_is_directory=True)
+        spec = replace(spec, base_model=str(alias))
+    elif change == "request":
+        config["eval_threshold"] = 1.04
+    elif change == "args":
+        ckpt.state["mix_precision_search"]["runtime_args"] = ["--changed"]
+    elif change == "version":
+        ckpt.state["mix_precision_search"]["vllm_args_version"] = -1
+    elif change == "profile":
+        replace(profile, total_time_s=profile.total_time_s * 2).save(profile_path)
+    elif change == "preparation":
+        reference = ckpt.state["mix_precision_search"]["preparation"]
+        Path(reference["path"]).write_text("{}")
+    config["roofline_runtime_env"] = {"VLLM_CACHE_ROOT": "current-cache"}
+    monkeypatch.setattr(search, "_build_mix_precision_config_kwargs", lambda _spec: deepcopy(config))
+    monkeypatch.setattr(search, "_search_runtime_args", lambda _spec: [])
+    monkeypatch.setattr(search, "_search_context_args", lambda _spec, _config, args: args)
+
+    def load_metadata(self, *args, **kwargs):
+        profile.validate_compatibility(
+            spec.base_model, profile.scenario, runtime={**runtime, "environment": self.config.roofline_runtime_env}
+        )
+        raise AssertionError("Finished search must not prepare or score candidates again")
+
+    monkeypatch.setattr(MixPrecisionQuantizer, "_load_search_metadata", load_metadata)
+    if status in {"running", "incomplete_failure"}:
+        with pytest.raises((ValueError, StageError), match="runtime mismatch"):
+            search.prepare_module_search(spec, ckpt)
+    elif change not in {None, "legacy_refresh", "alias"}:
+        with pytest.raises((ValueError, StageError)) as failure:
+            search.prepare_module_search(spec, ckpt)
+        if change == "binding":
+            assert isinstance(failure.value, StageError) and failure.value.code == "stale_search_preparation"
+    else:
+        assert search.prepare_module_search(spec, ckpt) == preparation
+        loaded = Checkpoint.load(tmp_path)
+        assert loaded.state["mix_precision_search"]["result"] == result
+        assert search.load_search_preparation(loaded.state) == preparation
+    if change != "profile":
+        assert profile_path.read_bytes() == original_profile
 
 
 def _runtime_spec(tmp_path, **overrides):
@@ -47,20 +181,112 @@ def _runtime_spec(tmp_path, **overrides):
         isl=128,
         osl=128,
         quant_strategy=None,
+        roofline_method=overrides.pop("roofline_method", "op_roofline"),
         session_dir=str(tmp_path),
         **overrides,
     )
 
 
 @pytest.mark.parametrize(
+    "kind,new_field,old_field,value",
+    [
+        ("mixed_precision", "initial_config", "kv_cache_quant", True),
+        ("session", "initial_search_config", "search_timeout_s", 1234.0),
+    ],
+)
+def test_initial_config_preserves_existing_positional_arguments(tmp_path, kind, new_field, old_field, value):
+    from quark.experimental.torch.mix_precision.config import MixPrecisionConfig
+
+    config = MixPrecisionConfig() if kind == "mixed_precision" else _runtime_spec(tmp_path)
+    args = []
+    for item in fields(config):
+        if not item.init or item.name == new_field:
+            continue
+        args.append(value if item.name == old_field else getattr(config, item.name))
+        if item.name == old_field:
+            break
+    restored = type(config)(*args)
+    assert getattr(restored, old_field) == value
+    assert getattr(restored, new_field) is None
+
+
+def test_initial_search_config_cli_roundtrip_and_public_api(tmp_path):
+    from quark.experimental.torch.quant_perf import cli
+    from quark.experimental.torch.quant_perf.quantize.search import _build_mix_precision_config_kwargs
+
+    recipe = {
+        "self_attn_mode": "fp8",
+        "dense_mlp_mode": "mxfp4",
+        "routed_moe_mode": "mxfp4",
+        "shared_expert_mode": "native",
+        "kv_cache_mode": "native",
+        "attention_mode": "native",
+    }
+    parser = cli.build_parser()
+    base_args = ["--model", str(tmp_path), "--session-dir", str(tmp_path)]
+    args = parser.parse_args(
+        [
+            *base_args,
+            "--gpu-type",
+            "mi350x",
+            "--max-search-candidates",
+            "8",
+            "--initial-search-config",
+            json.dumps(recipe),
+        ]
+    )
+    spec = cli.build_spec(args)
+    assert Spec.from_dict(spec.to_dict()).initial_search_config == recipe
+    kwargs = _build_mix_precision_config_kwargs(spec)
+    assert kwargs["initial_config"] == recipe
+    assert kwargs["max_configs"] == 8
+    Checkpoint.fresh(spec).save()
+    restored = cli._restore_compatibility_request(parser, base_args, cli.build_spec(parser.parse_args(base_args)))
+    assert restored.initial_search_config == recipe
+
+
+@pytest.mark.parametrize(
+    "recipe",
+    [
+        [],
+        {},
+        {"unknown_mode": "fp8"},
+        {"self_attn_mode": 4},
+        {"self_attn_mode": "unknown"},
+        {"kv_cache_mode": "mxfp4"},
+        {"attention_mode": "mxfp4"},
+    ],
+)
+def test_initial_search_config_rejects_invalid_recipe(tmp_path, recipe):
+    with pytest.raises(ValueError, match="initial_search_config"):
+        _runtime_spec(tmp_path, initial_search_config=recipe)
+
+
+@pytest.mark.parametrize(
     "changed",
-    [None, "interrupted", "advanced", "checkpoint", "source", "request", "config", "runtime", "records", "version"],
+    [
+        None,
+        "interrupted",
+        "advanced",
+        "checkpoint",
+        "source",
+        "request",
+        "config",
+        "runtime",
+        "records",
+        "version",
+        "legacy",
+    ],
 )
 def test_accuracy_retry_restores_finished_search_without_rescreening(tmp_path, monkeypatch, changed):
     from quark.experimental.torch.quant_perf.quantize import search
 
     spec = _runtime_spec(tmp_path, retry_accuracy_gate=True, max_search_candidates=2)
-    preparation = {"model_path": str(tmp_path), "source_stamp": [["config.json", 2, 1]], "request": {}}
+    preparation = {
+        "model_path": str(tmp_path),
+        "source_stamp": search.checkpoint_source_stamp(str(tmp_path)),
+        "request": {},
+    }
     candidate = {"routed_moe_mode": "mxfp4"}
     checkpoint = tmp_path / "archived_export"
     write_valid_quant_checkpoint(checkpoint)
@@ -78,6 +304,8 @@ def test_accuracy_retry_restores_finished_search_without_rescreening(tmp_path, m
     ckpt = Checkpoint.fresh(spec)
     ckpt.state["day0"] = {"bindings": {"search": "new-runtime"}, "history": [archived]}
     current = deepcopy(preparation)
+    if changed == "legacy":
+        completed["preparation"].pop("source_stamp")
     if changed in {"source", "request"}:
         current["source_stamp" if changed == "source" else "request"] = "changed"
     elif changed in {"config", "runtime", "version"}:
@@ -98,7 +326,7 @@ def test_accuracy_retry_restores_finished_search_without_rescreening(tmp_path, m
 
     monkeypatch.setattr(search, "prepare_module_search", prepare)
     monkeypatch.setattr(search, "_search_runtime_args", lambda _spec: [])
-    if changed in {None, "interrupted"}:
+    if changed in {None, "interrupted", "legacy"}:
         monkeypatch.setattr(
             search, "_mix_precision_api", lambda: pytest.fail("a valid export must bypass search/export")
         )
@@ -627,6 +855,7 @@ def test_completed_search_skips_incompatible_recipes_for_required_export_route(
     from quark.experimental.torch.mix_precision import quantizer as implementation
     from quark.experimental.torch.quant_perf.quantize import search
 
+    monkeypatch.setattr(search, "_search_preparation_config", lambda spec, state: {})
     monkeypatch.setattr(search, "_search_context_args", lambda _spec, _config, args: args)
 
     candidate = {"self_attn_mode": "native", "routed_moe_mode": "mxfp4", "kv_cache_mode": "native"}
@@ -679,6 +908,7 @@ def test_completed_search_skips_incompatible_recipes_for_required_export_route(
         "mix_precision_search": {
             "status": "completed",
             "config": {},
+            "preparation": {"model_path": str(tmp_path), "input_runtime_args": []},
             "runtime_args": [],
             "vllm_args_version": search.VLLM_ARGS_VERSION,
             "result": {"total_configs_evaluated": 5, "resolved_hf_trust_remote_code": False},
@@ -727,11 +957,10 @@ def test_default_layer_precision_candidates_are_arch_aware_and_exclude_mxfp6():
     ]
     assert _resolve_layer_precision_candidates(None, "mi355") == [
         "native",
-        "fp8",
         "ptpc_fp8",
         "mxfp4",
-        "mxfp4_fp8",
     ]
+    assert _resolve_layer_precision_candidates(None, "mi350x") == ["native", "ptpc_fp8", "mxfp4"]
 
 
 def test_explicit_layer_precision_candidates_win_verbatim():
@@ -877,6 +1106,11 @@ def test_mix_precision_config_mapping_preserves_quant_perf_contract(day0):
 
     spec = SimpleNamespace(
         gpu_type="mi355x",
+        roofline_method="op_roofline",
+        tp=2,
+        bench_concurrency=64,
+        isl=8192,
+        osl=1024,
         accuracy_gap=0.05,
         search_gsm8k_num_samples=64,
         gsm8k_num_samples=200,
@@ -892,6 +1126,7 @@ def test_mix_precision_config_mapping_preserves_quant_perf_contract(day0):
 
     config = search._build_mix_precision_config_kwargs(spec)
     assert not MixPrecisionConfig(**config).skip_baseline_eval
+    del config["roofline_method"], config["roofline_scenario"]
 
     assert config == {
         "checkpoint_adapter_path": "",
@@ -924,6 +1159,27 @@ def test_mix_precision_config_mapping_preserves_quant_perf_contract(day0):
         "file2file_quantization": False,
         "hf_trust_remote_code": True,
         "use_model_weight_name_mapper": day0,
+    }
+
+
+@pytest.mark.parametrize("method", ["profile_roofline", "op_roofline"])
+def test_both_roofline_methods_use_performance_workload(tmp_path, method, mock_vllm_parser):
+    from quark.experimental.torch.quant_perf.quantize import search
+
+    vllm_args = ["--tensor-parallel-size=2"]
+    mock_vllm_parser((vllm_args, {"tensor_parallel_size": 2}))
+    spec = _runtime_spec(tmp_path, roofline_method=method, bench_concurrency=32, vllm_extra_args=vllm_args)
+    kwargs = search._build_mix_precision_config_kwargs(spec)
+
+    assert kwargs["roofline_method"] == method
+    assert kwargs["roofline_scenario"] == {
+        "gpu_type": "mi355x",
+        "num_gpus": 2,
+        "batch_size": 32,
+        "isl": 128,
+        "osl": 128,
+        "include_prefill": False,
+        "kv_cache_dtype": "auto",
     }
 
 
@@ -963,6 +1219,10 @@ def test_native_and_fp8_kv_cache_maps_to_public_boolean():
 
     spec = SimpleNamespace(
         gpu_type="mi355x",
+        tp=1,
+        bench_concurrency=64,
+        isl=1024,
+        osl=1024,
         accuracy_gap=0.03,
         gsm8k_num_samples=20,
         num_calib_data=8,
@@ -1466,6 +1726,27 @@ def test_advancing_search_candidate_persists_real_gate_rejection():
     assert state["best_candidate"] == {"mlp_mode": "mxfp4"}
 
 
+def test_accepting_repaired_search_candidate_updates_its_exact_queue_entry():
+    candidate = {"routed_moe_mode": "mxfp4"}
+    rejected_gate = {"passed": False, "candidate": candidate}
+    queue = [{"config": candidate, "status": "rejected", "real_gate": rejected_gate}]
+    queue.append({"config": {"routed_moe_mode": "ptpc_fp8"}, "status": "pending"})
+    state = {
+        "best_candidate": candidate,
+        "mix_precision_search": {"candidate_queue": queue, "candidate_cursor": 1},
+        "accuracy_attempts": [rejected_gate],
+    }
+    verified_gate = {"passed": True, "candidate": candidate}
+
+    accept_current_search_candidate(state, attempt=verified_gate)
+
+    assert state["mix_precision_search"]["candidate_cursor"] == 0
+    assert queue[0]["status"] == "accepted"
+    assert queue[0]["real_gate"] == verified_gate
+    assert state["accuracy_attempts"] == [rejected_gate]
+    assert queue[1]["status"] == "pending"
+
+
 def test_advancing_load_failure_prefers_minimal_config_change():
     from quark.experimental.torch.quant_perf.quantize import search
 
@@ -1687,6 +1968,10 @@ def test_persisted_search_reexports_preprocessed_model_without_repeating_search(
 
     spec = SimpleNamespace(
         gpu_type="mi355x",
+        tp=1,
+        bench_concurrency=64,
+        isl=1024,
+        osl=1024,
         accuracy_gap=0.05,
         gsm8k_num_samples=20,
         num_calib_data=8,
@@ -1817,13 +2102,9 @@ def test_persisted_search_reexports_preprocessed_model_without_repeating_search(
     assert calls["exports"] == [result.best_config, result.best_config]
     assert ckpt.state["mix_precision_search"]["status"] == persisted_status
 
-    def fail_preparation(*args, **kwargs):
-        raise ValueError("re-preparation failed")
-
     with monkeypatch.context() as failure:
         failure.setattr(search, "load_search_preparation", lambda state: None)
-        failure.setattr(MixPrecisionQuantizer, "prepare_search", fail_preparation)
-        with pytest.raises(ValueError, match="re-preparation failed"):
+        with pytest.raises(StageError, match="preparation is missing"):
             search.prepare_module_search(spec, ckpt, quantizer=MixPrecisionQuantizer(None), require_match=True)
     saved = ckpt.state["mix_precision_search"]
     saved_version = saved.pop("vllm_args_version")
@@ -1948,6 +2229,7 @@ def test_fallback_export_preserves_rejected_checkpoint_when_space_is_insufficien
             MixPrecisionQuantizer=MixPrecisionQuantizer,
         ),
     )
+    monkeypatch.setattr(search, "_search_preparation_config", lambda spec, state: {})
     monkeypatch.setattr(search, "_empty_all_cuda_caches", lambda: None)
     monkeypatch.setattr(
         search.shutil,
@@ -1967,6 +2249,10 @@ def test_fallback_export_preserves_rejected_checkpoint_when_space_is_insufficien
             "mix_precision_search": {
                 "status": "completed",
                 "config": {},
+                "preparation": {
+                    "model_path": spec.base_model,
+                    "input_runtime_args": search._search_runtime_args(spec),
+                },
                 "runtime_args": search._search_runtime_args(spec),
                 "vllm_args_version": search.VLLM_ARGS_VERSION,
                 "candidate_cursor": 1,

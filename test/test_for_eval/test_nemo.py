@@ -29,7 +29,10 @@ def _run(registry, request):
 def _one(wl, url="http://h/v1", api_key=None):
     engine = {"type": "api", "url": url, "id": "M", **({"api_key": api_key} if api_key else {})}
     r = EvalRequest.model_validate(
-        {"services": {"m": {"engine": engine}}, "workloads": [{"backend": "nemo", "service": "m", **wl}]}
+        {
+            "services": {"m": {"engine": engine}},
+            "workloads": [{"runtime": {"kind": "subprocess"}, "backend": "nemo", "service": "m", **wl}],
+        }
     )
     return r, r.workloads[0]
 
@@ -46,7 +49,7 @@ def _config(phase, tmp_path):
 
 
 def _check(args, tasks=("gsm8k",)):
-    NemoBackend().check(Workload(backend="nemo", tasks=list(tasks), args=args), None)
+    NemoBackend().check(Workload(runtime={"kind": "subprocess"}, backend="nemo", tasks=list(tasks), args=args), None)
 
 
 # ---- config mode -------------------------------------------------------------------
@@ -212,8 +215,8 @@ def test_quick_flags_point_to_their_config_mode_place(flag, where):
     [
         ({"benchmarks": [{"name": "mmlu"}]}, "benchmarks \\['mmlu'\\] are not in tasks"),
         ({"benchmarks": [{"name": "gsm8k"}, {"name": "gsm8k"}]}, "must be unique"),
-        ({"benchmarks": [{"name": "gsm8k", "max_problem": 3}]}, "args.benchmarks.0.max_problem"),
-        ({"benchmarks": [{"name": "gsm8k", "fewshot": "5"}]}, "args.benchmarks.0.fewshot"),
+        ({"benchmarks": [{"name": "gsm8k", "max_problem": 3}]}, "args.benchmarks\\[0\\].max_problem"),
+        ({"benchmarks": [{"name": "gsm8k", "fewshot": "5"}]}, "args.benchmarks\\[0\\].fewshot"),
         ({"services": {"model": {"url": "http://x"}}}, "args.services.model: 'url' is set by quark-eval"),
         ({"services": {"model": {"generation": {"temperature": 3.0}}}}, "temperature"),
         ({"output": {"dir": "/elsewhere"}}, "args.output: 'dir' is set by quark-eval"),

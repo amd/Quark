@@ -1,0 +1,14 @@
+# echo in a container of a plain Python image whose Hugging Face cache is a directory of this machine
+# that no runtime.volumes entry mounts: refused before any work, naming the volume to add. The test
+# fills in URL, MODEL, OUT, BACKEND_IMAGE and UNMOUNTED.
+api_version: quark-eval/v1
+services:
+  main:
+    engine: { type: api, url: "${URL}", id: "${MODEL}" }
+output_dir: ${OUT}
+workloads:
+  - id: unmounted
+    backend: echo
+    service: main
+    tasks: [a]
+    runtime: { kind: docker, image: "${BACKEND_IMAGE}", environment: image, env: { HF_HOME: "${UNMOUNTED}" } }

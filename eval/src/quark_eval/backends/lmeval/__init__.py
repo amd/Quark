@@ -135,6 +135,7 @@ class LmEvalArgs(BackendArgs):
 
 class LmEvalBackend(BackendAdapter):
     name = "lm-eval"
+    result_env = ("LMEVAL_*",)  # lm-eval's own settings go by its name
     layers = frozenset({Layer.BENCHMARK})
     lock = Path(__file__).parent
     accelerated = True  # in-process models run on the machine's GPU
@@ -168,7 +169,7 @@ class LmEvalBackend(BackendAdapter):
 
     def capabilities(self) -> Capabilities:
         # in-process hf (no URL) OR served local-completions; a URL is never required.
-        return Capabilities(needs_url=False)
+        return Capabilities(creates_containers=False, needs_url=False)
 
     def accelerator_for(self, wl: Workload, svc: ServiceConfig | None) -> Accelerator:
         model = _model(svc, svc.endpoint if svc else None, LmEvalArgs.parse(wl))

@@ -38,17 +38,34 @@ Diagnostic Commands below.
 
 ## Supported version ranges
 
-Several failure modes are version mismatches, so keep these at hand:
+Several failure modes are version mismatches. The supported ranges move with each Quark release, so
+read them from the installed `amd-quark` instead of asserting them from memory. `onnx` is a base
+requirement; `onnxruntime` is declared only by the `cli` extra, and its range applies to every
+variant (`onnxruntime`, `onnxruntime-gpu`, `onnxruntime_rocm`):
 
-| Package | Supported range |
-|---------|-----------------|
-| `onnx` | `>=1.21.0, <=1.22.0` |
-| `onnxruntime*` | `>=1.22.2, <=1.25.1` |
-| Python | 3.11, 3.12, 3.13 (not 3.14+) |
+```bash
+python3 - <<'PY'
+import re
+from importlib.metadata import PackageNotFoundError, metadata, requires
 
-These move with each Quark release. When the installed `amd-quark` disagrees, it wins — resolve the
-real pins with `pip show amd-quark` / `pip install --dry-run "amd-quark[onnx]"` rather than
-asserting a range from memory.
+try:
+    print("Requires-Python:", metadata("amd-quark")["Requires-Python"])
+    lines = requires("amd-quark") or []
+except PackageNotFoundError:
+    lines = []
+    print("amd-quark: not installed")
+for line in lines:
+    if re.split(r"[^\w.-]", line, maxsplit=1)[0].lower() in {"onnx", "onnxruntime"}:
+        print(line)
+PY
+```
+
+"Within the declared range" below means these ranges. When `amd-quark` is not installed, read the
+same metadata from the release that would be installed, without changing anything:
+`python3 -m pip install --dry-run --no-deps --ignore-installed --quiet --report - "amd-quark"`
+prints JSON whose `install[0].metadata` holds `requires_python` and `requires_dist`. On an
+unsupported Python that dry run fails instead, and pip's error names the `Requires-Python` it
+rejected. Do not substitute a range from memory.
 
 ## Outputs
 
@@ -112,21 +129,21 @@ The markdown report:
 |-------|-------------|-----|
 | `ModuleNotFoundError: No module named 'quark'` | Quark not installed or wrong Python env | `pip install amd-quark` or activate correct conda env |
 | `ModuleNotFoundError: No module named 'onnxruntime'` | ONNX Runtime not installed | Install the single ORT variant matching the accelerator (see the EP table below) |
-| `ModuleNotFoundError: No module named 'onnx'` | `onnx` package not installed | `pip install "onnx>=1.21.0,<=1.22.0"` |
+| `ModuleNotFoundError: No module named 'onnx'` | `onnx` package not installed | Install `onnx` within the declared range |
 | `ImportError: quark.onnx.operators.custom_ops` / compile failure | Missing C++ compiler (Linux `g++`, Windows VS 2022) or `ROCM_PATH`/`CUDA_HOME` unset for GPU build | `apt install g++` (Linux), install VS 2022 (Windows), `export ROCM_PATH=/opt/rocm` or `export CUDA_HOME=/usr/local/cuda` |
 | Both `onnxruntime` and `onnxruntime-gpu` (or `_rocm`) installed | Variant collision — wrong EP loads | `pip uninstall -y onnxruntime onnxruntime-gpu onnxruntime_rocm`, then reinstall the single correct variant |
-| `onnx` schema / `opset` errors at import | `onnx` outside the supported range | Pin within `>=1.21.0,<=1.22.0` |
-| `onnxruntime` ABI / symbol errors when loading custom ops | ORT version outside the supported range (custom ops built against a different ABI) | Reinstall ORT within `>=1.22.2,<=1.25.1`, then re-trigger custom-ops compile |
+| `onnx` schema / `opset` errors at import | `onnx` outside the supported range | Reinstall `onnx` within the declared range |
+| `onnxruntime` ABI / symbol errors when loading custom ops | ORT version outside the supported range (custom ops built against a different ABI) | Reinstall ORT within the declared range, then re-trigger custom-ops compile |
 
 ### ONNX Runtime / Execution Provider Errors
 
 | Error | Likely Cause | Fix |
 |-------|-------------|-----|
 | `get_available_providers()` lacks `CUDAExecutionProvider` | CPU `onnxruntime` installed on a CUDA box | Reinstall `onnxruntime-gpu` |
-| `get_available_providers()` lacks `ROCMExecutionProvider` on ROCm 6.x | Wrong variant (need `onnxruntime_rocm` from AMD Artifactory) | Reinstall `onnxruntime_rocm` |
+| `get_available_providers()` lacks `ROCMExecutionProvider` on ROCm 6.x | Wrong variant (need `onnxruntime_rocm`, which has no PyPI build) | Reinstall `onnxruntime_rocm` |
 | `ROCMExecutionProvider` missing on ROCm 7.x | **By design** — ROCm 7.x falls back to CPU `onnxruntime` (build incompatibility) | Document the CPU-only fallback; do not attempt a ROCm wheel install |
 | Silent CPU fallback (no GPU utilization during calibration) | EP not requested or unavailable | Pass `execution_providers=['CUDAExecutionProvider']` / `['ROCMExecutionProvider']` explicitly; verify with `get_available_providers()` |
-| `Failed to load library libonnxruntime_providers_cuda.so` | CUDA toolkit version mismatch with `onnxruntime-gpu` build | Match `onnxruntime-gpu` to the system CUDA major (CUDA 11 → Azure DevOps index; CUDA 12/13 → pypi default) |
+| `Failed to load library libonnxruntime_providers_cuda.so` | CUDA toolkit version mismatch with `onnxruntime-gpu` build, or CUDA / cuDNN missing from the system when it was installed without its `[cuda,cudnn]` extras | Match `onnxruntime-gpu` to the system CUDA major (PyPI wheels target CUDA 12 up to 1.26.x and CUDA 13 from 1.27.0; other CUDA majors come from the `onnxruntime-cuda-<MAJOR>` feeds) |
 | `RuntimeError: ... onnxruntime::rocm::...` | ROCm driver / library mismatch | Verify `rocm-smi` matches the wheel's ROCm version |
 
 ### Custom Op Errors
@@ -209,10 +226,14 @@ Several fixes above end in "install the correct variant". That mapping is:
 | Detected accelerator | Variant | Expected EP |
 |---|---|---|
 | CPU only | `onnxruntime` | `CPUExecutionProvider` |
-| CUDA 12.x / 13.x | `onnxruntime-gpu` (default PyPI) | `CUDAExecutionProvider` |
-| CUDA 11.x | `onnxruntime-gpu` from the CUDA-11 index | `CUDAExecutionProvider` |
-| ROCm 6.x | `onnxruntime_rocm` (AMD Artifactory wheel) | `ROCMExecutionProvider` |
-| ROCm 7.x+ | `onnxruntime` (CPU variant) | `CPUExecutionProvider` only, by design |
+| CUDA 13.x | `onnxruntime-gpu` 1.27.0 or newer from PyPI | `CUDAExecutionProvider` |
+| CUDA 12.x | `onnxruntime-gpu` up to 1.26.x from PyPI, or 1.27.0 or newer from the `onnxruntime-cuda-12` feed | `CUDAExecutionProvider` |
+| CUDA 11.x | `onnxruntime-gpu` from the `onnxruntime-cuda-11` feed | `CUDAExecutionProvider` |
+| ROCm 6.x on Linux | `onnxruntime_rocm`; no PyPI build, only a wheel or index the user supplies | `ROCMExecutionProvider` |
+| ROCm 7.x+, or an AMD GPU on Windows | `onnxruntime` (CPU variant) | `CPUExecutionProvider` only, by design |
+
+The feeds are `https://aiinfra.pkgs.visualstudio.com/PublicPackages/_packaging/onnxruntime-cuda-<MAJOR>/pypi/simple/`.
+Pick the version within the declared range.
 
 Never leave two `onnxruntime*` variants installed at once.
 
@@ -316,13 +337,15 @@ CUDAExecutionProvider is not in the list of available providers` raised from
   `['CPUExecutionProvider']`.
 - `nvidia-smi` reports a healthy CUDA 12.4 driver and an idle GPU.
 
-**Fix** — reinstall the correct variant for the CUDA 12 path:
+**Fix** — reinstall the correct variant for the CUDA 12 path. Pin a version within the declared
+range: 1.23.2 here, which as a release before 1.27.0 has a PyPI wheel that targets CUDA 12. An
+unpinned install would pull a CUDA 13 wheel that cannot load on this driver:
 
 ```bash
 pip uninstall -y onnxruntime onnxruntime-gpu onnxruntime_rocm
-pip install --no-cache-dir onnxruntime-gpu
+pip install --no-cache-dir "onnxruntime-gpu==1.23.2"
 python -c "import onnxruntime as ort; print(ort.get_available_providers())"   # expect CUDAExecutionProvider present
-python -c "import quark.onnx.operators.custom_ops"                            # recompile against new ORT
+python -c "import quark.onnx.operators.custom_ops"                            # confirm the custom ops still load
 ```
 
 **Prevention** — detect the accelerator and pick the ORT variant from it before the first
@@ -358,5 +381,6 @@ dependencies of this skill:
 - `quark/onnx/operators/custom_ops/build_custom_ops.py`
 - `quark/onnx/quantizers/registry.py`
 - `docs/source/install.rst`
+- `tools/ci/install_onnxruntime.sh`
 - `docs/source/onnx/basic_usage_onnx.rst`
 - `docs/source/onnx/gpu_usage_guide.rst`

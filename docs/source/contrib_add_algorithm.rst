@@ -30,7 +30,7 @@ Historically, adding a quantization algorithm to Quark meant editing three core 
 * ``quark/torch/algorithm/api.py`` — a ``PROCESSOR_MAP`` entry so the algorithm is dispatched.
 
 Three files owned by the Quark Core Team, edited for every algorithm, by every author. The ONNX
-backend has the same problem in its own files: an ``ALGO_NAME_TO_CLASS`` entry, an ``include_*``
+backend had the same problem in its own files: an ``ALGO_NAME_TO_CLASS`` entry, an ``include_*``
 flag, and an ``apply_*`` wrapper with a dispatch branch.
 
 ``QuarkAlgorithm`` folds all of these contributions into the processor class you were writing
@@ -171,8 +171,8 @@ model-in, model-out sequence of passes rather than an in-place rewrite.
 returns the transformed ``onnx.ModelProto``, even if it edited the graph in place. The pass checks:
 anything that is not an ``onnx.ModelProto`` is rejected with an error naming your algorithm.
 
-**Set** ``stage``. It replaces the ``include_*`` flag and the ``if``/``elif`` branch a built-in ONNX
-algorithm needs, and an ONNX algorithm has to have one: each pass dispatches only the algorithms
+**Set** ``stage``. It replaces the ``include_*`` flag and the ``if``/``elif`` branch an ONNX
+algorithm used to need, and an ONNX algorithm has to have one: each pass dispatches only the algorithms
 carrying its own stage, so ``register`` rejects an ONNX algorithm that leaves it unset rather than
 let it be skipped by both passes.
 
@@ -199,9 +199,6 @@ let it be skipped by both passes.
 On ONNX, ``self.model`` is an ``OnnxPipelineModel``, in both passes. ``model.model`` is the
 model as of now --- the float model in the pre-quant pass, the quantized one in the post-quant pass
 --- and ``apply`` returns the transformed ``ModelProto``; the pass rebinds ``model.model`` to it.
-``model.extra_options`` is the run's ``extra_options`` as ``quantize_static`` normalized them, which
-the built-in algorithms read their settings from; your algorithm reads its own settings from its
-config.
 
 **A post-quant algorithm also reads what quantization produced.** ONNX quantizes the weights
 themselves, so neither the float model nor the calibration ranges can be recovered from the
@@ -235,7 +232,7 @@ in the order the user listed them. To run after other algorithms, list their nam
 
     class MyPostQuantProcessor(QuarkAlgorithm):
         ...
-        dependencies = ("legacy_gptq",)
+        dependencies = ("gptq",)
 
 Each pass runs the algorithms the config requests in an order their dependencies allow; a dependency
 the config does not request is skipped. Dependencies are not transitive: if ``A`` depends on ``B``
@@ -244,15 +241,17 @@ and ``B`` on ``C``, a config requesting ``A`` and ``C`` without ``B`` runs ``A``
 A dependency that names no registered algorithm is logged as a warning when the algorithm runs,
 since a misspelled name would otherwise order nothing. ``ALGORITHM_REGISTRY.register`` raises if
 the dependencies leave no valid order --- a cycle, or a pre-quant algorithm that depends on a
-post-quant one --- so the module that registers such an algorithm fails to import.
+post-quant one --- so the module that registers such an algorithm fails to import. In a config
+file it is the same one list: a ``{"name": ...}`` entry is looked up in ``ALGORITHM_REGISTRY``.
 
-The built-in ONNX algorithms are registered as ``legacy_cle``, ``legacy_smooth_quant``,
-``legacy_quarot``, ``legacy_gptq``, ``legacy_bias_correction``, ``legacy_auto_mixprecision`` and
-``legacy_fast_finetune``. These names will change as the built-ins are rewritten as native
-algorithms, so a dependency on one is worth revisiting at each release.
-
-In a config file it is the same one list: a ``{"name": ...}`` entry is looked up in
-``ALGORITHM_REGISTRY`` first and falls back to Quark's built-in algorithms.
+Quark's built-in ONNX algorithms are registered the same way, in
+``quark/onnx/algorithm/builtin.py``, under the names ``cle``, ``smooth_quant``, ``quarot``,
+``gptq``, ``bias_correction``, ``auto_mixprecision``, ``adaround`` and ``adaquant``. Those names are
+taken, and they are the names to list in ``dependencies``. Each built-in takes its arguments from
+its own config (``CLEConfig``, ``GPTQConfig``, ...) and from nothing else: the legacy ``include_*``
+arguments and algorithm keys of ``extra_options`` are converted to those configs before any
+algorithm runs, by ``quark/onnx/quantization/config/legacy_arguments.py``. A new algorithm needs no
+entry there --- it has no legacy arguments to convert.
 
 .. _a_worked_example:
 

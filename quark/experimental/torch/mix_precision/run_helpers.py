@@ -24,6 +24,7 @@ from .config import (
     get_partition_mode,
     normalize_quant_mode,
 )
+from .hardware import get_hardware_info
 from .model_loading import _isolate_vllm_configs, _transformers_output_recorder_compatibility
 from .moe_backend import split_moe_backend_args
 from .utils import categorize_layers, create_qconfig_from_quant_config
@@ -38,6 +39,16 @@ ROOFLINE_ISL: int = 8192
 ROOFLINE_OSL: int = 1024
 
 
+def _op_roofline_workload(scenario: dict[str, Any] | None) -> dict[str, Any]:
+    """Keep standalone defaults while honoring a caller's scoring workload."""
+    scenario = scenario or {}
+    return {
+        "score_batch": scenario.get("batch_size", ROOFLINE_SCORE_BATCH),
+        "isl": scenario.get("isl", ROOFLINE_ISL),
+        "osl": scenario.get("osl", ROOFLINE_OSL),
+    }
+
+
 @dataclass(frozen=True)
 class _HardwareSearchPolicy:
     """Hardware-specific inputs for the shared roofline search algorithm."""
@@ -47,18 +58,10 @@ class _HardwareSearchPolicy:
     other_layer_mode: str = "native"
 
 
-_HARDWARE_SEARCH_POLICIES: dict[HardwareTarget, _HardwareSearchPolicy] = {
-    HardwareTarget.MI300: _HardwareSearchPolicy(gpu_type="mi300x", anchor_mode="ptpc_fp8"),
-    HardwareTarget.MI325: _HardwareSearchPolicy(gpu_type="mi325x", anchor_mode="ptpc_fp8"),
-    HardwareTarget.MI355: _HardwareSearchPolicy(gpu_type="mi355x", anchor_mode="mxfp4", other_layer_mode="ptpc_fp8"),
-}
-
-
 def _get_hardware_search_policy(hardware: HardwareTarget | str) -> _HardwareSearchPolicy:
     """Return the roofline policy for a supported hardware target."""
-    if isinstance(hardware, str):
-        hardware = HardwareTarget(hardware.lower())
-    return _HARDWARE_SEARCH_POLICIES[hardware]
+    info = get_hardware_info(hardware)
+    return _HardwareSearchPolicy(info.roofline_gpu_type, info.anchor_mode, info.other_layer_mode)
 
 
 def extract_tp_from_vllm_args(vllm_cli_args: list[str]) -> int:
@@ -80,7 +83,8 @@ def load_transformers_model(
 
         # QConfig probing needs logical layer shapes, not packed checkpoint
         # storage (e.g. DeepSeek V4's FP4 experts inside HF FP8Experts).
-        return load_model_skeleton(model_path, trust_remote_code=trust_remote_code)
+        with _transformers_output_recorder_compatibility():
+            return load_model_skeleton(model_path, trust_remote_code=trust_remote_code)
 
     if isinstance(torch_dtype, torch.dtype):
         dtype_map = {

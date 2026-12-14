@@ -1330,7 +1330,31 @@ def test_prepare_kernel_patch_names_the_launcher_when_the_target_is_untouched(tm
     )
 
     assert not preparation.accepted
-    assert "or its launcher/config (aiter/ops/launch.py)" in preparation.reason
+    assert "or its launcher, config or companion sources (aiter/ops/launch.py)" in preparation.reason
+
+
+def test_prepare_kernel_patch_accepts_a_patch_that_only_edits_a_companion_source(tmp_path):
+    repo, kernel = _tracked_kernel_repo(tmp_path)
+    support = kernel.with_name("support.py")
+    support.write_text("VALUE = 1\n")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "support"],
+        check=True,
+    )
+    patch = tmp_path / "support.diff"
+    patch.write_text(
+        "diff --git a/home/geak/workspace/support.py b/./support.py\n"
+        "--- a/home/geak/workspace/support.py\n+++ b/./support.py\n@@ -1 +1 @@\n-VALUE = 1\n+VALUE = 2\n"
+    )
+    companion = support.relative_to(repo).as_posix()
+
+    preparation = prepare_kernel_patch(
+        str(patch), str(kernel), str(repo), explicitly_allowed_files=("aiter/ops/launch.py", companion)
+    )
+
+    assert preparation.accepted, preparation.reason
+    assert preparation.changed_files == (companion,)
 
 
 def test_prepare_kernel_patch_rejects_sources_outside_the_repo(tmp_path):

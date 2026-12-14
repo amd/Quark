@@ -206,6 +206,35 @@ def _generated_cache_roots(spec: Spec) -> tuple[Path, ...]:
     return tuple(dict.fromkeys(Path(root).resolve() for root in roots if root and Path(root).is_dir()))
 
 
+def _explicit_patch_files(
+    resolution: dict[str, Any],
+    source_repo: str,
+    candidate_path: Path,
+) -> tuple[list[str], dict[str, Any]]:
+    """Repository-relative files a kernel patch may edit besides its kernel (launcher, config and
+    companion sources), and each one's path in the candidate worktree, keyed like ``resolution``."""
+    root = Path(source_repo).resolve()
+
+    def relative(value: Any) -> str:
+        try:
+            return Path(str(value)).resolve().relative_to(root).as_posix()
+        except ValueError:
+            return ""
+
+    explicit: list[str] = []
+    in_candidate: dict[str, Any] = {}
+    for field in ("launcher_source_file", "config_file"):
+        path = relative(resolution[field]) if resolution.get(field) else ""
+        if path:
+            explicit.append(path)
+            in_candidate[field] = str(candidate_path / path)
+    companions = [path for path in map(relative, resolution.get("companion_source_files") or ()) if path]
+    if companions:
+        explicit.extend(companions)
+        in_candidate["companion_source_files"] = [str(candidate_path / path) for path in companions]
+    return explicit, in_candidate
+
+
 class OptimizationService:
     def __init__(
         self,
@@ -751,21 +780,9 @@ class OptimizationService:
                 relative_source = Path(source_file).resolve().relative_to(Path(source_repo).resolve())
                 candidate_source = str(candidate.path / relative_source)
                 resolution_dict = resolution.to_dict()
-                explicit_patch_files = []
-                candidate_companions = {}
-                for field in (
-                    "launcher_source_file",
-                    "config_file",
-                ):
-                    value = str(resolution_dict.get(field) or "")
-                    if not value:
-                        continue
-                    try:
-                        relative = Path(value).resolve().relative_to(Path(source_repo).resolve())
-                    except ValueError:
-                        continue
-                    explicit_patch_files.append(str(relative).replace(os.sep, "/"))
-                    candidate_companions[field] = str(candidate.path / relative)
+                explicit_patch_files, candidate_companions = _explicit_patch_files(
+                    resolution_dict, source_repo, candidate.path
+                )
                 source_binding = dict(resolution_dict)
                 source_binding.update(
                     {

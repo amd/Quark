@@ -57,7 +57,7 @@ if ((Get-FileHash $uvZip -Algorithm SHA256).Hash -ne $digest) { throw "uv $uvVer
 Expand-Archive $uvZip -DestinationPath (Join-Path $root "uv") -Force
 $uv = Join-Path $root "uv\uv.exe"
 $venv = Join-Path $root "venv"
-Invoke-Native $uv venv --quiet --managed-python --python 3.12 $venv
+Invoke-Native $uv venv --quiet --managed-python --python 3.14 $venv
 $python = Join-Path $venv "Scripts\python.exe"
 Invoke-Native $uv pip install --quiet --python $python -e ".[dev]" huggingface_hub
 

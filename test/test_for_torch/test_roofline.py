@@ -7,8 +7,10 @@
 from __future__ import annotations
 
 import copy
+import fnmatch
 import importlib.util
 import json
+import re
 import sys
 from dataclasses import replace
 
@@ -108,7 +110,8 @@ def test_json_file_dict_and_qconfig_produce_identical_results(tmp_path):
     assert load_quant_config({"quantization_config": config.to_dict()}).to_dict() == config.to_dict()
 
 
-def test_resolution_matches_actual_quark_and_does_not_mutate_config():
+@pytest.mark.parametrize("exported", [False, True])
+def test_resolution_matches_actual_quark_and_does_not_mutate_config(exported):
     model = dense_model()
     # Exact-name wins even when a glob is inserted first; first matching glob
     # wins among globs; empty configs replace (not merge with) global config.
@@ -121,7 +124,7 @@ def test_resolution_matches_actual_quark_and_does_not_mutate_config():
     before = copy.deepcopy(config.to_dict())
     actual = {}
     setup_config_per_layer(copy.deepcopy(config), dict(model.named_modules()), actual)
-    resolver = LayerConfigResolver(config)
+    resolver = LayerConfigResolver(config, exported=exported)
     for name, module in model.named_modules():
         if isinstance(module, nn.Linear):
             assert resolver.resolve(name, ("torch.nn.modules.linear.Linear",)) == actual[name]
@@ -133,7 +136,71 @@ def test_resolution_matches_actual_quark_and_does_not_mutate_config():
     assert config.to_dict() == before
 
 
-def test_exclusion_and_kv_override_match_quark():
+@pytest.mark.parametrize("excluded", [True, False])
+def test_exported_exact_exclusions_do_not_scan_unrelated_layer_names(monkeypatch, excluded):
+    excluded_names = [f"layers.0.mlp.experts.{index}.up_proj" for index in range(10000)]
+    global_config = get_layer_config("ptpc_fp8")
+    config = QConfig(global_quant_config=global_config, exclude=excluded_names)
+    resolver = LayerConfigResolver(config, exported=True)
+    match_count = 0
+    original_match = fnmatch.fnmatch
+
+    def counted_match(name, pattern):
+        nonlocal match_count
+        match_count += 1
+        return original_match(name, pattern)
+
+    monkeypatch.setattr(fnmatch, "fnmatch", counted_match)
+    name = excluded_names[-1] if excluded else "layers.0.self_attn.q_proj"
+    result = resolver.resolve(name, ("torch.nn.modules.linear.Linear",))
+    assert result is (None if excluded else global_config)
+    # A large expert exclusion list must not trigger a glob scan for each lookup.
+    assert match_count < 32
+    assert config.exclude == excluded_names
+
+
+@pytest.mark.parametrize("exclude", [("target", "re:["), ("re:[", "target")])
+def test_exported_exclusions_preserve_short_circuit_order(exclude):
+    resolver = LayerConfigResolver(QConfig(global_quant_config=QLayerConfig(), exclude=list(exclude)), exported=True)
+    if exclude[0] == "target":
+        assert resolver.resolve("target", ("torch.nn.modules.linear.Linear",)) is None
+    else:
+        with pytest.raises(re.error):
+            resolver.resolve("target", ("torch.nn.modules.linear.Linear",))
+
+
+def test_exported_exact_exclusions_preserve_case_normalization_and_parent_scope(monkeypatch):
+    monkeypatch.setattr("os.path.normcase", lambda name: name.lower())
+    global_config = get_layer_config("ptpc_fp8")
+    config = QConfig(global_quant_config=global_config, exclude=["Layers.0.MLP"])
+    resolver = LayerConfigResolver(config, exported=True)
+    assert resolver.resolve("layers.0.mlp", ("torch.nn.modules.linear.Linear",)) is None
+    assert resolver.resolve("layers.0.mlp.up_proj", ("torch.nn.modules.linear.Linear",)) is global_config
+    assert config.exclude == ["Layers.0.MLP"]
+
+
+@pytest.mark.parametrize(
+    "name,excluded",
+    [
+        ("layers.0.experts.0.up_proj", True),
+        ("layers.1.self_attn.q_proj", True),
+        ("layers.2.mlp.down_proj", True),
+        ("layers.2.mlp.down_proj.extra", False),
+        ("layers.3.mlp.down_proj", False),
+    ],
+)
+def test_exported_mixed_exclusions_keep_regex_glob_and_literal_semantics(name, excluded):
+    global_config = get_layer_config("ptpc_fp8")
+    config = QConfig(
+        global_quant_config=global_config,
+        exclude=["layers.2.mlp.down_proj", "re:^layers[.]0[.]experts[.]", "layers.1.self_attn.*"],
+    )
+    resolver = LayerConfigResolver(config, exported=True)
+    assert resolver.resolve(name, ("torch.nn.modules.linear.Linear",)) is (None if excluded else global_config)
+
+
+@pytest.mark.parametrize("exported", [False, True])
+def test_exclusion_and_kv_override_match_quark(exported):
     from quark.experimental.torch.mix_precision.utils import _get_fp8_output_spec
 
     model = dense_model()
@@ -149,7 +216,7 @@ def test_exclusion_and_kv_override_match_quark():
     actual_config = copy.deepcopy(config)
     setup_config_per_layer(actual_config, dict(model.named_modules()), expected)
     setup_kv_cache_config(actual_config, dict(model.named_modules()), expected)
-    resolver = LayerConfigResolver(config)
+    resolver = LayerConfigResolver(config, exported=exported)
     for name in expected:
         assert resolver.resolve(name, ("torch.nn.modules.linear.Linear",)) == expected[name]
     assert config.to_dict() == original

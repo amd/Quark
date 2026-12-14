@@ -198,27 +198,6 @@ Image Classification Task
      - PTQ: float scale
      - 65.74 / 86.62
 
-Object Detection Task
-^^^^^^^^^^^^^^^^^^^^^
-
-.. list-table::
-   :header-rows: 1
-
-   * - Model Name
-     - Method
-     - Result (mAP @0.50:0.95)
-   * - `YOLO26s <https://docs.ultralytics.com/models/yolo26/>`_
-     - Original Float model
-     - 0.4771
-   * - (Ultralytics)
-     - PTQ: pow-of-2 scale, MSE observer
-     - 0.2782
-   * -
-     - QAT: pow-of-2 scale
-     - 0.4021
-
-Quark FX graph mode replaces SiLU with hardswish and sigmoid with hardsigmoid to match the AMD NPU. YOLO26 uses SiLU throughout, so PTQ loses accuracy from this replacement and QAT recovers most of it.
-
 .. note::
    The detailed materials (e.g. PTQ/QAT code, training parameters, etc.) can be found in the corresponding example folder.
 
@@ -233,4 +212,3 @@ Below we share a list of recipes that about the vision task.
    :maxdepth: 0
 
    example_quark_fx_image_classification
-   sample_yolo26_quant

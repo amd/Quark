@@ -15,6 +15,7 @@ from tqdm import tqdm
 from quark.common.utils.log import ScreenLogger
 from quark.onnx.algorithm.finetuning.torch_utils import estimate_largest_mem_layer
 from quark.onnx.calibration import CachedDataReader
+from quark.onnx.quantization.config.algorithm import FastFinetuneConfig
 from quark.onnx.utils.file_utils import (
     load_model_layers_to_finetune,
     save_model_layers_to_finetune,
@@ -33,9 +34,18 @@ def fast_finetune(
     quant_model: str | Path | onnx.ModelProto,
     use_external_data_format: bool,
     data_reader: Any,
-    extra_options: Any,
+    config: FastFinetuneConfig,
+    *,
+    quantize_bias: bool = True,
+    save_and_restore: str | None = None,
 ) -> Any:
-    """Fast finetune the quantized model to improving its accracy."""
+    """Fast finetune the quantized model to improving its accracy.
+
+    :param config: The arguments of the algorithm, an ``AdaRoundConfig`` or an ``AdaQuantConfig``.
+    :param quantize_bias: Whether the quantizer quantized the biases, in which case they are finetuned.
+    :param save_and_restore: The directory the quantizer saves its progress to and restores it
+        from, if it does. The layers left to finetune are kept there too.
+    """
 
     def _update_optimized_param(qmodel: Any, param_name: str, opt_param: Any) -> Any:
         for init in qmodel.graph.initializer:
@@ -50,10 +60,10 @@ def fast_finetune(
             return ori_param
         return None
 
-    selective_update = extra_options.get("FastFinetune", {}).get("SelectiveUpdate", False)
-    data_size = extra_options.get("FastFinetune", {}).get("DataSize", None)
-    output_index = extra_options.get("FastFinetune", {}).get("OutputIndex", None)
-    ref_model_path = extra_options.get("FastFinetune", {}).get("RefModelPath", None)
+    selective_update = config.selective_update
+    data_size = config.data_size
+    output_index = config.output_index
+    ref_model_path = config.ref_model_path
 
     if ref_model_path is not None and isinstance(ref_model_path, str) and os.path.exists(ref_model_path):
         reference_model = onnx.load(ref_model_path)
@@ -73,9 +83,10 @@ def fast_finetune(
         logger.info(f"Selective update for fast finetune, initial average L2 distance {l2_distance}")
 
     # Fix the seed to guarantee that finetuned model could be reproduced
-    fixed_seed = extra_options.get("FastFinetune", {}).get("FixedSeed", 1705472343)
-    setup_seed(fixed_seed)
-    sg = Subgraph(reference_model, quant_model, use_external_data_format, cached_data_reader, extra_options)
+    setup_seed(config.fixed_seed)
+    sg = Subgraph(
+        reference_model, quant_model, use_external_data_format, cached_data_reader, config, quantize_bias=quantize_bias
+    )
 
     assert len(sg.subgraph_qmodel_list) == len(sg.subgraph_fmodel_list) == len(sg.f_weight_list), (
         "The quantized model or float model has an incorrect number of subgraphs"
@@ -83,11 +94,10 @@ def fast_finetune(
 
     # Memory profiling to find the estimated peak memory layer
     selected_fastft_layers = list(range(len(sg.subgraph_qmodel_list)))
-    if extra_options.get("FastFinetune", {}).get("SelectMaxMemLayer", False):
+    if config.select_max_mem_layer:
         selected_fastft_layers = estimate_largest_mem_layer(sg)
         logger.info(f"The largest estimated memory usage layer index is: {selected_fastft_layers}")
 
-    save_and_restore = extra_options.get("SaveAndRestore")
     if save_and_restore and os.path.exists(save_and_restore):
         saved_model, saved_layers = load_model_layers_to_finetune(save_and_restore)
         if saved_model:
@@ -163,9 +173,9 @@ def fast_finetune(
                 f"Quark_latency_profiler: finetuning layer {i}, onnx inference (quantized model + float model) time consumed {onnx_inference_time_once:1f}s"
             )
 
-            if not got_data_flag:
-                logger.warning(f"Optimizing #{i} module failed in getting data, skip it and continue to the next one.")
-                continue  # noqa: B012
+        if not got_data_flag:
+            logger.warning(f"Optimizing #{i} module failed in getting data, skip it and continue to the next one.")
+            continue
         # Optimize weight and bias for this module
         f_weight = np.array(sg.f_weight_list[i])
         f_bias = None if sg.f_bias_list[i] is None else np.array(sg.f_bias_list[i]).reshape(-1)
@@ -175,13 +185,9 @@ def fast_finetune(
         start_time = time.perf_counter()
 
         try:
-            use_gds = extra_options.get("FastFinetune", {}).get("UseGDS", False)
-            mem_opt_level = extra_options.get("FastFinetune", {}).get("MemOptLevel", 1)
-            gpu_is_available = (
-                extra_options.get("FastFinetune", {}).get("OptimDevice", "cpu").startswith("cuda")
-                and torch.cuda.is_available()
-            )
-            if use_gds and mem_opt_level != 2:
+            use_gds = config.use_gds
+            gpu_is_available = config.optim_device.startswith("cuda") and torch.cuda.is_available()
+            if use_gds and config.mem_opt_level != 2:
                 logger.warning("GDS works only when 'mem_opt_level' equals to 2 and GDS will be disabled!")
                 use_gds = False
             if use_gds and not gpu_is_available:
@@ -189,7 +195,7 @@ def fast_finetune(
                 use_gds = False
             gds_info = {"use_gds": use_gds}
             opt_weight, opt_bias = optimize_module(
-                module, f_weight, f_bias, q_input_data, f_input_data, f_output_data, extra_options, gds_info
+                module, f_weight, f_bias, q_input_data, f_input_data, f_output_data, config, gds_info
             )
             optimized_module_flag = True
 
@@ -219,11 +225,9 @@ def fast_finetune(
                 f"Quark_latency_profiler: finetuning layer {i}, torch training time consumed {torch_training_time_once:1f}s"
             )
 
-            if not optimized_module_flag:
-                logger.warning(
-                    f"Optimizing #{i} module failed in optimizing module, skip it and continue to the next one."
-                )
-                continue  # noqa: B012
+        if not optimized_module_flag:
+            logger.warning(f"Optimizing #{i} module failed in optimizing module, skip it and continue to the next one.")
+            continue
         # Update the module's weight and bias
         ori_weight: onnx.TensorProto = _update_optimized_param(sg.qmodel, sg.q_weight_name_list[i], opt_weight)
         ori_bias: onnx.TensorProto | None = _update_optimized_param(sg.qmodel, sg.q_bias_name_list[i], opt_bias)

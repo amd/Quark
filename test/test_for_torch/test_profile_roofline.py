@@ -441,6 +441,126 @@ def test_vllm_mapping_preserves_scopes_and_gdn_fusions():
     assert _targets("model.layers.0.linear_attn.in_proj_qkvz", names, moe=False) == tuple(names)
 
 
+@pytest.mark.parametrize("projection", ["qkv_proj", "o_proj"])
+def test_vllm_attention_alias_maps_complete_source_projections(projection):
+    require_vllm(VLLM_WORKER)
+    from vllm.model_executor.models.gpt_oss import GptOssForCausalLM
+
+    from quark.experimental.torch.roofline._vllm_profile import _mapped_target_index, _targets
+
+    leaves = ("q_proj", "k_proj", "v_proj") if projection == "qkv_proj" else ("o_proj",)
+    expected = tuple(sorted("model.layers.0.self_attn." + leaf for leaf in leaves))
+    unrelated = [
+        "model.layers.1.self_attn.q_proj",
+        "mtp.layers.0.self_attn.q_proj",
+        "vision_tower.layers.0.self_attn.q_proj",
+    ]
+    names = list(expected) + unrelated
+    mapped = _mapped_target_index(names, GptOssForCausalLM.hf_to_vllm_mapper)
+    assert _targets("model.layers.0.attn." + projection, names, moe=False, mapped_targets=mapped) == expected
+
+
+def test_vllm_declared_mapper_uses_full_weight_names():
+    require_vllm(VLLM_WORKER)
+    from vllm.model_executor.models.utils import WeightsMapper
+
+    from quark.experimental.torch.roofline._vllm_profile import _mapped_target_index, _targets
+
+    names = ["source.attention." + leaf for leaf in ("query", "ignored", "key", "value")]
+    original = names.copy()
+    mapper = WeightsMapper(
+        orig_to_new_prefix={"source.": "model.layers.0."},
+        orig_to_new_substr={".attention.": ".attn.", ".ignored.": None},
+        orig_to_new_suffix={
+            ".query.weight": ".q_proj.weight",
+            ".key.weight": ".k_proj.weight",
+            ".value.weight": ".v_proj.weight",
+        },
+    )
+    mapped = _mapped_target_index(names, mapper)
+    expected = ("source.attention.key", "source.attention.query", "source.attention.value")
+    assert _targets("model.layers.0.attn.qkv_proj", names, moe=False, mapped_targets=mapped) == expected
+    assert _targets("model.layers.0.attn.ignored", names, moe=False, mapped_targets=mapped) == ()
+    assert names == original
+    mapper.orig_to_new_suffix[".duplicate.weight"] = ".q_proj.weight"
+    names.append("source.attention.duplicate")
+    mapped = _mapped_target_index(names, mapper)
+    assert _targets("model.layers.0.attn.qkv_proj", names, moe=False, mapped_targets=mapped) == ()
+    names = ["source.attention.query.weight"]
+    mapped = _mapped_target_index(names, mapper)
+    assert _targets("model.layers.0.attn.q_proj", names, moe=False, mapped_targets=mapped) == tuple(names)
+
+
+def test_vllm_attention_alias_preserves_exact_and_incomplete_fused_mappings():
+    require_vllm(VLLM_WORKER)
+    from vllm.model_executor.models.gpt_oss import GptOssForCausalLM
+
+    from quark.experimental.torch.roofline._vllm_profile import _mapped_target_index, _targets
+
+    aliases = ["model.layers.0.self_attn." + leaf for leaf in ("q_proj", "k_proj", "v_proj")]
+    exact = ["model.layers.0.attn." + leaf for leaf in ("q_proj", "k_proj", "v_proj")]
+    runtime = "model.layers.0.attn.qkv_proj"
+    for names, expected in ((aliases + exact, tuple(sorted(exact))), (aliases + exact[:1], ()), (aliases[:2], ())):
+        mapped = _mapped_target_index(names, GptOssForCausalLM.hf_to_vllm_mapper)
+        assert _targets(runtime, names, moe=False, mapped_targets=mapped) == expected
+    assert _targets(runtime, aliases, moe=False) == ()
+    assert _mapped_target_index(aliases, None) == {}
+    names = aliases + ["language_model." + aliases[0]]
+    mapped = _mapped_target_index(names, GptOssForCausalLM.hf_to_vllm_mapper)
+    assert _targets(runtime, names, moe=False, mapped_targets=mapped) == ()
+
+
+@pytest.mark.parametrize(
+    "source_parent,runtime_parent,projection,leaves",
+    [
+        ("attn", "attn", "qkv_proj", ("q_proj", "q_proj", "k_proj")),
+        ("self_attn", "attn", "qkv_proj", ("q_proj", "q_proj", "k_proj")),
+        ("mlp", "mlp", "gate_up_proj", ("gate_proj", "gate_proj")),
+        ("linear_attn", "linear_attn", "in_proj_ba", ("in_proj_b", "in_proj_b")),
+    ],
+)
+def test_vllm_fused_mapping_rejects_duplicate_projection_with_missing_leaf(
+    source_parent, runtime_parent, projection, leaves
+):
+    require_vllm(VLLM_WORKER)
+    from vllm.model_executor.models.gpt_oss import GptOssForCausalLM
+
+    from quark.experimental.torch.roofline._vllm_profile import _mapped_target_index, _targets
+
+    prefixes = ("model", "language_model.model", "model")
+    names = [f"{prefix}.layers.0.{source_parent}.{leaf}" for prefix, leaf in zip(prefixes, leaves, strict=False)]
+    mapped = _mapped_target_index(names, GptOssForCausalLM.hf_to_vllm_mapper)
+    assert _targets(f"model.layers.0.{runtime_parent}.{projection}", names, moe=False, mapped_targets=mapped) == ()
+
+
+@pytest.mark.parametrize("runtime_child", ["", ".routed_experts"])
+@pytest.mark.parametrize("fused_source", [False, True])
+def test_vllm_moe_wrapper_maps_direct_decoder_experts(runtime_child, fused_source):
+    require_vllm(VLLM_WORKER)
+    from quark.experimental.torch.roofline._vllm_profile import _targets
+
+    source = "model.language_model.layers.0.experts"
+    leaves = ("gate_up_proj", "down_proj") if fused_source else ("0.gate_proj", "0.up_proj", "0.down_proj")
+    expected = tuple(sorted(source + "." + leaf for leaf in leaves))
+    unrelated = [
+        "model.language_model.layers.1.experts.gate_up_proj",
+        "mtp.layers.0.experts.gate_up_proj",
+        "vision_tower.layers.0.experts.gate_up_proj",
+        "model.language_model.layers.0.shared_experts.gate_up_proj",
+    ]
+    runtime = "language_model.model.layers.0.moe.experts" + runtime_child
+    assert _targets(runtime, list(expected) + unrelated, moe=True) == expected
+
+
+def test_vllm_moe_wrapper_preserves_exact_source_container():
+    require_vllm(VLLM_WORKER)
+    from quark.experimental.torch.roofline._vllm_profile import _targets
+
+    exact = "model.layers.0.moe.experts.gate_up_proj"
+    alternative = "model.layers.0.experts.gate_up_proj"
+    assert _targets("model.layers.0.moe.experts.routed_experts", [alternative, exact], moe=True) == (exact,)
+
+
 @pytest.mark.parametrize("activation,width", [(None, 2), ({"dtype": "fp8_e4m3"}, 1), ({"dtype": "fp4"}, 0.5)])
 def test_vllm_quark_source_reads_independent_weight_activation_specs(activation, width):
     require_vllm(VLLM_WORKER)
@@ -468,6 +588,8 @@ def test_vllm_routed_experts_actual_entrypoint_is_annotated(tmp_path):
     from types import SimpleNamespace
 
     import torch
+    from vllm.model_executor.layers.linear import LinearBase
+    from vllm.model_executor.models.utils import WeightsMapper
 
     from quark.experimental.torch.roofline._vllm_profile import ProfileRooflineWorker
 
@@ -489,14 +611,19 @@ def test_vllm_routed_experts_actual_entrypoint_is_annotated(tmp_path):
 
     model = torch.nn.Module()
     model.experts = Routed()
+    model.linear = LinearBase(32, 32, params_dtype=torch.bfloat16, disable_tp=True)
+    model.linear.weight = torch.nn.Parameter(torch.empty(32, 32, dtype=torch.bfloat16))
+    model.hf_to_vllm_mapper = WeightsMapper(orig_to_new_prefix={"source.": ""})
     worker = object.__new__(ProfileRooflineWorker)
     worker.rank = 0
     # vLLM assigns each worker its own device; profiling state must follow it.
     worker.device = torch.device("cpu")
     worker.model_runner = SimpleNamespace(get_model=lambda: model)
     worker.configure_roofline_profile(
-        str(tmp_path), ["experts.0.gate_proj", "experts.0.up_proj", "experts.0.down_proj"], 2, 4
+        str(tmp_path), ["experts.0.gate_proj", "experts.0.up_proj", "experts.0.down_proj", "source.linear"], 2, 4
     )
+    assert worker._roofline_regions["linear"]["module_names"] == ("source.linear",)
+    assert worker._roofline_unsupported == []
     assert worker._roofline_drain.device == worker.device
     worker._roofline_active = True
     result = model.experts.forward_modular(torch.zeros(3, 32))
@@ -517,6 +644,106 @@ def test_only_selected_rank_installs_profiling_hooks(tmp_path):
     assert result["skipped"]
     assert not hasattr(worker, "_roofline_decode")
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("async_spec_decode", [False, True])
+@pytest.mark.parametrize("runner_version", ["v1", "v2"])
+@pytest.mark.parametrize("lengths", [[1536, 1541], []])
+def test_decode_workload_reaches_vllm_forward_annotations(monkeypatch, async_spec_decode, runner_version, lengths):
+    import importlib.util
+    import sys
+    from contextlib import nullcontext
+    from dataclasses import dataclass
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    import torch
+
+    from quark.experimental.torch.roofline import _capture
+
+    mode = SimpleNamespace(name="NONE")
+
+    @dataclass
+    class Descriptor:
+        cg_mode: object
+        num_tokens: int
+
+    descriptor = Descriptor(mode, len(lengths))
+    context = SimpleNamespace(cudagraph_runtime_mode=mode, batch_descriptor=descriptor, skip_compiled=False)
+    for name, module in {
+        "vllm.v1.worker.gpu_worker": SimpleNamespace(Worker=object),
+        "vllm.config": SimpleNamespace(CUDAGraphMode=SimpleNamespace(NONE=mode)),
+        "vllm.forward_context": SimpleNamespace(get_forward_context=lambda: context),
+    }.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    # Load the actual hooks without initializing a vLLM engine or importing its GPU runtime.
+    spec = importlib.util.spec_from_file_location(
+        "quark.experimental.torch.roofline._test_profile_worker", Path(_capture.__file__).with_name("_vllm_profile.py")
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    worker = object.__new__(module.ProfileRooflineWorker)
+    worker._roofline_active, worker._roofline_timing, worker._roofline_annotations = True, None, []
+
+    batch = SimpleNamespace(num_reqs=len(lengths), seq_lens_cpu_upper_bound=torch.tensor([*lengths, 0]))
+    runner = type("Runner", (), {"__module__": "test_roofline_runner"})()
+    runner.input_batch, runner.max_model_len = batch, 40960
+    runner.optimistic_seq_lens_cpu, runner.use_async_spec_decode = batch.seq_lens_cpu_upper_bound, async_spec_decode
+    if runner_version == "v2":
+        runner.num_speculative_steps = int(async_spec_decode)
+        del runner.optimistic_seq_lens_cpu
+        runner.prepare_inputs = lambda: batch
+        runner.cudagraph_manager = SimpleNamespace(run_fullgraph=lambda descriptor: "replayed")
+        runner_module = SimpleNamespace(
+            dispatch_cg_and_sync_dp=lambda: (descriptor, False), set_forward_context=lambda: nullcontext()
+        )
+        monkeypatch.setitem(sys.modules, "test_roofline_runner", runner_module)
+    else:
+        runner.num_spec_tokens = 3
+        runner._model_forward = lambda **kwargs: "forwarded"
+    worker.model_runner = runner
+    worker._install_roofline_forward_observer()
+    if runner_version == "v2":
+        assert runner.prepare_inputs() is batch
+        captured, _ = runner_module.dispatch_cg_and_sync_dp()
+        with runner_module.set_forward_context():
+            pass
+        captured.cg_mode = SimpleNamespace(name="FULL")
+        assert runner.cudagraph_manager.run_fullgraph(captured) == "replayed"
+    else:
+        assert runner._model_forward(positions=torch.arange(len(lengths))) == "forwarded"
+    workloads = [span["info"] for span in worker._roofline_annotations if span["kind"] == "workload"]
+    assert len(workloads) == (2 if runner_version == "v2" else 1)
+    for workload in workloads:
+        if async_spec_decode or not lengths:
+            assert workload == {}
+        else:
+            assert workload["sequence_lengths"] == [1536, 1541]
+            assert workload["total_sequence_length"] == 3077
+            assert workload["max_sequence_length"] == 1541
+            assert workload["model_max_sequence_length"] == 40960
+    worker._roofline_active = False
+    if runner_version == "v2":
+        runner.prepare_inputs()
+        assert worker._roofline_v2_workload == {}
+
+
+@pytest.mark.parametrize("arch,lds_bytes", [("gfx942", 128), ("gfx950", 256), ("unknown", 0)])
+def test_instruction_issue_rates_use_captured_device(arch, lds_bytes):
+    from quark.experimental.torch.roofline.hardware import instruction_issue_rates
+
+    runtime = {"device_arch": arch, "device_compute_units": 256, "device_clock_khz": 2200000}
+    rates = instruction_issue_rates(runtime)
+    if lds_bytes:
+        cycles = 256 * 2200000000
+        assert rates == {
+            "vector_lane_issues_per_s": 64 * cycles,
+            "scalar_issues_per_s": cycles,
+            "lds_bytes_per_s": lds_bytes * cycles,
+        }
+    else:
+        assert rates == {}
+    assert instruction_issue_rates({"device_arch": arch}) == {}
 
 
 @pytest.mark.parametrize(
@@ -708,13 +935,12 @@ def test_search_retry_rejects_incompatible_cached_profile(tmp_path, monkeypatch)
     assert PerformanceProfile.load(tmp_path / "profile.json").artifact_id == profile.artifact_id
 
 
-@pytest.mark.parametrize("change", [None, "workload", "runtime", "artifact", "checkpoint", "missing_identity"])
-def test_completed_search_validates_profile_identity(tmp_path, monkeypatch, change):
+@pytest.mark.parametrize("change", [None, "workload", "artifact", "checkpoint", "missing_identity"])
+def test_completed_search_validates_profile_identity(tmp_path, change):
     from types import SimpleNamespace
 
     from quark.experimental.torch.quant_perf.quantize import search
     from quark.experimental.torch.quant_perf.session.spec import StageError
-    from quark.experimental.torch.roofline import collect
 
     (tmp_path / "config.json").write_text("{}")
     profile = replace(baseline(), model_fingerprint=model_fingerprint(str(tmp_path)))
@@ -722,92 +948,73 @@ def test_completed_search_validates_profile_identity(tmp_path, monkeypatch, chan
     profile.save(path)
     context = {"method": "profile_roofline", "profile_path": str(path), "profile_id": profile.artifact_id}
     scenario = replace(profile.scenario, batch_size=64) if change == "workload" else profile.scenario
-    runtime = {"framework": "changed"} if change == "runtime" else profile.runtime
-    monkeypatch.setattr(collect, "profile_runtime_identity", lambda *args, **kwargs: runtime)
-    monkeypatch.setattr(
-        search,
-        "_build_mix_precision_config_kwargs",
-        lambda spec: {
-            "roofline_scenario": asdict(scenario),
-            "roofline_runtime_args": [],
-            "roofline_runtime_env": {},
-        },
-    )
     if change == "artifact":
         replace(profile, total_time_s=0.2).save(path)
     elif change == "checkpoint":
         (tmp_path / "config.json").write_text('{"changed": true}')
     elif change == "missing_identity":
         context.pop("profile_id")
-    state = {"result": {"roofline_context": context}}
+    state = {"config": {"roofline_scenario": asdict(scenario)}, "result": {"roofline_context": context}}
     spec = SimpleNamespace(base_model=str(tmp_path))
     if change is None:
         search._validate_profile_search_resume(spec, state)
     else:
-        with pytest.raises(StageError, match="Saved profile ranking is incompatible") as failure:
+        with pytest.raises(StageError, match="Saved profile scoring evidence is invalid") as failure:
             search._validate_profile_search_resume(spec, state)
         assert failure.value.code == "search_profile_changed"
 
 
-@pytest.mark.parametrize("change", [None, "framework", "kernel"])
-def test_completed_search_rejects_changed_kv_source_roots(tmp_path, monkeypatch, change):
+@pytest.mark.parametrize("change", [None, "source", "packet", "missing_identity", "native_trace", "native_annotations"])
+def test_completed_search_keeps_historical_kv_evidence(tmp_path, change):
     from types import SimpleNamespace
 
-    from quark.experimental.torch.quant_perf.evaluation import kv_cache_analysis
     from quark.experimental.torch.quant_perf.quantize import search
     from quark.experimental.torch.quant_perf.session.spec import StageError
-    from quark.experimental.torch.roofline import collect
+    from quark.experimental.torch.roofline.kv_cache import document_id
 
     (tmp_path / "config.json").write_text("{}")
     profile = replace(baseline(), model_fingerprint=model_fingerprint(str(tmp_path)))
     path = tmp_path / "profile.json"
     profile.save(path)
-    options = {
-        "output_dir": str(tmp_path / "kv"),
-        "model_path": str(tmp_path),
-        "framework_repo": str(tmp_path / "vllm"),
-        "kernel_repo": str(tmp_path / "aiter"),
+    source = tmp_path / "kernel.py"
+    source.write_text("old source")
+    packet = {"profile_id": profile.artifact_id, "sources": {str(source): source.read_text()}}
+    for name in ("native_trace", "native_annotations"):
+        evidence = {"evidence": name}
+        evidence_path = tmp_path / f"{name}.json"
+        evidence_path.write_text(json.dumps(evidence))
+        packet[f"{name}_path"] = str(evidence_path)
+        packet[f"{name}_id"] = document_id(evidence)
+    packet_path = tmp_path / "packet.json"
+    packet_path.write_text(json.dumps(packet))
+    context = {
+        "method": "profile_roofline",
+        "profile_path": str(path),
+        "profile_id": profile.artifact_id,
+        "kv_cache_analysis_packet_id": document_id(packet),
     }
-    prediction = {"profile_id": profile.artifact_id, "packet_id": "packet"}
-
-    def analyze(request, directory, **kwargs):
-        directory.mkdir()
-        (directory / "request.json").write_text(json.dumps(request))
-        return prediction
-
-    monkeypatch.setattr(kv_cache_analysis, "analyze_request", analyze)
-    kv_cache_analysis.analyze_profile_kv_cache(profile, options=options)
-    monkeypatch.setattr(kv_cache_analysis, "validate_saved_kv_analysis", lambda directory: prediction)
-    monkeypatch.setattr(collect, "profile_runtime_identity", lambda *args, **kwargs: profile.runtime)
-    monkeypatch.setattr(
-        search,
-        "_build_mix_precision_config_kwargs",
-        lambda spec: {
-            "roofline_scenario": asdict(profile.scenario),
-            "roofline_runtime_args": [],
-            "roofline_runtime_env": {},
-            "roofline_kv_analysis_provider": "quark.experimental.torch.quant_perf.evaluation.kv_cache_analysis:analyze_profile_kv_cache",
-            "roofline_kv_analysis_options": options,
-        },
-    )
+    if change == "source":
+        source.write_text("repaired source")
+    elif change == "packet":
+        packet_path.write_text(json.dumps({**packet, "sources": {}}))
+    elif change == "missing_identity":
+        context.pop("kv_cache_analysis_packet_id")
+    elif change in {"native_trace", "native_annotations"}:
+        (tmp_path / f"{change}.json").write_text("{}")
     state = {
-        "result": {
-            "roofline_context": {
-                "method": "profile_roofline",
-                "profile_path": str(path),
-                "profile_id": profile.artifact_id,
-                "kv_cache_analysis_packet_id": "packet",
-            }
-        }
+        "config": {
+            "roofline_scenario": asdict(profile.scenario),
+            "roofline_kv_analysis_provider": "saved:provider",
+            "roofline_kv_analysis_options": {"output_dir": str(tmp_path)},
+        },
+        "result": {"roofline_context": context},
     }
     spec = SimpleNamespace(base_model=str(tmp_path))
-    if change is None:
+    if change in {None, "source"}:
         search._validate_profile_search_resume(spec, state)
     else:
-        options[f"{change}_repo"] += "-repaired"
-        with pytest.raises(StageError, match="KV profile request changed") as failure:
+        with pytest.raises(StageError, match="KV .* was replaced"):
             search._validate_profile_search_resume(spec, state)
-        assert failure.value.code == "search_profile_changed"
 
 
 def test_quant_perf_fallback_queue_uses_profile_prediction():
@@ -898,6 +1105,7 @@ def test_profile_environment_restores_native_flags_without_mutating_search(monke
 
 def test_runtime_identity_serializes_typed_engine_options_without_mutation(monkeypatch):
     from dataclasses import dataclass
+    from types import SimpleNamespace
 
     import torch
 
@@ -913,8 +1121,11 @@ def test_runtime_identity_serializes_typed_engine_options_without_mutation(monke
     monkeypatch.setattr(collect, "resolve_profile_engine_options", lambda *args: options)
     monkeypatch.setattr(collect, "model_fingerprint", lambda path: "checkpoint")
     monkeypatch.setattr(collect.importlib.metadata, "version", lambda name: "test")
-    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda rank: "test GPU")
+    device = SimpleNamespace(multi_processor_count=256, clock_rate=2200000)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda rank: device)
     runtime = collect.profile_runtime_identity("/model", baseline().scenario, [])
+    assert runtime["device_compute_units"] == 256
+    assert runtime["device_clock_khz"] == 2200000
     assert runtime["engine_options"]["quantization_config"]["moe"] == {
         "dtype": "torch.float8_e4m3fn",
         "activation": None,

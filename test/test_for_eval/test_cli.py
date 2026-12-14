@@ -8,10 +8,12 @@ from __future__ import annotations
 import pytest
 
 from quark_eval.cli import _request
-from quark_eval.config import ApiEngine, EvalRequest, ServiceConfig
+from quark_eval.config import ApiEngine, EvalRequest, ServiceConfig, SubprocessRuntimeSpec
 from quark_eval.errors import ConfigError, OverrideReplacedWarning
 
 _NO_FLAGS = {
+    "runtime": None,
+    "runtime_image": None,
     "tasks": None,
     "model_url": None,
     "model_id": None,
@@ -20,6 +22,7 @@ _NO_FLAGS = {
     "ext": None,
     "override": (),
 }
+_SUBPROCESS = {**_NO_FLAGS, "runtime": "subprocess"}  # what <backend> run requires
 
 
 def _write(tmp_path, body):
@@ -30,7 +33,7 @@ def _write(tmp_path, body):
 
 _WITH_WORKLOADS = (
     "services: { main: { engine: { type: api, id: m, url: http://x } } }\n"
-    "workloads: [ { backend: lm-eval, service: main, tasks: [hellaswag, mmlu] } ]\n"
+    "workloads: [ { backend: lm-eval, service: main, tasks: [hellaswag, mmlu], runtime: { kind: subprocess } } ]\n"
 )
 
 
@@ -42,10 +45,13 @@ def test_config_only_preserves_workload_tasks(tmp_path):
 
 
 def test_backend_sugar_synthesizes_single_workload():
-    req = _request("lm-eval", config=None, **{**_NO_FLAGS, "tasks": "hellaswag,mmlu"})
+    req = _request("lm-eval", config=None, **{**_SUBPROCESS, "tasks": "hellaswag,mmlu"})
     assert [wl.backend for wl in req.workloads] == ["lm-eval"]
     assert req.workloads[0].tasks == ["hellaswag", "mmlu"]
-    assert req.model_dump() == EvalRequest.for_backend("lm-eval", ["hellaswag", "mmlu"]).model_dump()
+    assert (
+        req.model_dump()
+        == EvalRequest.for_backend("lm-eval", ["hellaswag", "mmlu"], runtime=SubprocessRuntimeSpec()).model_dump()
+    )
 
 
 def test_backend_sugar_with_workload_config_errors_loudly(tmp_path):
@@ -53,22 +59,22 @@ def test_backend_sugar_with_workload_config_errors_loudly(tmp_path):
     # config's workloads (dropping their tasks). It must now raise instead, in both forms.
     cfg = _write(tmp_path, _WITH_WORKLOADS)
     with pytest.raises(ConfigError, match="conflicts with a config"):
-        _request("lm-eval", config=cfg, **_NO_FLAGS)
+        _request("lm-eval", config=cfg, **_SUBPROCESS)
     with pytest.raises(ValueError, match="conflicts with a config"):
-        EvalRequest.for_backend("lm-eval", config=cfg)
+        EvalRequest.for_backend("lm-eval", config=cfg, runtime=SubprocessRuntimeSpec())
 
 
 def test_backend_sugar_with_workload_free_config_is_allowed(tmp_path):
     # A --config that only sets shared fields (no workloads) is fine alongside the sugar.
     cfg = _write(tmp_path, "services: { main: { engine: { type: api, id: m, url: http://x } } }\noutput_dir: ./out\n")
-    req = _request("echo", config=cfg, **{**_NO_FLAGS, "tasks": "a,b"})
+    req = _request("echo", config=cfg, **{**_SUBPROCESS, "tasks": "a,b"})
     assert req.workloads[0].backend == "echo"
     assert req.workloads[0].tasks == ["a", "b"]
     assert req.output_dir == "./out"
 
 
 def test_model_flags_build_an_api_service_like_a_service_config():
-    model = {**_NO_FLAGS, "tasks": "gsm8k", "model_url": "http://h/v1", "model_id": "M"}
+    model = {**_SUBPROCESS, "tasks": "gsm8k", "model_url": "http://h/v1", "model_id": "M"}
     req = _request("lm-eval", config=None, **{**model, "model_source": "local-chat-completions"})
     svc = req.service_for(req.workloads[0])
     assert svc.engine.type == "api"
@@ -76,14 +82,16 @@ def test_model_flags_build_an_api_service_like_a_service_config():
     engine = ApiEngine(url="http://h/v1", id="M", source="local-chat-completions")
     assert (
         req.model_dump()
-        == EvalRequest.for_backend("lm-eval", ["gsm8k"], service=ServiceConfig(engine=engine)).model_dump()
+        == EvalRequest.for_backend(
+            "lm-eval", ["gsm8k"], service=ServiceConfig(engine=engine), runtime=SubprocessRuntimeSpec()
+        ).model_dump()
     )
 
 
 def test_model_id_flag_overrides_the_config_service(tmp_path):
     # --model-id alone merges into the YAML's service, which already has the url.
     cfg = _write(tmp_path, "services: { main: { engine: { type: api, id: m, url: http://x } } }\n")
-    req = _request("echo", config=cfg, **{**_NO_FLAGS, "tasks": "t", "model_id": "M"})
+    req = _request("echo", config=cfg, **{**_SUBPROCESS, "tasks": "t", "model_id": "M"})
     svc = req.service_for(req.workloads[0])
     assert (svc.url, svc.id) == ("http://x", "M")
     assert "services.main.engine.id: m → M" in [str(c) for c in req.changes]
@@ -91,7 +99,7 @@ def test_model_id_flag_overrides_the_config_service(tmp_path):
 
 def test_model_id_flag_without_any_url_is_rejected():
     with pytest.raises(ConfigError, match="url"):
-        _request("lm-eval", config=None, **{**_NO_FLAGS, "tasks": "t", "model_id": "M"})
+        _request("lm-eval", config=None, **{**_SUBPROCESS, "tasks": "t", "model_id": "M"})
 
 
 def test_output_dir_and_ext_flags_are_overrides_before_dash_o(tmp_path):

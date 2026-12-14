@@ -12,10 +12,12 @@ filtered or turned into errors (``-W error::<package>.UnvalidatedArgsWarning``, 
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
+from pydantic_core import ErrorDetails
 
 if TYPE_CHECKING:
     from .result import BackendRun
@@ -25,17 +27,124 @@ class QuarkEvalError(Exception):
     """Base of every error quark-eval raises."""
 
 
-class ConfigError(QuarkEvalError, ValueError):
-    """A request that does not load or validate: the schema, services, a workload's ``args``
-    or ``extra_args``, a backend's own checks, an override path."""
+@dataclass(frozen=True)
+class FieldError:
+    """One field of a request that does not validate, as a :py:class:`ConfigError` lists it.
+
+    ``path`` is where the field is, written as in the config and in ``-O``:
+    ``services.main.runtime.env.X``, ``workloads[0].args.model``. It never holds a name pydantic
+    gives the member of a union it tried (``subprocess``, ``constrained-int``), which the config
+    does not have. ``message`` says what is wrong; ``types`` are pydantic's error types behind it
+    (``string_type``, ``missing``, …), one per member of a union that refused the value.
+    ``set_by`` is the override that set the field, as it is shown (an ``-O`` as typed with its
+    secrets masked, ``override '<path>'`` from Python), or the one-backend form's flag (``--tasks``);
+    None when the value came from the config.
+    The value itself is not kept: it may be a secret."""
+
+    path: str
+    message: str
+    types: tuple[str, ...] = ()
+    set_by: str | None = None
+
+    def __str__(self) -> str:
+        return f"{self.path}: {self.message}" if self.path else self.message
 
     @classmethod
-    def from_validation(cls, exc: ValidationError) -> ConfigError:
-        """Pydantic's report, but just the message for a check of the request as a whole."""
-        errors = exc.errors()
-        if errors and all(not e["loc"] and e["type"] == "value_error" for e in errors):
-            return cls("\n".join(str(e["msg"]).removeprefix("Value error, ") for e in errors))
-        return cls(str(exc))
+    def of(
+        cls,
+        exc: ValidationError,
+        data: Any,
+        *,
+        under: str = "",
+        describe: Callable[[ErrorDetails], str] | None = None,
+        set_by: Callable[[str], str | None] | None = None,
+    ) -> list[FieldError]:
+        """``exc``'s errors, one per field, in the order pydantic reports them. ``data`` is what
+        was validated, at the path ``under``: a step of an error's location that ``data`` does not
+        have is the name of a union member, and is left out. A value that no member of a union
+        takes fails once per member, so its messages are joined into one. ``describe`` words an
+        error (the default: pydantic's message); ``set_by`` says what set a field, given its path."""
+        found: dict[str, list[ErrorDetails]] = {}
+        for error in exc.errors():
+            found.setdefault(cls._join(under, cls._written(error, data)), []).append(error)
+        word = describe or cls.message_of
+        return [
+            cls(
+                path,
+                cls._joined([word(e) for e in errors]),
+                tuple(dict.fromkeys(e["type"] for e in errors)),
+                set_by(path) if set_by else None,
+            )
+            for path, errors in found.items()
+        ]
+
+    @staticmethod
+    def message_of(error: ErrorDetails) -> str:
+        """Pydantic's message, without the ``Value error,`` a validator's own error gets."""
+        return str(error["msg"]).removeprefix("Value error, ")
+
+    @staticmethod
+    def _join(path: str, steps: Iterable[str | int]) -> str:
+        """``steps`` below ``path``: a key after a dot, a list index in brackets
+        (``workloads[0].runtime.env``)."""
+        written = path
+        for step in steps:
+            written += f"[{step}]" if isinstance(step, int) else f".{step}"
+        return written.lstrip(".")
+
+    @staticmethod
+    def _written(error: ErrorDetails, data: Any) -> list[str | int]:
+        """The steps of ``error``'s location that ``data`` has. A required field that is missing
+        is not in ``data`` either: the last step of a ``missing`` error is kept."""
+        loc, node, steps = error["loc"], data, []
+        for n, step in enumerate(loc):
+            in_data = (isinstance(node, Mapping) and step in node) or (
+                isinstance(node, list) and isinstance(step, int) and 0 <= step < len(node)
+            )
+            if in_data:
+                node = node[step]
+            elif not (error["type"] == "missing" and n == len(loc) - 1):
+                continue  # pydantic's name for a member of a union
+            steps.append(step)
+        return steps
+
+    @staticmethod
+    def _joined(messages: list[str]) -> str:
+        unique = list(dict.fromkeys(messages))
+        prefix = "Input should be "
+        if len(unique) > 1 and all(m.startswith(prefix) for m in unique):
+            return prefix + " or ".join(m.removeprefix(prefix) for m in unique)
+        return "; ".join(unique)
+
+
+class ConfigError(QuarkEvalError, ValueError):
+    """A request that does not load or validate: the schema, services, a workload's ``args``
+    or ``extra_args``, a backend's own checks, an override path. ``errors`` lists the fields at
+    fault when a schema refused them (see :py:class:`FieldError`); it is empty otherwise."""
+
+    def __init__(self, message: str = "", errors: Iterable[FieldError] = ()) -> None:
+        super().__init__(message)
+        self.errors = tuple(errors)
+
+    @classmethod
+    def of(cls, errors: Sequence[FieldError], *, header: str, whole: str = "") -> ConfigError:
+        """An error listing ``errors``, ``<path>: <message>`` one per line under ``header``.
+        An error at ``whole`` (the part checked, as a whole) is its message alone; when every
+        error is one, the message is those messages, with no header."""
+        lines = [error.message if error.path == whole else str(error) for error in errors]
+        if all(error.path == whole for error in errors):
+            return cls("\n".join(lines), errors)
+        return cls("\n".join([header, *(f"  {line}" for line in lines)]), errors)
+
+    def located(self, path: str, set_by: Callable[[str], str | None]) -> ConfigError:
+        """This error, about a part of a request checked on its own (a workload, by its
+        backend), with each field's ``path`` from the top of the request (the part is at ``path``)
+        and the override that set it (``set_by``, given that path). The message is unchanged."""
+        located = []
+        for error in self.errors:
+            full = f"{path}.{error.path}" if error.path else path
+            located.append(replace(error, path=full, set_by=set_by(full)))
+        return ConfigError(str(self), located)
 
 
 class UnknownBackendError(QuarkEvalError, KeyError):
@@ -63,12 +172,11 @@ class InterpreterOverrideError(EnvironmentBuildError):
 
 
 class ServerStartError(QuarkEvalError, RuntimeError):
-    """A model server quark-eval launches could not be prepared or did not start. Preparing it
-    (building its engine's venv, pulling its image) fails before any server starts; starting it
-    fails when its port was taken, it exited before it was ready, or it was not ready in time (the
-    message names its log). Nothing ran, and every server already started was stopped. The run
-    writes no ``quark_eval_result.yaml`` then; its effective-config snapshot and the server logs
-    stay."""
+    """A model server quark-eval launches could not be prepared (building its engine's venv,
+    pulling its image) or did not start (its port was taken, it exited before it was ready, or it
+    was not ready in time; the message names its log). Raised by ``LaunchedServers`` used on its
+    own, after stopping every server already started. A run raises none: it records the server's
+    workloads as failed runs, runs the others and writes its result (QUARK-1735)."""
 
 
 class PinError(QuarkEvalError, ValueError):
@@ -78,12 +186,24 @@ class PinError(QuarkEvalError, ValueError):
 
 
 class BackendRunError(QuarkEvalError):
-    """One or more workloads failed (``QuarkResult.raise_for_failures``); ``runs`` holds them."""
+    """One or more workloads failed or were interrupted (``QuarkResult.raise_for_failures``);
+    ``runs`` holds them, and the message says which is which."""
 
     def __init__(self, runs: Sequence[BackendRun]) -> None:
         self.runs = list(runs)
-        lines = [f"{run.id or run.backend.get('name')}: {run.error}" for run in self.runs]
-        super().__init__(f"{len(self.runs)} workload(s) failed:\n" + "\n".join(lines))
+        lines = [
+            f"{run.id or run.backend.get('name')}{'' if run.status == 'failed' else f' ({run.status})'}: {run.error}"
+            for run in self.runs
+        ]
+        others = sum(run.status != "failed" for run in self.runs)
+        failed = len(self.runs) - others
+        if not others:
+            counts = f"{failed} workload(s) failed"
+        elif not failed:
+            counts = f"{others} workload(s) interrupted"
+        else:
+            counts = f"{failed} workload(s) failed, {others} interrupted"
+        super().__init__(f"{counts}:\n" + "\n".join(lines))
 
 
 class QuarkEvalWarning(UserWarning):
@@ -99,6 +219,13 @@ class UnmanagedInterpreterWarning(QuarkEvalWarning):
     adapter's own interpreter), so the run may not be reproducible."""
 
 
+class ImageEnvironmentWarning(UnmanagedInterpreterWarning):
+    """A backend runs in a container with the image's own Python and packages
+    (``workloads[].runtime: {kind: docker, environment: image}``), not its pinned venv: the run
+    records the image's digest and what it has installed, but what the image holds is not what
+    quark-eval's lock pins."""
+
+
 class EvaluatorMismatchWarning(QuarkEvalWarning):
     """A backend runs in an interpreter other than its managed venv, whose evaluator is not the
     version its ``args`` were checked against: an option they take or refuse may be missing or
@@ -110,17 +237,52 @@ class InterpreterChangedWarning(QuarkEvalWarning):
     (its ``_interpreters``), so the commands, and maybe the packages, are not the same."""
 
 
+class EnvironmentChangedWarning(QuarkEvalWarning):
+    """A re-run of a snapshot has an environment variable that changes results (one its components
+    declare, or the config's ``compare_env``) set differently from the snapshot's run: one added,
+    removed or changed, so two runs of the same snapshot can differ with nothing else saying why. The
+    message names each, with the old and new value (``set`` and ``unset`` for a secret)."""
+
+
 class ServerWarning(QuarkEvalWarning):
     """Something about a model server quark-eval launched that did not stop the run: the GPU
-    device groups could not be read in its image, it could not be stopped or removed, or it
-    listens beyond loopback without an API key."""
+    device groups could not be read in its image, it could not be stopped or removed, it listens
+    beyond loopback without an API key, or it stopped answering for a while during a workload and
+    answered again (the workload's score stands; its requests may have failed and been retried).
+    Also what was done about a server or a backend's container a quark-eval process that is gone
+    left running."""
 
 
 class OverrideReplacedWarning(QuarkEvalWarning):
     """A request sets one field twice: a later override replaces what an earlier one, or a field
     of the one-backend form, set (``-O x=a -O x=b``; ``--output-dir`` and ``-O output_dir``;
-    ``--tasks`` and ``-O workloads.0.tasks``). The later one wins; this says which it replaced."""
+    ``--tasks`` and ``-O workloads.0.tasks``), or a service's ``runtime.labels`` sets a label the
+    run's ``containers.labels`` sets too. The later (or more local) one wins; this says which it
+    replaced."""
+
+
+class UnvalidatedDatasetWarning(QuarkEvalWarning):
+    """A workload runs a dataset its backend was not validated for: the run goes ahead, but its
+    score depends on that dataset's own scoring and may not compare with the benchmark's native
+    harness (Harbor's adapters of benchmarks other than Terminal-Bench)."""
+
+
+class PartialResultWarning(QuarkEvalWarning):
+    """A backend's result stands for less than the workload asked, or assumes something it could not
+    read: trials that failed on the host before a reward (Harbor counts them as 0), trials whose
+    verifier's own grader crashed (Pier counts their reward of -1 in its mean), or a dataset whose task
+    count could not be read, so ``n_samples.original`` is the number that ran."""
 
 
 class OutputDirInUseWarning(QuarkEvalWarning):
     """The run's ``output_dir`` already holds files; the run replaces the ones it writes too."""
+
+
+class FreshUnusedWarning(QuarkEvalWarning):
+    """``--fresh`` (``fresh=True``) where no workload has finished yet: every workload runs anyway,
+    so it changes nothing."""
+
+
+class MovedOutputDirWarning(QuarkEvalWarning):
+    """Workloads that finished in another ``output_dir`` (since moved or copied here) are reused:
+    the paths their runs record point to where they ran."""

@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 import onnx
 import onnxruntime
+import pytest
 from onnx import helper
 from onnx.onnx_ml_pb2 import TensorProto
 
@@ -23,6 +24,8 @@ from quark.onnx.operators.custom_ops import _COP_BFP_OP_NAME, _COP_DOMAIN, get_l
 _BF16_TIE_VALUE = struct.unpack("f", struct.pack("I", 0x3F808000))[0]  # 1.00390625
 _BF16_FLOOR = struct.unpack("f", struct.pack("I", 0x3F800000))[0]  # 1.0
 _BF16_CEIL = struct.unpack("f", struct.pack("I", 0x3F810000))[0]  # 1.0078125
+# 1.01171875: halfway between BF16(1.0078125), whose last bit is odd, and BF16(1.015625).
+_BF16_ODD_TIE_VALUE = struct.unpack("f", struct.pack("I", 0x3F818000))[0]
 
 
 def create_custom_op(output_dir: str, use_fp16: bool = False) -> None:
@@ -183,6 +186,39 @@ class TestCustomOpsBFP(unittest.TestCase):
                 self.assertAlmostEqual(
                     float(out[0]), _BF16_FLOOR, places=6, msg=f"rounding_mode={rmode} ({name}) should round down on tie"
                 )
+
+
+@pytest.mark.parametrize("onnx_target", ["GPU"], indirect=True)
+@pytest.mark.parametrize("rounding_mode", range(4))
+@pytest.mark.parametrize("use_fp16", [False, True])
+def test_convert_to_bfloat_only_gpu_matches_cpu(onnx_target, tmp_path, use_fp16, rounding_mode):
+    """convert_to_bfloat_before_bfp=2 on the GPU gives the output of the CPU, in every rounding mode, on ties with
+    even and odd neighbours, the type's max and smallest subnormal, ±inf, NaN and an empty tensor."""
+    dtype = np.float16 if use_fp16 else np.float32
+    finfo = np.finfo(dtype)
+    edges = [_BF16_TIE_VALUE, _BF16_ODD_TIE_VALUE, finfo.max, finfo.smallest_subnormal, np.inf, np.nan, 0.0]
+    inpt = np.random.default_rng(0).standard_normal((2, 3, 17, 19)).astype(dtype)
+    inpt.flat[: 2 * len(edges)] = edges + [-v for v in edges]
+    create_bfloat_only_model(str(tmp_path), use_fp16=use_fp16, rounding_mode=rounding_mode)
+    session = onnx_target.session(onnx.load(tmp_path / "test.onnx"))
+    for x in (np.zeros((2, 0, 19), dtype), inpt):
+        np.testing.assert_array_equal(session.run(None, {"input": x})[0], _run_with_input(str(tmp_path), x))
+
+
+@pytest.mark.parametrize("onnx_target", ["CPU", "GPU"], indirect=True)
+@pytest.mark.parametrize("rounding_mode", range(4))
+@pytest.mark.parametrize("use_fp16", [False, True])
+def test_convert_to_bfloat_only_keeps_nan(onnx_target, tmp_path, use_fp16, rounding_mode):
+    """convert_to_bfloat_before_bfp=2 keeps every NaN a NaN, in every rounding mode: quiet, with only the lowest
+    payload bit set, and with every payload bit set (CUDA's canonical NaN), of either sign."""
+    if use_fp16:
+        bits = np.array([0x7E00, 0x7C01, 0x7FFF, 0xFE00, 0xFC01, 0xFFFF], np.uint16)
+    else:
+        bits = np.array([0x7FC00000, 0x7F800001, 0x7FFFFFFF, 0xFFC00000, 0xFF800001, 0xFFFFFFFF], np.uint32)
+    create_bfloat_only_model(str(tmp_path), use_fp16=use_fp16, rounding_mode=rounding_mode)
+    session = onnx_target.session(onnx.load(tmp_path / "test.onnx"))
+    out = session.run(None, {"input": bits.view(np.float16 if use_fp16 else np.float32)})[0]
+    assert np.isnan(out).all(), out
 
 
 if __name__ == "__main__":

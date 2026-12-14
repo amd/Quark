@@ -1,0 +1,16 @@
+# The Harbor backend's own environment. quark-eval builds its venv with `uv sync --frozen`
+# from the uv.lock next to this file; update pins with `uv lock --project <this dir>`. To run
+# another Harbor build, point QUARK_EVAL_HARBOR_PYTHON at its interpreter rather than editing
+# this file; each run records the version and commit it used in its result provenance.
+# Harbor is pinned at a commit, not a release: PyPI's harbor 0.25.0 installs mini-swe-agent with
+# plain `litellm`, and 00dc6a7 adds the `litellm[mcp]` extra mini-swe-agent's tool calls need.
+[project]
+name = "quark-eval-env-harbor"
+version = "0"
+requires-python = "==3.12.*"
+dependencies = [
+    "harbor @ git+https://github.com/harbor-framework/harbor.git@00dc6a7003be8202e4e5ef6ac79c347c1b26033f",
+]
+
+[tool.uv]
+package = false

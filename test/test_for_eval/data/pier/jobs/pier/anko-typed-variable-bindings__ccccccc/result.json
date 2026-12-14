@@ -1,0 +1,7 @@
+{
+    "task_name": "anko-typed-variable-bindings",
+    "trial_name": "anko-typed-variable-bindings__ccccccc",
+    "source": "tasks",
+    "verifier_result": {"rewards": {"reward": -1.0}},
+    "exception_info": null
+}

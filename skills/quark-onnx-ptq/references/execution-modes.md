@@ -11,7 +11,6 @@ Maintainer source paths in the Quark repository:
 - `quark/experimental/cli/quark_onnx/helper_utils.py`
 - `quark/onnx/quantization/api.py`
 - `quark/onnx/quantization/config/config.py`
-- `examples/onnx/yolo_quantization/quantize_yolo.py`
 
 These paths are provenance only. At runtime, confirm the command surface with
 `quark-cli onnx-ptq --help` and the API with the installed package.

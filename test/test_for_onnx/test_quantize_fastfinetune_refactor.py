@@ -26,6 +26,7 @@ from quark.onnx import (
     UInt8Spec,
 )
 from quark.onnx.algorithm import apply_FastFinetune
+from quark.onnx.algorithm.finetuning import fast_finetune as fast_finetune_module
 from quark.onnx.algorithm.finetuning.create_torch.base_fn_quantizers import BFPQuantizer, MXQuantizer
 from quark.onnx.algorithm.finetuning.create_torch.base_qdq_quantizers import (
     FPQuantizer,
@@ -39,6 +40,7 @@ from quark.onnx.algorithm.finetuning.create_torch.base_qdq_quantizers import (
     int_quant_func,
 )
 from quark.onnx.algorithm.finetuning.create_torch.quant_base_ops import QuantizationModule, create_fn_quantizer
+from quark.onnx.algorithm.finetuning.onnx_subgraph import Subgraph
 from quark.onnx.quantization.quant_utils import COP_BFP_OP_NAME, COP_MX_OP_NAME
 
 input_tensor = np.array(
@@ -255,6 +257,60 @@ def tensor_quantize_standalone(output_dir):
     onnx.save(finetuned_model, finetuned_model_path)
 
     return infer_quantized_model(finetuned_model_path)
+
+
+def finetune_standalone_weights(output_dir) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """The initializers of the quantized model, and of the model apply_FastFinetune returns for it."""
+    input_model_path, output_model_path = prepare_model(output_dir)
+    data_reader = prepare_data()
+    quantize_static(
+        ModelQuantizer(QConfig.get_default_config("A8W8")), input_model_path, output_model_path, data_reader
+    )
+    finetuning_options = AdaRoundConfig(
+        fixed_seed=1705472343, batch_size=1, num_iterations=1, target_op_type=["Conv"], mem_opt_level=0
+    ).get_options()
+    data_reader.rewind()
+    finetuned_model = apply_FastFinetune(input_model_path, output_model_path, data_reader, False, finetuning_options)
+
+    def weights(model: onnx.ModelProto) -> dict[str, np.ndarray]:
+        return {init.name: onnx.numpy_helper.to_array(init) for init in model.graph.initializer}
+
+    return weights(onnx.load(output_model_path)), weights(finetuned_model)
+
+
+def test_fast_finetune_skips_a_layer_whose_training_data_fails(tmp_path: Path, monkeypatch) -> None:
+    layers: list[int] = []
+
+    def fail(self, i):
+        layers.append(i)
+        raise RuntimeError("no training data")
+
+    optimized: list[int] = []
+    monkeypatch.setattr(Subgraph, "get_training_data", fail)
+    monkeypatch.setattr(fast_finetune_module, "optimize_module", lambda *args, **kwargs: optimized.append(1))
+
+    quantized, finetuned = finetune_standalone_weights(tmp_path)
+
+    assert layers and layers == list(range(len(layers)))
+    assert optimized == []
+    for name, weight in quantized.items():
+        np.testing.assert_array_equal(finetuned[name], weight)
+
+
+def test_fast_finetune_keeps_the_weights_of_a_layer_whose_optimization_fails(tmp_path: Path, monkeypatch) -> None:
+    attempts: list[int] = []
+
+    def fail(*args, **kwargs):
+        attempts.append(1)
+        raise RuntimeError("optimization failed")
+
+    monkeypatch.setattr(fast_finetune_module, "optimize_module", fail)
+
+    quantized, finetuned = finetune_standalone_weights(tmp_path)
+
+    assert attempts
+    for name, weight in quantized.items():
+        np.testing.assert_array_equal(finetuned[name], weight)
 
 
 class TestTensorQuantize(unittest.TestCase):

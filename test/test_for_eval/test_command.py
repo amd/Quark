@@ -20,6 +20,7 @@ from quark_eval import ConfigError, EvalRequest
 from quark_eval.backends import evalscope
 from quark_eval.cli import ExitCode, cli
 from quark_eval.command import Command
+from quark_eval.config import SubprocessRuntimeSpec
 
 HOST = "quark-cli eval"
 # A child process does not get the import aliasing of the test run (tests/mounted_package.py), so it names the
@@ -68,7 +69,7 @@ def test_the_host_sets_the_name_once(host):
 
 
 def test_the_stderr_lines_carry_the_hosts_name(host, tmp_path, _cache):
-    result = _invoke("echo", "run", "--tasks", "a", "-o", tmp_path / "o", "--dry-run")
+    result = _invoke("echo", "run", "--runtime", "subprocess", "--tasks", "a", "-o", tmp_path / "o", "--dry-run")
     assert result.exit_code == 0, result.output
     lines = [line for line in result.output.splitlines() if line.startswith(("quark-", "quark "))]
     assert lines and all(line.startswith(f"{HOST}: ") for line in lines), result.output
@@ -76,7 +77,10 @@ def test_the_stderr_lines_carry_the_hosts_name(host, tmp_path, _cache):
 
 def test_the_tasks_usage_error_names_the_hosts_command(host, tmp_path):
     config = tmp_path / "c.yaml"
-    config.write_text(yaml.safe_dump({"workloads": [{"backend": "echo", "tasks": ["a"]}]}), encoding="utf-8")
+    config.write_text(
+        yaml.safe_dump({"workloads": [{"runtime": {"kind": "subprocess"}, "backend": "echo", "tasks": ["a"]}]}),
+        encoding="utf-8",
+    )
     result = _invoke("run", "-C", config, "--tasks", "b", "--dry-run")
     assert result.exit_code == ExitCode.USAGE
     assert f"--tasks applies to '{HOST} <backend> run'" in result.output
@@ -87,28 +91,43 @@ def test_the_exit_code_table_names_the_hosts_command(host):
 
 
 def test_a_workload_with_no_tasks_says_which_command_sets_them(host, tmp_path, _cache):
-    result = _invoke("echo", "run", "-o", tmp_path / "o", "--dry-run")
+    result = _invoke("echo", "run", "--runtime", "subprocess", "-o", tmp_path / "o", "--dry-run")
     assert f"(--tasks on '{HOST} echo run')" in result.output
 
 
 def test_a_replaced_backend_names_the_hosts_command(host, tmp_path, _cache):
     result = _invoke(
-        "echo", "run", "--tasks", "a", "-O", "workloads.0.backend=lm-eval", "-o", tmp_path / "o", "--dry-run"
+        "echo",
+        "run",
+        "--runtime",
+        "subprocess",
+        "--tasks",
+        "a",
+        "-O",
+        "workloads.0.backend=lm-eval",
+        "-o",
+        tmp_path / "o",
+        "--dry-run",
     )
     assert f"replaces '{HOST} echo run': both set workloads[0].backend" in result.output
 
 
 def test_the_one_backend_form_conflict_names_the_hosts_commands(host, tmp_path):
     config = tmp_path / "c.yaml"
-    config.write_text(yaml.safe_dump({"workloads": [{"backend": "echo", "tasks": ["a"]}]}), encoding="utf-8")
+    config.write_text(
+        yaml.safe_dump({"workloads": [{"runtime": {"kind": "subprocess"}, "backend": "echo", "tasks": ["a"]}]}),
+        encoding="utf-8",
+    )
     with pytest.raises(ConfigError) as caught:
-        EvalRequest.for_backend("echo", ["a"], config=config)
+        EvalRequest.for_backend("echo", ["a"], config=config, runtime=SubprocessRuntimeSpec())
     assert f"('{HOST} echo run', EvalRequest.for_backend)" in str(caught.value)
     assert f"('{HOST} run --config', EvalRequest.load)" in str(caught.value)
 
 
 def test_the_snapshot_header_says_how_to_re_run_it(host, tmp_path):
-    snapshot = EvalRequest.for_backend("echo", ["a"], output_dir=tmp_path / "o").snapshot()
+    snapshot = EvalRequest.for_backend(
+        "echo", ["a"], output_dir=tmp_path / "o", runtime=SubprocessRuntimeSpec()
+    ).snapshot()
     assert f"# {HOST} run --config {EvalRequest.SNAPSHOT}" in snapshot
 
 

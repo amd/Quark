@@ -11,14 +11,21 @@ import json
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
+from quark.experimental.torch.mix_precision import get_hardware_info
 from quark.experimental.torch.quant_perf import config
-from quark.experimental.torch.quant_perf.session.spec import Spec
+from quark.experimental.torch.quant_perf.session.spec import Checkpoint, Spec
 
 
-def _resolve_performance_options(args: argparse.Namespace) -> tuple[str, float | None]:
+def _resolve_performance_options(args: argparse.Namespace, saved: dict[str, Any]) -> tuple[str, float | None]:
     mode = args.performance_mode
     target_gain = args.target_gain
+
+    if mode is None and target_gain is None and not args.retry_perfopt and not args.skip_quantization:
+        mode = saved.get("performance_mode")
+    if target_gain is None and mode not in {"off", "measure"}:
+        target_gain = saved.get("target_gain")
 
     if args.skip_quantization:
         # The input checkpoint is the 1.0x baseline; Spec rejects other modes.
@@ -31,15 +38,20 @@ def _resolve_performance_options(args: argparse.Namespace) -> tuple[str, float |
         raise ValueError("--retry-perfopt requires --performance-mode optimize")
     if mode is None:
         mode = "optimize" if target_gain is not None or args.retry_perfopt else "off"
-    if mode == "optimize" and target_gain is None:
-        target_gain = 1.2
     return mode, target_gain
 
 
 def build_spec_from_args(args: argparse.Namespace) -> Spec:
-    gpu_arch = "MI355X" if args.gpu_type == "mi350x" else args.gpu_type.upper()
+    gpu_arch = get_hardware_info(args.gpu_type).roofline_gpu_type.upper()
     session_dir = str(Path(args.session_dir or Path("runs") / time.strftime("%Y%m%d-%H%M%S")).resolve())
-    performance_mode, target_gain = _resolve_performance_options(args)
+    # Restore omitted route and policy before Spec validation: older Atom searches used
+    # op_roofline, and persisted numeric targets must not become automatic.
+    checkpoint = Checkpoint.load(Path(session_dir)) if args.session_dir else None
+    saved = (checkpoint.state.get("run_spec") or {}) if checkpoint else {}
+    performance_mode, target_gain = _resolve_performance_options(args, saved)
+    roofline_method = getattr(args, "roofline_method", None)
+    if roofline_method is None and saved:
+        roofline_method = saved.get("roofline_method", "op_roofline")
     return Spec(
         model_dir=args.model_dir,
         base_model=args.base_model or args.model_dir,
@@ -48,8 +60,8 @@ def build_spec_from_args(args: argparse.Namespace) -> Spec:
         gpu_arch=gpu_arch,
         isl=args.isl,
         osl=args.osl,
-        quant_strategy=args.quant_strategy,
-        skip_quantization=args.skip_quantization,
+        quant_strategy=args.quant_strategy or saved.get("quant_strategy"),
+        skip_quantization=args.skip_quantization or saved.get("skip_quantization", False),
         kernel_fusion=getattr(args, "kernel_fusion", False),
         fusion_skill_dir=getattr(args, "fusion_skill_dir", ""),
         fusion_context_dir=getattr(args, "fusion_context_dir", ""),
@@ -67,8 +79,9 @@ def build_spec_from_args(args: argparse.Namespace) -> Spec:
         exclude_layers=args.exclude_layers,
         file2file_export=getattr(args, "file2file_export", False),
         day0_support=bool(getattr(args, "day0_support", False)),
-        roofline_method=getattr(args, "roofline_method", "op_roofline"),
+        roofline_method=roofline_method,
         max_search_candidates=args.max_search_candidates,
+        initial_search_config=getattr(args, "initial_search_config", None),
         search_timeout_s=args.search_timeout,
         search_gpu_memory_utilization=getattr(args, "search_gpu_memory_utilization", None),
         baseline_floor=args.baseline_floor,
@@ -81,11 +94,7 @@ def build_spec_from_args(args: argparse.Namespace) -> Spec:
         **(
             {"kv_cache_precision_candidates": args.kv_cache_precision_candidates}
             if args.kv_cache_precision_candidates
-            else (
-                {"kv_cache_precision_candidates": ["native"]}
-                if getattr(args, "roofline_method", "op_roofline") == "profile_roofline"
-                else {}
-            )
+            else {}
         ),
         search_gsm8k_num_samples=getattr(args, "search_gsm8k_num_samples", None),
         gsm8k_num_samples=args.gsm8k_num_samples,
@@ -123,7 +132,7 @@ def build_spec_from_args(args: argparse.Namespace) -> Spec:
         geak_mode=args.geak_mode,
         geak_e2e_timeout_s=args.geak_e2e_timeout,
         geak_model=args.geak_model or config.geak_model(),
-        kernel_optimizer=args.kernel_optimizer,
+        kernel_optimizer=args.kernel_optimizer or ("claude" if args.geak_mode == "kernel" else "geak"),
         kernel_optimizer_model=args.kernel_optimizer_model or config.kernel_optimizer_model(),
         gpu_id=args.gpu_id,
         server_port=args.server_port,
@@ -165,6 +174,7 @@ def resolved_config_summary(spec: Spec) -> dict[str, object]:
             "layer_precision_candidates": spec.layer_precision_candidates or "auto",
             "kv_cache_precision_candidates": spec.kv_cache_precision_candidates,
             "max_search_candidates": spec.max_search_candidates,
+            "initial_search_config": spec.initial_search_config,
             "search_timeout_s": spec.search_timeout_s,
             "search_gpu_memory_utilization_override": spec.search_gpu_memory_utilization,
             "search_moe_backend": spec.effective_search_moe_backend,

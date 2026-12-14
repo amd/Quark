@@ -29,6 +29,8 @@
 #
 """Hardware bandwidth and achievable compute profiles shared by roofline callers."""
 
+from typing import Any
+
 HW_HBM_BW_GBPS: dict[str, float] = {
     "mi300x": 5300.0,
     "mi325x": 6000.0,
@@ -59,6 +61,27 @@ HW_ACHIEVABLE_TFLOPS: dict[str, dict[str, float]] = {
         "fp32": 137.0,
     },
 }
+
+
+def instruction_issue_rates(runtime: dict[str, Any]) -> dict[str, float]:
+    """Return whole-device CDNA issue envelopes using the device-reported clock.
+
+    Model one full-wave VALU issue and one SALU issue per CU-clock, without
+    dual-issue credit. Slower opcodes and dependencies still require source
+    evidence in the cost tree; these are not sustained instruction benchmarks.
+    LDS read bandwidth is 128 B/CU-clock on CDNA 3 and 256 on CDNA 4:
+    https://www.amd.com/content/dam/amd/en/documents/instinct-tech-docs/white-papers/amd-cdna-4-architecture-whitepaper.pdf
+    """
+    arch = runtime.get("device_arch", "").split(":", 1)[0]
+    lds_bytes = {"gfx942": 128, "gfx950": 256}.get(arch, 0)
+    cycles = runtime.get("device_compute_units", 0) * runtime.get("device_clock_khz", 0) * 1000
+    if not lds_bytes or cycles <= 0:
+        return {}
+    return {
+        "vector_lane_issues_per_s": 64 * cycles,
+        "scalar_issues_per_s": cycles,
+        "lds_bytes_per_s": lds_bytes * cycles,
+    }
 
 
 def _compute_tag_for_activation(input_bpe: float) -> str:

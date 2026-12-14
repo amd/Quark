@@ -12,6 +12,7 @@ services:
 output_dir: ./out/real_multi
 workloads:
 - backend: nemo
+  runtime: { kind: subprocess }
   service: served
   tasks:
   - gsm8k
@@ -21,6 +22,7 @@ workloads:
     benchmarks:
       - { name: gsm8k, max_problems: 3 }
 - backend: lm-eval
+  runtime: { kind: subprocess }
   service: local
   tasks:
   - lambada_openai

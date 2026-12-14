@@ -1,0 +1,66 @@
+{
+    "schema_version": 1,
+    "created_at": "2026-11-20T22:35:38.016630Z",
+    "pier": {
+        "version": "0.3.1"
+    },
+    "invocation": [
+        "/cache/envs/pier-a4739c6b73e7/lib/python3.12/site-packages/pier/cli/main.py",
+        "run",
+        "--path",
+        "/repo/tests/e2e/harbor_dataset",
+        "--agent",
+        "oracle",
+        "--jobs-dir",
+        "jobs",
+        "--job-name",
+        "pier",
+        "--n-concurrent",
+        "1"
+    ],
+    "n_concurrent_trials": 1,
+    "retry": {
+        "max_retries": 0,
+        "exclude_exceptions": [
+            "VerifierOutputParseError",
+            "VerifierTimeoutError",
+            "RewardFileNotFoundError",
+            "RewardFileEmptyError",
+            "AgentTimeoutError"
+        ],
+        "wait_multiplier": 1.0,
+        "min_wait_sec": 1.0,
+        "max_wait_sec": 60.0
+    },
+    "trials": [
+        {
+            "task": {
+                "name": "hello",
+                "type": "local",
+                "digest": "sha256:2e93cef10d6def3517053f86d5f88ece0a3bd9af0f872b00f9516791152b087f",
+                "source": "harbor_dataset",
+                "path": "/repo/tests/e2e/harbor_dataset/hello"
+            },
+            "timeout_multiplier": 1.0,
+            "agent": {
+                "name": "oracle",
+                "kwargs": {},
+                "env": {}
+            },
+            "environment": {
+                "type": "docker",
+                "force_build": false,
+                "delete": true,
+                "cpu_enforcement_policy": "auto",
+                "memory_enforcement_policy": "auto",
+                "suppress_override_warnings": false,
+                "env": {},
+                "kwargs": {}
+            },
+            "verifier": {
+                "env": {},
+                "disable": false
+            }
+        }
+    ]
+}

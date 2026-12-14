@@ -400,6 +400,12 @@ class ConfigDrivenModelWriter(QuantizedTensorModelWriter):
             if data_torch.dtype == torch.uint8:
                 raise ValueError(f"The quantized blocks of `{name}` cannot be written as float16.")
             data_torch = data_torch.to(torch.float16)
+        elif rule.operation == "force_bfloat16" and name.endswith(rule.suffix):
+            if data_torch.dtype == torch.uint8:
+                raise ValueError(f"The quantized blocks of `{name}` cannot be written as bfloat16.")
+            # numpy has no bfloat16: the tensor is handed on as its raw 16-bit patterns, written as GGML BF16.
+            data_torch = data_torch.to(torch.bfloat16).view(torch.int16)
+            self._current_raw_dtype = gguf.GGMLQuantizationType.BF16
         elif rule.operation == "stack_experts":
             match = re.fullmatch(rule.pattern, name)
             if match is not None:

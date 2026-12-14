@@ -33,6 +33,7 @@
     '    <button type="button" class="qk-opt" data-value="3.11">3.11</button>',
     '    <button type="button" class="qk-opt" data-value="3.12">3.12</button>',
     '    <button type="button" class="qk-opt qk-active" data-value="3.13">3.13</button>',
+    '    <button type="button" class="qk-opt" data-value="3.14">3.14</button>',
     '  </div>',
     '</div>',
     '<div class="qk-row">',
@@ -64,7 +65,7 @@
     btn.classList.add("qk-active");
   }
 
-  var PREBUILT_PY = ["3.11", "3.12", "3.13"];
+  var PREBUILT_PY = ["3.11", "3.12", "3.13", "3.14"];
 
   function applyConstraints(root) {
     var os = selected(root, "os");
@@ -84,7 +85,7 @@
       }
     });
 
-    // Pre-built wheels need PyTorch 2.10+ and Python 3.11-3.13; otherwise fall back to universal.
+    // Pre-built wheels need PyTorch 2.10+ and Python 3.11-3.14; otherwise fall back to universal.
     var torch = selected(root, "torch");
     var prebuiltBtn = root.querySelector('[data-group="wheel"] [data-value="prebuilt"]');
     var prebuiltDisabled = (torch !== "2.10+") || (PREBUILT_PY.indexOf(python) === -1);

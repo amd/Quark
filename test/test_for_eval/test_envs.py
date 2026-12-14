@@ -7,6 +7,8 @@ uv and its subprocesses are faked; nothing is installed.
 
 from __future__ import annotations
 
+import ast
+import fnmatch
 import importlib.util
 import re
 import subprocess
@@ -576,3 +578,81 @@ def test_a_plain_backend_ignores_the_accelerator(monkeypatch, tmp_path):
     monkeypatch.setenv(envs.ACCELERATOR_VAR, "rocm")
     env = type("Plain", (_Demo,), {"lock": _lock(tmp_path)})().native_env()
     assert env.accelerator is None
+
+
+def _quark_eval_names(paths) -> dict[str, list[str]]:
+    """Every ``QUARK_EVAL_*`` variable name the code in ``paths`` spells, by where: a string that is
+    exactly such a name, or an f-string that builds one (its interpolations as ``*``). Docstrings and
+    messages (prose around a name) are not code that reads or sets a variable."""
+    found: dict[str, list[str]] = {}
+    for path in paths:
+        tree = ast.parse(Path(path).read_text(encoding="utf-8"))
+        docstrings = {
+            id(node.body[0].value)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef)
+            and node.body
+            and isinstance(node.body[0], ast.Expr)
+            and isinstance(node.body[0].value, ast.Constant)
+        }
+        for node in ast.walk(tree):
+            if isinstance(node, ast.JoinedStr):
+                name = "".join(part.value if isinstance(part, ast.Constant) else "*" for part in node.values)
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings:
+                name = node.value
+            else:
+                continue
+            if re.fullmatch(r"QUARK_EVAL_[A-Z0-9_*]*[A-Z0-9]", name):
+                found.setdefault(name, []).append(f"{Path(path).name}:{node.lineno}")
+    return found
+
+
+def _undeclared(found: dict[str, list[str]]) -> dict[str, list[str]]:
+    declared = (*envs.QuarkEvalEnv.READ, *envs.QuarkEvalEnv.SET)
+    return {
+        name: where
+        for name, where in found.items()
+        if name not in declared and not any(fnmatch.fnmatchcase(name, pattern) for pattern in declared)
+    }
+
+
+def test_every_quark_eval_variable_the_package_spells_is_declared():
+    """``QuarkEvalEnv`` cannot go stale: a ``QUARK_EVAL_*`` name read or set anywhere in the package
+    must be declared, in ``READ`` (quark-eval reads it from this machine's environment, so a result
+    records it) or ``SET`` (quark-eval only sets it for a backend)."""
+    found = _quark_eval_names(sorted(Path(envs.__file__).parent.rglob("*.py")))
+    assert {"QUARK_EVAL_ACCELERATOR", "QUARK_EVAL_CACHE", "QUARK_EVAL_*_PYTHON"} <= set(found)  # the scan sees them
+    assert not _undeclared(found), (
+        f"undeclared quark-eval variables: {_undeclared(found)}; add each to QuarkEvalEnv.READ (read from "
+        "this machine's environment) or QuarkEvalEnv.SET (set only for a backend)"
+    )
+
+
+def test_the_declaration_check_finds_a_variable_nobody_declared(tmp_path):
+    module = tmp_path / "new.py"
+    module.write_text(
+        '"""Reads QUARK_EVAL_NOT_A_VARIABLE in prose only."""\n'
+        "import os\n"
+        'NEW = os.environ.get("QUARK_EVAL_NEW_SETTING")\n'
+        'OLD = os.environ.get("QUARK_EVAL_CACHE")\n'
+        'BUILT = f"QUARK_EVAL_{NEW}_LEVEL"\n',
+        encoding="utf-8",
+    )
+    assert _undeclared(_quark_eval_names([module])) == {
+        "QUARK_EVAL_NEW_SETTING": ["new.py:3"],
+        "QUARK_EVAL_*_LEVEL": ["new.py:5"],
+    }
+
+
+def test_quark_eval_reads_its_declared_variables_and_no_other_with_its_prefix():
+    environ = {
+        "QUARK_EVAL_ACCELERATOR": "cpu",
+        "QUARK_EVAL_LM_EVAL_PYTHON": "/venv/bin/python",
+        "QUARK_EVAL_E2E_RUN_ID": "ci-42",
+        "QUARK_EVAL_NEMO_API_KEY": "k",
+        "HF_HOME": "/hf",
+    }
+    assert envs.QuarkEvalEnv.read(environ) == {
+        "QUARK_EVAL_ACCELERATOR": "cpu",
+        "QUARK_EVAL_LM_EVAL_PYTHON": "/venv/bin/python",
+    }

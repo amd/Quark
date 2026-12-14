@@ -6,9 +6,11 @@
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable
+from dataclasses import MISSING, dataclass, field, fields
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, Self
 
+from quark.common.config import BaseAlgoConfig
 from quark.common.utils.log import ScreenLogger
 
 from .spec import QLayerConfig
@@ -17,24 +19,69 @@ from .utils import config_to_dict
 logger = ScreenLogger(__name__)
 
 
-class LegacyAlgoConfig(ABC):
-    """The base of the ONNX built-in algorithm configs — CLE, SmoothQuant, AdaRound and the rest.
+@dataclass
+class BuiltinAlgoConfig(BaseAlgoConfig):
+    """The base of the configs of the ONNX built-in algorithms — CLE, SmoothQuant, AdaRound and the rest.
 
-    "Legacy" names what distinguishes it: a subclass reaches the pipeline by translating itself into
-    ``extra_options`` string keys through ``_get_config``, and by being recognized in core by
-    its concrete type. A registered algorithm's config subclasses
-    ``quark.common.config.BaseAlgoConfig`` instead and is handed to its ``QuarkAlgorithm`` whole.
-    Both kinds go in ``QConfig.algo_config``; the pipeline routes each to the path that runs it.
-
-    The two hierarchies are disjoint, which is what makes that routing an ``isinstance`` check.
+    A built-in is a registered ``QuarkAlgorithm`` like any other. Its config is a dataclass that
+    holds that algorithm's arguments and nothing else, and the algorithm is handed it whole: request
+    an algorithm by putting its config in ``QConfig.algo_config``.
     """
 
-    #: Set by every subclass's ``__init__``; the key the config is serialized and dispatched under.
-    name: str
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the config as its ``name`` and the arguments that differ from their defaults.
 
-    #: The registered legacy adapter that runs this algorithm. ``ModelQuantizer`` converts the
-    #: config to a ``LegacyAlgorithmConfig`` of this name.
-    _adapter_name: ClassVar[str]
+        An argument that has no default is left out, as it always was, and has to be given again to
+        build the config back.
+        """
+        d: dict[str, Any] = {"name": self.name}
+        for f in fields(self):
+            if not f.init:
+                continue
+            if f.default is not MISSING:
+                default = f.default
+            elif f.default_factory is not MISSING:
+                default = f.default_factory()
+            else:
+                continue
+            value = getattr(self, f.name)
+            if value != default:
+                d[f.name] = value
+        return d
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Self:
+        """Build the config from what :py:meth:`to_dict` wrote.
+
+        :raises ValueError: If ``data`` carries the ``name`` of another algorithm.
+        """
+        kwargs = dict(data)
+        name = kwargs.pop("name", cls.name)
+        if str(name).strip().lower() != cls.name:
+            raise ValueError(
+                f"A {cls.__name__} configures {cls.name!r}; it cannot be built from a dict named {name!r}."
+            )
+        return cls(**kwargs)
+
+    def get_options(self) -> dict[str, Any]:
+        """Deprecated. The ``extra_options`` keys this algorithm was configured with before it took a config."""
+        from .legacy_arguments import legacy_options
+
+        return legacy_options(self)
+
+
+class LegacyAlgoConfig(ABC):
+    """Deprecated. The base of an algorithm config that reaches the pipeline as ``extra_options`` keys.
+
+    The built-in algorithm configs used to derive from this class. They are dataclasses on
+    :py:class:`BuiltinAlgoConfig` now, and their algorithms take them whole. The class is kept for
+    configs written against the old contract: ``ModelQuantizer`` still merges what ``_get_config``
+    returns into ``extra_options``. A new algorithm should register a ``QuarkAlgorithm`` and give it
+    a ``quark.common.config.BaseAlgoConfig`` instead.
+    """
+
+    #: Set by every subclass's ``__init__``; the key the config is serialized under.
+    name: str
 
     @abstractmethod
     def _get_config(self, extra_options: dict[str, Any]) -> dict[str, Any]:
@@ -54,7 +101,8 @@ class LegacyAlgoConfig(ABC):
 AlgoConfig = LegacyAlgoConfig
 
 
-class SmoothQuantConfig(LegacyAlgoConfig):
+@dataclass
+class SmoothQuantConfig(BuiltinAlgoConfig):
     """Configuration for the Smooth Quant algorithm, which is originally proposed in the following paper:
     "Guangxuan Xiao et al., SmoothQuant: Accurate and Efficient Post-Training Quantization for Large Language Models,
     arXiv:2211.10438, 2022."
@@ -76,20 +124,12 @@ class SmoothQuantConfig(LegacyAlgoConfig):
                         enabling optimal balancing for quantization accuracy. Defaults to 0.5.
     """
 
-    _adapter_name = "legacy_smooth_quant"
-
-    def __init__(self, alpha: float = 0.5):
-        self.name: str = "smooth_quant"
-        self.alpha = alpha
-
-    def _get_config(self, extra_options: dict[str, Any]) -> dict[str, Any]:
-        smooth_quant_config = dict()
-        if "SmoothAlpha" not in extra_options:
-            smooth_quant_config["SmoothAlpha"] = self.alpha
-        return smooth_quant_config
+    name: str = field(default="smooth_quant", init=False)
+    alpha: float = 0.5
 
 
-class CLEConfig(LegacyAlgoConfig):
+@dataclass
+class CLEConfig(BuiltinAlgoConfig):
     """Configuration for the CLE algorithm, which is originally proposed in the following paper:
     "Markus Nagel et al., Data-Free Quantization Through Weight Equalization and Bias Correction,
     arXiv:1906.04721, 2019."
@@ -114,45 +154,21 @@ class CLEConfig(LegacyAlgoConfig):
     :param bool cle_scale_append_bias: Whether the bias be included when calculating the scale of the weights. Defaults to True.
     :param bool cle_scale_use_threshold: Whether use the threshold when calculating the scale of the wegiths. Defaults to True.
     :param float cle_total_layer_diff_threshold: The threshold represents the sum of mean transformations of CrossLayerEqualization transformations across all layers. Defaults to 1.9e-7.
+    :param bool replace_clip6_relu: Whether to replace every Clip(0, 6) with a Relu before equalizing. Defaults to False.
     """
 
-    _adapter_name = "legacy_cle"
-
-    def __init__(
-        self,
-        cle_balance_method: str = "max",
-        cle_steps: int = 1,
-        cle_weight_threshold: float = 0.5,
-        cle_scale_append_bias: bool = True,
-        cle_scale_use_threshold: bool = True,
-        cle_total_layer_diff_threshold: float = 1.9e-7,
-    ) -> None:
-        self.name: str = "cle"
-        self.cle_balance_method = cle_balance_method
-        self.cle_steps = cle_steps
-        self.cle_weight_threshold = cle_weight_threshold
-        self.cle_scale_append_bias = cle_scale_append_bias
-        self.cle_scale_use_threshold = cle_scale_use_threshold
-        self.cle_total_layer_diff_threshold = cle_total_layer_diff_threshold
-
-    def _get_config(self, extra_options: dict[str, Any]) -> dict[str, Any]:
-        cle_config: dict[str, Any] = dict()
-        if "CLEBalanceMethod" not in extra_options:
-            cle_config["CLEBalanceMethod"] = self.cle_balance_method
-        if "CLESteps" not in extra_options:
-            cle_config["CLESteps"] = self.cle_steps
-        if "CLEWeightThreshold" not in extra_options:
-            cle_config["CLEWeightThreshold"] = self.cle_weight_threshold
-        if "CLEScaleAppendBias" not in extra_options:
-            cle_config["CLEScaleAppendBias"] = self.cle_scale_append_bias
-        if "CLEScaleUseThreshold" not in extra_options:
-            cle_config["CLEScaleUseThreshold"] = self.cle_scale_use_threshold
-        if "CLETotalLayerDiffThreshold" not in extra_options:
-            cle_config["CLETotalLayerDiffThreshold"] = self.cle_total_layer_diff_threshold
-        return cle_config
+    name: str = field(default="cle", init=False)
+    cle_balance_method: str = "max"
+    cle_steps: int = 1
+    cle_weight_threshold: float = 0.5
+    cle_scale_append_bias: bool = True
+    cle_scale_use_threshold: bool = True
+    cle_total_layer_diff_threshold: float = 1.9e-7
+    replace_clip6_relu: bool = False
 
 
-class BiasCorrectionConfig(LegacyAlgoConfig):
+@dataclass
+class BiasCorrectionConfig(BuiltinAlgoConfig):
     """Configuration for the Bias Correction algorithm, which is originally proposed in the following paper:
     "Markus Nagel et al., Data-Free Quantization Through Weight Equalization and Bias Correction,
     arXiv:1906.04721, 2019."
@@ -169,18 +185,11 @@ class BiasCorrectionConfig(LegacyAlgoConfig):
 
     """
 
-    _adapter_name = "legacy_bias_correction"
-
-    def __init__(self) -> None:
-        self.name: str = "bias_correction"
-
-    def _get_config(self, extra_options: dict[str, Any]) -> dict[str, Any]:
-        bias_correction_config: dict[str, Any] = dict()
-        bias_correction_config["BiasCorrection"] = True
-        return bias_correction_config
+    name: str = field(default="bias_correction", init=False)
 
 
-class GPTQConfig(LegacyAlgoConfig):
+@dataclass
+class GPTQConfig(BuiltinAlgoConfig):
     """Configuration for the GPTQ algorithm, which is originally proposed in the following paper:
     "Elias Frantar et al., GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers,
     arXiv:2210.17323, 2022."
@@ -203,55 +212,66 @@ class GPTQConfig(LegacyAlgoConfig):
     :param bool weight_symmetric: Whether to only quantize weights of the model. Defaults to True.
     """
 
-    _adapter_name = "legacy_gptq"
-
-    def __init__(
-        self,
-        bits: int = 8,
-        block_size: int = 128,
-        group_size: int = -1,
-        perc_damp: float = 0.01,
-        act_order: bool = False,
-        per_channel: bool = False,
-        mse: bool = False,
-        weight_symmetric: bool = True,
-    ) -> None:
-        self.name: str = "gptq"
-        self.bits = bits
-        self.block_size = block_size
-        self.group_size = group_size
-        self.perc_damp = perc_damp
-        self.act_order = act_order
-        self.per_channel = per_channel
-        self.mse = mse
-        self.weight_symmetric = weight_symmetric
-
-    def _get_config(self, extra_options: dict[str, Any]) -> dict[str, Any]:
-        gptq_config: dict[str, Any] = dict()
-        gptq_config["UseGPTQ"] = True
-        gptq_config["GPTQParams"] = {}
-        if "GPTQParams" not in extra_options:
-            extra_options["GPTQParams"] = {}
-        if "Bits" not in extra_options["GPTQParams"]:
-            gptq_config["GPTQParams"]["Bits"] = self.bits
-        if "BlockSize" not in extra_options["GPTQParams"]:
-            gptq_config["GPTQParams"]["BlockSize"] = self.block_size
-        if "PercDamp" not in extra_options["GPTQParams"]:
-            gptq_config["GPTQParams"]["PercDamp"] = self.perc_damp
-        if "GroupSize" not in extra_options["GPTQParams"]:
-            gptq_config["GPTQParams"]["GroupSize"] = self.group_size
-        if "ActOrder" not in extra_options["GPTQParams"]:
-            gptq_config["GPTQParams"]["ActOrder"] = self.act_order
-        if "PerChannel" not in extra_options["GPTQParams"]:
-            gptq_config["GPTQParams"]["PerChannel"] = self.per_channel
-        if "WeightSymmetric" not in extra_options["GPTQParams"]:
-            gptq_config["GPTQParams"]["WeightSymmetric"] = self.weight_symmetric
-        if "MSE" not in extra_options["GPTQParams"]:
-            gptq_config["GPTQParams"]["MSE"] = self.mse
-        return gptq_config
+    name: str = field(default="gptq", init=False)
+    bits: int = 8
+    block_size: int = 128
+    group_size: int = -1
+    perc_damp: float = 0.01
+    act_order: bool = False
+    per_channel: bool = False
+    mse: bool = False
+    weight_symmetric: bool = True
 
 
-class AdaRoundConfig(LegacyAlgoConfig):
+@dataclass
+class FastFinetuneConfig(BuiltinAlgoConfig):
+    """The arguments :py:class:`AdaRoundConfig` and :py:class:`AdaQuantConfig` share, which are all of them.
+
+    Not the config of an algorithm: request fast finetuning with one of the two.
+    """
+
+    optim_device: str = "cpu"
+    infer_device: str = "cpu"
+    fixed_seed: int = 1705472343
+    data_size: int = 1000000000
+    batch_size: int = 1
+    num_batches: int = 1
+    num_iterations: int = 1000
+    learning_rate: float = 1e-1
+    early_stop: bool = False
+    output_index: int | None = None
+    lr_adjust: tuple[float, float] | None = None
+    target_op_type: list[str] = field(
+        default_factory=lambda: [
+            "Conv",
+            "ConvTranspose",
+            "Gemm",
+            "MatMul",
+            "InstanceNormalization",
+            "LayerNormalization",
+        ]
+    )
+    selective_update: bool = False
+    update_bias: bool = False
+    output_qdq: bool = False
+    drop_ratio: float = 1.0
+    mem_opt_level: int = 1
+    cache_dir: str | None = None
+    log_period: float = 100
+    ref_model_path: str | None = None
+    dynamic_batch: bool = False
+    parallel: bool = False
+    reg_param: float = 0.01
+    beta_range: tuple[float, float] = (20, 2)
+    warm_start: float = 0.2
+    select_max_mem_layer: bool = False
+    num_workers: int = 1
+    pin_memory: bool = False
+    use_gds: bool = False
+
+
+@dataclass
+class AdaRoundConfig(FastFinetuneConfig):
     """Configuration for the AdaRound algorithm, which is originally proposed in the following paper:
     "Markus Nagel et al., Up or Down? Adaptive Rounding for Post-Training Quantization,
     arXiv:2004.10568, 2020."
@@ -286,7 +306,8 @@ class AdaRoundConfig(LegacyAlgoConfig):
     :param int num_iterations: The number of optimization iterations. Defaults to 1000.
     :param float learning_rate: The learning rate for optimization. Defaults to 1e-1.
     :param bool early_stop: Whether to use early stopping. Defaults to False.
-    :param int output_index: The index of the model's output to use for loss calculation. Defaults to 0.
+    :param Optional[int] output_index: The index of the model's output that selective update compares.
+                                       Defaults to None, which compares every output.
     :param Optional[Tuple[float, float]] lr_adjust: Learning rate adjustment parameters. Defaults to None.
     :param List[str] target_op_type: List of operator types to be quantized. Defaults to ["Conv", "ConvTranspose", "Gemm", "MatMul", "InstanceNormalization", "LayerNormalization"].
     :param bool selective_update: Whether to selectively update weights. Defaults to False.
@@ -294,8 +315,8 @@ class AdaRoundConfig(LegacyAlgoConfig):
     :param bool output_qdq: Whether to output QDQ format. Defaults to False.
     :param float drop_ratio: The ratio of weights to drop. Defaults to 1.0.
     :param int mem_opt_level: Memory optimization level. Defaults to 1.
-    :param Optional[str] cache_dir: Directory for caching. Defaults to None.
-    :param int log_period: Logging period. Defaults to 100.
+    :param Optional[str] cache_dir: Directory for caching. Not used at present. Defaults to None.
+    :param float log_period: Logging period, in iterations. Defaults to 100.
     :param Optional[str] ref_model_path: Path to the reference model. Defaults to None.
     :param bool dynamic_batch: Whether to use dynamic batching. Defaults to False.
     :param bool parallel: Whether to use parallel processing. Defaults to False.
@@ -319,133 +340,11 @@ class AdaRoundConfig(LegacyAlgoConfig):
     :param bool use_gds: If True, with optim_device equals to 'cuda' and mem_opt_level equals to 2  on special GPU, the GDS (GPU Direct Storage) pipeline will be built to speedup the fine tuning process.
     """
 
-    _adapter_name = "legacy_fast_finetune"
-
-    def __init__(
-        self,
-        optim_device: str = "cpu",
-        infer_device: str = "cpu",
-        fixed_seed: int = 1705472343,
-        data_size: int = 1000000000,
-        batch_size: int = 1,
-        num_batches: int = 1,
-        num_iterations: int = 1000,
-        learning_rate: float = 1e-1,
-        early_stop: bool = False,
-        output_index: int = 0,
-        lr_adjust: tuple[float, float] | None = None,
-        target_op_type: list[str] = [
-            "Conv",
-            "ConvTranspose",
-            "Gemm",
-            "MatMul",
-            "InstanceNormalization",
-            "LayerNormalization",
-        ],
-        selective_update: bool = False,
-        update_bias: bool = False,
-        output_qdq: bool = False,
-        drop_ratio: float = 1.0,
-        mem_opt_level: int = 1,
-        cache_dir: str | None = None,
-        log_period: int = 100,
-        ref_model_path: str | None = None,
-        dynamic_batch: bool = False,
-        parallel: bool = False,
-        reg_param: float = 0.01,
-        beta_range: tuple[float, float] = (20, 2),
-        warm_start: float = 0.2,
-        select_max_mem_layer: bool = False,
-        num_workers: int = 1,
-        pin_memory: bool = False,
-        use_gds: bool = False,
-    ) -> None:
-        self.name: str = "adaround"
-        self.optim_device = optim_device
-        self.infer_device = infer_device
-        self.fixed_seed = fixed_seed
-        self.data_size = data_size
-        self.batch_size = batch_size
-        self.num_batches = num_batches
-        self.num_iterations = num_iterations
-        self.learning_rate = learning_rate
-        self.early_stop = early_stop
-        self.output_index = output_index
-        self.lr_adjust = lr_adjust
-        self.target_op_type = target_op_type
-        self.selective_update = selective_update
-        self.update_bias = update_bias
-        self.output_qdq = output_qdq
-        self.drop_ratio = drop_ratio
-        self.mem_opt_level = mem_opt_level
-        self.cache_dir = cache_dir
-        self.log_period = log_period
-        self.ref_model_path = ref_model_path
-        self.dynamic_batch = dynamic_batch
-        self.parallel = parallel
-        self.reg_param = reg_param
-        self.beta_range = beta_range
-        self.warm_start = warm_start
-        self.select_max_mem_layer = select_max_mem_layer
-        self.num_workers = num_workers
-        self.pin_memory = pin_memory
-        self.use_gds = use_gds
-
-    def _get_config(self, extra_options: dict[str, Any]) -> dict[str, Any]:
-        adaround_config: dict[str, Any] = dict()
-        adaround_config["FastFinetune"] = {}
-        if "FastFinetune" not in extra_options:
-            extra_options["FastFinetune"] = {}
-        if "OptimAlgorithm" not in extra_options["FastFinetune"]:
-            adaround_config["FastFinetune"]["OptimAlgorithm"] = self.name
-        if "OptimDevice" not in extra_options["FastFinetune"]:
-            adaround_config["FastFinetune"]["OptimDevice"] = self.optim_device
-        if "InferDevice" not in extra_options["FastFinetune"]:
-            adaround_config["FastFinetune"]["InferDevice"] = self.infer_device
-        if "FixedSeed" not in extra_options["FastFinetune"]:
-            adaround_config["FastFinetune"]["FixedSeed"] = self.fixed_seed
-        if "DataSize" not in extra_options["FastFinetune"]:
-            adaround_config["FastFinetune"]["DataSize"] = self.data_size
-        if "BatchSize" not in extra_options["FastFinetune"]:
-            adaround_config["FastFinetune"]["BatchSize"] = self.batch_size
-        if "NumBatches" not in extra_options["FastFinetune"]:
-            adaround_config["FastFinetune"]["NumBatches"] = self.num_batches
-        if "NumIterations" not in extra_options["FastFinetune"]:
-            adaround_config["FastFinetune"]["NumIterations"] = self.num_iterations
-        if "LearningRate" not in extra_options["FastFinetune"]:
-            adaround_config["FastFinetune"]["LearningRate"] = self.learning_rate
-        if "EarlyStop" not in extra_options["FastFinetune"]:
-            adaround_config["FastFinetune"]["EarlyStop"] = self.early_stop
-        if "LRAdjust" not in extra_options["FastFinetune"]:
-            adaround_config["FastFinetune"]["LRAdjust"] = self.lr_adjust
-        if "TargetOpType" not in extra_options["FastFinetune"]:
-            adaround_config["FastFinetune"]["TargetOpType"] = self.target_op_type
-        if "SelectiveUpdate" not in extra_options["FastFinetune"]:
-            adaround_config["FastFinetune"]["SelectiveUpdate"] = self.selective_update
-        if "UpdateBias" not in extra_options["FastFinetune"]:
-            adaround_config["FastFinetune"]["UpdateBias"] = self.update_bias
-        if "OutputQDQ" not in extra_options["FastFinetune"]:
-            adaround_config["FastFinetune"]["OutputQDQ"] = self.output_qdq
-        if "DropRatio" not in extra_options["FastFinetune"]:
-            adaround_config["FastFinetune"]["DropRatio"] = self.drop_ratio
-        if "MemOptLevel" not in extra_options["FastFinetune"]:
-            adaround_config["FastFinetune"]["MemOptLevel"] = self.mem_opt_level
-        if "CacheDir" not in extra_options["FastFinetune"]:
-            adaround_config["FastFinetune"]["CacheDir"] = self.cache_dir
-        if "LogPeriod" not in extra_options["FastFinetune"]:
-            adaround_config["FastFinetune"]["LogPeriod"] = self.log_period
-        if "SelectMaxMemLayer" not in extra_options["FastFinetune"]:
-            adaround_config["FastFinetune"]["SelectMaxMemLayer"] = self.select_max_mem_layer
-        if "NumWorkers" not in extra_options["FastFinetune"]:
-            adaround_config["FastFinetune"]["NumWorkers"] = self.num_workers
-        if "PinMemory" not in extra_options["FastFinetune"]:
-            adaround_config["FastFinetune"]["PinMemory"] = self.pin_memory
-        if "UseGDS" not in extra_options["FastFinetune"]:
-            adaround_config["FastFinetune"]["UseGDS"] = self.use_gds
-        return adaround_config
+    name: str = field(default="adaround", init=False)
 
 
-class AdaQuantConfig(LegacyAlgoConfig):
+@dataclass
+class AdaQuantConfig(FastFinetuneConfig):
     """Configuration for the AdaQuant algorithm, which is originally proposed in the following paper:
     "Itay Hubara et al., Improving Post Training Neural Quantization: Layer-wise Calibration and Integer Programming,
     arXiv:2006.10518, 2020."
@@ -471,7 +370,8 @@ class AdaQuantConfig(LegacyAlgoConfig):
     :param int num_iterations: The number of optimization iterations. Defaults to 3000.
     :param float learning_rate: The learning rate for optimization. Defaults to 1e-5.
     :param bool early_stop: Whether to use early stopping. Defaults to False.
-    :param int output_index: The index of the model's output to use for loss calculation. Defaults to 0.
+    :param Optional[int] output_index: The index of the model's output that selective update compares.
+                                       Defaults to None, which compares every output.
     :param Optional[Tuple[float, float]] lr_adjust: Learning rate adjustment parameters. Defaults to None.
     :param List[str] target_op_type: List of operator types to be quantized. Defaults to ["Conv", "ConvTranspose", "Gemm", "MatMul", "InstanceNormalization", "LayerNormalization"].
     :param bool selective_update: Whether to selectively update weights. Defaults to False.
@@ -479,8 +379,8 @@ class AdaQuantConfig(LegacyAlgoConfig):
     :param bool output_qdq: Whether to output QDQ format. Defaults to False.
     :param float drop_ratio: The ratio of weights to drop. Defaults to 1.0.
     :param int mem_opt_level: Memory optimization level. Defaults to 1.
-    :param Optional[str] cache_dir: Directory for caching. Defaults to None.
-    :param int log_period: Logging period. Defaults to 100.
+    :param Optional[str] cache_dir: Directory for caching. Not used at present. Defaults to None.
+    :param float log_period: Logging period, in iterations. Defaults to 100.
     :param Optional[str] ref_model_path: Path to the reference model. Defaults to None.
     :param bool dynamic_batch: Whether to use dynamic batching. Defaults to False.
     :param bool parallel: Whether to use parallel processing. Defaults to False.
@@ -504,133 +404,13 @@ class AdaQuantConfig(LegacyAlgoConfig):
     :param bool use_gds: If True, with optim_device equals to 'cuda' and mem_opt_level equals to 2  on special GPU, the GDS (GPU Direct Storage) pipeline will be built to speedup the fine tuning process.
     """
 
-    _adapter_name = "legacy_fast_finetune"
-
-    def __init__(
-        self,
-        optim_device: str = "cpu",
-        infer_device: str = "cpu",
-        fixed_seed: int = 1705472343,
-        data_size: int = 1000000000,
-        batch_size: int = 1,
-        num_batches: int = 1,
-        num_iterations: int = 3000,
-        learning_rate: float = 1e-5,
-        early_stop: bool = False,
-        output_index: int = 0,
-        lr_adjust: tuple[float, float] | None = None,
-        target_op_type: list[str] = [
-            "Conv",
-            "ConvTranspose",
-            "Gemm",
-            "MatMul",
-            "InstanceNormalization",
-            "LayerNormalization",
-        ],
-        selective_update: bool = False,
-        update_bias: bool = False,
-        output_qdq: bool = False,
-        drop_ratio: float = 1.0,
-        mem_opt_level: int = 1,
-        cache_dir: str | None = None,
-        log_period: int = 100,
-        ref_model_path: str | None = None,
-        dynamic_batch: bool = False,
-        parallel: bool = False,
-        reg_param: float = 0.01,
-        beta_range: tuple[float, float] = (20, 2),
-        warm_start: float = 0.2,
-        select_max_mem_layer: bool = False,
-        num_workers: int = 1,
-        pin_memory: bool = False,
-        use_gds: bool = False,
-    ) -> None:
-        self.name: str = "adaquant"
-        self.optim_device = optim_device
-        self.infer_device = infer_device
-        self.fixed_seed = fixed_seed
-        self.data_size = data_size
-        self.batch_size = batch_size
-        self.num_batches = num_batches
-        self.num_iterations = num_iterations
-        self.learning_rate = learning_rate
-        self.early_stop = early_stop
-        self.output_index = output_index
-        self.lr_adjust = lr_adjust
-        self.target_op_type = target_op_type
-        self.selective_update = selective_update
-        self.update_bias = update_bias
-        self.output_qdq = output_qdq
-        self.drop_ratio = drop_ratio
-        self.mem_opt_level = mem_opt_level
-        self.cache_dir = cache_dir
-        self.log_period = log_period
-        self.ref_model_path = ref_model_path
-        self.dynamic_batch = dynamic_batch
-        self.parallel = parallel
-        self.reg_param = reg_param
-        self.beta_range = beta_range
-        self.warm_start = warm_start
-        self.select_max_mem_layer = select_max_mem_layer
-        self.num_workers = num_workers
-        self.pin_memory = pin_memory
-        self.use_gds = use_gds
-
-    def _get_config(self, extra_options: dict[str, Any]) -> dict[str, Any]:
-        adaquant_config: dict[str, Any] = dict()
-        adaquant_config["FastFinetune"] = {}
-        if "FastFinetune" not in extra_options:
-            extra_options["FastFinetune"] = {}
-        if "OptimAlgorithm" not in extra_options["FastFinetune"]:
-            adaquant_config["FastFinetune"]["OptimAlgorithm"] = self.name
-        if "OptimDevice" not in extra_options["FastFinetune"]:
-            adaquant_config["FastFinetune"]["OptimDevice"] = self.optim_device
-        if "InferDevice" not in extra_options["FastFinetune"]:
-            adaquant_config["FastFinetune"]["InferDevice"] = self.infer_device
-        if "FixedSeed" not in extra_options["FastFinetune"]:
-            adaquant_config["FastFinetune"]["FixedSeed"] = self.fixed_seed
-        if "DataSize" not in extra_options["FastFinetune"]:
-            adaquant_config["FastFinetune"]["DataSize"] = self.data_size
-        if "BatchSize" not in extra_options["FastFinetune"]:
-            adaquant_config["FastFinetune"]["BatchSize"] = self.batch_size
-        if "NumBatches" not in extra_options["FastFinetune"]:
-            adaquant_config["FastFinetune"]["NumBatches"] = self.num_batches
-        if "NumIterations" not in extra_options["FastFinetune"]:
-            adaquant_config["FastFinetune"]["NumIterations"] = self.num_iterations
-        if "LearningRate" not in extra_options["FastFinetune"]:
-            adaquant_config["FastFinetune"]["LearningRate"] = self.learning_rate
-        if "EarlyStop" not in extra_options["FastFinetune"]:
-            adaquant_config["FastFinetune"]["EarlyStop"] = self.early_stop
-        if "LRAdjust" not in extra_options["FastFinetune"]:
-            adaquant_config["FastFinetune"]["LRAdjust"] = self.lr_adjust
-        if "TargetOpType" not in extra_options["FastFinetune"]:
-            adaquant_config["FastFinetune"]["TargetOpType"] = self.target_op_type
-        if "SelectiveUpdate" not in extra_options["FastFinetune"]:
-            adaquant_config["FastFinetune"]["SelectiveUpdate"] = self.selective_update
-        if "UpdateBias" not in extra_options["FastFinetune"]:
-            adaquant_config["FastFinetune"]["UpdateBias"] = self.update_bias
-        if "OutputQDQ" not in extra_options["FastFinetune"]:
-            adaquant_config["FastFinetune"]["OutputQDQ"] = self.output_qdq
-        if "DropRatio" not in extra_options["FastFinetune"]:
-            adaquant_config["FastFinetune"]["DropRatio"] = self.drop_ratio
-        if "MemOptLevel" not in extra_options["FastFinetune"]:
-            adaquant_config["FastFinetune"]["MemOptLevel"] = self.mem_opt_level
-        if "CacheDir" not in extra_options["FastFinetune"]:
-            adaquant_config["FastFinetune"]["CacheDir"] = self.cache_dir
-        if "LogPeriod" not in extra_options["FastFinetune"]:
-            adaquant_config["FastFinetune"]["LogPeriod"] = self.log_period
-        if "SelectMaxMemLayer" not in extra_options["FastFinetune"]:
-            adaquant_config["FastFinetune"]["SelectMaxMemLayer"] = self.select_max_mem_layer
-        if "NumWorkers" not in extra_options["FastFinetune"]:
-            adaquant_config["FastFinetune"]["NumWorkers"] = self.num_workers
-        if "PinMemory" not in extra_options["FastFinetune"]:
-            adaquant_config["FastFinetune"]["PinMemory"] = self.pin_memory
-        if "UseGDS" not in extra_options["FastFinetune"]:
-            adaquant_config["FastFinetune"]["UseGDS"] = self.use_gds
-        return adaquant_config
+    name: str = field(default="adaquant", init=False)
+    num_iterations: int = 3000
+    learning_rate: float = 1e-5
 
 
-class QuarotConfig(LegacyAlgoConfig):
+@dataclass
+class QuarotConfig(BuiltinAlgoConfig):
     """Configuration for the Quarot algorithm, which is originally proposed in the following paper:
     "Saleh Ashkboos et al., QuaRot: Outlier-Free 4-Bit Inference in Rotated LLMs,
     arXiv:2404.00456, 2024."
@@ -657,42 +437,14 @@ class QuarotConfig(LegacyAlgoConfig):
     :param Optional[str] r_config_path: The path of rotation config file. This is necessary when using QuaRot. Defaults to None.
     """
 
-    _adapter_name = "legacy_quarot"
-
-    def __init__(
-        self, r_matrix_dim: int = 4096, use_random_had: bool = False, r_config_path: str | None = None
-    ) -> None:
-        self.name: str = "quarot"
-        self.r_matrix_dim = r_matrix_dim
-        self.use_random_had = use_random_had
-        self.r_config_path = r_config_path
-
-    def _get_config(self, extra_options: dict[str, Any]) -> dict[str, Any]:
-        quarot_config: dict[str, Any] = dict()
-        if "RMatrixDim" not in extra_options:
-            quarot_config["RMatrixDim"] = self.r_matrix_dim
-        if "UseRandomHad" not in extra_options:
-            quarot_config["UseRandomHad"] = self.use_random_had
-        if "RConfigPath" not in extra_options:
-            quarot_config["RConfigPath"] = self.r_config_path
-        return quarot_config
+    name: str = field(default="quarot", init=False)
+    r_matrix_dim: int = 4096
+    use_random_had: bool = False
+    r_config_path: str | None = None
 
 
-def _resolove_algo_conflict(algorithms: list[LegacyAlgoConfig]) -> list[LegacyAlgoConfig]:
-    new_algorithms = set()
-    ada_count = 0
-    for algo in algorithms:
-        if isinstance(algo, AdaRoundConfig | AdaQuantConfig):
-            ada_count += 1
-        if ada_count >= 2:
-            logger.warning(f"Only one of the AdaRound and AdaQuant can be selected. {algo.name} has been removed.")  # type: ignore
-            ada_count -= 1
-            continue
-        new_algorithms.add(algo)
-    return list(new_algorithms)
-
-
-class AutoMixprecisionConfig(LegacyAlgoConfig):
+@dataclass
+class AutoMixprecisionConfig(BuiltinAlgoConfig):
     """Configuration for automatic mixed precision on quantized ONNX models.
 
     :param target_layer_config: Required. One of three forms:
@@ -753,137 +505,60 @@ class AutoMixprecisionConfig(LegacyAlgoConfig):
         Each worker scores one candidate spec independently. Default is ``1`` (serial).
     """
 
-    _adapter_name = "legacy_auto_mixprecision"
+    name: str = field(default="auto_mixprecision", init=False)
+    target_layer_config: QLayerConfig | dict[QLayerConfig, list[str]] | list[QLayerConfig]
+    target_op_type: tuple[str, ...] | list[str] = ("Conv", "ConvTranspose", "Gemm", "MatMul")
+    subgraph_json: str | Path | None = None
+    include_layers: list[str] | None = None
+    exclude_layers: list[str] | None = None
+    data_size: int = 0
+    metric_output_index: int = 0
+    metric_distance_fn: Callable[..., float] | None = None
+    metric_evaluate_fn: Callable[..., float] | None = None
+    metric_default: str = "l2"
+    metric_threshold: float | None = 0
+    metric_optimize_object: str = "speed"
+    sensitivity_cache_file: str | Path | None = None
+    worker_num: int = 1
+    dual_quant_nodes: bool = False
+    no_input_qdq_shared: bool = False
+    shared_param_mode: str = "propagate"
 
-    def __init__(
-        self,
-        target_layer_config: "QLayerConfig | dict[QLayerConfig, list[str]] | list[QLayerConfig]",
-        target_op_type: tuple[str, ...] | list[str] = ("Conv", "ConvTranspose", "Gemm", "MatMul"),
-        subgraph_json: str | Path | None = None,
-        include_layers: list[str] | None = None,
-        exclude_layers: list[str] | None = None,
-        data_size: int = 0,
-        metric_output_index: int = 0,
-        metric_distance_fn: Callable[..., float] | None = None,
-        metric_evaluate_fn: Callable[..., float] | None = None,
-        metric_default: str = "l2",
-        metric_threshold: float | None = 0,
-        metric_optimize_object: str = "speed",
-        sensitivity_cache_file: str | Path | None = None,
-        worker_num: int = 1,
-        dual_quant_nodes: bool = False,
-        no_input_qdq_shared: bool = False,
-        shared_param_mode: str = "propagate",
-    ) -> None:
-        self.name: str = "auto_mixprecision"
-        self.target_layer_config = target_layer_config
-        self.target_op_type = tuple(target_op_type)
-        self.subgraph_json = subgraph_json
-        self.include_layers: list[str] = include_layers or []
-        self.exclude_layers: list[str] = exclude_layers or []
-        self.data_size = data_size
-        self.metric_output_index = metric_output_index
-        self.metric_distance_fn = metric_distance_fn
-        self.metric_evaluate_fn = metric_evaluate_fn
-        self.metric_default = metric_default
-        self.metric_threshold = metric_threshold
-        if metric_optimize_object not in ("speed", "quality"):
-            raise ValueError(f"metric_optimize_object must be 'speed' or 'quality', got '{metric_optimize_object}'")
-        self.metric_optimize_object = metric_optimize_object
-        self.sensitivity_cache_file = sensitivity_cache_file
-        self.worker_num = worker_num
-        self.dual_quant_nodes = dual_quant_nodes
-        self.no_input_qdq_shared = no_input_qdq_shared
-        if shared_param_mode not in ("propagate", "unshare"):
-            raise ValueError(f"shared_param_mode must be 'propagate' or 'unshare', got '{shared_param_mode}'")
-        self.shared_param_mode = shared_param_mode
-
-    def _get_config(self, extra_options: dict[str, Any]) -> dict[str, Any]:
-        auto_mixprecision_config: dict[str, Any] = dict()
-        auto_mixprecision_config["AutoMixprecision"] = {}
-        if "AutoMixprecision" not in extra_options:
-            extra_options["AutoMixprecision"] = {}
-        if "TargetLayerConfig" not in extra_options["AutoMixprecision"]:
-            auto_mixprecision_config["AutoMixprecision"]["TargetLayerConfig"] = self.target_layer_config
-        if "TargetOpType" not in extra_options["AutoMixprecision"]:
-            auto_mixprecision_config["AutoMixprecision"]["TargetOpType"] = self.target_op_type
-        if "SubgraphJson" not in extra_options["AutoMixprecision"]:
-            auto_mixprecision_config["AutoMixprecision"]["SubgraphJson"] = self.subgraph_json
-        if "IncludeLayers" not in extra_options["AutoMixprecision"]:
-            auto_mixprecision_config["AutoMixprecision"]["IncludeLayers"] = self.include_layers
-        if "ExcludeLayers" not in extra_options["AutoMixprecision"]:
-            auto_mixprecision_config["AutoMixprecision"]["ExcludeLayers"] = self.exclude_layers
-        if "DataSize" not in extra_options["AutoMixprecision"]:
-            auto_mixprecision_config["AutoMixprecision"]["DataSize"] = self.data_size
-        if "MetricOutputIndex" not in extra_options["AutoMixprecision"]:
-            auto_mixprecision_config["AutoMixprecision"]["MetricOutputIndex"] = self.metric_output_index
-        if "MetricDistanceFn" not in extra_options["AutoMixprecision"]:
-            auto_mixprecision_config["AutoMixprecision"]["MetricDistanceFn"] = self.metric_distance_fn
-        if "MetricEvaluateFn" not in extra_options["AutoMixprecision"]:
-            auto_mixprecision_config["AutoMixprecision"]["MetricEvaluateFn"] = self.metric_evaluate_fn
-        if "MetricDefault" not in extra_options["AutoMixprecision"]:
-            auto_mixprecision_config["AutoMixprecision"]["MetricDefault"] = self.metric_default
-        if "MetricThreshold" not in extra_options["AutoMixprecision"]:
-            auto_mixprecision_config["AutoMixprecision"]["MetricThreshold"] = self.metric_threshold
-        if "MetricOptimizeObject" not in extra_options["AutoMixprecision"]:
-            auto_mixprecision_config["AutoMixprecision"]["MetricOptimizeObject"] = self.metric_optimize_object
-        if "SensitivityCacheFile" not in extra_options["AutoMixprecision"]:
-            auto_mixprecision_config["AutoMixprecision"]["SensitivityCacheFile"] = self.sensitivity_cache_file
-        if "WorkerNum" not in extra_options["AutoMixprecision"]:
-            auto_mixprecision_config["AutoMixprecision"]["WorkerNum"] = self.worker_num
-        if "DualQuantNodes" not in extra_options["AutoMixprecision"]:
-            auto_mixprecision_config["AutoMixprecision"]["DualQuantNodes"] = self.dual_quant_nodes
-        if "NoInputQDQShared" not in extra_options["AutoMixprecision"]:
-            auto_mixprecision_config["AutoMixprecision"]["NoInputQDQShared"] = self.no_input_qdq_shared
-        if "SharedParamMode" not in extra_options["AutoMixprecision"]:
-            auto_mixprecision_config["AutoMixprecision"]["SharedParamMode"] = self.shared_param_mode
-        return auto_mixprecision_config
-
-    @classmethod
-    def _from_extra_options(cls, extra_options: dict[str, Any]) -> "AutoMixprecisionConfig":
-        """Build AutoMixprecisionConfig from legacy extra_options dict (pipeline-internal use)."""
-        amp_config = extra_options.get("AutoMixprecision", {})
-
-        target_layer_config = amp_config.get("TargetLayerConfig", None)
-        if target_layer_config is None:
-            logger.warning("The target_layer_config is required but was not set in extra options.")
-        elif isinstance(target_layer_config, dict):
-            first_value = next(iter(target_layer_config.values()))
-            if isinstance(first_value, dict):
-                # This means "TargetLayerConfig" is a dict-like QLayerConfig, for example:
-                # {"input_tensors": {"data_type": "Int8", "scale_type": "ScaleType.Float32"},
-                #  "output_tensors": {"data_type": "Int16", "scale_type": "ScaleType.Float32"}}
-                target_layer_config = QLayerConfig.from_dict(target_layer_config)
-        elif isinstance(target_layer_config, list):
-            # This means "TargetLayerConfig" is a list of dicts, for example:
-            # [{"input_tensors": {"data_type": "Int8", "scale_type": "ScaleType.Float32"}}, ...]
-            if target_layer_config and isinstance(target_layer_config[0], dict):
-                target_layer_config = [QLayerConfig.from_dict(e) for e in target_layer_config]
-
-        return cls(
-            target_layer_config=target_layer_config,
-            target_op_type=tuple(amp_config.get("TargetOpType", ("Conv", "ConvTranspose", "Gemm", "MatMul"))),
-            subgraph_json=amp_config.get("SubgraphJson"),
-            include_layers=amp_config.get("IncludeLayers", []),
-            exclude_layers=amp_config.get("ExcludeLayers", []),
-            data_size=amp_config.get("DataSize", 1000),
-            metric_output_index=amp_config.get("MetricOutputIndex", 0),
-            metric_distance_fn=amp_config.get("MetricDistanceFn"),
-            metric_evaluate_fn=amp_config.get("MetricEvaluateFn"),
-            metric_default=amp_config.get("MetricDefault", "l2"),
-            metric_threshold=None
-            if "MetricThreshold" in amp_config and amp_config["MetricThreshold"] is None
-            else float(amp_config.get("MetricThreshold", 0)),
-            metric_optimize_object=amp_config.get("MetricOptimizeObject", "speed"),
-            sensitivity_cache_file=amp_config.get("SensitivityCacheFile"),
-            worker_num=amp_config.get("WorkerNum", 1),
-            dual_quant_nodes=amp_config.get("DualQuantNodes", False),
-            no_input_qdq_shared=amp_config.get("NoInputQDQShared", False),
-            shared_param_mode=amp_config.get("SharedParamMode", "propagate"),
-        )
+    def __post_init__(self) -> None:
+        # The target may be written as the dicts a QLayerConfig serializes to, for example:
+        # {"input_tensors": {"data_type": "Int8", "scale_type": "ScaleType.Float32"},
+        #  "output_tensors": {"data_type": "Int16", "scale_type": "ScaleType.Float32"}}
+        target = self.target_layer_config
+        if isinstance(target, dict) and target and isinstance(next(iter(target.values())), dict):
+            self.target_layer_config = QLayerConfig.from_dict(target)
+        elif isinstance(target, list) and target and isinstance(target[0], dict):
+            self.target_layer_config = [QLayerConfig.from_dict(e) for e in target]
+        self.target_op_type = tuple(self.target_op_type)
+        self.include_layers = self.include_layers or []
+        self.exclude_layers = self.exclude_layers or []
+        if self.metric_optimize_object not in ("speed", "quality"):
+            raise ValueError(
+                f"metric_optimize_object must be 'speed' or 'quality', got '{self.metric_optimize_object}'"
+            )
+        if self.shared_param_mode not in ("propagate", "unshare"):
+            raise ValueError(f"shared_param_mode must be 'propagate' or 'unshare', got '{self.shared_param_mode}'")
 
 
-ALGO_NAME_TO_CLASS = {
+def _resolove_algo_conflict(algorithms: list[Any]) -> list[Any]:
+    """Keep the first of AdaRound and AdaQuant, which cannot both run, and every other config in its place."""
+    kept: list[Any] = []
+    has_fast_finetune = False
+    for algo in algorithms:
+        if isinstance(algo, FastFinetuneConfig):
+            if has_fast_finetune:
+                logger.warning(f"Only one of the AdaRound and AdaQuant can be selected. {algo.name} has been removed.")
+                continue
+            has_fast_finetune = True
+        kept.append(algo)
+    return kept
+
+
+ALGO_NAME_TO_CLASS: dict[str, type[BuiltinAlgoConfig]] = {
     "smooth_quant": SmoothQuantConfig,
     "cle": CLEConfig,
     "bias_correction": BiasCorrectionConfig,
@@ -895,7 +570,7 @@ ALGO_NAME_TO_CLASS = {
 }
 
 
-def from_dict(d: dict[str, Any]) -> LegacyAlgoConfig:
+def from_dict(d: dict[str, Any]) -> BuiltinAlgoConfig:
     """
     Convert a dictionary into an algorithm configuration object.
 
@@ -903,7 +578,7 @@ def from_dict(d: dict[str, Any]) -> LegacyAlgoConfig:
     to a supported algorithm configuration class.
 
     :param dict[str, Any] d: Dictionary representation of an algorithm config.
-    :return: Constructed LegacyAlgoConfig instance.
+    :return: Constructed algorithm config instance.
     :raises ValueError: If the algorithm name is missing or unknown.
     """
     if "name" not in d:
@@ -914,17 +589,4 @@ def from_dict(d: dict[str, Any]) -> LegacyAlgoConfig:
     if name not in ALGO_NAME_TO_CLASS:
         raise ValueError(f"Unknown algo name: {name}")
 
-    Cls = ALGO_NAME_TO_CLASS[name]
-
-    kwargs = {k: v for k, v in d.items() if k != "name"}
-
-    return Cls(**kwargs)
-
-
-def add_method_to_subclasses(base_cls: type[LegacyAlgoConfig], method_name: str, method: Callable[..., Any]) -> None:
-    for cls in base_cls.__subclasses__():
-        setattr(cls, method_name, method)
-        add_method_to_subclasses(cls, method_name, method)
-
-
-add_method_to_subclasses(LegacyAlgoConfig, "from_dict", from_dict)  # type: ignore[type-abstract]
+    return ALGO_NAME_TO_CLASS[name].from_dict(d)

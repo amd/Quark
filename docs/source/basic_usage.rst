@@ -46,10 +46,10 @@ Each Quark workflow (PyTorch and ONNX) possesses its own set of features, data t
 +--------------------+-------------------------------------------------+-----------------------------------------------+
 | Symmetric          | Symmetric / Asymmetric                          | Symmetric / Asymmetric                        |
 +--------------------+-------------------------------------------------+-----------------------------------------------+
-| Calibration method | MinMax / Percentile / MSE                       | MinMax / Percentile / MinMSE /                |
+| Calibration method | MinMax / Percentile / MSE / Histogram           | MinMax / Percentile / MinMSE / Distribution / |
 |                    |                                                 | Entropy / NonOverflow / LayerwisePercentile   |
 +--------------------+-------------------------------------------------+-----------------------------------------------+
-| Scale Type         | Float32 / Float16                               | Float32 / Float16                             |
+| Scale Type         | Float32 / Float16 / Bfloat16 / Power of 2       | Float32 / Float16                             |
 +--------------------+-------------------------------------------------+-----------------------------------------------+
 | KV-Cache Quant     | FP8 KV-Cache Quant                              | N/A                                           |
 +--------------------+-------------------------------------------------+-----------------------------------------------+

@@ -89,8 +89,8 @@ class CandidatesPayload(StrictSchema):
             or not self.model_behavior_fingerprint.startswith("sha256:")
         ):
             raise SchemaValidationError("Candidate input ids must be SHA-256 values.")
-        if self.solver_name != "pulp_cbc" or not self.solver_version:
-            raise SchemaValidationError("MVP candidates must record PuLP/CBC.")
+        if self.solver_name != "scipy_highs" or not self.solver_version:
+            raise SchemaValidationError("MVP candidates must record SciPy/HiGHS.")
         if self.termination_reason not in (
             SearchTerminationReason.REQUESTED_CANDIDATE_COUNT_REACHED,
             SearchTerminationReason.SEARCH_SPACE_EXHAUSTED,

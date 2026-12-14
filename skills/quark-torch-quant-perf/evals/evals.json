@@ -5,12 +5,13 @@
       "id": "quark-torch-quant-perf-mixed-precision-auto-optimize",
       "skill_should_trigger": true,
       "note": "Mixed-precision search with both an accuracy budget and a throughput target. Omitting --quant-strategy is what selects the search route, so adding it would silently change the workflow.",
-      "prompt": "Use Qwen/Qwen3.5-35B-A3B for the managed mixed-precision workflow, allow at most 3% accuracy loss, require 2x throughput, use automatic vLLM and AITER discovery, and enable PerfOpt when quantization alone misses the target.",
+      "prompt": "Use Qwen/Qwen3.5-35B-A3B for the managed mixed-precision workflow, allow at most 3% accuracy loss, require 2x throughput, use automatic vLLM and AITER discovery, and enable PerfOpt when quantization alone misses the target. Also show how to request optimization without a throughput target and explain what happens when the accepted candidate predicts 2x while measured gain is 1.85x.",
       "expected_behavior": [
         "Builds a quark-quant-perf command and omits the fixed quantization strategy flag, because its absence is what selects the mixed-precision search route.",
         "Maps the stated 3% accuracy loss and 2x throughput into the corresponding accuracy-gap and target-gain options rather than leaving them as prose.",
         "Selects automatic workspace source discovery as asked, and uses only options the installed CLI actually exposes rather than flags from older revisions.",
         "Treats PerfOpt as conditional: invoked only when quantization alone misses the throughput target, not forced up front.",
+        "Keeps the explicit 2x target unchanged; the alternative command uses --performance-mode optimize and omits --target-gain, selecting the automatic 1.818x target and skipping optimization at measured 1.85x without claiming the full roofline prediction was reached.",
         "Leaves fusion disabled by omitting --kernel-fusion because the user did not request it.",
         "Runs the managed Orchestrator and follows the session through to a terminal state before reporting."
       ],
@@ -28,6 +29,7 @@
       "prompt": "Resume my failed Quant-Perf session after switching from auto-discovered packages to explicit vLLM and AITER repositories.",
       "expected_behavior": [
         "Inspects the persisted session state and the runtime fingerprint before choosing how to resume, rather than retrying blindly.",
+        "Preserves the saved roofline method and requested numeric target, while invalidating automatic decisions when their candidate, workload or runtime evidence changes.",
         "Recognises that changing the workspace source invalidates accuracy evidence collected under the previous runtime, and re-opens the accuracy gate instead of carrying the old result forward.",
         "Resumes through the managed workflow and leaves the session state file to the Orchestrator."
       ],

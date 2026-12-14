@@ -64,5 +64,7 @@ def needs_calibration_data(config: Any) -> bool:
     if config.algo_config or config.kv_cache_quant_config:
         return True
     verifier = ConfigVerifier(config)
-    data_free = verifier.is_all_dynamic or verifier.is_weight_only
-    return not (data_free or (verifier.is_act_dynamic and not verifier.is_act_contain_scale_per_tensor))
+    # ModelQuantizer reads the batches unless activations are dynamic or not quantized; is_all_dynamic
+    # alone is not enough: mx6, mx9 and bfp16 are "all dynamic" with activations that are not, and
+    # quantize_model then iterates the missing data loader.
+    return not (verifier.is_weight_only or (verifier.is_act_dynamic and not verifier.is_act_contain_scale_per_tensor))

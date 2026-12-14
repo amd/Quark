@@ -5,7 +5,7 @@ README, under "Install". It is not repeated here.
 
 ## Requirements
 
-- Python ≥ 3.10
+- Python ≥ 3.11
 - Linux or Windows (x86-64); see [Platforms](#platforms)
 
 ## Backend environments
@@ -66,10 +66,23 @@ directory quark-eval was started in. `<NAME>` is the name uppercased with `-` wr
 | `QUARK_EVAL_<ENGINE>_PYTHON` | the model server quark-eval starts as a process, for an engine that is a server of its own (`vllm`) | `QUARK_EVAL_VLLM_PYTHON` |
 
 An engine has an interpreter of its own only when quark-eval starts a server process for it
-(`vllm`). A server that runs from a docker image has none: the image provides the engine, so
-`QUARK_EVAL_SGLANG_PYTHON` (SGLang runs from an image only) is an error. `api` is a server you
-run yourself, and `pytorch`, `onnxruntime` and `onnxruntime-genai` load the model inside the
-backend's own process, so the backend's variable covers them. Setting `QUARK_EVAL_<ENGINE>_PYTHON` for any
+(`vllm` with `runtime.kind: subprocess`). A server that runs from a docker image has none: the
+image provides the engine, so `QUARK_EVAL_SGLANG_PYTHON` (SGLang runs from an image only) is an
+error. So is `QUARK_EVAL_VLLM_PYTHON` when every vLLM service of the run has `runtime.kind: docker`,
+rather than being ignored:
+
+```text
+Error: server 'main': QUARK_EVAL_VLLM_PYTHON is set, but the server runs from its image
+(vllm/vllm-openai:latest), not from an interpreter of this machine: QUARK_EVAL_VLLM_PYTHON applies
+to runtime.kind: subprocess only. Unset it.
+```
+
+When another vLLM service of the same run is `runtime.kind: subprocess` (a patched vLLM against the
+stock image, say), the variable applies to that one: the run goes ahead, and the plan warns that the
+server in a container does not use it.
+
+`api` is a server you run yourself, and `pytorch`, `onnxruntime` and `onnxruntime-genai` load the
+model inside the backend's own process, so the backend's variable covers them. Setting `QUARK_EVAL_<ENGINE>_PYTHON` for any
 of these is an error, even if the config does not use that engine:
 
 ```text
@@ -181,12 +194,12 @@ yours to set up.
 
 ### The config
 
-The server listens on `127.0.0.1` only, whatever the port. Its port is `runtime.port`: `auto`
-(the default) picks a free one, and a number fixes it. `runtime.env` is its environment (pin its
-GPUs there: `HIP_VISIBLE_DEVICES` or `CUDA_VISIBLE_DEVICES`); it comes after what quark-eval
-provides, so it overrides, for example, the ROCm library path, but it may not set a variable the
-engine sets from its own settings (`VLLM_API_KEY` when `engine.api_key` is set): quark-eval refuses
-that before any work, a dry run included. `engine.health_path` (default
+The server listens on `127.0.0.1` only, whatever the port. Its port is `runtime.port`: `auto` (the
+default) picks a free one, and a number fixes it. `runtime.gpus` lists the GPUs it gets (see
+[Choosing GPUs](services.md#choosing-gpus)), and `runtime.env` is its environment; it comes after
+what quark-eval provides, so it overrides, for example, the ROCm library path, but it may not set a
+variable the engine sets from its own settings (`VLLM_API_KEY` when `engine.api_key` is set):
+quark-eval refuses that before any work, a dry run included. `engine.health_path` (default
 `/health`) is polled until it answers 200, and then the server's `GET /v1/models` must list the name
 the workloads send (`engine.served_model_name`, else `engine.model`): one that does not fails the
 start, naming the models it lists, instead of every request failing later. A server that refuses the
@@ -210,8 +223,11 @@ interpreter's own error if not. Its Python version is not judged.
 
 ### Stopping, and what can go wrong
 
-At the end of a run, or on a Ctrl-C or a SIGTERM to quark-eval (a cancelled CI job, `kill`),
-quark-eval sends SIGTERM to the server's whole process group, then SIGKILL, so its workers go too.
+At the end of a run, or on a Ctrl-C, a SIGTERM to quark-eval (a cancelled CI job, `kill`) or a
+SIGHUP (a closed terminal, a dropped SSH session; not on Windows, which has none), quark-eval
+sends SIGTERM to the server's whole process group, then SIGKILL, so its workers go too. A run
+that stops this way is lost all the same, so start a long one detached
+([Running detached](#running-detached)).
 
 If quark-eval is killed with SIGKILL or crashes, none of that runs, and the server and its workers
 keep the GPUs. So that a later run can deal with it, every server is recorded while it runs in
@@ -258,6 +274,39 @@ Known limits, each marked in the code with its ticket:
 - **The free port can be taken.** With `port: auto`, another process can take the port between
   picking and binding; the start then launches the server again on another port.
 - **One build per accelerator** in the lock: one ROCm and one CUDA build (QUARK-1648).
+
+### Running detached
+
+A run lives only as long as the quark-eval process that started it, and that process is only
+as reliable as the machine and the session it runs in. A broker started from a workstation
+stops when the workstation sleeps, reboots or loses its connection; started in an SSH session,
+it stops when the terminal closes or the connection drops (SIGHUP: the servers are stopped and
+quark-eval exits with code 129). Either way the run is lost, and a launched model server takes
+30 to 60 minutes to load again. Start a long run so that your session does not matter:
+
+- **`tmux`** keeps the shell, and the run in it, on the machine when you disconnect:
+  `tmux new -s eval`, start the run, `Ctrl-b d` to detach, `tmux attach -t eval` to come back.
+- **`setsid nohup`** when there is no tmux:
+  `setsid nohup quark-eval run config.yaml > run.log 2>&1 &`. `nohup` makes SIGHUP ignored,
+  and quark-eval leaves a signal that is ignored alone, so the run goes on.
+- **`sbatch`** on a Slurm cluster: the job does not depend on your session at all, for example
+  `sbatch -t 8:00:00 -o eval-%j.out --wrap 'quark-eval run config.yaml'`. When the job reaches its
+  time limit, Slurm sends SIGTERM, which stops the servers like a Ctrl-C (exit code 143).
+
+On SPUR or Conductor, run the broker beside its servers, inside the allocation or on the
+reserved host, not on a workstation that reaches them:
+
+- **SPUR.** Login nodes have no GPUs; a run goes in a job. `qdev spur submit --batch` submits it
+  with `sbatch` (SPUR ignores `#SBATCH` lines in a script that comes on stdin, so qdev passes
+  every option on the command line). For an interactive allocation,
+  `qdev spur submit --persist` holds it in `tmux` on the login node, so a dropped connection
+  keeps it (rerun the same command to reattach); without qdev, start `tmux` before `salloc`.
+  Jobs on the burst QoS can be preempted once they have run 20 minutes, and everything in the
+  job ends with it: the run has to be started again. See
+  [Getting started with SPUR](https://amd.atlassian.net/wiki/spaces/Q/pages/2133463775) and
+  `qdev spur submit --help`.
+- **Conductor.** There is no scheduler: a reservation is a host. Start the run on it in `tmux`
+  or with `setsid nohup`; the end of the reservation ends the run.
 
 ## The vLLM lock
 

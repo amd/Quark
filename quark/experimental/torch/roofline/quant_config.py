@@ -8,13 +8,18 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import os
 import re
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
 from quark.torch.quantization.config.config import QConfig, QLayerConfig, QTensorConfig
-from quark.torch.quantization.model_transformation import get_layer_name_quant_config, is_layer_excluded
+from quark.torch.quantization.model_transformation import (
+    _has_glob_meta,
+    get_layer_name_quant_config,
+    is_layer_excluded,
+)
 
 from .operators import OpDtypeInfo
 
@@ -155,6 +160,15 @@ class LayerConfigResolver:
         self.config = config
         self.exported = exported
         self._cache: dict[tuple[str, tuple[str, ...]], QLayerConfig | None] = {}
+        self._excluded_names: dict[str, int] = {}
+        self._exclude_patterns: list[tuple[int, str]] = []
+        if exported:
+            # Retain positions so an earlier regex still short-circuits as before.
+            for index, pattern in enumerate(config.exclude):
+                if pattern.startswith("re:") or _has_glob_meta(pattern):
+                    self._exclude_patterns.append((index, pattern))
+                else:
+                    self._excluded_names.setdefault(os.path.normcase(pattern), index)
 
     def _matches(self, name: str, pattern: str) -> bool:
         # Exported vLLM Quark checkpoints can use explicit regex prefixes.
@@ -170,11 +184,17 @@ class LayerConfigResolver:
         # A raw functional router is deliberately native in this model.
         if not module_type_names:
             return None
-        excluded = (
-            any(self._matches(name, pattern) for pattern in self.config.exclude)
-            if self.exported
-            else is_layer_excluded(name, self.config.exclude)
-        )
+        if self.exported:
+            exact_exclude = self._excluded_names.get(os.path.normcase(name))
+            excluded = exact_exclude is not None
+            for index, pattern in self._exclude_patterns:
+                if exact_exclude is not None and index >= exact_exclude:
+                    break
+                if self._matches(name, pattern):
+                    excluded = True
+                    break
+        else:
+            excluded = is_layer_excluded(name, self.config.exclude)
         if excluded:
             result = None
         elif self.exported:

@@ -1,0 +1,41 @@
+# DeepSWE v1.1 on Pier with mini-swe-agent: one round of the eval team's protocol (113 tasks).
+# See docs/source/pier.md. Matches the team protocol: Pier 0.3.1 @ b26211e, DeepSWE v1.1 @ 0b9fabb,
+# mini-swe-agent 2.4.6, concurrency 32, setup timeout x5, task-defined agent/verifier timeouts
+# (10800 s / 1800 s), model sampling left to mini-swe-agent's own config.
+# leaderboard_comparable is false: the reproduction gate has not passed (docs/source/pier.md).
+#
+# Run it three times into three output_dirs and average the three headline numbers for mean@3.
+#
+# Host prerequisites (site-side, nothing here sets them):
+#   - Docker on this node, access to the task images (public.ecr.aws) and to apt/PyPI/astral.sh at image build.
+#   - A Docker address pool large enough for 32 concurrent trials (two networks each); upstream Pier
+#     creates them from Docker's default pool.
+#   - The model server on the docker0 address at port 443 or 80: Pier's egress proxy allows no other port.
+#   - A DeepSWE checkout at the pinned commit:
+#       git clone https://github.com/datacurve-ai/deep-swe && git -C deep-swe checkout 0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea
+api_version: quark-eval/v1
+
+services:
+  model:
+    engine:
+      type: api                  # an already-running OpenAI-compatible server
+      url: http://172.17.0.1:443/v1   # docker0 address of the node serving the model, port 443
+      id: MiniMax-M3.1-Flash-mxfp4    # the served model name; sent to mini-swe-agent as openai/<id>
+      # api_key: ...             # omit for OPENAI_API_KEY=EMPTY
+
+output_dir: ./results/deepswe_round1
+
+workloads:
+  - backend: pier
+    runtime: { kind: subprocess }
+    service: model
+    tasks: [/path/to/deep-swe/tasks]   # one local dataset directory: Pier cannot download datasets
+    args:                        # pier run's own option names
+      n-attempts: 1
+      n-concurrent: 32
+      max-retries: 2
+      agent-setup-timeout-multiplier: 5
+      agent-kwarg:
+        - version=2.4.6          # mini-swe-agent release installed in each task image
+      # n-tasks: 2             # a smoke run: two tasks...
+      # sample-seed: 0         # ...chosen deterministically

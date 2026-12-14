@@ -132,18 +132,13 @@ QUARK_ACTIVATION_SCALES_FILENAME = os.environ.get("QUARK_ACTIVATION_SCALES_FILEN
 # Usage: QUARK_GPTQ_DEBUG=1  (renamed from generic "DEBUG")
 QUARK_GPTQ_DEBUG = os.environ.get("QUARK_GPTQ_DEBUG", "0") == "1"
 
-# Quantize MoE experts as the packed `experts.gate_up_proj` / `experts.down_proj` tensors
-# instead of unpacking them into per-expert `nn.Linear` modules. Only the GPTQ family
-# (gptq, gptaq, qronos) supports the packed layout.
-# Usage: QUARK_FUSED_MOE_ALGO=1
-QUARK_FUSED_MOE_ALGO = os.environ.get("QUARK_FUSED_MOE_ALGO", "0") == "1"
-
-# Algorithms that can run on packed fused-expert tensors. Config rewrite
-# (`QUARK_FUSED_MOE_ALGO=1`) and apply-time fused-module checks share this set.
+# Algorithms that can run on packed fused-expert tensors. The config rewrite in
+# `LLMTemplate.get_config` and apply-time fused-module checks share this set.
 FUSED_MOE_ALGORITHMS = frozenset({"gptq", "gptaq", "qronos"})
 
-if QUARK_FUSED_MOE_ALGO:
-    logger.info("Keeping MoE experts packed for the GPTQ family as QUARK_FUSED_MOE_ALGO=1.")
+# Split the MoE experts of the GPTQ family into per-expert linears, which are kept packed by default.
+# Usage: QUARK_UNFUSED_MOE_ALGO=1
+QUARK_UNFUSED_MOE_ALGO = os.environ.get("QUARK_UNFUSED_MOE_ALGO", "0") == "1"
 
 # Solve packed MoE experts in Qronos this many at a time instead of all at once.
 # Bounds the per-chunk solver workspace (Hinv, Cholesky, error-propagation matrices). It does NOT

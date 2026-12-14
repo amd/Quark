@@ -182,9 +182,9 @@ def test_dry_run_plans_the_family_venv(
 @pytest.mark.parametrize(
     "flags,code",
     [
-        (["--quant-scheme", "int8", "--algo", "awq"], 3),
-        (["--quant-scheme", "fp8", "--algo", "gptq"], 3),
-        (["--quant-scheme", "mxfp4", "--kv-cache-dtype", "fp8"], 3),
+        (["--quant-scheme", "nvfp4", "--algo", "awq"], 3),
+        (["--quant-scheme", "nvfp4", "--algo", "gptq"], 3),
+        (["--quant-scheme", "bf16"], 3),  # offered by the template, fails with the previous command too
         (["--quant-scheme", "fp3"], 2),
         (["--quant-scheme", "fp8", "--num-calib-data", "0"], 2),
         (["--quant-scheme", "fp8", "--unknown-flag"], 2),
@@ -371,7 +371,7 @@ def test_shared_helpers_call_quarks_llm_utilities(tmp_path: Path, monkeypatch: p
     model = SimpleNamespace(config=SimpleNamespace(model_type="llama"), device="cuda:0")
     loads: list[tuple[Any, ...]] = []
     monkeypatch.setattr(llm_utils, "get_model", lambda *a, **k: loads.append(a) or (model, None))
-    monkeypatch.setattr(llm_utils, "preprocess_for_quantization", lambda m: None)
+    monkeypatch.setattr(llm_utils, "preprocess_for_quantization", lambda m, **kwargs: None)
     monkeypatch.setattr(llm_utils, "get_tokenizer", lambda *a, **k: "tok")
     loaded = hf.load_llm("m", "cuda", False, 64)
     assert (loaded.model, loaded.tokenizer, loaded.model_type, loaded.device) == (model, "tok", "llama", "cuda:0")

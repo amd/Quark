@@ -17,6 +17,23 @@ def evidence():
     return [{"path": "attention.py", "quote": "cache_load; bf16_dot"}]
 
 
+def test_source_catalog_prompt_preserves_paths_without_repeating_directories(tmp_path):
+    from quark.experimental.torch.quant_perf.evaluation.kv_cache_analysis import render_packet
+
+    root = tmp_path / "source root"
+    paths = [str(root / repo / f"kernel_{index}.py") for repo in ("vllm", "aiter") for index in range(50)]
+    packet = {"source_catalog": paths, "sources": {}}
+    original = deepcopy(packet)
+    prompt = render_packet(packet)
+    catalog = json.loads(prompt)["source_catalog"]
+    for part in root.parts:
+        assert list(catalog) == [part]
+        catalog = catalog[part]
+    assert catalog == {repo: {".": [f"kernel_{index}.py" for index in range(50)]} for repo in ("vllm", "aiter")}
+    assert len(prompt) < len(json.dumps(paths)) / 2
+    assert packet == original
+
+
 @pytest.mark.parametrize(
     "change", [None, "framework", "kernel", "runtime", "workload", "hardware", "rates", "checkpoint", "patterns"]
 )
@@ -31,7 +48,12 @@ def test_profile_kv_analysis_refreshes_saved_request(tmp_path, monkeypatch, chan
 
     profile = SimpleNamespace(
         scenario=RooflineScenario(gpu_type="mi355x"),
-        runtime={"framework": "vllm"},
+        runtime={
+            "framework": "vllm",
+            "device_arch": "gfx950",
+            "device_compute_units": 256,
+            "device_clock_khz": 2200000,
+        },
         trace_path="native.trace.json",
         artifact_id="profile",
         total_time_s=0.1,
@@ -90,6 +112,9 @@ def test_profile_kv_analysis_refreshes_saved_request(tmp_path, monkeypatch, chan
     assert requests[-1]["scenario"] == asdict(profile.scenario)
     assert requests[-1]["rates"] == {
         "hbm_bytes_per_s": HW_HBM_BW_GBPS[profile.scenario.gpu_type] * 1e9,
+        "vector_lane_issues_per_s": 64 * 256 * 2200000000,
+        "scalar_issues_per_s": 256 * 2200000000,
+        "lds_bytes_per_s": 256 * 256 * 2200000000,
         **{
             name + "_flops_per_s": value * 1e12
             for name, value in HW_ACHIEVABLE_TFLOPS[profile.scenario.gpu_type].items()
@@ -97,7 +122,7 @@ def test_profile_kv_analysis_refreshes_saved_request(tmp_path, monkeypatch, chan
     }
     assert requests[-1]["quant_config_patterns"] == list(utils._KV_PROJ_PATTERNS)
     if change == "checkpoint":
-        assert requests[-1]["source_paths"] == [str(Path(options["model_path"]) / "config.json")]
+        assert str(Path(options["model_path"]) / "config.json") in requests[-1]["source_paths"]
 
 
 @pytest.mark.parametrize("framework_repo", [False, True])
@@ -131,6 +156,9 @@ def test_profile_kv_source_catalog_combines_repositories_and_installed_sources(
         rank=0,
     )
     request = kv_cache_analysis.analyze_profile_kv_cache(profile, options=options)
+    sources = [Path(path) for path in request.get("source_paths", [])]
+    assert [path.name for path in sources] == ["_vllm_profile.py"]
+    assert all(path.is_file() for path in sources)
     expected = [str(tmp_path / ("vllm-worktree" if framework_repo else "installed-vllm"))]
     if kernel_repo or aiter_installed:
         expected.append(str(tmp_path / ("aiter-worktree" if kernel_repo else "installed-aiter")))
@@ -532,9 +560,22 @@ def native_call_request(tmp_path, *, streams=(0,)):
     annotations = []
     for step in range(512, 520):
         start = (step - 512) * 1000
+        length = 1024 + step
         for kind, payload, offset, end in (
             ("step", {"step": step, "tokens": 64, "decode": True}, 0, 900),
             ("forward", {"mode": "FULL", "input_tokens": 64}, 1, 800),
+            (
+                "workload",
+                {
+                    "sequence_lengths": [length] * 64,
+                    "min_sequence_length": length,
+                    "max_sequence_length": length,
+                    "total_sequence_length": length * 64,
+                    "model_max_sequence_length": 40960,
+                },
+                1,
+                800,
+            ),
         ):
             annotations.append(
                 {
@@ -573,6 +614,24 @@ def native_call_request(tmp_path, *, streams=(0,)):
         "rates": {"memory": 1000, "bf16": 1000},
         "source_paths": [str(source)],
     }
+
+
+def test_native_workload_annotations_reach_each_call(tmp_path):
+    from quark.experimental.torch.quant_perf.evaluation.kv_cache_analysis import trace_packet
+
+    request = native_call_request(tmp_path)
+    path = tmp_path / "rank0.annotations.json"
+    annotations = json.loads(path.read_text())
+    packet = trace_packet(request)
+    assert all(event["workload"]["total_sequence_length"] == 64 * (1024 + event["step"]) for event in packet["events"])
+    request["event_workloads"] = {"513/same_attention/0": {"total_sequence_length": 1}}
+    with pytest.raises(ValueError, match="conflicts"):
+        trace_packet(request)
+    request.pop("event_workloads")
+    annotations.extend(span for span in list(annotations) if span["name"].startswith("quark_roofline_workload:"))
+    path.write_text(json.dumps(annotations))
+    with pytest.raises(ValueError, match="Ambiguous native workload"):
+        trace_packet(request)
 
 
 def mapped_attention_analysis(request):
@@ -631,37 +690,86 @@ def mapped_attention_analysis(request):
 def test_mapping_separates_same_name_attention_without_prepared_workloads(tmp_path):
     from quark.experimental.torch.quant_perf.evaluation.kv_cache_analysis import (
         analyze_request,
+        trace_packet,
         validate_saved_kv_analysis,
     )
 
     request = native_call_request(tmp_path)
+    native_events = trace_packet(request)["events"]
     analysis = mapped_attention_analysis(request)
+    analysis["regions"][0]["mapping"]["workload"].update(native_bytes="total_sequence_length / 10000", flops=5)
 
     def source_analysis(**kwargs):
         metadata = json.loads(kwargs["user"].split("\n<source", 1)[0])
         assert len(metadata["events"]) == 1
-        assert len(metadata["events"][0]["calls_by_step"]["513"]) == 30
-        assert "time_s" not in metadata["events"][0]
+        group = metadata["events"][0]
+        assert group["calls_by_step"] == {
+            str(step): [[ordinal] * 4 for ordinal in range(30)] for step in range(513, 519)
+        }
+        assert group["workload"] == {"batch_size": 64, "model_max_sequence_length": 40960}
+        assert group["per_call_workload_fields"] == [
+            "decode_step",
+            "max_sequence_length",
+            "min_sequence_length",
+            "total_sequence_length",
+        ]
+        assert group["contexts"] == [{"kind": "quark_roofline_forward", "info": {"mode": "FULL", "input_tokens": 64}}]
+        assert "time_s" not in group
         return json.dumps(analysis)
 
     result = analyze_request(request, tmp_path / "output", call=source_analysis)
     packet = json.loads((tmp_path / "output/packet.json").read_text())
+    assert packet["events"] == native_events
     assert len(packet["events"]) == 180
     assert all(event["calls"] == 1 for event in packet["events"])
     assert len({event["time_s"] for event in packet["events"]}) == 7
-    assert packet["events"][0]["contexts"] == [
-        {"kind": "quark_roofline_forward", "info": {"mode": "FULL", "input_tokens": 64}}
-    ]
     sliding, full = result["regions"]
     assert [sliding["calls"], full["calls"]] == [150, 30]
+    expected_time = request["baseline_time_s"]
     for region, is_full in ((sliding, False), (full, True)):
-        actual = sum(event["time_s"] for event in packet["events"] if (event["call_ordinal"] % 6 == 5) == is_full)
+        selected = [event for event in native_events if (event["call_ordinal"] % 6 == 5) == is_full]
+        actual = sum(event["time_s"] for event in selected)
+        predicted = sum(
+            event["time_s"] * (1 if is_full else 50000 / (64 * (1024 + event["step"]))) for event in selected
+        )
         assert region["raw_native_time_s"] == pytest.approx(actual)
-        assert region["raw_predicted_time_s"] == pytest.approx(actual * (1 if is_full else 0.5))
+        assert region["raw_predicted_time_s"] == pytest.approx(predicted)
         assert sum(len(group["event_ids"]) for group in region["events"]) == region["calls"]
         assert all(group["workload"]["head_dim"] == (512 if is_full else 256) for group in region["events"])
-    assert result["predicted_time_s"] == pytest.approx(request["baseline_time_s"] - sliding["raw_native_time_s"] * 0.5)
+        expected_time -= actual - predicted
+    assert len({group["ideal_ratio"] for group in sliding["events"]}) == 6
+    assert result["predicted_time_s"] == pytest.approx(expected_time)
     assert validate_saved_kv_analysis(tmp_path / "output") == result
+
+
+def test_prompt_groups_preserve_configuration_and_field_availability(tmp_path):
+    from quark.experimental.torch.quant_perf.evaluation.kv_cache_analysis import render_packet, trace_packet
+
+    packet = trace_packet(native_call_request(tmp_path))
+    packet["events"] = [deepcopy(event) for event in packet["events"][:2]]
+    for section, key, value in (
+        ("geometry", "grid", [1, 1, 1]),
+        ("workload", "head_dim", 256),
+        ("workload", "model_max_sequence_length", 32768),
+        ("contexts", "mode", "PIECEWISE"),
+        ("workload", "total_sequence_length", None),
+        ("workload", "total_sequence_length", "unavailable"),
+        ("workload", "total_sequence_length", True),
+    ):
+        candidate = deepcopy(packet)
+        event = candidate["events"][0]
+        fields = event["contexts"][0]["info"] if section == "contexts" else event[section]
+        if value is None:
+            fields.pop(key)
+        else:
+            fields[key] = value
+        original = deepcopy(candidate)
+        groups = json.loads(render_packet(candidate))["events"]
+        assert candidate == original
+        assert len(groups) == 2
+        assert all(len(group["calls_by_step"]["513"]) == 1 for group in groups)
+        if key == "total_sequence_length":
+            assert sum(key in group["per_call_workload_fields"] for group in groups) == 1
 
 
 @pytest.mark.parametrize(

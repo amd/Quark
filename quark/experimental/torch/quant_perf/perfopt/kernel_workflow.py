@@ -708,7 +708,7 @@ def kernel_patch_path_violation(
     """Why a kernel patch may not modify repository-relative ``path``, or "" when it may.
 
     A patch may modify tracked source files in the kernel's directory, the kernel itself,
-    and ``explicitly_allowed_files`` (its launcher or config); hidden paths never.
+    and ``explicitly_allowed_files`` (its launcher, config and companion sources); hidden paths never.
     """
     normalized = str(PurePosixPath(path))
     if any(part.startswith(".") for part in PurePosixPath(normalized).parts):
@@ -735,11 +735,11 @@ def kernel_patch_target_violation(
     kernel_rel: str,
     explicitly_allowed_files: tuple[str, ...] = (),
 ) -> str:
-    """Why patched ``changed_files`` miss both the kernel and its launcher/config, or "" when they don't."""
+    """Why patched ``changed_files`` miss the kernel and its launcher, config and companion sources, or ""."""
     explicit = {str(PurePosixPath(allowed)) for allowed in explicitly_allowed_files if allowed}
     if kernel_rel in changed_files or not explicit.isdisjoint(changed_files):
         return ""
-    companions = f" or its launcher/config ({', '.join(sorted(explicit))})" if explicit else ""
+    companions = f" or its launcher, config or companion sources ({', '.join(sorted(explicit))})" if explicit else ""
     return f"patch does not modify target kernel source: {kernel_rel}{companions}"
 
 
@@ -755,8 +755,8 @@ def prepare_kernel_patch(
 
     Paths in the patch are relative to ``workspace_dir`` (the directory GEAK copied;
     the kernel's directory by default). The patch must change the target kernel or
-    one of ``explicitly_allowed_files`` (its launcher or config), and nothing outside
-    the kernel's directory except those files.
+    one of ``explicitly_allowed_files`` (its launcher, config or companion sources),
+    and nothing outside the kernel's directory except those files.
     """
     patch_file = Path(patch_path).resolve()
     try:

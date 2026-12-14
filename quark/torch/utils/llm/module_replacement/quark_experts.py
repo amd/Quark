@@ -57,6 +57,8 @@ from .preprocess_registry import PREPROCESS_REGISTRY, register_quark_preprocess
 logger = ScreenLogger(__name__)
 
 _FP8Experts: type[nn.Module] | None = None
+# The transformers experts classes (`@use_experts_implementation`), which hold the experts packed.
+_PACKED_EXPERTS_CLASSES: tuple[type[nn.Module], ...] = ()
 if is_transformers_available() and is_transformers_version_higher_or_equal("5.0.0"):
     try:
         from transformers.integrations.finegrained_fp8 import (  # type: ignore[assignment,attr-defined,no-redef]
@@ -298,7 +300,8 @@ if is_transformers_available() and is_transformers_version_higher_or_equal("5.0.
 
         return classes
 
-    for transformers_module in _find_decorated_experts_classes():
+    _PACKED_EXPERTS_CLASSES = tuple(_find_decorated_experts_classes())
+    for transformers_module in _PACKED_EXPERTS_CLASSES:
         PREPROCESS_REGISTRY[transformers_module] = QuarkExperts
 
     _FP8_EXPERTS_WEIGHT_DTYPE = torch.float8_e4m3fn

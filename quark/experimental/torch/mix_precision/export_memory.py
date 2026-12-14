@@ -184,8 +184,8 @@ def estimate_export_memory(
         quant = get_quantization_config(config) or {}
         if quant.get("quant_method") == "compressed-tensors" and model.config.model_type != "llama":
             raise ValueError("unvalidated compressed MoE loading/conversion path")
-        if constants.QUARK_ENABLE_FUNCTIONAL_QUANTIZATION or constants.QUARK_FUSED_MOE_ALGO:
-            raise ValueError("unvalidated functional/fused quantization path")
+        if constants.QUARK_ENABLE_FUNCTIONAL_QUANTIZATION:
+            raise ValueError("unvalidated functional quantization path")
         if not _ACCELERATE_AVAILABLE:
             raise ValueError("tied-parameter memory estimation requires accelerate with find_tied_parameters support")
         dtype = config.get("dtype") or config.get("torch_dtype") or "bfloat16"

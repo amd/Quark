@@ -1,0 +1,285 @@
+{
+    "schema_version": 2,
+    "name": "pythia-14m@scicode_verified",
+    "dataset_name": "scicode_verified",
+    "dataset_pretty_name": "SciCode-Verified",
+    "dataset_description": "\n## Overview\n\nSciCode-Verified is a human-verified correction of the SciCode test benchmark (arXiv 2608.04975). A domain-expert audit of the 65 SciCode test problems found 192 defects that reject correct solutions (non-reproducible or wrong gold answers, over-tight tolerances, under-specified or self-contradictory specifications), touching 155 of the 287 scored subproblems. SciCode-Verified fixes them, keeping the scientific task unchanged.\n\n## Task Description\n\n- **Task Type**: Scientific Code Generation\n- **Input**: Multi-step scientific problem with subproblems\n- **Output**: Python code solving each subproblem\n- **Domains**: Physics, Math, Material Science, Biology, Chemistry\n\n## Protocol (defaults reproduce the SciCode-Verified harness)\n\n- 64 problems (problem 2 dropped: its specification admits no verifiable answer), corrected text and test targets (`test_data_cleaned.h5`), 287 scored subproblems.\n- `prompt_mode='official'` (default): one single-turn prompt per subproblem with the official SciCode templates (previous step descriptions + previously extracted code). `prompt_mode='multi_turn'`: evalscope's SciCode conversation (one chat, one turn per subproblem).\n- Steps 13.6, 62.1 and 76.3 are not generated nor scored: their reference code is used (official harness).\n- Extracted code: first ```python block, import lines removed (official harness); dependencies imported once.\n- `grading_envs='or'` (default): each step runs under Python 3.11 / numpy 1.26.4 / scipy 1.13.1 and, if it fails, Python 3.12 / numpy 2.4.2 / scipy 1.17.1; it passes if either passes. 1800 s per environment. `grading_envs='2024'` / `'2025'`: one environment only.\n- The dataset is loaded from the Hugging Face hub (`shhu2001/SciCode-Verified`) unless a local path is given; `problem_ids` restricts the run to some problems.\n\n## Evaluation Notes\n\n- **Sandbox environment required** for code execution\n- Two metrics tracked:\n  - `main_problem_pass_rate`: Complete problem solved\n  - `subproblem_pass_rate`: Individual subproblem success rate (scored subproblems only)\n- The SciCode-Verified paper reports results with and without scientist background (`provide_background`) separately.\n",
+    "model_name": "pythia-14m",
+    "metrics": [
+        {
+            "identity": {
+                "name": "main_problem_pass_rate",
+                "aggregation": "identity",
+                "dimensions": {}
+            },
+            "legacy_name": null,
+            "num": 1,
+            "num_correct": null,
+            "score": 0.0,
+            "macro_score": 0.0,
+            "categories": [
+                {
+                    "name": [
+                        "default"
+                    ],
+                    "num": 1,
+                    "num_correct": null,
+                    "score": 0.0,
+                    "macro_score": 0.0,
+                    "subsets": [
+                        {
+                            "name": "default",
+                            "score": 0.0,
+                            "num": 1,
+                            "num_correct": null,
+                            "metadata": null,
+                            "is_aggregate": false
+                        }
+                    ]
+                }
+            ],
+            "semantics": {
+                "semantic_id": "quality.pass_at_k.ratio",
+                "metric_name": "Pass@k",
+                "display_name": null,
+                "kind": "quality",
+                "direction": "higher_is_better",
+                "raw_unit": null,
+                "value_range": {
+                    "min": 0.0,
+                    "max": 1.0
+                },
+                "display_kind": "percent",
+                "display_multiplier": 100.0,
+                "display_unit": "%",
+                "display_precision": 1
+            }
+        },
+        {
+            "identity": {
+                "name": "subproblem_pass_rate",
+                "aggregation": "identity",
+                "dimensions": {}
+            },
+            "legacy_name": null,
+            "num": 1,
+            "num_correct": null,
+            "score": 0.0,
+            "macro_score": 0.0,
+            "categories": [
+                {
+                    "name": [
+                        "default"
+                    ],
+                    "num": 1,
+                    "num_correct": null,
+                    "score": 0.0,
+                    "macro_score": 0.0,
+                    "subsets": [
+                        {
+                            "name": "default",
+                            "score": 0.0,
+                            "num": 1,
+                            "num_correct": null,
+                            "metadata": null,
+                            "is_aggregate": false
+                        }
+                    ]
+                }
+            ],
+            "semantics": {
+                "semantic_id": "quality.pass_at_k.ratio",
+                "metric_name": "Pass@k",
+                "display_name": null,
+                "kind": "quality",
+                "direction": "higher_is_better",
+                "raw_unit": null,
+                "value_range": {
+                    "min": 0.0,
+                    "max": 1.0
+                },
+                "display_kind": "percent",
+                "display_multiplier": 100.0,
+                "display_unit": "%",
+                "display_precision": 1
+            }
+        }
+    ],
+    "analysis": "N/A",
+    "perf_metrics": {
+        "summary": {
+            "n_samples": 1,
+            "latency": {
+                "mean": 0.674811,
+                "std": null,
+                "min": 0.674811,
+                "25%": 0.674811,
+                "50%": 0.674811,
+                "75%": 0.674811,
+                "90%": 0.674811,
+                "99%": 0.674811,
+                "max": 0.674811
+            },
+            "throughput": {
+                "avg_output_tps": 0.0,
+                "avg_req_ps": 1.4819
+            },
+            "usage": {
+                "input_tokens": {
+                    "mean": 0.0,
+                    "std": null,
+                    "min": 0.0,
+                    "25%": 0.0,
+                    "50%": 0.0,
+                    "75%": 0.0,
+                    "90%": 0.0,
+                    "99%": 0.0,
+                    "max": 0.0
+                },
+                "output_tokens": {
+                    "mean": 0.0,
+                    "std": null,
+                    "min": 0.0,
+                    "25%": 0.0,
+                    "50%": 0.0,
+                    "75%": 0.0,
+                    "90%": 0.0,
+                    "99%": 0.0,
+                    "max": 0.0
+                },
+                "total_tokens": {
+                    "mean": 0.0,
+                    "std": null,
+                    "min": 0.0,
+                    "25%": 0.0,
+                    "50%": 0.0,
+                    "75%": 0.0,
+                    "90%": 0.0,
+                    "99%": 0.0,
+                    "max": 0.0
+                },
+                "total_input_tokens": 0,
+                "total_output_tokens": 0,
+                "total_tokens_count": 0
+            }
+        },
+        "coverage": {
+            "requests_with_metrics": 1,
+            "total_requests": 1
+        },
+        "metric_semantics": {
+            "n_samples": {
+                "semantic_id": "diagnostic.count.items",
+                "metric_name": "Samples",
+                "display_name": null,
+                "kind": "diagnostic",
+                "direction": "none",
+                "raw_unit": null,
+                "value_range": null,
+                "display_kind": "number",
+                "display_multiplier": null,
+                "display_unit": null,
+                "display_precision": 0
+            },
+            "latency": {
+                "semantic_id": "perf.latency.seconds",
+                "metric_name": "Latency",
+                "display_name": null,
+                "kind": "quality",
+                "direction": "lower_is_better",
+                "raw_unit": "s",
+                "value_range": null,
+                "display_kind": "number",
+                "display_multiplier": null,
+                "display_unit": "s",
+                "display_precision": 3
+            },
+            "throughput.avg_output_tps": {
+                "semantic_id": "perf.throughput.tokens_per_second",
+                "metric_name": "Output Throughput",
+                "display_name": null,
+                "kind": "quality",
+                "direction": "higher_is_better",
+                "raw_unit": "tok/s",
+                "value_range": null,
+                "display_kind": "number",
+                "display_multiplier": null,
+                "display_unit": "tok/s",
+                "display_precision": 2
+            },
+            "throughput.avg_req_ps": {
+                "semantic_id": "perf.throughput.requests_per_second",
+                "metric_name": "Request Throughput",
+                "display_name": null,
+                "kind": "quality",
+                "direction": "higher_is_better",
+                "raw_unit": "req/s",
+                "value_range": null,
+                "display_kind": "number",
+                "display_multiplier": null,
+                "display_unit": "req/s",
+                "display_precision": 2
+            },
+            "usage.input_tokens": {
+                "semantic_id": "diagnostic.count.items",
+                "metric_name": "Input Tokens",
+                "display_name": null,
+                "kind": "diagnostic",
+                "direction": "none",
+                "raw_unit": null,
+                "value_range": null,
+                "display_kind": "number",
+                "display_multiplier": null,
+                "display_unit": null,
+                "display_precision": 0
+            },
+            "usage.output_tokens": {
+                "semantic_id": "diagnostic.count.items",
+                "metric_name": "Output Tokens",
+                "display_name": null,
+                "kind": "diagnostic",
+                "direction": "none",
+                "raw_unit": null,
+                "value_range": null,
+                "display_kind": "number",
+                "display_multiplier": null,
+                "display_unit": null,
+                "display_precision": 0
+            },
+            "usage.total_tokens": {
+                "semantic_id": "diagnostic.count.items",
+                "metric_name": "Total Tokens",
+                "display_name": null,
+                "kind": "diagnostic",
+                "direction": "none",
+                "raw_unit": null,
+                "value_range": null,
+                "display_kind": "number",
+                "display_multiplier": null,
+                "display_unit": null,
+                "display_precision": 0
+            }
+        }
+    },
+    "primary_metric_identity": {
+        "name": "main_problem_pass_rate",
+        "aggregation": "identity",
+        "dimensions": {}
+    },
+    "primary_metric_unavailable_reason": null,
+    "judge_summary": null,
+    "execution_summary": {
+        "requested": 1,
+        "succeeded": 1,
+        "errored": 0,
+        "incomplete": false,
+        "subsets": {
+            "default": {
+                "requested": 1,
+                "succeeded": 1,
+                "errored": 0
+            }
+        }
+    },
+    "num": 1
+}

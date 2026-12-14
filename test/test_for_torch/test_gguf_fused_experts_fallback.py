@@ -4,6 +4,7 @@
 #
 """llama.cpp fallback formats for GGUF layers whose input width is not a multiple of the block size."""
 
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -15,7 +16,7 @@ from quark.torch import ModelQuantizer
 from quark.torch.export.json_export.builder.native_model_info_builder import NativeModelInfoBuilder
 from quark.torch.kernel.hw_emulation.gguf_formats import get_gguf_format
 from quark.torch.quantization import GgufSpec, QConfig, QLayerConfig, model_transformation
-from quark.torch.quantization import api as quantization_api
+from quark.torch.quantization.config.algo_configs import GPTQ_MAP
 from quark.torch.quantization.config.type import Dtype
 from quark.torch.quantization.model_transformation import (
     LAYER_TO_QUANT_LAYER_MAP,
@@ -153,14 +154,17 @@ def test_fused_experts_projections_get_separate_formats() -> None:
 
 @requires_quark_experts
 @pytest.mark.usefixtures("fused_experts_registered")
-def test_packed_experts_of_the_gptq_family_are_refused_for_gguf(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_packed_experts_of_the_gptq_family_are_refused_for_gguf() -> None:
     """
     The fused experts of a ``transformers`` 5 checkpoint are quantized to GGUF formats (above), but the experts that
-    ``QUARK_FUSED_MOE_ALGO=1`` keeps packed for the GPTQ family are refused, as the error message says.
+    the GPTQ family keeps packed are refused, as the error message says.
     """
-    monkeypatch.setattr(quantization_api, "QUARK_FUSED_MOE_ALGO", True)
-    config = QConfig(global_quant_config=_gguf_layer_config(Dtype.gguf_q4_k), exclude=["embed"])
-    with pytest.raises(ValueError, match="QUARK_FUSED_MOE_ALGO"):
+    config = QConfig(
+        global_quant_config=_gguf_layer_config(Dtype.gguf_q4_k),
+        exclude=["embed"],
+        algo_config=[replace(GPTQ_MAP["gemma4"], inside_layer_modules=["experts.gate_up_proj", "experts.down_proj"])],
+    )
+    with pytest.raises(ValueError, match="QUARK_UNFUSED_MOE_ALGO"):
         _quantize(config)
 
 

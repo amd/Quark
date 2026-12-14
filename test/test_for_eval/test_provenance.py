@@ -2,16 +2,20 @@
 # SPDX-License-Identifier: MIT
 """What each component of a run ran from, recorded by the core for every backend and launched
 server (QUARK-1725): the interpreter and its lock digest, the versions that define the results,
-everything installed, and the environment quark-eval chose."""
+everything installed, and the environment quark-eval chose. And which run it was and when it ran
+(QUARK-1343): its ``run_id`` and ``timing``."""
 
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import threading
 import time
 import types
+import warnings
+from datetime import UTC, datetime, timedelta
 from importlib.metadata import version
 from pathlib import Path
 
@@ -22,9 +26,10 @@ from quark_eval.backend import BackendAdapter, Capabilities, EnvSpec, Invocation
 from quark_eval.config import EvalRequest, ServiceConfig
 from quark_eval.docker_runtime import DockerRuntime
 from quark_eval.envs import InstalledPackages, ProcessEnvironment, Venv, VenvCache
+from quark_eval.errors import OutputDirInUseWarning, UnvalidatedArgsWarning
 from quark_eval.orchestrator import RunOrchestrator
 from quark_eval.overrides import REDACTED
-from quark_eval.provenance import RanFrom, machine
+from quark_eval.provenance import RanFrom, Timing, machine, new_run_id
 from quark_eval.registry import BackendRegistry
 from quark_eval.result import BackendRun, QuarkResult
 
@@ -131,7 +136,7 @@ class _Backend(BackendAdapter):
         return self._env
 
     def capabilities(self):
-        return Capabilities()
+        return Capabilities(creates_containers=False)
 
     def build_invocation(self, request, wl, workdir):
         phase = Phase(argv=[sys.executable, "-c", "pass"], env=self._phase_env)
@@ -147,7 +152,9 @@ def _result(tmp_path, backend: _Backend, workload_env=None):
     request = EvalRequest.model_validate(
         {
             "output_dir": str(tmp_path / "out"),
-            "workloads": [{"backend": "fake", "tasks": ["t"], "env": workload_env or {}}],
+            "workloads": [
+                {"backend": "fake", "tasks": ["t"], "runtime": {"kind": "subprocess", "env": workload_env or {}}}
+            ],
         }
     )
     orchestrator = RunOrchestrator(registry)
@@ -196,14 +203,19 @@ def test_the_whole_environment_the_backend_received_is_kept_next_to_its_logs(tmp
     assert not any(line.startswith("PYTHONPATH=") for line in lines)  # removed: what the process got
 
 
-def test_the_runs_quark_eval_variables_are_in_its_config(tmp_path, monkeypatch):
+def test_the_runs_quark_eval_env_is_in_its_config(tmp_path, monkeypatch):
     for key in [k for k in os.environ if k.startswith("QUARK_EVAL_")]:
         monkeypatch.delenv(key)
     monkeypatch.setenv("QUARK_EVAL_ACCELERATOR", "cpu")
-    monkeypatch.setenv("QUARK_EVAL_SOME_TOKEN", "s3cret")
+    monkeypatch.setenv("QUARK_EVAL_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("QUARK_EVAL_E2E_RUN_ID", "ci-42")  # a test harness's, not quark-eval's
+    monkeypatch.setenv("QUARK_EVAL_NEMO_API_KEY", "s3cret")  # one quark-eval sets for NeMo, never reads
     env = EnvSpec(python=Path(sys.executable), backend="fake")
     result = _result(tmp_path, _Backend(env))
-    assert result.config["quark_eval_variables"] == {"QUARK_EVAL_ACCELERATOR": "cpu", "QUARK_EVAL_SOME_TOKEN": REDACTED}
+    assert result.config["quark_eval_env"] == {
+        "QUARK_EVAL_ACCELERATOR": "cpu",
+        "QUARK_EVAL_CACHE": str(tmp_path / "cache"),
+    }
 
 
 def test_the_result_records_the_machine_the_run_ran_on(tmp_path, monkeypatch):
@@ -276,7 +288,10 @@ def _ran_here(services, monkeypatch, docker_host=None):
         {
             "output_dir": "out",
             "services": services,
-            "workloads": [{"backend": "lm-eval", "tasks": ["t"], "service": name} for name in services],
+            "workloads": [
+                {"runtime": {"kind": "subprocess"}, "backend": "lm-eval", "tasks": ["t"], "service": name}
+                for name in services
+            ],
         }
     )
     return RunOrchestrator._ran_here(request)
@@ -308,7 +323,7 @@ def test_a_container_on_a_remote_docker_daemon_did_not_run_here(monkeypatch, doc
 def test_the_result_of_a_run_that_ran_elsewhere_has_no_machine(tmp_path, monkeypatch):
     monkeypatch.setattr(RunOrchestrator, "_ran_here", staticmethod(lambda request: False))
     env = EnvSpec(python=Path(sys.executable), backend="fake")
-    assert _result(tmp_path, _Backend(env)).provenance == {}
+    assert "machine" not in _result(tmp_path, _Backend(env)).provenance
 
 
 def test_a_version_the_backend_reports_is_kept(tmp_path):
@@ -389,3 +404,193 @@ def test_a_server_run_from_an_interpreter_is_recorded_as_a_backend_is(tmp_path, 
     assert Path(environment["environ"]) == tmp_path / "logs" / "server-m.environment.txt"
     assert "HIP_VISIBLE_DEVICES=0" in Path(environment["environ"]).read_text().splitlines()  # runtime.env
     assert "phase_env" not in environment
+
+
+# ---- which run it was, and when it ran ------------------------------------------------------
+
+
+class _Command(_Backend):
+    """A fake whose command names what it was asked to run, as a real backend's does: the model,
+    the tasks, and (it is its main command) the workload's ``extra_args``. ``snippet`` is the
+    Python it runs."""
+
+    def __init__(self, snippet: str = "pass") -> None:
+        super().__init__(EnvSpec(python=Path(sys.executable), backend="fake"))
+        self._snippet = snippet
+
+    def build_invocation(self, request, wl, workdir):
+        svc = request.service_for(wl)
+        argv = [sys.executable, "-c", self._snippet, f"--model={svc.id if svc else None}", *wl.tasks]
+        return Invocation(phases=[Phase(argv=argv, takes_extra_args=True)], cwd=workdir)
+
+
+def _evaluated(
+    backend: _Backend, output_dir: Path, model: str = "model-a", fresh: bool = False, **workload
+) -> QuarkResult:
+    """The result of a run, into ``output_dir``, of one ``fake`` workload (tasks ``["t"]`` unless
+    ``workload`` sets them) on ``model``, served by someone else; ``fresh`` as ``--fresh``."""
+    registry = BackendRegistry()
+    registry._extra[backend.name] = lambda: backend
+    request = EvalRequest.model_validate(
+        {
+            "output_dir": str(output_dir),
+            "services": {"main": {"engine": {"type": "api", "id": model, "url": "http://h/v1"}}},
+            "workloads": [{"runtime": {"kind": "subprocess"}, "backend": "fake", "tasks": ["t"], **workload}],
+        }
+    )
+    orchestrator = RunOrchestrator(registry)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", OutputDirInUseWarning)  # a re-run into the same output_dir
+        warnings.simplefilter("ignore", UnvalidatedArgsWarning)
+        return orchestrator.run(orchestrator.plan(request, fresh))
+
+
+def _identity(result: QuarkResult) -> tuple[str, str]:
+    """What says which evaluation a result is of: its ``config_hash`` and its run's ``argv_sha256``."""
+    [run] = result.runs
+    return result.config["config_hash"], run.backend["argv_sha256"]
+
+
+def test_a_run_id_is_new_every_time():
+    ids = {new_run_id() for _ in range(100)}
+    assert len(ids) == 100 and all(re.fullmatch(r"[0-9a-f]{32}", run_id) for run_id in ids)
+
+
+def test_a_run_has_one_id_in_its_result_and_in_each_of_its_runs(tmp_path):
+    registry = BackendRegistry()
+    registry._extra["fake"] = lambda: _Command()
+    workloads = [
+        {"runtime": {"kind": "subprocess"}, "backend": "fake", "tasks": ["a"]},
+        {"runtime": {"kind": "subprocess"}, "backend": "fake", "tasks": ["b"]},
+    ]
+    request = EvalRequest.model_validate({"output_dir": str(tmp_path / "out"), "workloads": workloads})
+    orchestrator = RunOrchestrator(registry)
+    result = orchestrator.run(orchestrator.plan(request))
+    run_id = result.provenance["run_id"]
+    assert re.fullmatch(r"[0-9a-f]{32}", run_id)
+    assert [run.provenance["run_id"] for run in result.runs] == [run_id, run_id]
+    assert [run.id for run in result.runs] == ["fake-1", "fake-2"]  # a workload's id names it; run_id the run
+    written = QuarkResult.load(result.path)
+    assert written.provenance["run_id"] == run_id
+    assert [run.provenance["run_id"] for run in written.runs] == [run_id, run_id]
+
+
+def test_a_rerun_of_the_same_config_shares_its_hashes_and_not_its_run_id(tmp_path):
+    first = _evaluated(_Command(), tmp_path / "out")
+    again = _evaluated(_Command(), tmp_path / "out")
+    # Another output_dir is the same evaluation (config_hash); this fake's command does not name
+    # its output folder, so its argv_sha256 is the same too.
+    elsewhere = _evaluated(_Command(), tmp_path / "elsewhere")
+    assert _identity(again) == _identity(first) == _identity(elsewhere)
+    run_ids = [result.provenance["run_id"] for result in (first, again, elsewhere)]
+    assert len(set(run_ids)) == 3
+    # In the same output_dir the rerun resumes (QUARK-1765): its workload finished in the first run, so
+    # that run is reused as it was, with the first run's id and timing; the result's own are the rerun's.
+    assert again.runs[0].reused_from is not None
+    assert again.runs[0].provenance["run_id"] == run_ids[0]
+    assert again.runs[0].provenance["timing"] == first.runs[0].provenance["timing"]
+    assert elsewhere.runs[0].provenance["run_id"] == run_ids[2]  # a run in another output_dir is its own
+
+
+def test_a_workload_run_again_gets_the_new_run_id(tmp_path):
+    first = _evaluated(_Command(), tmp_path / "out")
+    again = _evaluated(_Command(), tmp_path / "out", fresh=True)
+    assert again.runs[0].reused_from is None
+    assert again.runs[0].provenance["run_id"] == again.provenance["run_id"] != first.provenance["run_id"]
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [{"model": "model-b"}, {"tasks": ["u"]}, {"extra_args": ["--seed", "7"]}],
+    ids=["the model", "a task", "an argument"],
+)
+def test_two_runs_that_differ_in_what_they_evaluate_differ_in_both_hashes(tmp_path, changed):
+    # The task list alone does not say what ran: the same tasks on another model, or with another
+    # argument, is another evaluation and another command.
+    config_hash, argv_sha256 = _identity(_evaluated(_Command(), tmp_path / "out"))
+    other_config_hash, other_argv_sha256 = _identity(_evaluated(_Command(), tmp_path / "other", **changed))
+    assert other_config_hash != config_hash and other_argv_sha256 != argv_sha256
+
+
+def test_a_workloads_env_changes_the_config_hash_and_not_the_command(tmp_path):
+    config_hash, argv_sha256 = _identity(_evaluated(_Command(), tmp_path / "out"))
+    other_config_hash, other_argv_sha256 = _identity(
+        _evaluated(_Command(), tmp_path / "other", runtime={"kind": "subprocess", "env": {"MODE": "x"}})
+    )
+    assert other_config_hash != config_hash and other_argv_sha256 == argv_sha256
+
+
+def test_neither_the_run_id_nor_the_timing_is_in_the_effective_config(tmp_path):
+    result = _evaluated(_Command(), tmp_path / "out")
+    snapshot = result.snapshot_path.read_text(encoding="utf-8")
+    assert result.provenance["run_id"] not in snapshot and "timing" not in snapshot
+
+
+def _interval(timing: dict) -> tuple[datetime, datetime]:
+    assert set(timing) == {"started", "finished", "duration_seconds"}
+    started, finished = datetime.fromisoformat(timing["started"]), datetime.fromisoformat(timing["finished"])
+    assert started.utcoffset() == finished.utcoffset() == timedelta(0)  # UTC, and said so
+    assert started.microsecond == finished.microsecond == 0  # to the second
+    assert timing["duration_seconds"] >= 0
+    return started, finished
+
+
+def test_the_result_says_when_the_run_and_each_workload_ran(tmp_path):
+    before = datetime.now(UTC).replace(microsecond=0)
+    result = _evaluated(_Command(), tmp_path / "out")
+    after = datetime.now(UTC)
+    whole, one = result.provenance["timing"], result.runs[0].provenance["timing"]
+    run_started, run_finished = _interval(whole)
+    started, finished = _interval(one)
+    assert before <= run_started <= started <= finished <= run_finished <= after  # the workload ran within the run
+    assert one["duration_seconds"] <= whole["duration_seconds"]
+    written = QuarkResult.load(result.path)  # kept as written: text, not a YAML timestamp
+    assert written.provenance["timing"] == whole and written.runs[0].provenance["timing"] == one
+
+
+def test_a_timing_is_utc_to_the_second_and_its_duration_is_the_monotonic_clocks(monkeypatch):
+    # The wall clock is set back while it runs (NTP): the times are what the clock said, and the
+    # duration is still what passed.
+    wall = iter(
+        [
+            datetime(2026, 11, 20, 10, 2, 11, 900000, tzinfo=UTC),
+            datetime(2026, 11, 20, 10, 2, 10, tzinfo=UTC),
+        ]
+    )
+    monotonic = iter([100.0, 102.34567])
+    monkeypatch.setattr(provenance, "datetime", types.SimpleNamespace(now=lambda tz: next(wall)))
+    monkeypatch.setattr(provenance, "time", types.SimpleNamespace(monotonic=lambda: next(monotonic)))
+    assert Timing.start().finished() == {
+        "started": "2026-11-20T10:02:11+00:00",
+        "finished": "2026-11-20T10:02:10+00:00",
+        "duration_seconds": 2.346,
+    }
+
+
+def test_a_workload_that_never_started_has_the_runs_id_and_no_timing(tmp_path, monkeypatch):
+    def no_venv(self, env):
+        raise RuntimeError("the venv cannot be built")
+
+    monkeypatch.setattr(orchestrator._Interpreters, "ensure", no_venv)
+    result = _evaluated(_Command(), tmp_path / "out")
+    [run] = result.runs
+    assert run.status == "failed" and run.error == "the venv cannot be built"
+    assert run.provenance["run_id"] == result.provenance["run_id"]
+    assert "timing" not in run.provenance  # it did not run; the run it was part of did
+    _interval(result.provenance["timing"])
+
+
+def test_a_workload_that_failed_while_running_still_says_when_it_ran(tmp_path):
+    exited = _evaluated(_Command("raise SystemExit(3)"), tmp_path / "exited")
+    unparsed = _Command()
+
+    def cannot_parse(request, wl, run_dir):
+        raise ValueError("no results file")
+
+    unparsed.parse_output = cannot_parse  # type: ignore[method-assign]
+    raised = _evaluated(unparsed, tmp_path / "raised")
+    for result in (exited, raised):
+        [run] = result.runs
+        assert run.status == "failed"
+        _interval(run.provenance["timing"])
+        assert run.provenance["run_id"] == result.provenance["run_id"]

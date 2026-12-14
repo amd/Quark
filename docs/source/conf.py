@@ -186,6 +186,8 @@ nitpick_ignore_regex = [
     (r'py:class', r'.*'),
     # quark.eval's pydantic fields: the `Annotated[int, ...]` of a signature is not a reference to anything.
     (r'py:obj', r'typing\.Annotated\[.*'),
+    # Nor is a `Literal["image", "managed"]`, which Sphinx splits at its comma (`typing.Literal['image'`).
+    (r'py:obj', r'typing\.Literal\[.*'),
 ]
 
 # TODO: Remove once https://github.com/sphinx-doc/sphinx/issues/4961 is addressed.

@@ -229,7 +229,8 @@ def compare(schema: SchemaClass, parts: list[tuple[Upstream, UpstreamOptions]]) 
 
 
 def schemas(schema: SchemaClass) -> Iterator[SchemaClass]:
-    """``schema`` and every ``NativeSchema`` nested in its fields, each once."""
+    """``schema`` and every ``NativeSchema`` nested in its fields or listed in its ``sections``,
+    each once."""
     seen: list[SchemaClass] = []
 
     def visit(annotation: object) -> None:
@@ -238,6 +239,8 @@ def schemas(schema: SchemaClass) -> Iterator[SchemaClass]:
                 seen.append(annotation)
                 for info in annotation.model_fields.values():
                     visit(info.annotation)
+                for section in annotation.sections:
+                    visit(section)
         elif get_origin(annotation) in (Annotated, Union, UnionType, list, dict, tuple):
             for arg in get_args(annotation):
                 visit(arg)

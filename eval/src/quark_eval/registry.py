@@ -33,6 +33,9 @@ _BUILTIN = {
     "nemo": ".backends.nemo:NemoBackend",
     "evalscope": ".backends.evalscope:EvalScopeBackend",
     "bfcl": ".backends.bfcl:BfclBackend",
+    "harbor": ".backends.harbor:HarborBackend",
+    "pier": ".backends.pier:PierBackend",
+    "swe-bench": ".backends.swebench:SweBenchBackend",
 }
 
 

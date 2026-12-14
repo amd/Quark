@@ -395,6 +395,7 @@ def test_day0_standard_failure_exports_real_file2file_checkpoint(tmp_path, monke
         osl=128,
         quant_strategy=None,
         session_dir=str(tmp_path / "session"),
+        roofline_method="op_roofline",
         day0_support=True,
         layer_precision_candidates=["fp8", "ptpc_fp8"],
         kv_cache_precision_candidates=["native"],
@@ -558,6 +559,60 @@ def test_raw_metadata_validates_attention_binding(tmp_path, layer_types, checkpo
         CheckpointMetadata.from_checkpoint(str(tmp_path))
 
 
+@pytest.mark.parametrize("initial_mode", ["fp8", "mxfp4"])
+def test_requested_initial_config_precedes_calibration_free_hardware_start(tmp_path, monkeypatch, initial_mode):
+    from transformers import LlamaForCausalLM
+
+    from quark.experimental.torch.mix_precision.config import MixPrecisionConfig
+    from quark.experimental.torch.mix_precision.quantizer import MixPrecisionQuantizer
+
+    config = _small_llama_config()
+    config.save_pretrained(tmp_path)
+    with torch.device("meta"):
+        model = LlamaForCausalLM(config)
+    recipe = {
+        "self_attn_mode": initial_mode,
+        "dense_mlp_mode": "mxfp4",
+        "kv_cache_mode": "native",
+        "attention_mode": "native",
+    }
+    quantizer = MixPrecisionQuantizer(
+        MixPrecisionConfig(search_modes=["native", "fp8", "ptpc_fp8", "mxfp4"], initial_config=recipe, max_configs=8)
+    )
+    monkeypatch.setattr(quantizer, "_load_search_model", lambda _: model)
+    monkeypatch.setattr(quantizer, "prepare_export", lambda *args, **kwargs: False)
+    monkeypatch.setattr("quark.experimental.torch.mix_precision.quantizer.extract_tp_from_vllm_args", lambda _args: 1)
+    preparation = quantizer.prepare_search(str(tmp_path))
+    assert preparation["configs"][preparation["start_index"]] == recipe
+    assert preparation["configs"].count(recipe) == 1
+    assert preparation["request"]["initial_config"] == recipe
+    changed = MixPrecisionQuantizer(MixPrecisionConfig(search_modes=["native", "fp8", "ptpc_fp8", "mxfp4"]))
+    with pytest.raises(ValueError, match="Prepared search does not match"):
+        changed.prepare_search(str(tmp_path), prepared_search=preparation, require_match=True)
+
+
+@pytest.mark.parametrize("reason", ["unavailable_partition", "restricted_mode", "export_route"])
+def test_initial_config_must_belong_to_compatible_search_space(tmp_path, reason):
+    from quark.experimental.torch.mix_precision.config import MixPrecisionConfig
+    from quark.experimental.torch.mix_precision.quantizer import MixPrecisionQuantizer
+
+    _raw_decoder_checkpoint(tmp_path)
+    recipe = {
+        "self_attn_mode": "fp8" if reason == "export_route" else "mxfp4",
+        "dense_mlp_mode": "mxfp4",
+        "kv_cache_mode": "native",
+        "attention_mode": "native",
+    }
+    if reason == "unavailable_partition":
+        recipe["shared_expert_mode"] = "native"
+    modes = ["native", "ptpc_fp8"] if reason == "restricted_mode" else ["native", "fp8", "ptpc_fp8", "mxfp4"]
+    quantizer = MixPrecisionQuantizer(
+        MixPrecisionConfig(search_modes=modes, file2file_quantization=True, initial_config=recipe)
+    )
+    with pytest.raises(ValueError, match="initial_config.*compatible search space"):
+        quantizer.prepare_search(str(tmp_path))
+
+
 @pytest.mark.parametrize("hf_structure", [False, True], ids=["raw-checkpoint", "transformers"])
 @pytest.mark.parametrize("search_modes", [["fp8", "ptpc_fp8"], ["fp8"]])
 def test_preparation_reuses_geometry_and_filters_export_route(tmp_path, monkeypatch, hf_structure, search_modes):
@@ -586,8 +641,11 @@ def test_preparation_reuses_geometry_and_filters_export_route(tmp_path, monkeypa
         _raw_decoder_checkpoint(tmp_path)
         model = None
     excluded = "model.layers.0.self_attn.q_proj"
+    scenario = {"batch_size": 64, "isl": 1024, "osl": 512} if hf_structure else None
     quantizer = MixPrecisionQuantizer(
-        MixPrecisionConfig(search_modes=search_modes, kv_cache_quant=False, exclude_patterns=[excluded])
+        MixPrecisionConfig(
+            search_modes=search_modes, kv_cache_quant=False, exclude_patterns=[excluded], roofline_scenario=scenario
+        )
     )
     loads = MagicMock(
         return_value=model, side_effect=None if hf_structure else ValueError("architecture is not supported")
@@ -601,12 +659,18 @@ def test_preparation_reuses_geometry_and_filters_export_route(tmp_path, monkeypa
     monkeypatch.setattr(estimator, "load_model_metadata", extraction)
     qconfig = MagicMock(wraps=run_helpers.create_qconfig_from_quant_config)
     monkeypatch.setattr(run_helpers, "create_qconfig_from_quant_config", qconfig)
+    scoring = MagicMock(wraps=module.compute_and_display_roofline)
+    monkeypatch.setattr(module, "compute_and_display_roofline", scoring)
 
     if not hf_structure and search_modes == ["fp8"]:
         with pytest.raises(RuntimeError, match="compatible"):
             quantizer.prepare_search(str(tmp_path), allow_checkpoint_metadata=True)
         return
     preparation = quantizer.prepare_search(str(tmp_path), allow_checkpoint_metadata=True)
+    batch, isl, osl = (64, 1024, 512) if hf_structure else (128, 8192, 1024)
+    context = dict(gpu_type="mi355x", num_gpus=1, score_batch=batch, isl=isl, osl=osl)
+    assert preparation["roofline_context"] == context
+    assert all(scoring.call_args.kwargs[key] == value for key, value in context.items())
 
     assert any(needs_calibration(c) for c in preparation["configs"]) == hf_structure
     calibrated_start = search_modes == ["fp8"]
@@ -626,7 +690,9 @@ def test_preparation_reuses_geometry_and_filters_export_route(tmp_path, monkeypa
     assert excluded not in categorize_layers(facts, exclude_patterns=[excluded])["self_attn"]
     assert excluded in categorize_layers(facts, exclude_patterns=[])["self_attn"]
     restored = MixPrecisionQuantizer(
-        MixPrecisionConfig(search_modes=search_modes, kv_cache_quant=False, exclude_patterns=[excluded])
+        MixPrecisionConfig(
+            search_modes=search_modes, kv_cache_quant=False, exclude_patterns=[excluded], roofline_scenario=scenario
+        )
     )
     monkeypatch.setattr(restored, "_load_search_model", MagicMock(side_effect=AssertionError("cache was not reused")))
     assert (
@@ -884,12 +950,12 @@ def test_export_estimate_is_independent_of_device_placement(tmp_path, monkeypatc
     assert aliased.resident_bytes == estimate.resident_bytes + embedding.stored_bytes
     # A shared FP32 parameter also needs FP32-sized temporary storage.
     assert aliased.quantization_workspace_bytes > estimate.quantization_workspace_bytes
-    for flag in ("QUARK_ENABLE_FUNCTIONAL_QUANTIZATION", "QUARK_FUSED_MOE_ALGO"):
-        with monkeypatch.context() as patch:
-            patch.setattr(constants, flag, True)
-            assert (
-                "functional/fused" in export_memory.estimate_export_memory(model, inventory, workload).fallback_reason
-            )
+    with monkeypatch.context() as patch:
+        patch.setattr(constants, "QUARK_ENABLE_FUNCTIONAL_QUANTIZATION", True)
+        assert (
+            "functional quantization"
+            in export_memory.estimate_export_memory(model, inventory, workload).fallback_reason
+        )
     # Execute in an isolated namespace to cover missing and incompatible imports
     # without changing the estimator used by other tests.
     for available in (False, True):

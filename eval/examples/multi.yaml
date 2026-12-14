@@ -10,9 +10,11 @@ output_dir: ./out/multi
 ext: ./quark_ext
 workloads:
   - backend: echo
+    runtime: { kind: subprocess }
     service: main
     tasks: [hellaswag]
   - backend: lm-eval
+    runtime: { kind: subprocess }
     service: main
     tasks: [hellaswag, mmlu]
     args:

@@ -234,6 +234,9 @@ def test_disjoint_stream_sequences_preserve_real_timestamps(change):
         "unknown_api",
         "duplicate_cpu",
         "no_correlation",
+        "context_query",
+        "context_query_gpu",
+        "context_query_no_correlation",
     ],
 )
 def test_dynamic_guard_requires_complete_cpu_gpu_preparation_inventory(change):
@@ -255,6 +258,8 @@ def test_dynamic_guard_requires_complete_cpu_gpu_preparation_inventory(change):
             cpu = {"name": "hipLaunchKernel", "ts": event["ts"], "args": {"correlation": event["args"]["correlation"]}}
             inventory.append(cpu)
             graph["attributed"].append((event, {"step": step}, None, cpu))
+        if change in {"context_query", "context_query_gpu", "context_query_no_correlation"}:
+            inventory.append({"name": "hipCtxGetCurrent", "args": {"correlation": 20000 + step}})
         graph["pre_forward_runtime"][step] = inventory
     del graph["attributed"][51:54]  # final graph guard has a missing layer
     graph["device_events"] = [row[0] for row in graph["attributed"]]
@@ -272,8 +277,19 @@ def test_dynamic_guard_requires_complete_cpu_gpu_preparation_inventory(change):
         graph["pre_forward_runtime"][5].append(copy.deepcopy(graph["pre_forward_runtime"][5][0]))
     elif change == "no_correlation":
         graph["pre_forward_runtime"][5].append({"name": "hipLaunchKernel", "args": {}})
-    if change is not None:
-        with pytest.raises(ValueError):
+    elif change == "context_query_gpu":
+        extra = copy.deepcopy(graph["device_events"][-1])
+        extra["args"]["correlation"] = 20005
+        graph["device_events"].append(extra)
+    elif change == "context_query_no_correlation":
+        graph["pre_forward_runtime"][5][-1]["args"] = {}
+    if change not in (None, "context_query"):
+        message = (
+            "Unexpected GPU work associated with a non-launch preparation API"
+            if change == "context_query_gpu"
+            else None
+        )
+        with pytest.raises(ValueError, match=message):
             match_graph_structure(graph, _trace(template=True))
     else:
         rows, report = match_graph_structure(graph, _trace(template=True))
@@ -359,7 +375,19 @@ def test_ambiguity_fixes_whole_multistage_invocations_and_preserves_other_module
     ]
 
 
-@pytest.mark.parametrize("kernel", ["triton_fused_linear_0", "triton_fused_silu_dot_0", "unknown_quant_dot"])
+@pytest.mark.parametrize(
+    "kernel",
+    [
+        "triton_fused_linear_0",
+        "triton_fused_silu_dot_0",
+        "unknown_quant_dot",
+        "__amd_rocclr_fillBufferAligned_extra",
+        "_fused_add_rmsnorm_pad_gemm",
+        "_fused_add_rmsnorm_pad_extra",
+        "_ZN5aiter30allreduce_fusion_kernel_1stage_gemmIDF16b",
+        "_ZN5aiter26cross_device_reduce_1stage_extraIDF16b",
+    ],
+)
 def test_unknown_compute_kernel_is_not_filtered_out(kernel):
     graph = _trace()
     extra = copy.deepcopy(graph["attributed"][0])
@@ -387,11 +415,27 @@ def test_pointwise_only_extra_forward_is_rejected_before_filtering():
         match_graph_structure(graph, _trace(template=True))
 
 
-def test_known_runtime_norm_communication_fusion_keeps_original_times():
+@pytest.mark.parametrize(
+    "graph_norm_kernel,template_reduce_kernel",
+    [
+        ("_ZN5aiter25local_device_load_rmsnormIDF16bLi512E", "_ZN5aiter26cross_device_reduce_2stageIDF16bLi8E"),
+        ("_fused_add_rmsnorm_pad", "_ZN5aiter26cross_device_reduce_2stageIDF16bLi8E"),
+        ("_fused_add_rmsnorm_pad.kd", "_ZN5aiter26cross_device_reduce_2stageIDF16bLi8E"),
+        (
+            "_ZN5aiter30allreduce_fusion_kernel_1stageIDF16bDF16bLi2E",
+            "_ZN5aiter26cross_device_reduce_1stageIDF16bLi2ELb0E",
+        ),
+        (
+            "_ZN5aiter30allreduce_fusion_kernel_1stageIDF16bDF16bLi2E.kd",
+            "_ZN5aiter26cross_device_reduce_1stageIDF16bLi2ELb0E",
+        ),
+    ],
+)
+def test_known_runtime_norm_communication_fusion_keeps_original_times(graph_norm_kernel, template_reduce_kernel):
     graph, template = _trace(), _trace(template=True)
     for trace, kernels in (
-        (graph, ["_ZN5aiter25local_device_load_rmsnormIDF16bLi512E"]),
-        (template, ["_ZN5aiter26cross_device_reduce_2stageIDF16bLi8E", "_ZN7ck_tile6kentryILi1ENS_12Rmsnorm2dFwdIabc"]),
+        (graph, [graph_norm_kernel]),
+        (template, [template_reduce_kernel, "_ZN7ck_tile6kentryILi1ENS_12Rmsnorm2dFwdIabc"]),
     ):
         for name in kernels:
             extra = copy.deepcopy(trace["attributed"][0])
@@ -402,6 +446,28 @@ def test_known_runtime_norm_communication_fusion_keeps_original_times():
     assert len(matched) == len(graph["attributed"])
     assert matched[-1][0] is graph["attributed"][-1][0]
     assert matched[-1][2] is None
+    assert len([row for row in matched if row[2]]) == 36
+    assert sum(row[0]["dur"] for row in matched) == sum(row[0]["dur"] for row in graph["attributed"])
+
+
+@pytest.mark.parametrize("kernel", ["__amd_rocclr_fillBufferAligned", "__amd_rocclr_fillBufferAligned.kd"])
+def test_graph_buffer_fill_keeps_gemm_attribution_and_original_events(kernel):
+    graph, template = _trace(), _trace(template=True)
+    for step in range(6):
+        original = graph["attributed"][step * 9]
+        extra = copy.deepcopy(original)
+        extra[0]["roofline_forward"] = original[0]["roofline_forward"]
+        extra[0].update(name=kernel, ts=step * 1000 + 3, dur=1)
+        graph["attributed"].append((extra[0], extra[1], None, extra[3]))
+    original_events = copy.deepcopy([row[0] for row in graph["attributed"]])
+
+    matched, report = match_graph_structure(graph, template)
+
+    assert [row[0] for row in matched] == original_events
+    assert len([row for row in matched if row[2]]) == 36
+    assert all(row[2] is None for row in matched if row[0]["name"] == kernel)
+    assert sum(row[0]["dur"] for row in matched) == 114
+    assert report["auxiliary_timings_used"] is False
 
 
 def test_forward_without_gpu_events_is_checked_from_span_inventory():

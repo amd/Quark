@@ -546,6 +546,8 @@ class TestTensorTypeFallback:
             (Dtype.gguf_iq2_xxs, 5504, Dtype.gguf_iq4_nl),
             (Dtype.gguf_iq2_xs, 5504, Dtype.gguf_iq4_nl),
             (Dtype.gguf_iq2_s, 5504, Dtype.gguf_iq4_nl),
+            (Dtype.gguf_q2_0, 5536, Dtype.gguf_q4_0),
+            (Dtype.gguf_q2_0_imatrix, 5536, Dtype.gguf_q4_0),
         ],
     )
     def test_fallback_table(self, target_dtype: Dtype, num_columns: int, expected_dtype: Dtype):

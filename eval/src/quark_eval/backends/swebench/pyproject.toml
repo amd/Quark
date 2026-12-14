@@ -1,0 +1,19 @@
+# The swe-bench backend's own environment. quark-eval builds its venv with `uv sync --frozen`
+# from the uv.lock next to this file; update pins with `uv lock --project <this dir>`.
+# One venv holds both tools: mini-swe-agent writes the patches, and the official SWE-bench
+# harness (the `swebench` package) grades them.
+[project]
+name = "quark-eval-env-swe-bench"
+version = "0"
+requires-python = "==3.12.*"
+dependencies = [
+    "mini-swe-agent==2.4.6",
+    "swebench==5.0.2",
+    # Pin only what defines the results; uv.lock holds the rest. Not pinned below: litellm (a
+    # mini-swe-agent dependency) imports mcp on every completion call without declaring it, so
+    # without it the agent fails before its first request; its version follows litellm's.
+    "mcp",
+]
+
+[tool.uv]
+package = false

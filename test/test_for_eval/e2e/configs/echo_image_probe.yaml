@@ -1,0 +1,22 @@
+# echo in a container of a plain Python image, given what a backend's container can be given: a GPU,
+# a volume (the probe, read-only, on the backend's PYTHONPATH: its sitecustomize.py records what the
+# container sees), its own shared memory and a label. The test fills in URL, MODEL, OUT, BACKEND_IMAGE,
+# GPUS and PROBE.
+api_version: quark-eval/v1
+services:
+  main:
+    engine: { type: api, url: "${URL}", id: "${MODEL}" }
+output_dir: ${OUT}
+workloads:
+  - backend: echo
+    service: main
+    tasks: [a]
+    runtime:
+      kind: docker
+      env: { PYTHONPATH: "${PROBE}" }
+      image: "${BACKEND_IMAGE}"
+      environment: image
+      gpus: ${GPUS}
+      volumes: ["${PROBE}:${PROBE}:ro"]
+      shm_size: 256m
+      labels: { quark-eval-e2e-probe: "1" }

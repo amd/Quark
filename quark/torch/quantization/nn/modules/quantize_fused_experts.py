@@ -3,8 +3,11 @@
 # SPDX-License-Identifier: MIT
 #
 
+from __future__ import annotations
+
 import copy
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -135,6 +138,132 @@ class QuantBatchedExpertLinear(QuantMixin):
             weight_quantizer._num_sub_projections = num_sub_projections
             self._weight_quantizer = weight_quantizer
 
+    def _apply_input_quantizers(self, x: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
+        if self._input_quantizers is None:
+            return x
+        out = x.clone()
+        for e in torch.unique(expert_ids, sorted=True):
+            mask = expert_ids == e
+            out[mask] = self._input_quantizers[int(e)](x[mask])
+        return out
+
+    def _apply_output_quantizers(self, out: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
+        if self._output_quantizers is None:
+            return out
+        n_sub = self.num_sub_projections
+        result = out.clone()
+        for e in torch.unique(expert_ids, sorted=True):
+            mask = expert_ids == e
+            idx = int(e)
+            chunk = out[mask]
+            if n_sub == 1:
+                result[mask] = self._output_quantizers[idx](chunk)
+            else:
+                sub_chunks = chunk.chunk(n_sub, dim=-1)
+                result[mask] = torch.cat(
+                    [self._output_quantizers[idx * n_sub + s](sub_chunks[s]) for s in range(n_sub)], dim=-1
+                )
+        return result
+
+    def _slice_qparams_for_experts(
+        self, q: FakeQuantizeBase, unique: torch.Tensor, out: int
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Slice stored scale/zero-point rows for ``unique`` experts.
+
+        Returns None when the buffer layout is not ``[E * out, ...]`` or ``[E, ...]``,
+        so callers can fall back to full-tensor ``get_quant_weight``.
+        """
+        scale = getattr(q, "scale", None)
+        zp = getattr(q, "zero_point", None)
+        if scale is None:
+            return None
+        e_out = self.num_experts * out
+        unique = unique.long()
+        if scale.ndim == 0 or scale.numel() <= 1:
+            return scale, zp
+        if scale.shape[0] == e_out:
+            rows = (unique.unsqueeze(1) * out + torch.arange(out, device=unique.device, dtype=unique.dtype)).reshape(-1)
+            scale = scale[rows]
+            if zp is not None and zp.ndim > 0 and zp.numel() > 1 and zp.shape[0] == e_out:
+                zp = zp[rows]
+            return scale, zp
+        if scale.shape[0] == self.num_experts:
+            scale = scale[unique]
+            if zp is not None and zp.ndim > 0 and zp.numel() > 1 and zp.shape[0] == self.num_experts:
+                zp = zp[unique]
+            return scale, zp
+        return None
+
+    def _get_quant_weight_unique_experts(self, unique: torch.Tensor) -> torch.Tensor:
+        """Fake-quantize only ``weight[unique]``, shape ``[U, out, in_features]``.
+
+        Hessian / MoE forwards typically hit top-k experts. Quantizing all ``E`` experts
+        on every call (then indexing) dominated E2E GPTQ wall time in #6214.
+        """
+        x = self.weight
+        _, out, in_features = x.shape
+        q = self._weight_quantizer
+        unique = unique.long()
+        all_experts = unique.numel() == self.num_experts and torch.equal(
+            unique, torch.arange(self.num_experts, device=unique.device, dtype=unique.dtype)
+        )
+        unique_w = x if all_experts else x[unique]
+        u = unique_w.shape[0]
+        if q is None or getattr(q, "frozen_params", False):
+            return unique_w
+        fake_on = getattr(q, "is_fake_quant_enabled", True)
+        observer_on = getattr(q, "is_observer_enabled", False)
+        if observer_on:
+            # Observing a subset would resize per-expert scale buffers. Fake quant
+            # off still has to observe; get_quant_weight returns the original weight.
+            return self.get_quant_weight(x)[unique]
+        if not fake_on:
+            return unique_w
+
+        if getattr(q, "_per_expert_tensor", False):
+            sliced = self._slice_qparams_for_experts(q, unique, out)
+            if sliced is None:
+                return self.get_quant_weight(x)[unique]
+            scale, zp = sliced
+            flat = unique_w.reshape(u * out, in_features)
+            qflat = q.fake_quantize_with_qparams(flat, scale=scale.to(flat.device), zero_point=zp.to(flat.device))
+            return qflat.reshape(u, out, in_features)
+
+        sliced = self._slice_qparams_for_experts(q, unique, out)
+        if sliced is not None:
+            scale, zp = sliced
+            flat = unique_w.reshape(u * out, in_features)
+            qflat = q.fake_quantize_with_qparams(flat, scale=scale.to(flat.device), zero_point=zp.to(flat.device))
+            return qflat.reshape(u, out, in_features)
+
+        # MX / non-scaled (and other specs whose qparams are computed from X): subset is exact.
+        qflat = super().get_quant_weight(unique_w.reshape(u * out, in_features))
+        return qflat.reshape(u, out, in_features)
+
+    def _batched_linear(self, x: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
+        unique, inverse, counts = torch.unique(expert_ids, sorted=True, return_inverse=True, return_counts=True)
+        w = self._get_quant_weight_unique_experts(unique)
+        if w.dtype != x.dtype:
+            w = w.to(x.dtype)
+
+        # Group routed tokens by expert, then run one GEMM batch with each expert
+        # weight appearing exactly once.  The previous per-token bmm materialized
+        # weight[expert_ids], repeating a large expert matrix for every routed token.
+        num_active = unique.numel()
+        max_tokens = int(counts.max())
+        order = torch.argsort(inverse, stable=True)
+        starts = torch.cumsum(counts, dim=0) - counts
+        positions_sorted = torch.arange(x.shape[0], device=x.device) - torch.repeat_interleave(starts, counts)
+        positions = torch.empty_like(positions_sorted)
+        positions[order] = positions_sorted
+
+        padded_x = x.new_zeros((num_active, max_tokens, x.shape[-1]))
+        padded_x[inverse, positions] = x
+        padded_out = torch.bmm(padded_x, w.transpose(-1, -2))
+        if self.bias is not None:
+            padded_out = padded_out + self.bias[unique].unsqueeze(1)
+        return padded_out[inverse, positions]
+
     def forward(self, x: torch.Tensor, expert_idx: torch.Tensor) -> torch.Tensor:
         # For every layer:
         # 1) In GPTAQ, this forward is called by "_collect_statistics" and in this phase, get_quant_weight is a no-op. We don't actually quantize the weight when we call it
@@ -144,11 +273,12 @@ class QuantBatchedExpertLinear(QuantMixin):
         idx = int(expert_idx)
         if self._input_quantizers is not None:
             x = self._input_quantizers[idx](x)
-        weight = self.get_quant_weight(self.weight)
-        if weight.dtype != x.dtype:
-            weight = weight.to(x.dtype)
         bias = self.bias[expert_idx] if self.bias is not None else None
-        out = nn.functional.linear(x, weight[expert_idx], bias)
+        expert_ids = torch.as_tensor(idx, device=x.device, dtype=torch.long).view(1)
+        w = self._get_quant_weight_unique_experts(expert_ids)[0]
+        if w.dtype != x.dtype:
+            w = w.to(x.dtype)
+        out = nn.functional.linear(x, w, bias)
         if self._output_quantizers is not None:
             n_sub = self.num_sub_projections
             if n_sub == 1:
@@ -157,6 +287,72 @@ class QuantBatchedExpertLinear(QuantMixin):
                 chunks = out.chunk(n_sub, dim=-1)
                 out = torch.cat([self._output_quantizers[idx * n_sub + s](chunks[s]) for s in range(n_sub)], dim=-1)
         return out
+
+    def forward_batched(self, x: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
+        """Batched GEMM: row ``i`` uses ``weight[expert_ids[i]]``.
+
+        Keeps ``forward(x, expert_idx)`` unchanged for the per-expert GPTQ hook
+        contract; ``QuantFusedExperts`` uses this path to avoid one kernel launch
+        per expert during Hessian accumulation.
+        """
+        if x.ndim != 2:
+            raise ValueError(f"forward_batched expects x [N, in_features], got shape {tuple(x.shape)}")
+        if expert_ids.ndim != 1 or expert_ids.shape[0] != x.shape[0]:
+            raise ValueError(
+                f"forward_batched expects expert_ids [N] matching x rows, got {tuple(expert_ids.shape)} for x {tuple(x.shape)}"
+            )
+        # accelerate's AlignDevicesHook rewrites ``forward``, not this method. Offloaded
+        # weights stay on meta unless we run the same pre/post pair around the GEMM.
+        hook = getattr(self, "_hf_hook", None)
+        if hook is not None:
+            (x, expert_ids), _ = hook.pre_forward(self, x, expert_ids)
+        try:
+            expert_ids = expert_ids.to(device=x.device, dtype=torch.long)
+            raw_x = x
+            x = self._apply_input_quantizers(x, expert_ids)
+            out = self._batched_linear(x, expert_ids)
+            out = self._apply_output_quantizers(out, expert_ids)
+            out = self._notify_forward_hooks(raw_x, expert_ids, out)
+        except Exception:
+            if hook is not None:
+                hook.post_forward(self, None)
+            raise
+        if hook is not None:
+            out = hook.post_forward(self, out)
+        return out
+
+    def _invoke_forward_hook(
+        self,
+        hook_id: int,
+        hook: Callable[..., Any],
+        args: tuple[torch.Tensor, torch.Tensor],
+        kwargs: dict[str, Any],
+        output: torch.Tensor | None,
+    ) -> Any:
+        if hook_id in self._forward_hooks_with_kwargs:
+            return hook(self, args, kwargs, output)
+        return hook(self, args, output)
+
+    def _notify_forward_hooks(self, x: torch.Tensor, expert_ids: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
+        """Fire forward hooks once with ``(x [N, K], expert_ids [N])``.
+
+        GPTQ accumulates per-expert Hessians from that pair in one ``bmm``.
+        A Python loop over ``unique(expert_ids)`` was one host-device sync per
+        expert (~128× per token-batch) and dominated Gemma4 fused GPTQ Hessian time.
+
+        ``forward_batched`` is not ``forward``, so hooks are dispatched here.
+        ``with_kwargs=True`` hooks get ``(module, args, kwargs, output)``, and a
+        returned tensor replaces the output.
+        """
+        if not self._forward_hooks:
+            return output
+        args = (x, expert_ids)
+        kwargs: dict[str, Any] = {}
+        for hook_id, hook in self._forward_hooks.items():
+            hook_result = self._invoke_forward_hook(hook_id, hook, args, kwargs, output)
+            if hook_result is not None:
+                output = hook_result
+        return output
 
     # TODO (jonahbernard): this is a bit hacky for per-tensor to work. Figure out less hacky way eventually.
     def get_quant_weight(self, x: torch.Tensor) -> torch.Tensor:
@@ -183,7 +379,7 @@ class QuantBatchedExpertLinear(QuantMixin):
 
     def to_quant_linears(
         self, split_subprojections: bool = False, child_names: list[str] | None = None
-    ) -> list["QuantLinear"]:
+    ) -> list[QuantLinear]:
         from quark.torch.quantization.nn.modules.quantize_linear import QuantLinear
 
         E, out, in_features = self.weight.shape
@@ -349,6 +545,7 @@ class QuantFusedExperts(QuantMixin):
         self.hidden_dim = hidden_dim
         self.intermediate_dim = intermediate_dim
         self.act_fn = act_fn
+        self._skip_compute = False
         self._custom_apply_gate = custom_apply_gate
         self.post_expert_norm = post_expert_norm
         self.init_quantizer(QLayerConfig(), device)
@@ -379,7 +576,7 @@ class QuantFusedExperts(QuantMixin):
     @torch.no_grad()
     def from_float(
         cls, module: nn.Module, config: QLayerConfig, down_proj_config: QLayerConfig | None = None
-    ) -> "QuantFusedExperts":
+    ) -> QuantFusedExperts:
         if type(module).__name__ == "GptOssExperts":
             raise NotImplementedError(
                 "gpt_oss experts are not supported by the fused quantization path "
@@ -464,13 +661,16 @@ class QuantFusedExperts(QuantMixin):
                 del dataset.state_dict[f"{parent_prefix}{proj_name}_bias"]
                 dataset.all_keys.remove(f"{parent_prefix}{proj_name}_bias")
 
-    # TODO (jonahbernard): make sure this works with all quantization types
     def forward(
         self,
         hidden_states: torch.Tensor,
         top_k_index: torch.Tensor,
         top_k_weights: torch.Tensor,
     ) -> torch.Tensor:
+        if self._skip_compute:
+            # GPTQ Hessian collects for attn/MLP still run the full decoder layer, but
+            # those modules read activations before this residual-parallel MoE branch.
+            return torch.zeros_like(hidden_states)
         num_tokens = hidden_states.shape[0]
         num_top_k = top_k_index.shape[-1]
         hidden_dim = hidden_states.shape[-1]
@@ -483,23 +683,27 @@ class QuantFusedExperts(QuantMixin):
             expert_mask = torch.nn.functional.one_hot(top_k_index, num_classes=self.num_experts + 1)
             expert_mask = expert_mask[..., : self.num_experts]
             expert_mask = expert_mask.permute(2, 1, 0)
-            expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
 
-        for expert_idx in expert_hit:
-            expert_idx = expert_idx[0]
-            top_k_pos, token_idx = torch.where(expert_mask[expert_idx])
-            current_state = hidden_states[token_idx]
-            gate_up = self.gate_up_proj(current_state, expert_idx)
-            if self._custom_apply_gate is None:
-                gate, up = gate_up.chunk(2, dim=-1)
-                current_hidden_states = self.act_fn(gate) * up
-            else:
-                current_hidden_states = self._custom_apply_gate(gate_up)
-            current_hidden_states = self.down_proj(current_hidden_states, expert_idx)
-            if self.post_expert_norm is not None:
-                current_hidden_states = self.post_expert_norm(current_hidden_states)
-            current_hidden_states = current_hidden_states * top_k_weights[token_idx, top_k_pos, None]
-            final_hidden_states[token_idx, top_k_pos] = current_hidden_states.float()
+        active = expert_mask.nonzero(as_tuple=False)
+        if active.numel() == 0:
+            return final_hidden_states.sum(dim=1).to(hidden_states.dtype)
+
+        expert_ids = active[:, 0]
+        top_k_pos = active[:, 1]
+        token_idx = active[:, 2]
+        current_state = hidden_states[token_idx]
+
+        gate_up_out = self.gate_up_proj.forward_batched(current_state, expert_ids)
+        if self._custom_apply_gate is None:
+            gate, up = gate_up_out.chunk(2, dim=-1)
+            current_hidden_states = self.act_fn(gate) * up
+        else:
+            current_hidden_states = self._custom_apply_gate(gate_up_out)
+        current_hidden_states = self.down_proj.forward_batched(current_hidden_states, expert_ids)
+        if self.post_expert_norm is not None:
+            current_hidden_states = self.post_expert_norm(current_hidden_states)
+        current_hidden_states = current_hidden_states * top_k_weights[token_idx, top_k_pos, None]
+        final_hidden_states[token_idx, top_k_pos] = current_hidden_states.float()
 
         return final_hidden_states.sum(dim=1).to(hidden_states.dtype)
 
@@ -520,3 +724,23 @@ class QuantFusedExperts(QuantMixin):
         experts = QuarkExperts(self, expert_modules)
         experts.has_bias = self.gate_up_proj.bias is not None
         return experts
+
+
+@contextmanager
+def skip_fused_experts_compute(root: nn.Module) -> Generator[None, None, None]:
+    """Skip fused-expert GEMMs inside ``root`` (return zeros).
+
+    GPTQ-family Hessian collection runs the whole decoder layer for every
+    ``inside_layer_modules`` entry. Attention and dense-MLP modules only need
+    activations computed before the residual-parallel MoE branch (Gemma4:
+    experts read the post-attn residual, not MLP output). Collects for
+    ``experts.*`` must not use this.
+    """
+    modules = [m for m in root.modules() if isinstance(m, QuantFusedExperts)]
+    for module in modules:
+        module._skip_compute = True
+    try:
+        yield
+    finally:
+        for module in modules:
+            module._skip_compute = False

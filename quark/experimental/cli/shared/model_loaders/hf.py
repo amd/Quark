@@ -60,15 +60,22 @@ def resolve_device(device: str) -> str:
 
 
 def load_llm(
-    model_dir: str, device: str, trust_remote_code: bool, seq_len: int, multi_device: bool = False
+    model_dir: str,
+    device: str,
+    trust_remote_code: bool,
+    seq_len: int,
+    multi_device: bool = False,
+    *,
+    quant_config: Any = None,
 ) -> LoadedLLM:
     """Load the model as Quark's LLM examples do, prepared for quantization, and its tokenizer.
-    With ``multi_device`` accelerate spreads a model too large for one GPU over every GPU and the CPU."""
+    With ``multi_device`` accelerate spreads a model too large for one GPU over every GPU and the CPU.
+    ``quant_config`` keeps the MoE experts packed when its GPTQ-family configurations target them."""
     from quark.torch.utils.llm import get_model, get_tokenizer, preprocess_for_quantization
 
     # On the requested device unless multi_device asks accelerate to place it (device_map="auto").
     model, _ = get_model(model_dir, "auto", device, False, multi_device, trust_remote_code=trust_remote_code)
-    preprocess_for_quantization(model)
+    preprocess_for_quantization(model, quant_config=quant_config)
     model_type = model.config.model_type if hasattr(model.config, "model_type") else model.config.architectures[0]
     tokenizer = get_tokenizer(
         model_dir, max_seq_len=seq_len, model_type=model_type, trust_remote_code=trust_remote_code

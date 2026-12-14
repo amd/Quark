@@ -20,7 +20,7 @@ rather than trusting any version written here.
 
 Both flows need:
 
-- Python 3.11 to 3.13.
+- Python 3.11 to 3.14.
 - `torch`, installed separately and matched to the accelerator. It is not a
   dependency of `amd-quark`, and the default PyPI build is usually wrong for a
   ROCm or CUDA machine.
@@ -105,10 +105,9 @@ It never stops at a missing or broken package: it prints `MISSING` or
   than rewriting the script around it. A missing `datasets`, `accelerate`, or
   `quark-cli` is not a blocker.
 - The variables on the last lines: preserve the device ones, and report
-  `QUARK_FUSED_MOE_ALGO=1`. With it Quark builds a configuration only for a
-  plan that uses GPTQ, GPTAQ, or Qronos, and the calibration check of
-  `quant-plan.md` fails for any other plan. Unsetting it is the user's
-  decision.
+  `QUARK_UNFUSED_MOE_ALGO=1`. It makes Quark split the MoE
+  experts of GPTQ, GPTAQ, or Qronos into per-expert linears, which it keeps
+  packed otherwise. Setting or unsetting it is the user's decision.
 
 `amd-quark: MISSING` beside `import quark: ok` means Quark is imported from a
 source checkout rather than an installed package. The range it declares for

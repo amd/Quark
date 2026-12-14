@@ -25,7 +25,7 @@ from .operators import OpDtypeInfo
 # GPU architecture modeled by each roofline hardware target.
 _TARGET_ARCH = {"mi300x": "gfx942", "mi325x": "gfx942", "mi355x": "gfx950"}
 # Accepted product names when the driver reports one (ROCm may report "").
-# MI350X shares the MI355X die and memory system; no separate table exists.
+# MI350X currently reuses this parameter model; performance equivalence is unverified.
 _TARGET_PRODUCTS = {"mi300x": ("MI300X",), "mi325x": ("MI325X",), "mi355x": ("MI355X", "MI350X")}
 
 

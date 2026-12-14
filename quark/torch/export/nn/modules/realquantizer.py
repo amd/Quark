@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: MIT
 #
 
+import os
 from abc import ABC, abstractmethod
 from contextlib import nullcontext
 
@@ -371,6 +372,30 @@ class StaticScaledRealQuantizer(StaticRealQuantizer):
             )
 
 
+def _gguf_encoding_inputs(
+    param: torch.Tensor, importance: torch.Tensor | None
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """
+    Move a GGUF weight that is on the CPU, and its importance, to a GPU when there is one. The GGUF encoders launch
+    many small kernels, which is about 70 times faster on a GPU for a Q4_K expert matrix, and the encoded bytes are the
+    same. The caller moves the blocks back to the device of the weight. Set ``QUARK_GGUF_DISABLE_GPU_ENCODING=1`` to
+    encode such weights on the CPU.
+
+    :param torch.Tensor param: Weight to encode, at most ``GGUF_ENCODING_ELEMENTS_PER_CALL`` elements.
+    :param torch.Tensor | None importance: Importance vector(s) of the weight, or ``None``.
+    :return: The weight and the importance on the device to encode them on.
+    :rtype: tuple[torch.Tensor, torch.Tensor | None]
+    """
+    if (
+        param.device.type != "cpu"
+        or not torch.cuda.is_available()
+        or os.environ.get("QUARK_GGUF_DISABLE_GPU_ENCODING") == "1"
+    ):
+        return param, importance
+    device = torch.device("cuda")
+    return param.to(device), None if importance is None else importance.to(device)
+
+
 class StaticNonScaledRealQuantizer(StaticRealQuantizer):
     """
     On export, performs transpose on scale and pack on zeropint. Called by parent class, performs real quantization on weight, bias.
@@ -438,9 +463,12 @@ class StaticNonScaledRealQuantizer(StaticRealQuantizer):
         if self.qspec.dtype in GGUF_DTYPES and param.ndim >= 2 and param.numel() > GGUF_ENCODING_ELEMENTS_PER_CALL:
             w_res = self._real_quantize_in_row_chunks(param, dtype, axis, block_size)
         else:
+            encoded, importance = param, self.importance
+            if self.qspec.dtype in GGUF_DTYPES:
+                encoded, importance = _gguf_encoding_inputs(param, importance)
             w_res = quark.torch.kernel.non_scaled_real_quantize(  # type: ignore[attr-defined]
-                param, dtype, mx_element_dtype, axis, block_size, self.importance
-            )
+                encoded, dtype, mx_element_dtype, axis, block_size, importance
+            ).to(param.device)
         w_res = self.pack_method.pack(w_res, self.reorder)
         return w_res
 
@@ -476,14 +504,16 @@ class StaticNonScaledRealQuantizer(StaticRealQuantizer):
             chunk: torch.Tensor, chunk_importance: torch.Tensor | None, destination: tuple[slice | int, ...]
         ) -> None:
             nonlocal blocks
+            # Only this chunk goes to the GPU, so a weight on the CPU is never on the GPU as a whole.
+            encoded, encoded_importance = _gguf_encoding_inputs(chunk, chunk_importance)
             chunk_blocks = quark.torch.kernel.non_scaled_real_quantize(  # type: ignore[attr-defined]
-                chunk, dtype, "", axis, block_size, chunk_importance
+                encoded, dtype, "", axis, block_size, encoded_importance
             )
             if blocks is None:
                 blocks = torch.empty(
                     (matrices.shape[0], rows, chunk_blocks.shape[-1]),
                     dtype=chunk_blocks.dtype,
-                    device=chunk_blocks.device,
+                    device=param.device,
                 )
             # Copy into the final storage instead of keeping the chunks and concatenating them.
             blocks[destination].copy_(chunk_blocks)

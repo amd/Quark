@@ -78,11 +78,11 @@ def test_sglang_declares_it_runs_from_an_image_only_and_a_subprocess_is_refused_
 
 def test_docker_runs_sglangs_launcher_module_from_the_image(tmp_path, monkeypatch):
     monkeypatch.setenv("HF_HOME", str(tmp_path / "no-hf"))
-    server = _container(tmp_path, {"served_model_name": "qwen", "args": ["--tp-size", "2"]}, args=["--shm-size", "16g"])
+    server = _container(tmp_path, {"served_model_name": "qwen", "args": ["--tp-size", "2"]}, args=["--memory", "64g"])
     argv = server.command(8123)
     assert _option(argv, "--publish") == ["127.0.0.1:8123:8123"]
-    assert argv[argv.index("--shm-size") :] == [
-        "--shm-size", "16g",
+    assert argv[argv.index("--memory") :] == [
+        "--memory", "64g",
         "--entrypoint", "python3", "lmsysorg/sglang:test",
         "-m", "sglang.launch_server", "--model-path", "/m", "--host", "0.0.0.0", "--port", "8123",
         "--served-model-name", "qwen", "--tp-size", "2",
@@ -91,7 +91,7 @@ def test_docker_runs_sglangs_launcher_module_from_the_image(tmp_path, monkeypatc
 
 def test_the_endpoint_is_v1_at_the_published_port_and_readiness_is_health(tmp_path):
     server = _container(tmp_path, {"served_model_name": "qwen"})
-    assert server.endpoint(8123) == ServedEndpoint(url="http://127.0.0.1:8123/v1", model="qwen")
+    assert server.endpoint(8123) == ServedEndpoint(url="http://127.0.0.1:8123/v1", model="qwen", engine="sglang")
     assert SglangServer().probe("http://127.0.0.1:1", server.engine) == "GET http://127.0.0.1:1/health"
 
 

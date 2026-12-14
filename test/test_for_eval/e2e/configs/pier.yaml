@@ -1,0 +1,15 @@
+# Pier without a model: the oracle agent applies the task's reference solution, so this checks Pier's
+# Docker plumbing and quark-eval's command line and parsing, not a model. The test fills in URL and OUT.
+api_version: quark-eval/v1
+services:
+  main:
+    engine: { type: api, url: "${URL}", id: tiny }   # the oracle never calls it
+output_dir: ${OUT}
+workloads:
+  - backend: pier
+    runtime: { kind: subprocess }
+    service: main
+    tasks: [./tests/e2e/harbor_dataset]
+    args:
+      agent: oracle
+      n-concurrent: 1

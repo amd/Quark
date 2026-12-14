@@ -9,6 +9,7 @@ module asks which OS it is on: ``Host.current()`` is the one for this machine.
 
 from __future__ import annotations
 
+import functools
 import io
 import os
 import signal
@@ -16,8 +17,9 @@ import stat
 import subprocess
 import sys
 import time
+import weakref
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from enum import Enum
 from pathlib import Path
@@ -170,6 +172,9 @@ class Host(ABC):
     """How this OS's machine is read: its GPUs, drivers, CPU and OS, for ``provenance.machine``."""
     max_pool_processes: ClassVar[int | None]
     """The most worker processes a Python ``multiprocessing`` pool can run here; None for no limit."""
+    stop_signals: ClassVar[tuple[signal.Signals, ...]]
+    """The signals that end a run here like a Ctrl-C, unwinding it so its servers are stopped:
+    SIGTERM everywhere, and on POSIX SIGHUP too (a closed terminal or a dropped SSH session)."""
 
     @staticmethod
     def current() -> Host:
@@ -195,10 +200,38 @@ class Host(ABC):
         :py:meth:`stop_group` then reaches whole (its children too), and which a terminal's Ctrl-C
         does not reach."""
 
+    def popen_group(self, args: Sequence[str], **kwargs: Any) -> subprocess.Popen[Any]:
+        """``subprocess.Popen(args, **kwargs)`` in a group of its own (:py:meth:`group_popen_kwargs`),
+        which :py:meth:`stop_group` reaches whole, children included, even once ``proc`` has exited."""
+        proc = subprocess.Popen(args, **kwargs, **self.group_popen_kwargs())
+        self._adopt(proc)
+        return proc
+
+    @abstractmethod
+    def _adopt(self, proc: subprocess.Popen[Any]) -> None:
+        """What a host does to a group :py:meth:`popen_group` just started, so a forced stop reaches all
+        of it."""
+
     @abstractmethod
     def stop_group(self, proc: subprocess.Popen[Any], *, force: bool) -> None:
-        """Ask the group ``proc`` was started in (:py:meth:`group_popen_kwargs`) to stop; with
-        ``force``, end it at once. A group already gone is fine."""
+        """Ask the group ``proc`` was started in (:py:meth:`popen_group`) to stop; with ``force``, end it
+        at once, children included, even once ``proc`` itself has exited. A group already gone is fine."""
+
+    def terminate_group(self, proc: subprocess.Popen[Any], *, term_timeout: float, kill_timeout: float) -> None:
+        """Stop the group ``proc`` was started in: ask it to stop and wait ``term_timeout`` seconds,
+        then end it and wait ``kill_timeout``. Always finishes by ending it, since children left
+        behind can keep holding what they use (GPU memory), even when a wait was interrupted
+        (Ctrl-C). Safe to call twice, and on a group already gone."""
+        try:
+            for force, wait in ((False, term_timeout), (True, kill_timeout)):
+                self.stop_group(proc, force=force)
+                try:
+                    proc.wait(timeout=wait)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            self.stop_group(proc, force=True)
 
     @abstractmethod
     def process_status(self, pid: int) -> ProcessStatus:
@@ -286,8 +319,26 @@ if sys.platform == "win32":
                     self.path.unlink(missing_ok=True)
 
     _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    _PROCESS_SET_QUOTA = 0x0100
+    _PROCESS_TERMINATE = 0x0001
     _ERROR_INVALID_PARAMETER = 87
     _STILL_ACTIVE = 259
+
+    @functools.cache
+    def _job_api() -> Any:
+        """kernel32's job object functions, typed for ctypes."""
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        return kernel32
 
     class WindowsHost(Host):
         """Windows. ROCm is detected by the HIP 7 runtime AMD's driver installs, which AMD's Windows
@@ -298,6 +349,8 @@ if sys.platform == "win32":
         venv_python = "Scripts/python.exe"
         max_pool_processes = 61
         """Windows waits on at most 64 handles at once, so a larger pool deadlocks when it shuts down."""
+        stop_signals = (signal.SIGTERM,)
+        """Windows has no SIGHUP."""
         drivers = {"rocm": Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32" / "amdhip64_7.dll"}
         file_lock = WindowsFileLock
         machine = WindowsMachine
@@ -332,14 +385,42 @@ if sys.platform == "win32":
                 f"GIT_CONFIG_VALUE_{count}": "true",
             }
 
+        # The job object each group started by popen_group is in, while its Popen lives.
+        _jobs: ClassVar[weakref.WeakKeyDictionary[subprocess.Popen[Any], int]] = weakref.WeakKeyDictionary()
+
         def group_popen_kwargs(self) -> dict[str, Any]:
             return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
 
+        def _adopt(self, proc: subprocess.Popen[Any]) -> None:
+            """Put the process in a job object of its own, which every process it starts joins: a
+            forced stop ends the job, which reaches them all even once ``proc`` has exited (``taskkill
+            /T`` finds a process's children through it, so it misses them then). A process that starts
+            a child before it is in the job (in the moment ``Popen`` returns) keeps it out. When the
+            job cannot be made, :py:meth:`stop_group` falls back to ``taskkill``."""
+            kernel32 = _job_api()
+            job = kernel32.CreateJobObjectW(None, None)
+            if not job:
+                return
+            handle = kernel32.OpenProcess(_PROCESS_SET_QUOTA | _PROCESS_TERMINATE, False, proc.pid)
+            try:
+                if not handle or not kernel32.AssignProcessToJobObject(job, handle):
+                    kernel32.CloseHandle(job)
+                    return
+            finally:
+                if handle:
+                    kernel32.CloseHandle(handle)
+            self._jobs[proc] = job
+            # Closing the handle leaves the job's processes running, as a POSIX group outlives its leader.
+            weakref.finalize(proc, kernel32.CloseHandle, job)
+
         def stop_group(self, proc: subprocess.Popen[Any], *, force: bool) -> None:
             """Ctrl-Break to the group, which a console process takes as a request to stop; with
-            ``force``, ``taskkill /T /F``, which ends the process and every process it started."""
+            ``force``, end the job :py:meth:`popen_group` put it in, every process in it; for a group
+            started otherwise, ``taskkill /T /F``, which ends the process and every process it started."""
             if force:
-                subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+                job = self._jobs.get(proc)
+                if job is None or not _job_api().TerminateJobObject(job, 1):
+                    subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
             else:
                 with suppress(OSError):  # gone already
                     proc.send_signal(signal.CTRL_BREAK_EVENT)
@@ -439,6 +520,7 @@ else:
         name = "POSIX"
         venv_python = "bin/python"
         max_pool_processes = None
+        stop_signals = (signal.SIGTERM, signal.SIGHUP)
         drivers = {"rocm": Path("/dev/kfd"), "cuda": Path("/proc/driver/nvidia/version")}
         file_lock = PosixFileLock
         machine = LinuxMachine
@@ -457,6 +539,9 @@ else:
 
         def group_popen_kwargs(self) -> dict[str, Any]:
             return {"start_new_session": True}
+
+        def _adopt(self, proc: subprocess.Popen[Any]) -> None:
+            """Nothing to do: a process group outlives its leader, so ``killpg`` reaches what is left."""
 
         def stop_group(self, proc: subprocess.Popen[Any], *, force: bool) -> None:
             """SIGTERM to the session's process group; with ``force``, SIGKILL."""
@@ -519,14 +604,47 @@ else:
                 return None
 
         def group_has_members(self, group: int) -> bool | None:
-            """Signal 0 to the group: the check without the signal."""
+            """Whether a live process is left in the group. Signal 0 to the group finds every
+            member, a zombie too (a worker that ended and that nobody reaped yet); a zombie holds no
+            memory and cannot be signalled, and once its parent, the server, is gone, it waits for
+            ``init`` or a subreaper to reap it, which on a loaded machine takes a while. So on Linux
+            the members signal 0 found are read from ``/proc`` (:py:meth:`_member_states`), and a
+            group whose every member is dead is empty. Where ``/proc`` shows none of them (there is
+            none, or it hides them), signal 0 answers."""
             try:
                 os.killpg(group, 0)
             except ProcessLookupError:
                 return False
             except PermissionError:  # it exists, and is another user's
                 return True
-            return True
+            members = self._member_states(group)
+            return not members or any(not self._dead(state, threads) for state, threads in members)
+
+        @staticmethod
+        def _dead(state: str, threads: int) -> bool:
+            """Whether a process in state ``state`` with ``threads`` threads has ended: a zombie
+            (``Z``) or dead (``X``) with one thread. A process whose main thread exited while
+            another one runs also shows ``Z``, with the others counted: it still runs."""
+            return state in ("Z", "X") and threads <= 1
+
+        def _member_states(self, group: int) -> list[tuple[str, int]]:
+            """The state and thread count of each process of group ``group`` in ``/proc`` (fields
+            3, 20 and 5 of ``/proc/<pid>/stat``); empty where there is no ``/proc``. A process that
+            ends while it is read, or whose ``stat`` cannot be read, is skipped."""
+            if not os.path.exists("/proc/self/stat"):
+                return []
+            try:
+                entries = os.listdir("/proc")
+            except OSError:
+                return []
+            members = []
+            for entry in entries:
+                if not entry.isdigit():
+                    continue
+                fields = self._proc_stat(int(entry))
+                if fields is not None and fields[2] == str(group):
+                    members.append((fields[0], int(fields[17])))
+            return members
 
         def stop_process_group(self, group: int, *, force: bool) -> None:
             """SIGTERM to the process group ``group``; with ``force``, SIGKILL."""

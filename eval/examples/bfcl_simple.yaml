@@ -15,6 +15,7 @@ services:
 output_dir: ./out/bfcl_simple
 workloads:
 - backend: bfcl
+  runtime: { kind: subprocess }
   service: main
   tasks:
   - simple_python

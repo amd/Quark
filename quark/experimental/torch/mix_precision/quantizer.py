@@ -54,14 +54,15 @@ from .config import (
 )
 from .export_memory import _SUPPORTED_MODEL_TYPES, ExportMemoryEstimate, ExportWorkload, estimate_export_memory
 from .export_utils import export_safetensors_for_vllm as export_safetensors
+from .hardware import get_default_search_modes, get_supported_schemes
 from .moe_backend import SearchMoeBackendResolution, resolve_search_moe_backend, search_moe_backend_environment
 from .run_helpers import (
     ROOFLINE_ISL,
     ROOFLINE_OSL,
-    ROOFLINE_SCORE_BATCH,
     _find_hardware_start_config,
     _get_hardware_search_policy,
     _next_roofline_candidate,
+    _op_roofline_workload,
     _should_stop_search_early,
     build_vllm_engine_kwargs,
     compute_and_display_roofline,
@@ -1011,6 +1012,10 @@ class MixPrecisionQuantizer:
         from .checkpoint_adapter import checkpoint_adapter_hash
 
         request = asdict(self.config)
+        if self.config.initial_config is None:
+            request.pop("initial_config", None)
+        if request["search_modes"] is None:
+            request["search_modes"] = get_default_search_modes(self.config.hardware_target)
         request["roofline_search_policy"] = asdict(_get_hardware_search_policy(self.config.hardware_target))
         request["source_inventory_version"] = 2
         if self.config.checkpoint_adapter_path:
@@ -1019,6 +1024,17 @@ class MixPrecisionQuantizer:
             request.pop("checkpoint_adapter_path", None)
         request.pop("max_configs", None)
         return json.loads(json.dumps(request, default=lambda value: value.value))
+
+    def _search_request_matches(self, saved: dict[str, Any] | None) -> bool:
+        """Compare effective modes, interpreting legacy defaults by their old rule."""
+        if not isinstance(saved, dict):
+            return False
+        if "search_modes" in saved and saved["search_modes"] is None:
+            try:
+                saved = {**saved, "search_modes": get_supported_schemes(saved["hardware"])}
+            except (KeyError, ValueError):
+                return False
+        return saved == self._search_request()
 
     def _load_search_metadata(self, model_path: str, *, metadata_source: str = "transformers") -> tuple[Any, Any, str]:
         """Use checkpoint names for explicit file-to-file export, otherwise prefer Transformers."""
@@ -1083,7 +1099,7 @@ class MixPrecisionQuantizer:
         if (
             preparation
             and preparation.get("model_path") == model_path.rstrip("/")
-            and preparation.get("request") == self._search_request()
+            and self._search_request_matches(preparation.get("request"))
             and preparation.get("input_runtime_args") == input_args
             and preparation.get("source_stamp") == source_stamp
         ):
@@ -1162,6 +1178,14 @@ class MixPrecisionQuantizer:
         all_configs = self.filter_export_configs(generated_configs, model=model)
         if not all_configs:
             raise RuntimeError("Mixed-precision search generated no candidate configurations.")
+        initial_idx = None
+        if self.config.initial_config is not None:
+            try:
+                initial_idx = all_configs.index(self.config.initial_config)
+            except ValueError as error:
+                raise ValueError(
+                    "initial_config must belong to the generated, export-compatible search space"
+                ) from error
         runtime_args, backend_resolution = resolve_search_moe_backend(
             runtime_args,
             all_configs,
@@ -1192,9 +1216,7 @@ class MixPrecisionQuantizer:
         roofline_context = {
             "gpu_type": policy.gpu_type,
             "num_gpus": num_gpus,
-            "score_batch": ROOFLINE_SCORE_BATCH,
-            "isl": ROOFLINE_ISL,
-            "osl": ROOFLINE_OSL,
+            **_op_roofline_workload(self.config.roofline_scenario),
         }
         if self.config.roofline_method == "profile_roofline":
             from .profile_roofline import score_profile_candidates
@@ -1213,11 +1235,10 @@ class MixPrecisionQuantizer:
             roofline_scores = compute_and_display_roofline(
                 all_configs,
                 model=model,
-                gpu_type=policy.gpu_type,
-                num_gpus=num_gpus,
                 exclude_patterns=self.config.exclude_patterns,
                 roofline_results=roofline_results,
                 roofline_meta=metadata.roofline_meta,
+                **roofline_context,
             )
         start_candidates = [(index, cfg) for index, cfg in enumerate(all_configs) if not needs_calibration(cfg)]
         if not start_candidates:
@@ -1229,6 +1250,8 @@ class MixPrecisionQuantizer:
             other_layer_mode=policy.other_layer_mode,
         )
         start_idx = start_candidates[start_position][0]
+        if initial_idx is not None:
+            start_idx = initial_idx
         preparation = {
             "model_path": self.model_path,
             "source_stamp": source_stamp,
@@ -1283,7 +1306,7 @@ class MixPrecisionQuantizer:
         preparation = prepared_search or self.prepare_search(model_path, runtime_args)
         if (
             preparation["model_path"] != model_path.rstrip("/")
-            or preparation["request"] != self._search_request()
+            or not self._search_request_matches(preparation["request"])
             or preparation["source_stamp"] != checkpoint_source_stamp(model_path)
         ):
             raise ValueError("Prepared search does not match the original model/request")
@@ -1316,9 +1339,7 @@ class MixPrecisionQuantizer:
             {
                 "gpu_type": _get_hardware_search_policy(self.config.hardware_target).gpu_type,
                 "num_gpus": extract_tp_from_vllm_args(runtime_args),
-                "score_batch": ROOFLINE_SCORE_BATCH,
-                "isl": ROOFLINE_ISL,
-                "osl": ROOFLINE_OSL,
+                **_op_roofline_workload(self.config.roofline_scenario),
             },
         )
         start_idx = preparation["start_index"]
@@ -1587,6 +1608,9 @@ class MixPrecisionQuantizer:
             model_path=self.model_path,
             gpu_type=policy.gpu_type,
             num_gpus=num_gpus,
+            score_batch=roofline_context["score_batch"],
+            isl=roofline_context.get("isl", ROOFLINE_ISL),
+            osl=roofline_context.get("osl", ROOFLINE_OSL),
             model=model,
             exclude_patterns=self.config.exclude_patterns,
         )
@@ -1672,7 +1696,7 @@ class MixPrecisionQuantizer:
             preparation
             and preparation["model_path"] == model_path.rstrip("/")
             and preparation["source_stamp"] == checkpoint_source_stamp(model_path)
-            and preparation["request"] == self._search_request()
+            and self._search_request_matches(preparation["request"])
         ):
             model = CheckpointMetadata.from_dict(preparation["metadata"])
         elif self._export_plan is not None:

@@ -651,6 +651,8 @@ def test_candidate_ignores_untracked_aiter_runtime_build_artifacts(tmp_path):
         integration.integration_path / "build" / "temp.linux" / "object.o",
         integration.integration_path / "aiter" / "jit" / "build" / "module" / "kernel.cpp",
         integration.integration_path / "aiter" / "jit" / "module_runtime.so",
+        integration.integration_path / "aiter/jit/flydsl_cache/kernel_hash/gpu_hash.pkl",
+        integration.integration_path / "aiter/jit/flydsl_cache/kernel_hash/gpu_hash.lock",
     ]
     for generated in generated_files:
         generated.parent.mkdir(parents=True, exist_ok=True)
@@ -658,6 +660,36 @@ def test_candidate_ignores_untracked_aiter_runtime_build_artifacts(tmp_path):
 
     with manager.candidate("kernel", "aiter-runtime-artifacts") as candidate:
         assert candidate.path.is_dir()
+        assert (candidate.path / "kernel.py").read_text() == "VALUE = 1\n"
+
+    assert all(generated.read_text() == "runtime generated\n" for generated in generated_files)
+
+
+@pytest.mark.parametrize(
+    ("relative_path", "tracked"),
+    [
+        ("aiter/jit/flydsl_cache/kernel_hash/kernel.py", False),
+        ("aiter/jit/kernel_hash.pkl", False),
+        ("csrc/flydsl_cache/kernel_hash/gpu_hash.pkl", False),
+        ("aiter/jit/flydsl_cache/kernel_hash/gpu_hash.pkl", True),
+    ],
+)
+def test_candidate_preserves_source_changes_near_flydsl_cache(tmp_path, relative_path, tracked):
+    repo = (
+        init_git_repo(tmp_path / "repo", {"kernel.py": "VALUE = 1\n", relative_path: "tracked data\n"})
+        if tracked
+        else _repo(tmp_path)
+    )
+    manager = _manager(tmp_path)
+    integration = manager.prepare("kernel", repo)
+    source = integration.integration_path / relative_path
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_bytes(b"user work")
+
+    with pytest.raises(WorkspaceError, match="dirty before GEAK"):
+        with manager.candidate("kernel", "source-change"):
+            pass
+    assert source.read_bytes() == b"user work"
 
 
 def test_candidate_identifies_hipify_artifact_by_breadcrumb_not_filename(tmp_path):
@@ -968,14 +1000,22 @@ def test_terminal_cleanup_removes_worktree_and_empty_branch(tmp_path):
     assert not manager.root_dir.exists()
 
 
-def test_terminal_cleanup_ignores_python_bytecode_artifacts(tmp_path):
+@pytest.mark.parametrize(
+    "relative_path",
+    [
+        "__pycache__/kernel.cpython-312.pyc",
+        "aiter/jit/flydsl_cache/kernel_hash/gpu_hash.pkl",
+        "aiter/jit/flydsl_cache/kernel_hash/gpu_hash.lock",
+    ],
+)
+def test_terminal_cleanup_ignores_runtime_cache_artifacts(tmp_path, relative_path):
     repo = _repo(tmp_path)
     ckpt = _ckpt()
     manager = _manager(tmp_path, ckpt)
     workspace = manager.prepare("framework", repo)
-    cache = workspace.integration_path / "__pycache__"
-    cache.mkdir()
-    (cache / "kernel.cpython-312.pyc").write_bytes(b"runtime bytecode")
+    cache = workspace.integration_path / relative_path
+    cache.parent.mkdir(parents=True)
+    cache.write_bytes(b"runtime compilation cache")
 
     manager.cleanup_terminal()
 

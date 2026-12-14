@@ -6,6 +6,7 @@ services:
 output_dir: ${OUT}
 workloads:
   - backend: lm-eval
+    runtime: { kind: subprocess }
     service: main
     tasks: [lambada_openai]
     args:

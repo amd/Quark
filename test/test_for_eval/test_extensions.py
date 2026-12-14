@@ -13,7 +13,10 @@ import pytest
 from quark_eval.backend import Invocation, Phase
 from quark_eval.backends.lmeval import LmEvalBackend
 from quark_eval.backends.nemo import NemoBackend
+from quark_eval.config import EvalRequest, SubprocessRuntimeSpec
+from quark_eval.errors import UnsupportedError
 from quark_eval.extensions import ExtensionManifest
+from quark_eval.orchestrator import RunOrchestrator
 
 _BUNDLE = Path(__file__).resolve().parent.parent / "examples" / "quark_ext"
 
@@ -48,6 +51,46 @@ def test_metric_on_nemo_is_normalized_to_scorer(tmp_path):
     m = ExtensionManifest.load(tmp_path)
     nemo = m.for_backend("nemo")
     assert len(nemo) == 1 and nemo[0].kind == "scorer"
+
+
+def test_entries_a_backend_cannot_load_are_unusable_for_it(tmp_path):
+    (tmp_path / "manifest.yaml").write_text(
+        "extensions:\n"
+        "  - {name: t, kind: task, backends: [lm-eval, nemo]}\n"
+        "  - {name: s, kind: scorer, backends: [nemo]}\n"
+        "  - {name: m, kind: metric, backends: [nemo, swe-bench]}\n"
+    )
+    m = ExtensionManifest.load(tmp_path)
+    assert [e.name for e in m.unusable("lm-eval")] == []
+    assert [e.name for e in m.unusable("nemo")] == ["t"]  # a metric is nemo's scorer, a task is not nemo's
+    assert [e.name for e in m.unusable("swe-bench")] == ["m"]
+    assert m.unusable("echo") == []  # no entry names it
+    assert ExtensionManifest.kinds("harbor") == frozenset()
+
+
+def test_a_bundle_with_entries_a_workloads_backend_cannot_load_fails_the_plan(tmp_path):
+    (tmp_path / "manifest.yaml").write_text(
+        "extensions:\n  - {name: quark_contains, kind: scorer, backends: [nemo, echo]}\n"
+    )
+    request = EvalRequest.for_backend(
+        "echo", ["a"], output_dir=tmp_path / "out", ext=tmp_path, runtime=SubprocessRuntimeSpec()
+    )
+    with pytest.raises(UnsupportedError) as info:
+        RunOrchestrator().plan(request)
+    assert str(info.value) == (
+        f"ext {tmp_path}: the bundle has entries for backend 'echo' that it cannot load: quark_contains (kind "
+        "scorer). 'echo' loads no extensions; remove them from the manifest, or name another backend in their "
+        "backends."
+    )
+    assert not (tmp_path / "out").exists()  # refused before anything ran
+
+
+def test_a_bundle_whose_entries_name_other_backends_plans(tmp_path):
+    (tmp_path / "manifest.yaml").write_text("extensions:\n  - {name: quark_contains, kind: scorer, backends: [nemo]}\n")
+    request = EvalRequest.for_backend(
+        "echo", ["a"], output_dir=tmp_path / "out", ext=tmp_path, runtime=SubprocessRuntimeSpec()
+    )
+    assert RunOrchestrator().plan(request).manifest is not None
 
 
 def test_unknown_kind_rejected(tmp_path):

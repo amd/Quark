@@ -4,9 +4,11 @@
 #
 from __future__ import annotations
 
+from dataclasses import replace
 from unittest.mock import MagicMock
 
 import pytest
+from test_for_torch.experimental.quant_perf.testing import make_spec, roofline_search_state
 
 from quark.experimental.torch.quant_perf.evaluation.throughput import ThroughputMeasurement
 from quark.experimental.torch.quant_perf.pipeline.candidate_validation import run_candidate_retest
@@ -16,8 +18,51 @@ from quark.experimental.torch.quant_perf.pipeline.performance_policy import (
     abba_gain,
     decide_confirmed_retest,
     effective_keep_floor,
+    resolve_performance_target,
     screen_retest_mode,
 )
+
+
+@pytest.fixture
+def target_spec(tmp_path):
+    return make_spec(tmp_path, isl=1024, osl=1024, performance_mode="optimize")
+
+
+@pytest.mark.parametrize(
+    "method,speedup,overrides,gain,source",
+    [
+        ("profile_roofline", 2.0, {}, 1.818181818, "roofline_auto"),
+        ("op_roofline", 2.0, {}, 1.818181818, "roofline_auto"),
+        ("profile_roofline", 2.0, {"target_gain": 3.0}, 3.0, "user"),
+        ("profile_roofline", 2.0, {"performance_mode": "off"}, None, "not_requested"),
+        ("profile_roofline", 2.0, {"performance_mode": "measure"}, None, "not_requested"),
+        ("profile_roofline", 0.8, {}, 1.0, "roofline_auto"),
+        ("profile_roofline", 1.0, {}, 1.0, "roofline_auto"),
+        ("profile_roofline", 1.05, {}, 1.0, "roofline_auto"),
+    ],
+)
+def test_target_precedence_and_accepted_decode_prediction(target_spec, method, speedup, overrides, gain, source):
+    target = resolve_performance_target(replace(target_spec, **overrides), roofline_search_state(method, speedup))
+    assert (target["gain"], target["source"]) == (pytest.approx(gain), source)
+    assert target["roofline"]["gain"] == speedup
+    assert target["roofline"]["method"] == method
+    assert target["roofline"]["scope"] == "decode"
+
+
+@pytest.mark.parametrize("speedup", [None, True, 0.0, -1.0, float("nan"), float("inf")])
+def test_invalid_roofline_uses_legacy_target(target_spec, speedup):
+    target = resolve_performance_target(target_spec, roofline_search_state(gain=speedup))
+    assert (target["gain"], target["source"]) == (1.2, "legacy_fallback")
+    assert target["roofline"] is None
+
+
+@pytest.mark.parametrize("field,value", [("isl", 8192), ("score_batch", 128), ("num_gpus", 2), ("gpu_type", "mi300x")])
+def test_workload_mismatch_cannot_authorize_automatic_target(target_spec, field, value):
+    state = roofline_search_state()
+    state["mix_precision_search"]["result"]["roofline_context"][field] = value
+    target = resolve_performance_target(target_spec, state)
+    assert target["source"] == "legacy_fallback"
+    assert target["roofline"] is None
 
 
 def _measurement(tps: float, relative_mad: float = 0.002, stable: bool = True):

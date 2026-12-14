@@ -129,8 +129,10 @@ def iter_source_files(
 def is_runtime_generated_change(path: str | Path) -> bool:
     candidate = Path(path)
     parts = candidate.parts
-    return is_generated_workspace_path(candidate) or (
-        len(parts) == 3 and parts[:2] == ("aiter", "jit") and _has_shared_library_name(candidate.name)
+    return (
+        is_generated_workspace_path(candidate)
+        or (len(parts) == 3 and parts[:2] == ("aiter", "jit") and _has_shared_library_name(candidate.name))
+        or (parts[:3] == ("aiter", "jit", "flydsl_cache") and candidate.suffix in {".pkl", ".lock"})
     )
 
 

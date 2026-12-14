@@ -15,9 +15,10 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_serializer
 
 from .config import API_VERSION, RESULT_FILE
+from .envs import _StrEnum
 from .errors import BackendRunError
 from .pins import Layer, Pin
 
@@ -40,13 +41,29 @@ class TaskResult(BaseModel):
     metrics: list[Metric] = Field(default_factory=list)
 
 
+class RunStatus(_StrEnum):
+    """How a workload's run ended: a closed set, so a status a backend makes up (``error``,
+    ``skipped``) is refused instead of being read as one of these."""
+
+    COMPLETED = "completed"
+    """The backend ran and reported its scores."""
+    FAILED = "failed"
+    """The backend, its setup or the model failed: no score, ``error`` says why. Exit code 3."""
+    INTERRUPTED = "interrupted"
+    """The server the run used was lost (``ServerRuntime.lost``): no score, whatever the backend
+    said; infrastructure, not the model, so rerun it. Exit code 4."""
+
+
 class BackendRun(BaseModel):
     """The result of ONE backend within a (possibly multi-backend) evaluation."""
 
     model_config = ConfigDict(extra="forbid")
     id: str | None = None  # the workload's id, set by the orchestrator
     backend: dict[str, Any]  # {name, version, argv_sha256}; the orchestrator sets argv_sha256
-    status: str  # "completed" | "failed"
+    status: RunStatus
+    """``completed`` or ``failed`` as the backend says; ``interrupted`` when the server it ran
+    against was lost (``ServerRuntime.lost``): then it reports no score, whatever the backend said,
+    with the reason in ``error`` and the server in ``provenance``. Any other value is refused."""
     error: str | None = None
     results: list[TaskResult] = Field(default_factory=list)
     provenance: dict[str, Any] = Field(default_factory=dict)
@@ -57,6 +74,13 @@ class BackendRun(BaseModel):
     ``digest`` only the run knows, per-task digests, a weaker kind than declared with the reason):
     the core merges it into ``provenance.pins`` (``PinTable.merged``), and it is not part of the
     result file."""
+    reused_from: dict[str, Any] | None = None
+    """Set when the workload finished in an earlier run in the same ``output_dir`` and was not run
+    again: that run's record and when it finished (``quark_eval.resume``)."""
+
+    @field_serializer("status")
+    def _status_value(self, status: RunStatus) -> str:
+        return RunStatus(status).value  # the plain value in the file; an assignment may have set a str
 
 
 class QuarkResult(BaseModel):
@@ -67,7 +91,8 @@ class QuarkResult(BaseModel):
     config: dict[str, Any] = Field(default_factory=dict)
     model: dict[str, Any] = Field(default_factory=dict)
     provenance: dict[str, Any] = Field(default_factory=dict)
-    """What the whole run ran on (``machine``); what each backend ran from is in its run's."""
+    """Which run it was (``run_id``), when it ran (``timing``) and what it ran on (``machine``);
+    what each backend ran from, and when, is in its run's."""
     runs: list[BackendRun] = Field(default_factory=list)
 
     FILE: ClassVar[str] = RESULT_FILE
@@ -131,13 +156,22 @@ class QuarkResult(BaseModel):
 
     @property
     def failed(self) -> list[BackendRun]:
-        """The runs that failed."""
-        return [run for run in self.runs if run.status != "completed"]
+        """The runs whose status is ``failed`` (a result of the model, the backend or its setup)."""
+        return [run for run in self.runs if run.status == RunStatus.FAILED]
+
+    @property
+    def interrupted(self) -> list[BackendRun]:
+        """The runs to rerun, because infrastructure and not the model ended them.
+
+        Returns:
+            The runs whose status is ``interrupted``: the loss of their server ended them.
+        """
+        return [run for run in self.runs if run.status == RunStatus.INTERRUPTED]
 
     def raise_for_failures(self) -> None:
-        """Raise ``BackendRunError`` naming every failed run, if any failed."""
-        if self.failed:
-            raise BackendRunError(self.failed)
+        """Raise ``BackendRunError`` naming every failed and every interrupted run, if any."""
+        if self.failed or self.interrupted:
+            raise BackendRunError(self.failed + self.interrupted)
 
     def records(self) -> list[dict[str, Any]]:
         """One row per metric, flat enough for ``pandas.DataFrame(result.records())``."""

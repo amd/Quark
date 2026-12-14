@@ -393,7 +393,7 @@ class _Client(BackendAdapter):
         return EnvSpec(python=Path(sys.executable))
 
     def capabilities(self):
-        return Capabilities(needs_url=True)
+        return Capabilities(creates_containers=False, needs_url=True)
 
     def pins(self, request, wl):
         return {}
@@ -415,7 +415,9 @@ def _plan(tmp_path, service, *backends: _Client):
     request = EvalRequest.model_validate(
         {
             "services": {"m": service},
-            "workloads": [{"backend": b.name, "service": "m", "tasks": ["t"]} for b in backends],
+            "workloads": [
+                {"runtime": {"kind": "subprocess"}, "backend": b.name, "service": "m", "tasks": ["t"]} for b in backends
+            ],
             "output_dir": str(tmp_path / "out"),
         }
     )
@@ -431,7 +433,7 @@ DOCKER_SERVICE = {
 
 
 def test_a_backend_runs_its_clients_on_the_hosts_network_unless_it_says_otherwise():
-    wl = config.Workload(backend="x", tasks=["t"])
+    wl = config.Workload(runtime={"kind": "subprocess"}, backend="x", tasks=["t"])
     assert [type(net) for net in _Client().client_networks(wl)] == [HostNetwork]
     assert [type(net) for net in _Client(networks=(DockerBridgeNetwork(),)).client_networks(wl)] == [
         DockerBridgeNetwork
@@ -442,7 +444,7 @@ def test_a_backend_runs_its_clients_on_the_hosts_network_unless_it_says_otherwis
 def test_a_plan_with_a_container_client_launches_the_server_beyond_loopback(tmp_path):
     plan = _plan(tmp_path, DOCKER_SERVICE, _Client(networks=(DockerBridgeNetwork(),)))
     assert plan.servers is not None
-    assert plan.servers.servers["m"].address == EVERYWHERE
+    assert plan._launched.servers["m"].address == EVERYWHERE
     assert any("0.0.0.0:" in line for line in plan.servers.commands().splitlines() if "start:" in line)
     [warning] = [w for w in plan.warnings if isinstance(w, ServerWarning)]
     assert "listens on all interfaces" in str(warning)
@@ -452,7 +454,7 @@ def test_a_plan_with_a_container_client_launches_the_server_beyond_loopback(tmp_
 def test_a_plan_without_a_container_client_keeps_the_server_on_loopback(tmp_path):
     plan = _plan(tmp_path, DOCKER_SERVICE, _Client())
     assert plan.servers is not None
-    assert plan.servers.servers["m"].address == LOOPBACK
+    assert plan._launched.servers["m"].address == LOOPBACK
     assert "127.0.0.1:" in plan.servers.commands() and "0.0.0.0:" not in plan.servers.commands()
     assert not [w for w in plan.warnings if isinstance(w, ServerWarning)]
 
@@ -467,7 +469,7 @@ def test_one_container_client_among_several_widens_the_server_once(tmp_path):
         _Client("boxed-too", networks=(DockerBridgeNetwork(),)),
     )
     assert plan.servers is not None
-    assert plan.servers.servers["m"].address == EVERYWHERE
+    assert plan._launched.servers["m"].address == EVERYWHERE
     assert len([w for w in plan.warnings if isinstance(w, ServerWarning)]) == 1
 
 
@@ -475,7 +477,7 @@ def test_one_container_client_among_several_widens_the_server_once(tmp_path):
 def test_a_key_silences_the_plans_exposure_warning(tmp_path):
     service = {**DOCKER_SERVICE, "engine": {**DOCKER_SERVICE["engine"], "api_key": "sk-local"}}
     plan = _plan(tmp_path, service, _Client(networks=(DockerBridgeNetwork(),)))
-    assert plan.servers is not None and plan.servers.servers["m"].address == EVERYWHERE
+    assert plan._launched.servers["m"].address == EVERYWHERE
     assert not [w for w in plan.warnings if isinstance(w, ServerWarning)]
 
 

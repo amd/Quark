@@ -147,7 +147,7 @@ if __name__ == "__main__":
         "--input_model_path",
         help="Specify the input model to be quantized",
         type=str,
-        default="./yolov8n.onnx",
+        default="./yolo.onnx",
         required=True,
     )
     parser.add_argument("--dataset_path", help="The path of the dataset for calibration", type=str, required=True)

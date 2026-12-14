@@ -1,0 +1,29 @@
+# MMLU-Pro (12,032 ten-option questions, 14 subjects, 5-shot) on a served reasoning model, scored by EvalScope's
+# built-in `mmlu_pro`. See docs/source/evalscope.md#gpqa-diamond-aime26-and-mmlu-pro.
+# The settings below are the eval team's protocol (1 repeat, 16k tokens), not adapter defaults.
+api_version: quark-eval/v1
+
+services:
+  model:
+    engine:
+      type: api              # serve the model with its reasoning parser, e.g. vllm serve --reasoning-parser <parser>
+      url: http://localhost:8000/v1
+      id: MiniMax-M3.1-Flash # the served model name; sent as evalscope --model
+
+output_dir: ./results/evalscope_mmlu_pro
+
+workloads:
+  - backend: evalscope
+    runtime: { kind: subprocess }
+    service: model
+    tasks: [mmlu_pro]
+    args:
+      repeats: 1
+      eval-batch-size: 128   # lower it if the server queues or preempts requests
+      generation-config:     # the model card's sampling: replace temperature / top_p with the served model's
+        temperature: 1.0
+        top_p: 0.95
+        max_tokens: 200000
+        timeout: 7200        # seconds per request
+        stream: true
+      # limit: 10            # per subset (14 subjects); handy for a smoke run

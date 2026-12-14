@@ -17,6 +17,7 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import logging
+import math
 import pathlib
 import re
 import subprocess
@@ -31,6 +32,11 @@ from quark.experimental.torch.quant_perf.landing.base import get_model_id
 from quark.experimental.torch.quant_perf.perfopt._tracelens import is_tracelens_available
 
 logger = logging.getLogger(__name__)
+
+# TraceLens loads the whole trace before splitting it: a 1.6 GB gzip trace of a TP=2 MiniMax-M3
+# serving window took 454 s on a fast core and about three times that on a slow socket.
+_SPLIT_MIN_TIMEOUT_S = 900
+_SPLIT_TIMEOUT_S_PER_GIB = 1800
 
 _RANK0_TRACE_RE = re.compile(
     r"(?:^|[_.-])rank_?0(?:[_.-]|$)",
@@ -106,6 +112,15 @@ def select_engine_rank0_trace(
     return max(candidates, key=_selection_key)
 
 
+def split_timeout_s(raw_trace: pathlib.Path) -> int:
+    """Seconds allowed for splitting ``raw_trace``, which TraceLens loads whole."""
+    try:
+        size_gib = raw_trace.stat().st_size / 1024**3
+    except OSError:
+        size_gib = 0.0
+    return max(_SPLIT_MIN_TIMEOUT_S, math.ceil(size_gib * _SPLIT_TIMEOUT_S_PER_GIB))
+
+
 def _split_steady_state(raw_trace: pathlib.Path, num_steps: int = 32) -> pathlib.Path:
     """Run TraceLens split_inference_trace_annotation to extract the
     decode-only steady-state window from a full inference trace.
@@ -148,8 +163,7 @@ def _extract_steady_state(
             ],
             capture_output=True,
             text=True,
-            # Allow large traces to parse without inheriting the one-hour flush budget.
-            timeout=900,
+            timeout=split_timeout_s(raw_trace),
         )
         if result.returncode != 0:
             logger.warning(

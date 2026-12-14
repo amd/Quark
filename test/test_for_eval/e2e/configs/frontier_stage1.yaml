@@ -1,0 +1,140 @@
+# examples/frontier_stage1.yaml, smoke-sized: its evalscope workloads against a vLLM server quark-eval starts
+# itself, in a container of ${IMAGE} (runtime.kind: docker), on the tiny model. AA-LCR's and MMMU-Pro's workloads
+# are here, as the preset's, but the test leaves them out of the config it runs (the case's not_run): the tiny
+# model's 8k context cannot hold AA-LCR's ~140k-token prompts, CI has no gateway key for its judge, and the tiny
+# model takes no images, which every MMMU-Pro question has. Each workload is the preset's
+# (tests/test_examples.py keeps them equal) with a few samples, short answers, greedy sampling, one sandbox and one
+# repeat for SciCode-Verified; scores are noise. SciCode-Verified's steps are graded for real, in EvalScope's Docker
+# sandbox on this runner's daemon, from the image the test builds beforehand (tests/e2e/scicode_sandbox_image.py).
+#
+# The datasets are not in the job's shared (offline, read-only) Hugging Face cache: each workload downloads its own
+# into ${SCICODE_CACHE}, the host's persistent cache, which tests/e2e/scicode_preflight.py prepares (and where it
+# downloads SciCode-Verified at ${SCICODE_REVISION}). GPQA Diamond, AIME26 and MMLU-Pro come from ModelScope, the
+# others from Hugging Face.
+api_version: quark-eval/v1
+services:
+  main:
+    engine:
+      type: vllm
+      model: "${MODEL}"
+      startup_timeout: 900
+      # A 21 MB model: a sliver of the GPU, no graph capture, seeded, as the served cases' server.
+      args: ["--max-model-len", "8192", "--seed", "0", "--gpu-memory-utilization", "0.05", "--enforce-eager"]
+    runtime:
+      kind: docker
+      image: "${IMAGE}"
+      gpus: ${GPUS}             # [QUARK_EVAL_E2E_GPUS], on ROCm and NVIDIA alike
+      # The test adds QUARK_EVAL_E2E_DOCKER_ARGS here as runtime.args, its --label options (CI's, so
+      # its cleanup finds the container) as containers.labels.
+output_dir: ${OUT}
+workloads:
+  - backend: evalscope
+    id: gpqa_diamond
+    service: main
+    tasks: [gpqa_diamond]
+    args:
+      repeats: 2
+      limit: 2
+      eval-batch-size: 4
+      generation-config: { max_tokens: 16, temperature: 0.0 }
+    runtime: &downloads         # the evalscope process only: not the vLLM container
+      kind: subprocess
+      env:
+        HF_HUB_OFFLINE: "0"       # the job's default is the offline shared cache, which has none of these datasets
+        HF_HUB_ETAG_TIMEOUT: "30" # seconds: a hub that does not answer fails the run, it does not hang it
+        HF_HUB_DOWNLOAD_TIMEOUT: "60"
+        HF_HOME: "${SCICODE_CACHE}/hf"
+        HF_HUB_CACHE: "${SCICODE_CACHE}/hf/hub"
+        HF_DATASETS_CACHE: "${SCICODE_CACHE}/hf/datasets"
+        MODELSCOPE_CACHE: "${SCICODE_CACHE}/modelscope"
+        EVALSCOPE_CACHE: "${SCICODE_CACHE}/evalscope"
+  - backend: evalscope
+    id: aime26
+    service: main
+    tasks: [aime26]
+    args:
+      repeats: 2
+      limit: 2
+      eval-batch-size: 4
+      generation-config: { max_tokens: 16, temperature: 0.0 }
+    runtime: *downloads
+  - backend: evalscope
+    id: mmlu_pro
+    service: main
+    tasks: [mmlu_pro]
+    args:
+      limit: 1                  # per subject: 14 questions
+      eval-batch-size: 4
+      generation-config: { max_tokens: 16, temperature: 0.0 }
+    runtime: *downloads
+  - backend: evalscope
+    id: scicode_verified
+    service: main
+    tasks: [scicode_verified]
+    args:
+      dataset-hub: huggingface
+      limit: 2
+      eval-batch-size: 1
+      dataset-args:
+        scicode_verified:
+          hf_dataset_revision: "${SCICODE_REVISION}"   # pinned here: the dataset has moved before
+          extra_params:
+            provide_background: true
+            prompt_mode: official
+            grading_envs: "or"
+      generation-config: { max_tokens: 16, temperature: 0.0 }
+      sandbox: { enabled: true, engine: docker, pool_size: 1, default_config: { network_enabled: false } }
+    runtime: *downloads
+  - backend: evalscope
+    id: ifbench
+    service: main
+    tasks: [ifbench]
+    args:
+      dataset-hub: huggingface
+      dataset-args:
+        ifbench: { primary_metric: prompt_level_loose }
+      repeats: 2
+      limit: 2
+      eval-batch-size: 4
+      generation-config: { max_tokens: 16, temperature: 0.0 }
+    runtime: *downloads
+  - backend: evalscope         # not run (see above): the preset's, unchanged
+    runtime: { kind: subprocess }
+    id: aa_lcr
+    service: main
+    tasks: [aa_lcr]
+    args:
+      dataset-hub: huggingface
+      dataset-args:
+        aa_lcr: { hf_dataset_revision: 9a77ef56b717057ade24ceab4d273712a0b4f19e }
+      repeats: 16
+      eval-batch-size: 64
+      generation-config: { temperature: 1.0, top_p: 0.95, max_tokens: 200000, timeout: 43200, stream: true }
+      judge:
+        strategy: llm
+        models:
+          - { model_id: gpt-5.6-luna, api_url: "http://127.0.0.1:18300/v1", generation_config: { reasoning_effort: medium, max_completion_tokens: 4096, timeout: 7200 } }
+  - backend: evalscope
+    runtime: { kind: subprocess }
+    id: mmmu_pro_standard
+    service: main
+    tasks: [mmmu_pro]
+    args:
+      dataset-hub: huggingface
+      dataset-args:
+        mmmu_pro: { extra_params: { dataset_format: standard (10 options) } }
+      repeats: 1
+      eval-batch-size: 64
+      generation-config: { temperature: 1.0, top_p: 0.95, max_tokens: 200000, timeout: 7200, stream: true }
+  - backend: evalscope
+    runtime: { kind: subprocess }
+    id: mmmu_pro_vision
+    service: main
+    tasks: [mmmu_pro]
+    args:
+      dataset-hub: huggingface
+      dataset-args:
+        mmmu_pro: { extra_params: { dataset_format: vision } }
+      repeats: 1
+      eval-batch-size: 64
+      generation-config: { temperature: 1.0, top_p: 0.95, max_tokens: 200000, timeout: 7200, stream: true }

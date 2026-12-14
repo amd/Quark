@@ -35,6 +35,30 @@ def _annotation(kind: str, payload: dict[str, Any]) -> str:
     return f"quark_roofline_{kind}:{encoded}"
 
 
+def _native_workload(runner: Any, input_batch: Any = None) -> dict[str, Any]:
+    """Snapshot authoritative CPU sequence lengths without synchronizing GPU work."""
+    if input_batch is None:
+        input_batch = getattr(runner, "input_batch", None)
+        lengths = getattr(runner, "optimistic_seq_lens_cpu", None)
+        speculative = getattr(runner, "use_async_spec_decode", False)
+    else:
+        lengths = getattr(input_batch, "seq_lens_cpu_upper_bound", None)
+        speculative = getattr(runner, "num_speculative_steps", 0) > 0
+    # Speculative rejection can make the optimistic CPU mirror an upper bound.
+    if lengths is None or lengths.device.type != "cpu" or speculative:
+        return {}
+    values = lengths[: input_batch.num_reqs].tolist()
+    if not values:
+        return {}
+    return {
+        "sequence_lengths": values,
+        "min_sequence_length": min(values),
+        "max_sequence_length": max(values),
+        "total_sequence_length": sum(values),
+        "model_max_sequence_length": runner.max_model_len,
+    }
+
+
 def _source_dtype(layer: Any, *, moe: bool) -> OpDtypeInfo:
     method = layer.quant_method
     while hasattr(method, "old_quant_method"):
@@ -129,16 +153,39 @@ def _suffix(name: str) -> str:
     return scope + ":" + (name[name.index("layers.") :] if "layers." in name else name)
 
 
+def _mapped_target_index(canonical_names: Sequence[str], mapper: Any) -> dict[str, list[str]]:
+    """Index declared runtime weight names while retaining source identities and collisions."""
+    targets: dict[str, list[str]] = {}
+    if mapper is not None:
+        for name in canonical_names:
+            weight_name = name if name.endswith(".weight") else name + ".weight"
+            for mapped in mapper.apply_list([weight_name]):
+                targets.setdefault(_suffix(mapped.removesuffix(".weight")), []).append(name)
+    return targets
+
+
 def _targets(
-    name: str, canonical_names: list[str], *, moe: bool, packed_modules: Mapping[str, Sequence[str]] | None = None
+    name: str,
+    canonical_names: list[str],
+    *,
+    moe: bool,
+    packed_modules: Mapping[str, Sequence[str]] | None = None,
+    mapped_targets: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[str, ...]:
     suffix = _suffix(name)
     if moe:
         # Recent vLLM moves weight storage into an internal RoutedExperts child.
         suffix = suffix.removesuffix(".routed_experts")
-        candidates = [value for value in canonical_names if _suffix(value).startswith(suffix + ".")]
-        if not candidates and suffix.endswith(".experts"):
-            candidates = [value for value in canonical_names if _suffix(value) == suffix]
+        variants = [suffix]
+        # Gemma4 wraps the source decoder's direct experts in a MoE module.
+        if suffix.endswith(".moe.experts"):
+            variants.append(suffix.removesuffix(".moe.experts") + ".experts")
+        for variant in variants:
+            candidates = [value for value in canonical_names if _suffix(value).startswith(variant + ".")]
+            if not candidates and variant.endswith(".experts"):
+                candidates = [value for value in canonical_names if _suffix(value) == variant]
+            if candidates:
+                break
     else:
         variants = [suffix]
         mapping = {
@@ -153,9 +200,13 @@ def _targets(
             if suffix.endswith("." + fused):
                 variants = [suffix[: -len(fused)] + leaf for leaf in leaves]
                 break
-        candidates = [value for value in canonical_names if _suffix(value) in variants]
-        if len(candidates) != len(variants):
+        matches = [(variant, value) for value in canonical_names if (variant := _suffix(value)) in variants]
+        if not matches and mapped_targets:
+            matches = [(variant, value) for variant in variants for value in mapped_targets.get(variant, ())]
+        # Every fused leaf needs exactly one source projection.
+        if len(matches) != len(variants) or {variant for variant, _ in matches} != set(variants):
             return ()
+        candidates = [value for _, value in matches]
     return tuple(sorted(set(candidates)))
 
 
@@ -166,6 +217,7 @@ class ProfileRooflineWorker(Worker):
     _roofline_forward_records: list[dict[str, Any]]
     _roofline_annotations: list[dict[str, Any]]
     _roofline_profiler: torch.profiler.profile | None
+    _roofline_v2_workload: dict[str, Any]
 
     @contextmanager
     def _roofline_span(self, kind: str, payload: dict[str, Any]) -> Iterator[None]:
@@ -234,7 +286,10 @@ class ProfileRooflineWorker(Worker):
                 context.skip_compiled = True
             try:
                 if active:
-                    with self._roofline_span("forward", info):
+                    with (
+                        self._roofline_span("forward", info),
+                        self._roofline_span("workload", _native_workload(self.model_runner)),
+                    ):
                         return original(*args, **kwargs)
                 return original(*args, **kwargs)
             finally:
@@ -257,7 +312,10 @@ class ProfileRooflineWorker(Worker):
         if timed:
             self._roofline_forward_records.append(info)
         if active:
-            with self._roofline_span("forward", info):
+            with (
+                self._roofline_span("forward", info),
+                self._roofline_span("workload", self._roofline_v2_workload),
+            ):
                 yield
         else:
             yield
@@ -268,13 +326,23 @@ class ProfileRooflineWorker(Worker):
         from vllm.forward_context import get_forward_context
 
         # V1 and V2 expose different dispatch helpers in their runner modules.
-        runner_module: Any = importlib.import_module(type(self.model_runner).__module__)
-        manager = getattr(self.model_runner, "cudagraph_manager", None)
+        runner: Any = self.model_runner
+        runner_module: Any = importlib.import_module(type(runner).__module__)
+        manager = getattr(runner, "cudagraph_manager", None)
         if manager is None:
             raise ValueError("V2 graph manager is unavailable after engine initialization")
         dispatch = runner_module.dispatch_cg_and_sync_dp
         forward_context = runner_module.set_forward_context
         fullgraph = manager.run_fullgraph
+        prepare_inputs = runner.prepare_inputs
+        self._roofline_v2_workload = {}
+
+        def inputs_observed(*args: Any, **kwargs: Any) -> Any:
+            batch = prepare_inputs(*args, **kwargs)
+            self._roofline_v2_workload = (
+                _native_workload(runner, batch) if getattr(self, "_roofline_active", False) else {}
+            )
+            return batch
 
         def dispatch_observed(*args: Any, **kwargs: Any) -> tuple[Any, Any]:
             descriptor, across_dp = dispatch(*args, **kwargs)
@@ -301,6 +369,7 @@ class ProfileRooflineWorker(Worker):
         runner_module.dispatch_cg_and_sync_dp = dispatch_observed
         runner_module.set_forward_context = context_observed
         manager.run_fullgraph = fullgraph_observed
+        runner.prepare_inputs = inputs_observed
 
     def finish_roofline_timing(self) -> dict[str, Any]:
         timing = self._roofline_timing
@@ -362,6 +431,7 @@ class ProfileRooflineWorker(Worker):
         self._roofline_drain = torch.zeros(1, device=self.device)
         model = self.model_runner.get_model()
         packed_modules = getattr(model, "packed_modules_mapping", {})
+        mapped_targets = _mapped_target_index(canonical_names, getattr(model, "hf_to_vllm_mapper", None))
         for name, module in model.named_modules():
             is_linear = isinstance(module, LinearBase)
             is_moe = hasattr(module, "w13_weight") and hasattr(module, "w2_weight") and hasattr(module, "quant_method")
@@ -373,7 +443,9 @@ class ProfileRooflineWorker(Worker):
                     **packed_modules,
                     "qkv_proj": ("q_proj", "k_proj", "v_proj", "index_q_proj", "index_k_proj"),
                 }
-            targets = _targets(name, canonical_names, moe=is_moe, packed_modules=instance_mapping)
+            targets = _targets(
+                name, canonical_names, moe=is_moe, packed_modules=instance_mapping, mapped_targets=mapped_targets
+            )
             if not targets:
                 self._roofline_unsupported.append({"module": name, "reason": "no canonical target mapping"})
                 continue

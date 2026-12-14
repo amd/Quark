@@ -1,0 +1,35 @@
+# MMMU-Pro, standard format (1,730 college-level multimodal questions, 10 options, images given beside the text) on
+# a served vision-language model, scored by EvalScope's built-in `mmmu_pro`. Stage 1's metric for a vision model
+# (MMLU-Pro is the text-only one). See docs/source/evalscope.md#mmmu-pro.
+# The settings below are the eval team's protocol (1 repeat), not adapter defaults.
+api_version: quark-eval/v1
+
+services:
+  model:
+    engine:
+      type: api              # serve the model with its reasoning parser and image input on (no --language-model-only)
+      url: http://localhost:8000/v1
+      id: MiniMax-M3.1-Flash # the served model name; sent as evalscope --model
+
+output_dir: ./results/evalscope_mmmu_pro_standard
+
+workloads:
+  - backend: evalscope
+    runtime: { kind: subprocess }
+    service: model
+    tasks: [mmmu_pro]
+    args:
+      dataset-hub: huggingface   # MMMU/MMMU_Pro; the result's pin says so
+      dataset-args:              # the format goes under extra_params
+        mmmu_pro:
+          extra_params:
+            dataset_format: standard (10 options)
+      repeats: 1
+      eval-batch-size: 64    # lower it if the server queues or preempts requests
+      generation-config:     # the model card's sampling: replace temperature / top_p with the served model's
+        temperature: 1.0
+        top_p: 0.95
+        max_tokens: 200000
+        timeout: 7200        # seconds per request
+        stream: true
+      # limit: 10            # per subject; handy for a smoke run

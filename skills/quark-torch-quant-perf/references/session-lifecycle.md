@@ -10,7 +10,8 @@
    quantized throughput.
 6. If performance mode is `optimize`, decide whether PerfOpt is required.
 7. Run TraceLens bottleneck analysis when optimization is required.
-8. Optimize eligible kernels with GEAK or vendor tuning.
+8. Optimize eligible kernels with Claude Code (the default) or GEAK, or with
+   vendor tuning.
 9. Validate and retain accepted changes.
 10. When `--kernel-fusion` is set, run small-kernel fusion after large-kernel
     retention/reconciliation.

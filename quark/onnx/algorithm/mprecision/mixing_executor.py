@@ -68,20 +68,25 @@ class MixingExecutor:
         self,
         result: onnx.ModelProto,
         tensors_range: TensorsData,
-        extra_options: dict[str, Any],
+        *,
+        enable_dual_quant_node_pairs: bool = False,
+        tensor_quant_overrides: dict[str, Any] | None = None,
+        nodes_with_mixed_precision: list[str] | None = None,
     ) -> onnx.ModelProto:
         """Insert Q/DQ pairs at precision boundaries when dual-quant mode is enabled.
 
         :param result: The mixed-precision model returned by :meth:`execute`.
         :param tensors_range: Data range for all quantizing tensors.
-        :param extra_options: Extra options forwarded from the AMP pipeline.
+        :param enable_dual_quant_node_pairs: Whether the quantizer already inserted these pairs.
+        :param tensor_quant_overrides: The tensor overrides the quantizer ran with.
+        :param nodes_with_mixed_precision: The nodes the quantizer already mixed the precision of.
         :returns: The model with boundary Q/DQ pairs inserted, or *result* unchanged
             if dual-quant is disabled or a conflicting option is already active.
         """
         if not self._config.dual_quant_nodes:
             return result
 
-        if extra_options.get("EnableDualQuantNodePairs", False):
+        if enable_dual_quant_node_pairs:
             logger.warning(
                 "The extra option 'EnableDualQuantNodePairs' is enabled already, "
                 "can not insert quant nodes at precision boundaries again."
@@ -104,21 +109,19 @@ class MixingExecutor:
         calibration_method = getattr(activation_spec, "calibration_method", CalibrationMethod.MinMax)
 
         # Merge the tensor quant overrides from the extra options and the promoted tensors.
-        tensor_quant_overrides_dict = extra_options.get("TensorQuantOverrides", {})
         promoted_tensors_dict: dict[str, list[dict[str, Any]]] = {name: [{}] for name in self._promoted_tensors}
-        tensor_quant_overrides = TensorQuantOverridesHelper({**tensor_quant_overrides_dict, **promoted_tensors_dict})
+        overrides = TensorQuantOverridesHelper({**(tensor_quant_overrides or {}), **promoted_tensors_dict})
 
         # Merge the nodes with mixed precision from the extra options and the promoted nodes.
-        nodes_with_mixed_precision_list = extra_options.get("NodesWithMixedPrecision", [])
-        nodes_with_mixed_precision = list(set(nodes_with_mixed_precision_list) | self._promoted_nodes)
+        mixed_precision_nodes = list(set(nodes_with_mixed_precision or []) | self._promoted_nodes)
 
         return insert_quant_nodes_at_boundaries(
             result,
-            tensor_quant_overrides,
+            overrides,
             tensors_range,
             reduce_range=False,
             calibrate_method=calibration_method,
-            extra_options={"NodesWithMixedPrecision": nodes_with_mixed_precision},
+            extra_options={"NodesWithMixedPrecision": mixed_precision_nodes},
         )
 
     def execute(

@@ -81,6 +81,13 @@ inline __device__ float Float2BfloatGpuTruncate(const float x) {
 
 // Dispatch by rounding mode: 0=std_round, 1=dpu_round, 2=half_even, 3=truncate.
 inline __device__ float Float2BfloatGpuWithMode(const float x, const int mode) {
+  uint32_t itmp = f_to_u_gpu(x);
+  // A NaN must stay NaN: rounding can carry its payload into the sign (CUDA's
+  // canonical NaN 0x7FFFFFFF would become -0.0), and truncation can clear it
+  // (0x7F800001 would become inf).
+  if ((itmp & 0x7FFFFFFFu) > 0x7F800000u) {
+    return u_to_f_gpu((itmp | 0x00400000u) & kBf16HighMask_gpu);
+  }
   float result;
   switch (mode) {
     case 0:

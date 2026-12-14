@@ -18,9 +18,11 @@ Process-group teardown is POSIX-only.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import http.client
 import json
 import logging
+import os
 import signal
 import socket
 import subprocess
@@ -31,17 +33,22 @@ import urllib.request
 import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, ClassVar, TypeAlias
+from urllib.parse import urlsplit
 
-from .config import ServedEngine, ServedRuntimeSpec, runtimes
+from .config import ApiEngine, ContainersConfig, ServedEngine, ServedRuntimeSpec, ServiceGraph, runtimes
 from .endpoint import HostNetwork, ServedEndpoint
+from .env_compare import DeclaresResultEnv
 from .envs import Accelerator
 from .errors import QuarkEvalWarning, ServerStartError, ServerWarning
+from .gpus import GpuSupport
 from .host import Host
-from .orphans import Orphan, Reclaim
-from .overrides import Secrets
+from .orphans import Orphan
 from .pins import Pin
+from .planned_server import PlannedServer, PlannedServers
 from .provenance import RanFrom
 from .runtime import ServiceRuntime
 
@@ -63,7 +70,7 @@ _NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 EngineServerClass: TypeAlias = "type[EngineServer]"
 
 
-class EngineServer(ABC):
+class EngineServer(DeclaresResultEnv, ABC):
     """How one engine type serves a model over an OpenAI-compatible API. A subclass per engine,
     registered with ``@EngineServer.register``; :py:meth:`for_type` picks it."""
 
@@ -285,6 +292,8 @@ class ServerRuntime(ServiceRuntime):
             ``spec_type``.
         log_dir: Where the server's output goes, as ``server-<name>.log``.
         server: How the engine serves; by default the one registered for ``engine.type``.
+        containers: The run's ``containers`` (``EvalRequest.containers``): what each container a
+            runtime that creates them must carry.
         term_timeout: Seconds :py:meth:`stop` waits after SIGTERM.
         kill_timeout: Seconds :py:meth:`stop` waits after SIGKILL.
         client_networks: The networks the server's clients run in (``BackendAdapter.client_networks``
@@ -306,6 +315,12 @@ class ServerRuntime(ServiceRuntime):
     port_attempts: ClassVar[int] = 3
     """How many times :py:meth:`start` launches a ``port: auto`` server whose port another process
     took while it started."""
+    _process_noun: ClassVar[str] = "process"
+    """What :py:meth:`lost` calls the launched process when it ended (``container`` for a runtime
+    whose process is its container's)."""
+    lost_probe_timeout: ClassVar[float] = 10.0
+    """Seconds :py:meth:`lost` waits for the health path to answer. A readiness poll waits less,
+    but a busy server answers late, and late is not lost."""
 
     def __init__(
         self,
@@ -314,6 +329,7 @@ class ServerRuntime(ServiceRuntime):
         log_dir: Path,
         *,
         server: EngineServer | None = None,
+        containers: ContainersConfig | None = None,
         term_timeout: float = _STOP_TERM_TIMEOUT,
         kill_timeout: float = _STOP_KILL_TIMEOUT,
         client_networks: Sequence[ClientNetwork] = (),
@@ -348,11 +364,14 @@ class ServerRuntime(ServiceRuntime):
                 "environment, and quark-eval passes a key only through the environment, never on the command line, "
                 "where ps, docker inspect and the server log would show it. Remove engine.api_key."
             )
+        self.gpu_support = GpuSupport.for_accelerator(Accelerator.detect())
         self._check_env_set_once()
+        self.containers = containers or ContainersConfig()
         self.log_path = log_dir / f"server-{name}.log"
         self._term_timeout = term_timeout
         self._kill_timeout = kill_timeout
         self._proc: subprocess.Popen[bytes] | None = None
+        self._base: str | None = None  # where the started server answers, for lost()
         # None while _prepare() runs, set by start() right before the launch: startup_timeout
         # counts from the launch.
         self._deadline: float | None = None
@@ -379,16 +398,42 @@ class ServerRuntime(ServiceRuntime):
         runtime = self.service.runtime
         return runtime.env if isinstance(runtime, ServedRuntimeSpec) else {}
 
+    @property
+    def gpus(self) -> list[int] | None:
+        """``runtime.gpus``: the GPUs the server gets, or None for every one the process sees."""
+        runtime = self.service.runtime
+        return runtime.gpus if isinstance(runtime, ServedRuntimeSpec) else None
+
+    @property
+    def gpu_env(self) -> dict[str, str]:
+        """What the server's environment needs to see only :py:attr:`gpus` (``HIP_VISIBLE_DEVICES``,
+        say), counted among the GPUs quark-eval's own environment leaves it: a process's, by
+        default (``GpuSupport.process_env``). Nothing when ``runtime.env`` selects the GPUs itself.
+
+        Raises:
+            ValueError: when ``runtime.gpus`` asks for a GPU the inherited selection does not leave.
+        """
+        if self.gpus is None and set(self.gpu_support.selection_variables) & set(self.runtime_env):
+            return {}
+        return self._gpu_env(os.environ)
+
+    def _gpu_env(self, environ: Mapping[str, str]) -> dict[str, str]:
+        """:py:attr:`gpu_env` for a server that inherits ``environ``: a process's environment."""
+        return self.gpu_support.process_env(self.gpus, environ)
+
     def layered_env(self, base: dict[str, str]) -> dict[str, str]:
         """The server's environment, in one order for every runtime: ``base`` (what the runtime
-        itself provides), then the engine's settings (:py:meth:`EngineServer.env`, e.g. its key), then
-        ``runtime.env``. The last two never name the same variable (``_check_env_set_once``)."""
-        return {**base, **self.server.env(self.engine), **self.runtime_env}
+        itself provides), then the GPUs ``runtime.gpus`` selects (:py:attr:`gpu_env`), then the
+        engine's settings (:py:meth:`EngineServer.env`, e.g. its key), then ``runtime.env``. The last
+        three never name the same variable (``_check_env_set_once``)."""
+        return {**base, **self.gpu_env, **self.server.env(self.engine), **self.runtime_env}
 
     def _check_env_set_once(self) -> None:
         """A variable the engine sets from one of its settings (:py:attr:`EngineServer.api_key_env`
         from ``engine.api_key``) may not be set again in ``runtime.env``: one would silently replace
-        the other, and the workloads and the readiness probe use the engine's value.
+        the other, and the workloads and the readiness probe use the engine's value. Nor may the
+        variables that select GPUs (``GpuSupport.selection_variables``) when ``runtime.gpus`` is
+        set: two explicit settings of the same thing.
 
         Raises:
             ValueError: naming the variables and where to set them.
@@ -399,6 +444,12 @@ class ServerRuntime(ServiceRuntime):
                 f"runtime.env must not set {', '.join(clash)}: quark-eval sets it from the engine's own settings "
                 f"(engine.api_key for {self.engine.type}'s key), which the workloads use too; remove it from "
                 "runtime.env."
+            )
+        selection = [name for name in self.gpu_support.selection_variables if name in self.runtime_env]
+        if self.gpus is not None and selection:
+            raise ValueError(
+                f"runtime.env must not set {', '.join(selection)} when runtime.gpus is set: both select the GPUs; "
+                "keep one of them."
             )
 
     @property
@@ -436,12 +487,32 @@ class ServerRuntime(ServiceRuntime):
             )
         ]
 
+    def check_host(self, host: Host | None = None) -> None:
+        """Also the GPU selection: one this machine cannot make (``runtime.gpus`` where there is no
+        GPU, or past the GPUs the inherited ``*_VISIBLE_DEVICES`` leave) is rejected here, after
+        the host, so a runtime that does not run on ``host`` at all says that first.
+
+        Raises:
+            ValueError: when the runtime does not run on ``host``, or ``runtime.gpus`` selects
+                GPUs this machine, or this process, does not have.
+        """
+        super().check_host(host)
+        self.gpu_support.check_selection(self.gpus)
+        self.gpu_env  # noqa: B018  # resolves the selection now: one the inherited variables do not allow fails the plan
+
     def check_static(self) -> list[QuarkEvalWarning]:
         """What a real run would reject, as far as it can be told without starting anything, so a
         dry run says it too: raises for an error a real run gives (an interpreter override that
         cannot serve), and returns what the plan warns about (a machine that cannot run the
         server, an environment outside the pinned one). By default there is nothing to say."""
         return []
+
+    def ignored_override(self) -> tuple[str, str] | None:
+        """The engine's ``QUARK_EVAL_<ENGINE>_PYTHON``, when it is set for this run and this server
+        does not run from it, with why: ``(variable, reason)``. None when it is not set, or this
+        server runs from it (a server run as a process here). The run decides what that means,
+        knowing its other servers (:py:meth:`LaunchedServers.check_interpreter_overrides`)."""
+        return None
 
     def orphans(self) -> Iterable[Orphan]:
         """What this runtime launched that a quark-eval process that is gone may have left running
@@ -457,16 +528,9 @@ class ServerRuntime(ServiceRuntime):
         Called by :py:meth:`prepare` before anything is prepared, so the checks and the build run
         with the GPUs it frees. The same for every runtime: it supplies the :py:meth:`orphans` and
         how each is reclaimed."""
-        for orphan in self.orphans():
-            try:  # one that cannot be checked or reclaimed must not stop the others, or this start
-                if not orphan.abandoned():
-                    continue
-                result = orphan.reclaim()
-                if result.forget:
-                    orphan.forget()  # before the warning: under -W error it raises, and the leftover must not stay
-            except Exception as exc:
-                result = Reclaim(f"could not check or stop {orphan.describe()}: {exc!r}; it was left as it was.")
-            warnings.warn(ServerWarning(result.message), stacklevel=2)
+        # All reclaimed before the first warning: under -W error it raises, and no leftover must stay.
+        for message in Orphan.recover(self.orphans()):
+            warnings.warn(ServerWarning(message), stacklevel=2)
 
     def _prepare(self) -> None:  # noqa: B027 (optional hook)
         """Everything that must hold before the launch; fail with a clear message if not."""
@@ -495,6 +559,7 @@ class ServerRuntime(ServiceRuntime):
             model=self.engine.served_model_name or self.engine.model,
             source=self.engine.source,
             api_key=self.engine.api_key,
+            engine=self.engine.type,
         )
 
     def placeholder(self) -> ServedEndpoint:
@@ -582,6 +647,7 @@ class ServerRuntime(ServiceRuntime):
             except BaseException:
                 self.stop()
                 raise
+            self._base = self.base(port)
             return self.endpoint(port)
         raise AssertionError("every attempt returns or raises")
 
@@ -602,13 +668,12 @@ class ServerRuntime(ServiceRuntime):
         # hit it directly (quark-eval owns teardown).
         data = self._stdin()
         with self._open_log() as out:
-            self._proc = subprocess.Popen(
+            self._proc = Host.current().popen_group(
                 self.command(port),
                 env=self.env,
                 stdin=subprocess.DEVNULL if data is None else subprocess.PIPE,
                 stdout=out,
                 stderr=subprocess.STDOUT,
-                **Host.current().group_popen_kwargs(),
             )
         if data is not None:
             assert self._proc.stdin is not None
@@ -704,6 +769,65 @@ class ServerRuntime(ServiceRuntime):
         its port: the launched process still runs."""
         return self._proc is not None and self._proc.poll() is None
 
+    def _stopped(self) -> bool:
+        """Whether the launched server is known to have ended while its process still runs. Never
+        for a process quark-eval started itself; a runtime whose server can end before the
+        process that stands for it (a container and its CLI) asks what does know."""
+        return False
+
+    def exited(self) -> str | None:
+        """Whether the started server's process (for the docker runtime, its container) has ended,
+        asked once, without touching the network. A server that was never started, or was stopped,
+        has too. A check that cannot be made (the docker daemon does not answer) says nothing.
+
+        Returns:
+            None while it runs; else why it does not, in one line.
+        """
+        proc, base = self._proc, self._base
+        if proc is None or base is None:
+            return "it is not running (never started, or stopped)"
+        code = proc.poll()
+        if code is not None:
+            return f"its {self._process_noun} exited with code {code}"
+        if self._stopped():
+            return f"its {self._process_noun} no longer runs"
+        return None
+
+    def lost(self) -> str | None:
+        """Whether the started server still serves, asked once: one check of the process
+        (:py:meth:`exited`), one probe of the health path (:py:meth:`EngineServer.is_ready`),
+        nothing retried: the monitor calls it repeatedly. Only what is known counts against the
+        server: a check that cannot be made (the docker daemon does not answer) leaves it to the
+        probe.
+
+        Returns:
+            None while it serves; else why it does not, in one line: its process (for the docker
+            runtime, its container) ended or no longer runs, or its health path did not answer
+            within :py:attr:`lost_probe_timeout` seconds.
+        """
+        ended = self.exited()
+        if ended is not None:
+            return ended
+        base = self._base
+        if base is None:  # stopped while this ran
+            return "it is not running (never started, or stopped)"
+        if not self.server.is_ready(base, self.engine, timeout=self.lost_probe_timeout):
+            return f"{self.server.probe(base, self.engine)} did not answer within {self.lost_probe_timeout:g}s"
+        return None
+
+    def run_record(self, outages: Sequence[dict[str, Any]] = ()) -> dict[str, Any]:
+        """A run's record of this server (``provenance.server``): :py:meth:`provenance`, with the
+        ``outages`` found while that workload ran on it, when there were any (they are that run's
+        alone: each workload's record has its own)."""
+        record = self.provenance()
+        if outages:
+            record["outages"] = list(outages)
+        return record
+
+    def loss(self, why: str) -> str:
+        """The loss of this server for ``why`` (:py:meth:`lost`), in one line that names it and its log."""
+        return f"server '{self.name}': {why} (log: {self.log_path})"
+
     def stop(self) -> None:
         """Ask the process group to stop (SIGTERM), then end it (SIGKILL); always finish by ending
         it, since children left behind keep holding GPU memory; then release what outlives the
@@ -711,30 +835,26 @@ class ServerRuntime(ServiceRuntime):
         host's (``Host.stop_group``). The server is no longer prepared: a later :py:meth:`start`
         prepares it again (checks, venv, image, orphans), as a new run would."""
         self._prepared = False
-        proc, self._proc = self._proc, None
+        proc, self._proc, self._base = self._proc, None, None
         if proc is None:
             return
-        host = Host.current()
         try:
-            for force, wait in ((False, self._term_timeout), (True, self._kill_timeout)):
-                host.stop_group(proc, force=force)
-                try:
-                    proc.wait(timeout=wait)
-                    break
-                except subprocess.TimeoutExpired:
-                    continue
+            Host.current().terminate_group(proc, term_timeout=self._term_timeout, kill_timeout=self._kill_timeout)
         finally:
-            # Even when a wait was interrupted (Ctrl-C): this was the last reference to the group.
-            try:
-                host.stop_group(proc, force=True)
-            finally:
-                self._cleanup()
+            self._cleanup()
 
     def ran_from(self) -> RanFrom | None:
         """The interpreter the server runs in, for a runtime that launches it from one: data
         only, which :py:meth:`provenance` records the way the core records a backend's (``RanFrom``).
         None for a runtime whose server brings its own environment (an image, recorded by
         ``versions``)."""
+        return None
+
+    def local_image_id(self) -> str | None:
+        """The id of the image this server would start from, as this machine has it now, without
+        pulling it: what a rerun compares with the image a finished workload's server ran
+        (design § 6.1, the image digest). None for a runtime that runs no image, and when the image
+        is not on this machine."""
         return None
 
     def pin(self) -> Pin:
@@ -746,14 +866,42 @@ class ServerRuntime(ServiceRuntime):
             return Pin.lock(ran_from.venv.lock_digest)
         return Pin.unpinned("an interpreter of the user's own, not quark-eval's locked environment")
 
+    def planned(self) -> PlannedServer:
+        """How the server would start, as ``Plan.servers`` shows it; starts nothing. A ``port: auto``
+        server is planned against the placeholder ``<auto>``."""
+        port: int | str = self.fixed_port or "<auto>"
+        return PlannedServer(
+            name=self.name,
+            engine_type=self.engine.type,
+            runtime_kind=getattr(self.service.runtime, "kind", "?"),
+            argv=tuple(self.command(port)),
+            env=dict(getattr(self.service.runtime, "env", {})),
+            gpus=None if self.gpus is None else tuple(self.gpus),
+            gpu_env=self.gpu_env,
+            probe=self.server.probe(self.base(port), self.engine),
+            models_check=f"GET {self.base(port)}{self.server.models_path} must list "
+            f"{self.server.served_name(self.engine)!r}",
+            timeout=self.engine.startup_timeout,
+            log_path=self.log_path,
+            runs_from=self.describe(),
+            bind_host=self.address.bind_host,
+            depends_on=tuple(self.service.depends_on),
+        )
+
     def provenance(self) -> dict[str, Any]:
         """How the server ran, for the run's result: the service, its runtime, what it ran
         (``versions``; for a server run from an interpreter, ``environment``, with what it has
-        installed next to its log), its log, and where it listened when that was beyond loopback."""
+        installed next to its log), its log, where it listened when that was beyond loopback, and
+        with ``runtime.gpus`` set, the GPUs it selects (``gpus``), and the variables quark-eval set
+        to give it those GPUs (``gpu_env``) when it set any."""
         kind = getattr(self.service.runtime, "kind", type(self).__name__)
         found = {"service": self.name, "runtime": kind, **self.versions(), "log": str(self.log_path)}
         if self.address.exposed:
             found["listens_on"] = self.address.bind_host
+        if self.gpus is not None:
+            found["gpus"] = list(self.gpus)
+        if self.gpu_env:
+            found["gpu_env"] = self.gpu_env
         ran_from = self.ran_from()
         if ran_from is not None:
             found["environment"] = ran_from.record(
@@ -762,27 +910,178 @@ class ServerRuntime(ServiceRuntime):
         return found
 
 
-class LaunchedServers:
-    """The servers a run launches: one per launched service a workload uses, in order of first
-    use (a service no workload uses is never launched). Planning creates them, which starts
-    nothing; used as a context manager, they start on entry, giving each service's live
-    endpoint, and stop on exit, however the run ends.
+@dataclass(frozen=True)
+class ServerStartFailure:
+    """A launched server that did not start, as :py:class:`LaunchedServers` records it when it starts
+    the others anyway (``keep_going``).
 
     Args:
-        servers: Each launched service's server runtime, by service name.
+        service: The service's name under ``services``.
+        reason: Why it did not start, in one line (what preparing or starting it raised).
+        log: The server's log.
+        provenance: How it was to run, recorded as far as it can be (a container that never
+            started has no digest), with ``start_error``: what each of its workloads records.
     """
 
-    # The process's one SIGTERM conversion (:py:meth:`_unwinding_on_sigterm`), with a depth, so nested
-    # holders (the run, then its servers) install it once and the outermost restores the handler
-    # that was there before. Main thread only: it alone may set handlers.
-    _sigterm_depth: ClassVar[int] = 0
-    _sigterm_previous: ClassVar[Any] = None
-    _sigterm_installed: ClassVar[bool] = False
+    service: str
+    reason: str
+    log: Path | None
+    provenance: dict[str, Any] = dataclasses.field(default_factory=dict)
+    dependency: str | None = None
+    """The service it depends on that was not ready, when that is why; None otherwise."""
 
-    def __init__(self, servers: dict[str, ServerRuntime]) -> None:
+    def __str__(self) -> str:
+        if self.log is None:  # a service quark-eval does not launch: nothing started, no log
+            return f"service '{self.service}' is not ready: {self.reason}"
+        return f"server '{self.service}' did not start: {self.reason} (log: {self.log})"
+
+    @classmethod
+    def of(cls, server: ServerRuntime, exc: BaseException) -> ServerStartFailure:
+        """What ``server`` failing to prepare or start with ``exc`` leaves: the reason (without the
+        pointer to the log the message may end with, which the failure names itself) and how it
+        was to run. The record is taken as far as it goes: one that fails to be taken is noted in
+        it, never raised, so it cannot hide why the server did not start."""
+        reason = _named(server.name, exc).removesuffix(f"; see {server.log_path}")
+        try:
+            provenance = server.provenance()
+        except Exception as record_exc:  # noqa: BLE001 - recorded below, with why the server did not start
+            provenance = {"service": server.name, "log": str(server.log_path), "record_error": str(record_exc)}
+        return cls(server.name, reason, server.log_path, {**provenance, "start_error": reason})
+
+    @classmethod
+    def of_check(cls, check: ServiceCheck, exc: BaseException) -> ServerStartFailure:
+        """What ``check``, a service quark-eval does not launch, not being ready leaves."""
+        reason = str(exc)
+        return cls(check.name, reason, None, {**check.provenance(), "start_error": reason})
+
+    def waited_for(self, dependency: str) -> ServerStartFailure:
+        """This failure, as caused by ``dependency`` not being ready."""
+        return dataclasses.replace(self, dependency=dependency)
+
+
+class ServiceCheck:
+    """A service in a run's ``depends_on`` graph that quark-eval does not launch: an ``api`` service
+    (someone else runs it) or an in-process model. It is ready once every service it depends on
+    is; an ``api`` service that another service depends on must also answer its health path, which
+    is checked once, never waited for: quark-eval does not own its lifecycle.
+
+    Args:
+        name: The service's name under ``services``.
+        service: The service.
+        checked: Whether its own readiness is checked: an ``api`` service another one depends on.
+    """
+
+    probe_timeout: ClassVar[float] = 10.0
+    """Seconds the one health check may take."""
+
+    def __init__(self, name: str, service: ServiceConfig, *, checked: bool) -> None:
+        self.name = name
+        self.service = service
+        self.checked = checked and isinstance(service.engine, ApiEngine)
+        self.ready_at: str | None = None
+        """When the health check passed (UTC, ISO 8601); None until it has."""
+
+    @property
+    def health_url(self) -> str | None:
+        """The URL checked: ``engine.health_path`` on the endpoint's host, else the models route
+        under its API root (``/v1/models`` for ``http://host:8021/v1/completions``); None for a
+        service that is not checked."""
+        endpoint = self.service.endpoint
+        if not self.checked or not isinstance(endpoint, ServedEndpoint):
+            return None
+        root = urlsplit(endpoint.base)
+        engine = self.service.engine
+        path = (engine.health_path if isinstance(engine, ApiEngine) else None) or f"{root.path.rstrip('/')}/models"
+        return f"{root.scheme}://{root.netloc}{path}"
+
+    def check(self) -> None:
+        """Check, once, that the service answers 200 on :py:attr:`health_url`, sending
+        ``engine.api_key`` as a bearer token as the workloads do. Nothing for a service that is not
+        checked.
+
+        Raises:
+            RuntimeError: when it does not, saying what it answered and how to point the check
+                elsewhere.
+        """
+        url = self.health_url
+        if url is None:
+            return
+        key = self.service.api_key
+        request = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"} if key else {})
+        fix = "set engine.health_path to a path that answers 200 when it is ready"
+        try:
+            with urllib.request.urlopen(request, timeout=self.probe_timeout) as resp:
+                status = resp.status
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(f"GET {url} answered {exc.code}; {fix}") from None
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+            reason = getattr(exc, "reason", exc)
+            if isinstance(reason, TimeoutError):
+                raise RuntimeError(f"GET {url} did not answer within {self.probe_timeout:g}s") from None
+            raise RuntimeError(f"GET {url} did not answer: {reason}") from None
+        if status != 200:
+            raise RuntimeError(f"GET {url} answered {status}; {fix}")
+        self.ready_at = datetime.now(UTC).isoformat(timespec="seconds")
+
+    def provenance(self) -> dict[str, Any]:
+        """What a run that depended on this service records of it: its name and engine, and for
+        an ``api`` service its URL, model id, the URL checked and when it answered."""
+        found: dict[str, Any] = {"service": self.name, "engine": self.service.engine.type}
+        if isinstance(self.service.engine, ApiEngine):
+            found["url"] = self.service.engine.url
+            if self.service.engine.id is not None:
+                found["id"] = self.service.engine.id
+        if self.health_url is not None:
+            found["health"] = self.health_url
+        if self.ready_at is not None:
+            found["ready_at"] = self.ready_at
+        return found
+
+
+class LaunchedServers:
+    """The servers a run launches: one per launched service a workload uses or reaches along
+    ``depends_on``, in a topological order of that graph (without ``depends_on``, the order of
+    first use). Planning creates them, which starts nothing; used as a context manager, they
+    start on entry, one at a time in that order, giving each service's live endpoint, and stop on
+    exit in the reverse order, however the run ends.
+
+    Args:
+        servers: Each launched service's server runtime, by service name, in topological order.
+        keep_going: When a server cannot be prepared or does not start, record it in
+            :py:attr:`failures` and prepare and start the others, leaving it out of the endpoints,
+            instead of stopping them all and raising ``ServerStartError``. A run does, so the
+            workloads on the other servers still run. A Ctrl-C or SIGTERM stops everything either way.
+    """
+
+    # The process's one conversion of the host's stop signals (:py:meth:`_unwinding_on_stop_signals`),
+    # with a depth, so nested holders (the run, then its servers) install it once and the outermost
+    # restores the handlers that were there before. Main thread only: it alone may set handlers.
+    _stop_depth: ClassVar[int] = 0
+    _stop_previous: ClassVar[dict[int, Any]] = {}  # each converted signal's handler before ours
+
+    def __init__(
+        self,
+        servers: dict[str, ServerRuntime],
+        *,
+        keep_going: bool = False,
+        checks: dict[str, ServiceCheck] | None = None,
+        dependency_only: Iterable[str] = (),
+    ) -> None:
         self.servers = servers
+        self.keep_going = keep_going
+        self.checks: dict[str, ServiceCheck] = dict(checks or {})
+        """The services of the ``depends_on`` graph quark-eval does not launch, by service name."""
+        self.dependency_only = frozenset(dependency_only) & set(servers)
+        """The launched services no workload uses: there only because another depends on them."""
+        nodes = {name: server.service for name, server in servers.items()}
+        nodes.update({name: check.service for name, check in self.checks.items()})
+        self._graph = ServiceGraph({name: [d for d in svc.depends_on if d in nodes] for name, svc in nodes.items()})
+        self.order = self._graph.order(nodes)
+        """Every service here, launched or checked, in the order they are started or checked."""
+        self.failures: dict[str, ServerStartFailure] = {}
+        """The servers that could not be prepared or did not start, by service name (``keep_going``)."""
         self._started: list[ServerRuntime] = []
-        self._unwinding = False  # whether this one holds a level of the SIGTERM conversion
+        self._unwinding = False  # whether this one holds a level of the stop-signal conversion
 
     @classmethod
     def for_request(
@@ -790,8 +1089,11 @@ class LaunchedServers:
         request: EvalRequest,
         log_dir: Path,
         client_networks: Mapping[str, Sequence[ClientNetwork]] | None = None,
+        *,
+        keep_going: bool = False,
     ) -> LaunchedServers:
-        """The servers ``request``'s workloads use, each logging under ``log_dir``.
+        """The servers ``request``'s workloads use and the ones those reach along ``depends_on``,
+        in topological order, each logging under ``log_dir``.
 
         Args:
             request: The request.
@@ -799,29 +1101,48 @@ class LaunchedServers:
             client_networks: The networks the clients of each service run in, by service name
                 (what the backends of the workloads using it declare); a service with none is
                 reached by the broker's own process only.
+            keep_going: As the class says.
 
         Raises:
             NotImplementedError: when quark-eval cannot launch a service's engine or runtime.
-            ValueError: when a service's ``engine.args`` sets a flag quark-eval generates.
+            ValueError: when a service's ``engine.args`` sets a flag quark-eval generates, or the
+                request sets ``containers.labels`` and a service's runtime creates containers
+                without them.
         """
+        used = [name for wl in request.workloads if (name := request.service_name_for(wl)) is not None]
+        graph = ServiceGraph.of(request.services)
+        needed = graph.needed(used)
         servers: dict[str, ServerRuntime] = {}
-        for wl in request.workloads:
-            name, svc = request.service_name_for(wl), request.service_for(wl)
-            if name is None or svc is None or not svc.managed or name in servers:
+        checks: dict[str, ServiceCheck] = {}
+        for name in graph.order(used):
+            svc = request.services[name]
+            if not svc.managed:  # in the graph only when an edge touches it
+                if svc.depends_on or name in needed:
+                    checks[name] = ServiceCheck(name, svc, checked=name in needed)
                 continue
             runtime = ServiceRuntime.for_service(
-                name, svc, log_dir, client_networks=(client_networks or {}).get(name, ())
+                name,
+                svc,
+                log_dir,
+                containers=request.containers,
+                client_networks=(client_networks or {}).get(name, ()),
             )
             if not isinstance(runtime, ServerRuntime):
                 raise NotImplementedError(f"service {name!r}: {type(runtime).__name__} does not launch a server.")
+            if runtime.containers.labels and runtime.creates_containers and not runtime.honors_container_labels:
+                raise ValueError(
+                    f"service {name!r}: runtime.kind {runtime.host_support_name!r} creates containers without "
+                    "containers.labels, so they would not carry the labels this run sets; remove containers.labels."
+                )
             servers[name] = runtime
-        return cls(servers)
+        return cls(servers, keep_going=keep_going, checks=checks, dependency_only=set(servers) - set(used))
 
     def __bool__(self) -> bool:
-        return bool(self.servers)
+        return bool(self.servers or self.checks)
 
     def only(self, names: Iterable[str | None]) -> LaunchedServers:
-        """The servers of the services ``names``, for a run that does not need the others.
+        """The servers and checks of the services ``names`` and of the ones those reach along
+        ``depends_on``, for a run that does not need the others.
 
         Args:
             names: The services the run uses, in any order and with repeats; ``None`` (a workload
@@ -831,36 +1152,92 @@ class LaunchedServers:
             A new :py:class:`LaunchedServers` over the same runtime objects, in the original order;
             ``None`` and names that are not among the servers are ignored. This one is not changed.
         """
-        wanted = set(names)
-        return LaunchedServers({name: server for name, server in self.servers.items() if name in wanted})
+        wanted = set(self._graph.order(name for name in names if name in self.order))
+        return LaunchedServers(
+            {name: server for name, server in self.servers.items() if name in wanted},
+            keep_going=self.keep_going,
+            checks={name: check for name, check in self.checks.items() if name in wanted},
+            dependency_only=self.dependency_only,
+        )
 
     def prepare(self) -> None:
         """Prepare every server (:py:meth:`ServerRuntime.prepare`), in order, starting none: a
         venv that cannot be built or an image that cannot be pulled then stops the run before any
         server loads weights.
 
-        Nothing is started, so a failure leaves no ``quark_eval_result.yaml``: the run stops with
-        no workload run (the snapshot and the server log, with what the preparation printed, stay).
+        With ``keep_going``, a server that cannot be prepared is recorded in :py:attr:`failures`
+        and the others are prepared; it is not started, and neither is a server that
+        ``depends_on`` it, which is recorded as not started too, naming it.
 
         Raises:
-            ServerStartError: when a server cannot be prepared; the message starts with
-                ``server '<name>':``.
+            ServerStartError: when a server cannot be prepared, without ``keep_going``; the message
+                starts with ``server '<name>':``.
         """
+        self.failures = {}
         for name, server in self.servers.items():
+            if self._dependency_failed(name):
+                continue
             log.info("preparing server '%s' (log: %s)", name, server.log_path)
             try:
                 server.prepare()
             except (RuntimeError, OSError) as exc:
-                raise ServerStartError(_named(name, exc)) from exc
+                if not self.keep_going:
+                    raise ServerStartError(_named(name, exc)) from exc
+                self._failed(server, exc)
+
+    def local_image_ids(self) -> dict[str, str]:
+        """Each server's :py:meth:`ServerRuntime.local_image_id`, by service name, for the servers
+        that have one on this machine."""
+        found = {name: server.local_image_id() for name, server in self.servers.items()}
+        return {name: image for name, image in found.items() if image is not None}
 
     def placeholders(self) -> dict[str, Endpoint]:
         """Each server's endpoint before it starts: a fixed port, or ``<auto>``."""
         return {name: server.placeholder() for name, server in self.servers.items()}
 
+    def get(self, name: str | None) -> ServerRuntime | None:
+        """The server quark-eval launches for a service.
+
+        Args:
+            name: The service's name; None for a workload that names none.
+
+        Returns:
+            Its server, or None when quark-eval launches none for it.
+        """
+        return self.servers.get(name or "")
+
     def provenance(self, name: str | None) -> dict[str, Any] | None:
-        """How service ``name``'s server ran, or None when quark-eval launched none for it."""
-        server = self.servers.get(name or "")
+        """How service ``name``'s server ran, or None when quark-eval launched none for it; for one
+        that did not start, how it was to run and why it did not (``start_error``)."""
+        if name in self.failures:
+            return self.failures[name].provenance
+        server = self.get(name)
         return server.provenance() if server is not None else None
+
+    def depends_on(self, name: str | None) -> dict[str, dict[str, Any]]:
+        """What a run on service ``name`` records of the services it depends on, directly or
+        through another (``provenance.depends_on``), by name: a launched server's record
+        (:py:meth:`ServerRuntime.provenance`), a checked service's (:py:meth:`ServiceCheck.provenance`),
+        or, for one that was not ready, how it was to run and why it was not (``start_error``).
+        Empty when it depends on nothing."""
+        if name is None or name not in self.order:
+            return {}
+        found: dict[str, dict[str, Any]] = {}
+        for needed in self._graph.needs(name):
+            if needed in self.failures:
+                found[needed] = self.failures[needed].provenance
+            elif needed in self.servers:
+                found[needed] = self.servers[needed].provenance()
+            elif needed in self.checks:
+                found[needed] = self.checks[needed].provenance()
+        return found
+
+    def depends_on_servers(self, name: str | None) -> list[ServerRuntime]:
+        """The launched servers service ``name`` depends on, directly or through another, in the
+        order they start."""
+        if name is None or name not in self.order:
+            return []
+        return [self.servers[needed] for needed in self._graph.needs(name) if needed in self.servers]
 
     def pin(self, name: str | None) -> Pin | None:
         """How service ``name``'s server is pinned (:py:meth:`ServerRuntime.pin`), or None when
@@ -870,12 +1247,55 @@ class LaunchedServers:
 
     def check_static(self) -> list[QuarkEvalWarning]:
         """What each server's :py:meth:`ServerRuntime.check_static` and
-        :py:meth:`ServerRuntime.exposure_warnings` say; the first error wins."""
-        return [
+        :py:meth:`ServerRuntime.exposure_warnings` say, and each server that ignores an engine
+        interpreter variable another server of the run uses (:py:meth:`check_interpreter_overrides`);
+        the first error wins."""
+        found = [
             warning
             for server in self.servers.values()
             for warning in (*server.check_static(), *server.exposure_warnings())
         ]
+        for server, (var, why), users in self._ignored_overrides():
+            if users:
+                found.append(
+                    ServerWarning(
+                        f"server '{server.name}': {var} does not apply to it: {why}. It applies to "
+                        f"{', '.join(repr(user) for user in users)} (runtime.kind: subprocess), run as a process here."
+                    )
+                )
+        return found
+
+    def check_interpreter_overrides(self) -> None:
+        """Refuse an engine's ``QUARK_EVAL_<ENGINE>_PYTHON`` that no server of the run uses: every
+        server of that engine runs from an image (:py:meth:`ServerRuntime.ignored_override`), so it
+        would change nothing. When another server of that engine runs from it, the variable has an
+        effect, and the servers that ignore it are warned about instead (:py:meth:`check_static`).
+
+        Raises:
+            ValueError: naming the server, the variable and what to do.
+        """
+        for server, (var, why), users in self._ignored_overrides():
+            if not users:
+                raise ValueError(
+                    f"server '{server.name}': {var} is set, but {why}: {var} applies to runtime.kind: "
+                    "subprocess only. Unset it."
+                )
+
+    def _ignored_overrides(self) -> list[tuple[ServerRuntime, tuple[str, str], list[str]]]:
+        """Each server that ignores its engine's interpreter variable, set for this run, with the
+        names of the servers of that engine that run from it."""
+        found = []
+        for server in self.servers.values():
+            ignored = server.ignored_override()
+            if ignored is None:
+                continue
+            users = [
+                other.name
+                for other in self.servers.values()
+                if other.engine.type == server.engine.type and other.ignored_override() is None
+            ]
+            found.append((server, ignored, users))
+        return found
 
     def unmanaged_interpreters(self) -> dict[str, str]:
         """The interpreters of the user's own that replace a server's managed environment, by
@@ -887,43 +1307,67 @@ class LaunchedServers:
                 found[server.engine.type] = str(ran_from.python)
         return found
 
+    def planned(self) -> PlannedServers:
+        """How each server would start, now: the frozen ``Plan.servers``; starts nothing."""
+        return PlannedServers(
+            dataclasses.replace(server.planned(), dependency_only=name in self.dependency_only)
+            for name, server in self.servers.items()
+        )
+
     def commands(self) -> str:
-        """How each server would be launched, as the dry-run text shows it."""
-        lines = []
-        for name, server in self.servers.items():
-            port: int | str = server.fixed_port or "<auto>"
-            runtime = getattr(server.service.runtime, "kind", "?")
-            lines.append(f"\n── dry-run: server '{name}' (engine.type={server.engine.type}, runtime.kind={runtime}) ──")
-            env = getattr(server.service.runtime, "env", {})
-            if env:
-                lines.append(f"  env: {' '.join(f'{k}={_mask(k, v)}' for k, v in env.items())}")
-            lines += [f"  {key}: {value}" for key, value in server.describe().items()]
-            lines.append(f"  start: {' '.join(server.command(port))}")
-            probe = server.server.probe(server.base(port), server.engine)
-            lines.append(f"  ready: {probe} (timeout {server.engine.startup_timeout:g}s after the launch)")
-            lines.append(
-                f"  then: GET {server.base(port)}{server.server.models_path} must list "
-                f"{server.server.served_name(server.engine)!r}"
-            )
-            lines.append(f"  log: {server.log_path}")
-        return "\n".join(lines)
+        """How each server would be launched, as the dry-run text shows it: the servers in
+        topological order, which a first line states when there is more than one."""
+        return self.planned().commands()
 
     def __enter__(self) -> dict[str, Endpoint]:
         endpoints: dict[str, Endpoint] = {}
-        self._catch_sigterm()
+        self._catch_stop_signals()
         try:
-            for name, server in self.servers.items():
+            for name in self.order:
+                if name in self.checks:
+                    self._check(self.checks[name])
+                    continue
+                server = self.servers[name]
+                if name in self.failures:  # could not be prepared: not started
+                    continue
+                if self._dependency_failed(name):  # a service it depends on is not ready: not started
+                    continue
                 self._started.append(server)  # before start(): one interrupted mid-startup is stopped too
-                log.info("starting server '%s' (log: %s)", name, server.log_path)
+                only = " (dependency only: no workload uses it)" if name in self.dependency_only else ""
+                log.info("starting server '%s'%s (log: %s)", name, only, server.log_path)
                 try:
                     endpoints[name] = server.start()
                 except (RuntimeError, OSError) as exc:  # TimeoutError is an OSError
-                    raise ServerStartError(_named(name, exc)) from exc
+                    if not self.keep_going:
+                        raise ServerStartError(_named(name, exc)) from exc
+                    self._failed(server, exc)
+                    continue
                 log.info("server '%s' is ready at %s", name, endpoints[name].where())
         except BaseException:
             self.stop()
             raise
         return endpoints
+
+    def _check(self, check: ServiceCheck) -> None:
+        """Make sure ``check``, a service quark-eval does not launch, is ready: every service it
+        depends on is, and, when another service depends on it, it answers its health path (checked
+        once). With ``keep_going`` one that is not is recorded in :py:attr:`failures`.
+
+        Raises:
+            ServerStartError: when it is not ready, without ``keep_going``.
+        """
+        if self._dependency_failed(check.name):
+            return
+        try:
+            check.check()
+        except RuntimeError as exc:
+            if not self.keep_going:
+                raise ServerStartError(f"service '{check.name}' is not ready: {exc}") from exc
+            self.failures[check.name] = failure = ServerStartFailure.of_check(check, exc)
+            log.warning("%s; the services and workloads that depend on it fail, the others still run", failure)
+            return
+        if check.checked:
+            log.info("service '%s' is ready (%s)", check.name, check.health_url)
 
     def __exit__(
         self,
@@ -933,9 +1377,33 @@ class LaunchedServers:
     ) -> None:
         self.stop()
 
+    def _dependency_failed(self, name: str) -> bool:
+        """With ``keep_going``, whether a service ``name`` ``depends_on`` is not ready (a server
+        that could not be prepared or did not start, a service that failed its check); if so
+        ``name`` is recorded in :py:attr:`failures` as not started, naming it. The services are in
+        topological order, so its dependencies were tried before it."""
+        node = self.servers.get(name) or self.checks[name]
+        failed = [needed for needed in node.service.depends_on if needed in self.failures]
+        if not failed:
+            return False
+        why = self.failures[failed[0]].reason
+        exc = ServerStartError(f"its dependency, service '{failed[0]}', is not ready: {why}")
+        if isinstance(node, ServiceCheck):
+            failure = ServerStartFailure.of_check(node, exc).waited_for(failed[0])
+        else:
+            failure = ServerStartFailure.of(node, exc).waited_for(failed[0])
+        self.failures[name] = failure
+        log.warning("%s; its workloads fail, the others still run", failure)
+        return True
+
+    def _failed(self, server: ServerRuntime, exc: BaseException) -> None:
+        """Record ``server``, which could not be prepared or did not start, and go on (``keep_going``)."""
+        self.failures[server.name] = failure = ServerStartFailure.of(server, exc)
+        log.warning("%s; its workloads fail, the others still run", failure)
+
     def stop(self) -> None:
         """Stop every started server, the last started first; one that fails to stop never keeps
-        the others up. A Ctrl-C or SIGTERM while stopping is raised once all of them are down,
+        the others up. A Ctrl-C, SIGTERM or SIGHUP while stopping is raised once all of them are down,
         and so are the ``ServerWarning``s of those that failed to (an error under ``-W error``)."""
         interrupted: BaseException | None = None
         failed: list[str] = []
@@ -949,7 +1417,7 @@ class LaunchedServers:
                 except Exception as exc:  # keep going: the rest still hold GPUs
                     failed.append(f"stopping server '{server.name}' failed: {exc}")
         finally:
-            self._restore_sigterm()
+            self._restore_stop_signals()
         if interrupted is not None:
             raise interrupted
         for message in failed:
@@ -957,52 +1425,55 @@ class LaunchedServers:
 
     @classmethod
     @contextlib.contextmanager
-    def _unwinding_on_sigterm(cls) -> Iterator[None]:
-        """While inside, a SIGTERM to quark-eval unwinds the run like a Ctrl-C, as
-        ``SystemExit(143)``: by default Python dies on it at once, and what it started in another
-        session (a venv build, an image pull, the docker CLI, the container the daemon owns) would
-        outlive it, still writing into the venv cache or holding the GPUs. The run enters it before
-        it prepares anything, whenever it launches servers; entering the servers nests inside it.
-        Re-entrant: the handler before the outermost entry is restored when that one exits. Only in
-        the main thread, which alone may set handlers, and not when SIGTERM is ignored. Private:
-        termination handling per OS belongs to ``Host`` (broker design, section 6.2)."""
-        cls._enter_sigterm()
+    def _unwinding_on_stop_signals(cls) -> Iterator[None]:
+        """While inside, each of the host's stop signals (``Host.stop_signals``: SIGTERM, and on
+        POSIX SIGHUP from a closed terminal or a dropped SSH session) unwinds the run like a Ctrl-C,
+        as ``SystemExit(128 + signum)`` (143, 129): by default Python dies on them at once, and what
+        it started in another session (a venv build, an image pull, the docker CLI, the container the
+        daemon owns) would outlive it, still writing into the venv cache or holding the GPUs. The run
+        enters it before it prepares anything, whenever it launches servers; entering the servers
+        nests inside it. Re-entrant: the handlers before the outermost entry are restored when that
+        one exits. Only in the main thread, which alone may set handlers, and not for a signal that
+        is ignored (``nohup`` ignores SIGHUP: the run goes on). Private: termination handling per OS
+        belongs to ``Host`` (broker design, section 6.2)."""
+        cls._enter_stop_signals()
         try:
             yield
         finally:
-            cls._exit_sigterm()
+            cls._exit_stop_signals()
 
-    def _catch_sigterm(self) -> None:
-        """Hold a level of :py:meth:`_unwinding_on_sigterm` while the servers are up."""
+    def _catch_stop_signals(self) -> None:
+        """Hold a level of :py:meth:`_unwinding_on_stop_signals` while the servers are up."""
         if not self._unwinding:
-            self._enter_sigterm()
+            self._enter_stop_signals()
             self._unwinding = True
 
-    def _restore_sigterm(self) -> None:
+    def _restore_stop_signals(self) -> None:
         if self._unwinding:
             self._unwinding = False
-            self._exit_sigterm()
+            self._exit_stop_signals()
 
     @staticmethod  # the state is LaunchedServers', never a subclass's copy
-    def _enter_sigterm() -> None:
+    def _enter_stop_signals() -> None:
         if threading.current_thread() is not threading.main_thread():
             return
-        if LaunchedServers._sigterm_depth == 0:
-            previous = signal.getsignal(signal.SIGTERM)
-            LaunchedServers._sigterm_installed = previous is not signal.SIG_IGN
-            if LaunchedServers._sigterm_installed:
-                LaunchedServers._sigterm_previous = previous
-                signal.signal(signal.SIGTERM, _terminated)
-        LaunchedServers._sigterm_depth += 1
+        if LaunchedServers._stop_depth == 0:
+            for signum in Host.current().stop_signals:
+                previous = signal.getsignal(signum)
+                if previous is not signal.SIG_IGN:
+                    LaunchedServers._stop_previous[signum] = previous
+                    signal.signal(signum, _terminated)
+        LaunchedServers._stop_depth += 1
 
     @staticmethod
-    def _exit_sigterm() -> None:
-        if threading.current_thread() is not threading.main_thread() or LaunchedServers._sigterm_depth == 0:
+    def _exit_stop_signals() -> None:
+        if threading.current_thread() is not threading.main_thread() or LaunchedServers._stop_depth == 0:
             return
-        LaunchedServers._sigterm_depth -= 1
-        if LaunchedServers._sigterm_depth == 0 and LaunchedServers._sigterm_installed:
-            signal.signal(signal.SIGTERM, LaunchedServers._sigterm_previous)
-            LaunchedServers._sigterm_previous, LaunchedServers._sigterm_installed = None, False
+        LaunchedServers._stop_depth -= 1
+        if LaunchedServers._stop_depth == 0:
+            while LaunchedServers._stop_previous:
+                signum, previous = LaunchedServers._stop_previous.popitem()
+                signal.signal(signum, previous)
 
 
 def _terminated(signum: int, frame: Any) -> None:
@@ -1014,10 +1485,6 @@ def _named(name: str, exc: BaseException) -> str:
     message = str(exc)
     prefix = f"server '{name}'"
     return message if message.startswith(prefix) else f"{prefix}: {message}"
-
-
-def _mask(key: str, value: str) -> str:
-    return "***" if Secrets.env_name(key) else value
 
 
 # The built-in engines and server runtimes register on import. Last, since they subclass the

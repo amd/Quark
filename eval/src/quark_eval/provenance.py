@@ -19,11 +19,15 @@ result records the same things, with no code in the backend or the runtime:
   hold user names, host names and paths (QUARK-1497 is the redaction design).
 
 The run's ``QUARK_EVAL_*`` variables, which configure quark-eval itself, are in the result's
-``config`` (:py:func:`quark_eval_variables`). The machine the run ran on (its OS, CPU, GPUs and
+``config`` (:py:func:`quark_eval_env`). The machine the run ran on (its OS, CPU, GPUs and
 drivers) is in the result's own ``provenance.machine`` (:py:func:`machine`, QUARK-1732).
 
 A component launched from an image (``runtime.kind: docker``) records the image and its digest
 instead, through its runtime's ``versions()``.
+
+Which run it was and when it ran are recorded the same way, by the core (QUARK-1343): one
+``run_id`` for the whole run (:py:func:`new_run_id`), in the result's own ``provenance`` and in
+every run's, and ``timing`` (:py:class:`Timing`), for the whole run and for each workload that ran.
 """
 
 from __future__ import annotations
@@ -33,17 +37,21 @@ import functools
 import logging
 import os
 import threading
+import time
+import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from .envs import Accelerator, InstalledPackages, ProcessEnvironment, Venv
+from .envs import Accelerator, InstalledPackages, ProcessEnvironment, QuarkEvalEnv, Venv
 from .host import Host
 from .overrides import REDACTED, Secrets
 
 if TYPE_CHECKING:
     from .backend import EnvSpec, Invocation
+    from .docker_runtime import DockerImage
 
 log = logging.getLogger("quark_eval")
 
@@ -62,6 +70,12 @@ class RanFrom:
             ``runtime.env``): it wins, so quark-eval's choice under it is not recorded.
         phase_env: What the backend set for each of its phases (the ``Invocation``'s and the
             phase's ``env``), in order; empty for a server.
+        image: The image it ran in, with the image's own ``python`` and packages, for a backend in a
+            container (``workloads[].runtime: {kind: docker}``); None for a process of this machine.
+        environ: The whole environment the process received when it was not this machine's (a
+            container's: ``DockerPhaseRunner.environment``); None for quark-eval's own.
+        labels: The labels its containers carried, which the one that lists what the image has
+            installed carries too.
     """
 
     python: Path
@@ -69,21 +83,36 @@ class RanFrom:
     packages: tuple[str, ...] = ()
     user_env: Mapping[str, str] = field(default_factory=dict)
     phase_env: tuple[Mapping[str, str], ...] = ()
+    image: DockerImage | None = None
+    environ: Mapping[str, str] | None = None
+    labels: Mapping[str, str] | None = None
 
     MODEL_STACK: ClassVar[tuple[str, ...]] = ("torch", "transformers")
     """Recorded with a component's own packages when it has them: the libraries most results
     depend on beneath the evaluator or the engine. Everything else is in the installed list."""
 
     @classmethod
-    def backend(cls, env: EnvSpec, user_env: Mapping[str, str], inv: Invocation) -> RanFrom:
+    def backend(
+        cls,
+        env: EnvSpec,
+        user_env: Mapping[str, str],
+        inv: Invocation,
+        image: DockerImage | None = None,
+        environ: Mapping[str, str] | None = None,
+        labels: Mapping[str, str] | None = None,
+    ) -> RanFrom:
         """What a workload's backend ran from: its interpreter (``env``), the ``env`` its workload
-        set (``user_env``), and what its invocation set for each phase."""
+        set (``user_env``), what its invocation set for each phase, and for one in a container its
+        ``image`` and the ``environ`` the container got."""
         return cls(
             python=env.python,
             venv=env.managed_venv,
             packages=env.packages,
             user_env=dict(user_env),
             phase_env=tuple({**inv.env, **phase.env} for phase in inv.phases),
+            image=image,
+            environ=None if environ is None else dict(environ),
+            labels=None if labels is None else dict(labels),
         )
 
     @property
@@ -100,8 +129,10 @@ class RanFrom:
         if self.venv is not None:
             found["venv"] = self.venv.path.name
             found["lock_digest"] = self.venv.lock_digest
+        if self.image is not None:
+            found.update(self.image.versions())
         try:
-            listed = InstalledPackages.of(self.python)
+            listed = self.image.installed(self.labels) if self.image is not None else InstalledPackages.of(self.python)
         except RuntimeError as exc:
             log.warning("could not list what %s has installed: %s", self.python, exc)
             found["installed_error"] = str(exc)
@@ -115,11 +146,15 @@ class RanFrom:
             }
             found["installed"] = str(installed)
         process = ProcessEnvironment(venv=self.venv)
-        received = _masked({**process.environ(), **self.user_env})
+        if self.environ is not None:  # a container's: it got what quark-eval passed, not this machine's
+            received = _masked(dict(self.environ))
+            changes = {"set": {k: v for k, v in ProcessEnvironment.SET.items() if k not in self.user_env}}
+        else:
+            received = _masked({**process.environ(), **self.user_env})
+            changes = process.changes(self.user_env)
         environ.parent.mkdir(parents=True, exist_ok=True)
         environ.write_text("".join(f"{k}={v}\n" for k, v in sorted(received.items())), encoding="utf-8")
         found["environ"] = str(environ)
-        changes = process.changes(self.user_env)
         found.update({section: _masked(values) for section, values in changes.items()})
         phases = [_masked({k: v for k, v in env.items() if k not in self.user_env}) for env in self.phase_env]
         if any(phases):
@@ -127,11 +162,49 @@ class RanFrom:
         return found
 
 
-def quark_eval_variables() -> dict[str, str]:
-    """The ``QUARK_EVAL_*`` variables set for this run (the accelerator, the cache, interpreter
-    overrides, ...), secret-named values masked: they configure quark-eval itself, so a result
-    records them with its config."""
-    return _masked({key: value for key, value in sorted(os.environ.items()) if key.startswith("QUARK_EVAL_")})
+def new_run_id() -> str:
+    """A new id for one run (``RunOrchestrator.run``): 32 hex digits, random, so two runs never
+    share one, on one machine or on two. It says which run produced a result and nothing about
+    what was run: ``config_hash`` and ``backend.argv_sha256`` say that, and a re-run of the same
+    config has them unchanged under a new id."""
+    return uuid.uuid4().hex
+
+
+@dataclass(frozen=True)
+class Timing:
+    """When something started (a run, a workload); :py:meth:`finished` is its ``timing`` record.
+
+    Args:
+        started: The time it started, in UTC.
+        clock: The monotonic clock's reading at that time, which the duration is measured from.
+    """
+
+    started: datetime
+    clock: float
+
+    @classmethod
+    def start(cls) -> Timing:
+        """Starting now."""
+        return cls(started=datetime.now(UTC), clock=time.monotonic())
+
+    def finished(self) -> dict[str, Any]:
+        """The record of what finishes now: ``started`` and ``finished``, ISO 8601 in UTC to the
+        second (``2026-11-20T10:02:11+00:00``), and ``duration_seconds``, measured on the monotonic
+        clock so that a clock adjusted while it ran (NTP, a suspended machine) cannot make it
+        wrong or negative. It is therefore not always ``finished - started``."""
+        return {
+            "started": self.started.isoformat(timespec="seconds"),
+            "finished": datetime.now(UTC).isoformat(timespec="seconds"),
+            "duration_seconds": round(time.monotonic() - self.clock, 3),
+        }
+
+
+def quark_eval_env() -> dict[str, str]:
+    """The variables quark-eval reads that are set for this run (``QuarkEvalEnv.READ``: the
+    accelerator, the cache, interpreter overrides), secret-named values masked: they configure
+    quark-eval itself, so a result records them with its config. Another tool's variable with the
+    same prefix (a test harness's ``QUARK_EVAL_E2E_*``) is not quark-eval's, and is not recorded."""
+    return _masked(QuarkEvalEnv.read(os.environ))
 
 
 def machine() -> dict[str, Any]:

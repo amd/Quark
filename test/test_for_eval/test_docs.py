@@ -12,8 +12,11 @@ import pytest
 from quark_eval.backend import BackendArgs
 from quark_eval.backends.bfcl import BfclArgs
 from quark_eval.backends.evalscope import EvalScopeArgs
+from quark_eval.backends.harbor import HarborArgs
 from quark_eval.backends.lmeval import LmEvalArgs
 from quark_eval.backends.nemo import NemoArgs
+from quark_eval.backends.pier import PierArgs
+from quark_eval.backends.swebench import SweBenchArgs
 from quark_eval.registry import BackendRegistry
 
 PAGE = (Path(__file__).parent.parent / "docs" / "source" / "backends.md").read_text()
@@ -28,7 +31,15 @@ def _keys(heading: str) -> set[str]:
 
 @pytest.mark.parametrize(
     ("backend", "schema"),
-    [("lm-eval", LmEvalArgs), ("nemo", NemoArgs), ("bfcl", BfclArgs), ("evalscope", EvalScopeArgs)],
+    [
+        ("lm-eval", LmEvalArgs),
+        ("nemo", NemoArgs),
+        ("bfcl", BfclArgs),
+        ("evalscope", EvalScopeArgs),
+        ("harbor", HarborArgs),
+        ("pier", PierArgs),
+        ("swe-bench", SweBenchArgs),
+    ],
 )
 def test_reference_page_matches_the_schema(backend: str, schema: type[BackendArgs]) -> None:
     assert _keys(f"{backend} args") == set(schema.native_names())

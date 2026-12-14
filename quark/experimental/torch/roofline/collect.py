@@ -203,7 +203,7 @@ def profile_runtime_identity(
             pass
     device = torch.cuda.get_device_properties(0)
     runtime = {
-        "collector_version": 9,
+        "collector_version": 14,
         "framework": "vllm",
         "checkpoint_fingerprint": model_fingerprint(model_path),
         "vllm_version": importlib.metadata.version("vllm"),
@@ -218,6 +218,8 @@ def profile_runtime_identity(
         # Structured fields for validating the captured GPU against the target.
         "device_name": getattr(device, "name", ""),
         "device_arch": getattr(device, "gcnArchName", ""),
+        "device_compute_units": getattr(device, "multi_processor_count", 0),
+        "device_clock_khz": getattr(device, "clock_rate", 0),
     }
     return runtime
 

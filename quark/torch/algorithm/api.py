@@ -59,6 +59,18 @@ PROCESSOR_MAP: dict[str, type[Any]] = {
 }
 
 
+def _get_lazy_processor_map() -> dict[str, type[Any]]:
+    """Processors for :func:`apply_advanced_quant_algo` that cannot be imported at module top.
+
+    ``quark.experimental.torch.autoround`` imports ``quark.torch``, whose ``__init__`` imports this
+    module, so importing it eagerly here is a circular import (see
+    :func:`_get_blockwise_processor_map`).
+    """
+    from quark.experimental.torch.autoround.autoround import AutoRoundQuantProcessor
+
+    return {"autoround": AutoRoundQuantProcessor}
+
+
 def get_processor(name: str) -> type[Any]:
     """Return the processor class that runs the algorithm called ``name``.
 
@@ -68,7 +80,8 @@ def get_processor(name: str) -> type[Any]:
     :param str name: The algorithm name, as it appears in the config's ``name`` field.
     :return: The processor class to instantiate.
     :rtype: type[Any]
-    :raises KeyError: If neither the registry nor ``PROCESSOR_MAP`` knows the name.
+    :raises KeyError: If neither the registry nor ``PROCESSOR_MAP`` (or its lazily imported
+        part) knows the name.
     """
     # Imported lazily: an algorithm module imports the processors this module imports, so a
     # module-level import here risks a cycle.
@@ -80,13 +93,15 @@ def get_processor(name: str) -> type[Any]:
     if ALGORITHM_REGISTRY.resolve(Backend.TORCH, name):
         return ALGORITHM_REGISTRY.get(Backend.TORCH, name)
 
-    return PROCESSOR_MAP[name]
+    if name in PROCESSOR_MAP:
+        return PROCESSOR_MAP[name]
+    return _get_lazy_processor_map()[name]
 
 
 def _selection_check_algorithms() -> list[str]:
     from quark.torch.algorithm.registry import ALGORITHM_REGISTRY
 
-    names = set(PROCESSOR_MAP) | set(ALGORITHM_REGISTRY.get_names(Backend.TORCH))
+    names = set(PROCESSOR_MAP) | set(_get_lazy_processor_map()) | set(ALGORITHM_REGISTRY.get_names(Backend.TORCH))
     return sorted(name for name in names if getattr(get_processor(name), "supports_selection_check", False))
 
 
@@ -208,9 +223,10 @@ def apply_advanced_pruning_algo(
 
 
 def _get_blockwise_processor_map() -> dict[str, type]:
-    """Processors reachable only through :func:`blockwise_tuning_algo` -- NOT the shared
-    ``PROCESSOR_MAP`` that ``apply_advanced_quant_algo`` uses for the standard
-    ``QConfig``/``ModelQuantizer.quantize_model()`` path, which only supplies 3 constructor args.
+    """Processors for :func:`blockwise_tuning_algo`, which takes a separate full-precision model
+    as a fourth constructor argument. The standard ``QConfig``/``ModelQuantizer.quantize_model()``
+    path supplies only 3 and runs AutoRound through ``AutoRoundQuantProcessor`` instead (see
+    :func:`_get_lazy_processor_map`).
 
     ``AutoRoundProcessor`` is imported here, not at module top: ``quark.experimental.torch.
     autoround.wrapper`` imports ``quark.torch.quantization.config.type``, which (via

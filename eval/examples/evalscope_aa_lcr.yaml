@@ -1,0 +1,40 @@
+# AA-LCR (100 questions over long documents) on a served reasoning model, scored by an LLM judge: gpt-5.6-luna
+# on the AMD LLM gateway, reached through a local forwarder on 127.0.0.1:18300 that you start before the run
+# and adds the gateway's key (README.md has one; docs/source/evalscope.md#aa-lcr says what it must do). The key is
+# in no file quark-eval reads.
+# The server needs a max-model-len of the longest prompt (~140k tokens) plus max_tokens (200,000).
+# The settings below are the eval team's AA-LCR v1.1 protocol (16 repeats, 200k tokens), not adapter defaults.
+api_version: quark-eval/v1
+
+services:
+  model:
+    engine:
+      type: api              # serve the model with its reasoning parser, e.g. vllm serve --reasoning-parser <parser>
+      url: http://localhost:8000/v1
+      id: MiniMax-M3.1-Flash # the served model name; sent as evalscope --model
+
+output_dir: ./results/evalscope_aa_lcr
+
+workloads:
+  - backend: evalscope
+    runtime: { kind: subprocess }
+    service: model
+    tasks: [aa_lcr]
+    args:
+      dataset-hub: huggingface
+      dataset-args:
+        aa_lcr: { hf_dataset_revision: 9a77ef56b717057ade24ceab4d273712a0b4f19e }   # AA-LCR v1.1
+      repeats: 16            # mean@16
+      eval-batch-size: 64    # long prompts: lower it if the server's KV cache preempts requests
+      generation-config:     # the model card's sampling: replace temperature / top_p with the served model's
+        temperature: 1.0
+        top_p: 0.95
+        max_tokens: 200000
+        timeout: 43200       # seconds per request
+        stream: true
+      judge:                 # EvalScope's --judge; the forwarder adds the gateway's key, so no api_key_env here
+        strategy: llm        # every answer goes to the judge
+        models:
+          - model_id: gpt-5.6-luna
+            api_url: http://127.0.0.1:18300/v1
+            generation_config: { reasoning_effort: medium, max_completion_tokens: 4096, timeout: 7200 }

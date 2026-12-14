@@ -24,6 +24,11 @@ from quark.torch.quantization.config.template import (
     PTPCFP8Scheme,
 )
 
+from .hardware import ALL_QUANT_MODES as ALL_QUANT_MODES
+from .hardware import QuantMode as QuantMode
+from .hardware import get_hardware_info
+from .hardware import get_supported_schemes as get_supported_schemes
+
 # =============================================================================
 # Enums
 # =============================================================================
@@ -72,19 +77,15 @@ class MetricType(Enum):
 # For layer partitions this means following the original model path (which may be
 # pre-quantized FP8). For kv_cache/attention this means "do not quantize" and
 # therefore stay in bf16.
-QuantMode = Literal["native", "fp8", "ptpc_fp8", "mxfp4", "mxfp4_fp8", "mxfp6_e2m3"]
 OutputQuantMode = Literal["native", "fp8"]
 
 # =============================================================================
 # Hardware Support
 # =============================================================================
 HARDWARE_SCHEMES: dict[HardwareTarget, list[QuantMode]] = {
-    HardwareTarget.MI300: ["native", "fp8", "ptpc_fp8"],
-    HardwareTarget.MI325: ["native", "fp8", "ptpc_fp8"],
-    HardwareTarget.MI355: ["native", "fp8", "ptpc_fp8", "mxfp4", "mxfp4_fp8", "mxfp6_e2m3"],
+    hardware: get_supported_schemes(hardware) for hardware in HardwareTarget
 }
 
-ALL_QUANT_MODES: list[QuantMode] = ["native", "fp8", "ptpc_fp8", "mxfp4", "mxfp4_fp8", "mxfp6_e2m3"]
 KV_CACHE_MODES: list[OutputQuantMode] = ["native", "fp8"]
 ATTENTION_MODES: list[OutputQuantMode] = [
     "native"
@@ -100,15 +101,6 @@ def normalize_quant_mode(mode: str | None) -> str:
 
 def is_native_mode(mode: str | None) -> bool:
     return normalize_quant_mode(mode) == "native"
-
-
-def get_supported_schemes(hardware: HardwareTarget | str | None) -> list[QuantMode]:
-    """Get supported quantization schemes for hardware target."""
-    if hardware is None:
-        return ALL_QUANT_MODES
-    if isinstance(hardware, str):
-        hardware = HardwareTarget(hardware.lower())
-    return HARDWARE_SCHEMES.get(hardware, ALL_QUANT_MODES)
 
 
 # =============================================================================
@@ -197,6 +189,24 @@ ATTENTION_SENSITIVITY: int = 2
 #           "shared_expert_mode": "native",
 #           "kv_cache_mode": "native", "attention_mode": "native"}
 QuantConfig = dict[str, str]
+
+
+def normalize_initial_config(config: QuantConfig) -> QuantConfig:
+    """Validate and copy a complete canonical module recipe for the first trial."""
+    if not isinstance(config, dict) or not config:
+        raise ValueError("initial_config must be a nonempty dictionary of partition modes")
+    allowed_modes = {"kv_cache_mode": KV_CACHE_MODES, "attention_mode": ATTENTION_MODES}
+    allowed_keys = {f"{partition}_mode" for partition in DEFAULT_PARTITION_SENSITIVITY}
+    allowed_keys.update(allowed_modes)
+    normalized = {}
+    for key, mode in config.items():
+        if key not in allowed_keys or not isinstance(mode, str):
+            raise ValueError(f"initial_config has an invalid partition mode: {key}={mode!r}")
+        mode = normalize_quant_mode(mode)
+        if mode not in allowed_modes.get(key, ALL_QUANT_MODES):
+            raise ValueError(f"initial_config has an unsupported mode: {key}={mode!r}")
+        normalized[key] = mode
+    return normalized
 
 
 def create_quant_config(
@@ -297,7 +307,7 @@ class ModuleSearchConfig:
     attention_sensitivity: int = ATTENTION_SENSITIVITY
 
     # Restrict which modes are searched for layer partitions (self_attn, dense_mlp, etc.).
-    # None = all modes supported by hardware target.
+    # None = the default hardware-supported subset, excluding MXFP6.
     # Example: ["native", "ptpc_fp8", "mxfp4"] to search only those three.
     layer_modes: list[str] | None = None
     kv_cache_modes: list[str] | None = None  # None = KV_CACHE_MODES; ["native"] = no kv cache quant
@@ -370,6 +380,9 @@ class MixPrecisionConfig:
         max_configs: Maximum configs to evaluate after scoring the complete search
             space (None = no candidate limit). Lower-score candidates may remain
             untested once the search has switched to higher scores.
+        initial_config: Complete module recipe to evaluate first, counting toward
+            max_configs. It must belong to the generated, export-compatible search
+            space. Omit it to use the hardware starting policy.
         early_stop: Stop when the accuracy frontier is reached. Defaults to False.
         file2file_quantization: Restrict search to calibration-free configurations
             that can be exported with file-to-file quantization.
@@ -420,6 +433,7 @@ class MixPrecisionConfig:
     early_stop: bool = False
     seed: int = 42
     search_modes: list[str] | None = None
+    initial_config: QuantConfig | None = field(default=None, kw_only=True)
     kv_cache_quant: bool = False
     file2file_quantization: bool = False
     hf_trust_remote_code: bool = True
@@ -440,7 +454,9 @@ class MixPrecisionConfig:
         if isinstance(self.granularity, str):
             self.granularity = SearchGranularity(self.granularity.lower())
         if isinstance(self.hardware, str):
-            self.hardware = HardwareTarget(self.hardware.lower())
+            self.hardware = HardwareTarget(get_hardware_info(self.hardware).quantization_target)
+        if self.initial_config is not None:
+            self.initial_config = normalize_initial_config(self.initial_config)
         if self.roofline_method not in ("op_roofline", "profile_roofline"):
             raise ValueError("roofline_method must be op_roofline or profile_roofline")
         if self.roofline_kv_analysis_provider is not None:

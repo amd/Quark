@@ -6,15 +6,10 @@ names, and the design root is the one the design review skill names."""
 
 from __future__ import annotations
 
-import sys
+import tomllib
 from pathlib import Path
 
 import yaml
-
-if sys.version_info >= (3, 11):
-    import tomllib
-else:  # Python 3.10, as quark_eval.envs reads locks there
-    import tomli as tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = yaml.safe_load((ROOT / "qlore.yaml").read_text(encoding="utf-8"))

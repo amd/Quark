@@ -85,7 +85,9 @@ class ModelPostProcessor:
         If `weight_format=fake_quantized"` high precision parameters and original modules are kept.
 
         Pre-quantized linears (FP8Linear, compressed-tensors quantized linear) that were NOT quantized by Quark
-        (e.g., in ignore list) will be dequantized to nn.Linear for export compatibility.
+        are left untouched when no Quark ``QConfig`` is present (``--skip_quantization``). With a config,
+        ``keep_prequantized_layers=True`` rewraps them as ``QParamsLinear`` and ``False`` dequantizes them to
+        ``nn.Linear``.
         """
         logger.info("Model post process start.")
         adapter = getattr(self._model, "_quark_hf_per_block", None)
@@ -98,7 +100,11 @@ class ModelPostProcessor:
             return self._model
         logger.info("Simplifying quantized operators...")
 
-        if getattr(self._quantization_config, "keep_prequantized_layers", False):
+        # No QConfig means quantization was skipped. Do not dequantize loaded FP8/MX layers and do not
+        # rewrap them as QParamsLinear; their source weights and scales stay on the module.
+        if self._quantization_config is None:
+            logger.info("No quantization config; leaving pre-quantized layers unchanged.")
+        elif self._quantization_config.keep_prequantized_layers:
             preserve_prequantized_layers(
                 model=self._model,
                 custom_mode=self.custom_mode,

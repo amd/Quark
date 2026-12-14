@@ -7,6 +7,7 @@
 import builtins
 import importlib.util
 import os
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -21,6 +22,8 @@ from quark.common.utils.import_utils import (
 from quark.common.utils.testing_utils import torch_device
 from quark.torch.export.nn.modules.qparamslinear import QParamsLinear
 from quark.torch.export.prequantized_config_converter import convert_prequantized_module_to_quark_config
+from quark.torch.quantization.config.algo_configs import GPTQ_MAP
+from quark.torch.quantization.config.template import LLMTemplate, rewrite_expert_modules_for_fused
 from quark.torch.quantization.inverse_quantizer import create_inverse_quantizer, is_prequantized_linear
 from quark.torch.utils.llm import preprocess_for_quantization
 from quark.torch.utils.llm.module_replacement import quark_experts
@@ -140,20 +143,67 @@ def test_prepare_for_moe_quant_logs_deprecation_and_uses_legacy_path(monkeypatch
     assert "preprocess_for_quantization" in warning_messages[0]
 
 
-def test_preprocess_keeps_packed_experts_when_fused_moe_algo_is_enabled(monkeypatch):
-    monkeypatch.setattr(model_preparation, "QUARK_FUSED_MOE_ALGO", True)
-    monkeypatch.setattr(
-        model_preparation,
-        "_prepare_for_moe_quant",
-        lambda *_args, **_kwargs: pytest.fail("fused experts must not use the transformers v5 preprocess path"),
-    )
-    monkeypatch.setattr(
-        model_preparation,
-        "_legacy_prepare_for_moe_quant",
-        lambda *_args, **_kwargs: pytest.fail("fused experts must not use the legacy preprocess path"),
-    )
+def _split_calls(monkeypatch) -> list[nn.Module]:
+    calls: list[nn.Module] = []
+    monkeypatch.setattr(model_preparation, "_prepare_for_moe_quant", lambda model, reload: calls.append(model))
+    monkeypatch.setattr(model_preparation, "_legacy_prepare_for_moe_quant", lambda model, reload: calls.append(model))
+    return calls
 
-    preprocess_for_quantization(nn.Linear(2, 2))
+
+class _PackedExperts(nn.Module):
+    pass
+
+
+def _moe_model(monkeypatch, model_type: str, packed: bool = True) -> nn.Module:
+    monkeypatch.setattr(model_preparation, "_PACKED_EXPERTS_CLASSES", (_PackedExperts,))
+    model = nn.Sequential(nn.Linear(2, 2), *([_PackedExperts()] if packed else []))
+    model.config = SimpleNamespace(model_type=model_type)
+    return model
+
+
+@pytest.mark.parametrize("model_type", ["gemma4", "deepseek_v3"])
+def test_preprocess_keeps_the_packed_experts_for_the_gptq_family(monkeypatch, model_type):
+    calls = _split_calls(monkeypatch)
+    model = _moe_model(monkeypatch, model_type)
+    quant_config = LLMTemplate.get(model_type).get_config(scheme="mxfp4_weight_only", algorithm=["gptq"])
+    unfused = list(quant_config.algo_config[0].inside_layer_modules)
+    preprocess_for_quantization(model, quant_config=quant_config)
+    assert calls == []
+    assert quant_config.algo_config[0].inside_layer_modules == rewrite_expert_modules_for_fused(unfused)
+    assert any(module.endswith("experts.gate_up_proj") for module in quant_config.algo_config[0].inside_layer_modules)
+    assert model._quark_preprocessed
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "no_config",
+        "awq_gptq",
+        "per_expert_exclude",
+        "projection_exclude",
+        "no_modules",
+        "unfused_env",
+        "no_packed_experts",
+    ],
+)
+def test_preprocess_splits_the_experts_when_they_cannot_stay_packed(monkeypatch, case):
+    calls = _split_calls(monkeypatch)
+    if case == "unfused_env":
+        monkeypatch.setattr(model_preparation, "QUARK_UNFUSED_MOE_ALGO", True)
+    kwargs = {
+        "awq_gptq": {"algorithm": ["awq", "gptq"]},
+        "per_expert_exclude": {"exclude_layers": ["lm_head", "*.experts.0.*"]},
+        # Packed experts have no `down_proj` module of their own, so this would match nothing.
+        "projection_exclude": {"exclude_layers": ["lm_head", "*.down_proj"]},
+        "no_modules": {"algo_configs": {"gptq": replace(GPTQ_MAP["gemma4"], inside_layer_modules=None)}},
+    }.get(case, {})
+    quant_config = LLMTemplate.get("gemma4").get_config(scheme="mxfp4_weight_only", **{"algorithm": ["gptq"], **kwargs})
+    algo_config = list(quant_config.algo_config)
+    # Experts that are linears already (remote-code DeepSeek-MoE), and transformers < 5.
+    model = _moe_model(monkeypatch, "gemma4", packed=case != "no_packed_experts")
+    preprocess_for_quantization(model, quant_config=None if case == "no_config" else quant_config)
+    assert calls == [model]
+    assert quant_config.algo_config == algo_config
 
 
 @pytest.mark.skipif(
@@ -364,6 +414,51 @@ class TestFP8ExpertsPreprocess:
             experts.down_proj.copy_(torch.randn_like(experts.down_proj, dtype=torch.float32).to(torch.float8_e4m3fn))
             experts.down_proj_scale_inv.uniform_(0.5, 1.5)
         return experts
+
+    def test_fp8_experts_become_packed_bf16_experts_for_gptq(self, monkeypatch):
+        """Under GPTQ the FP8 experts of a model with a packed modeling file become its packed class,
+        holding the block-dequantized bf16 weights, instead of being split."""
+
+        class _PackedBF16Experts(nn.Module):
+            def __init__(self, config):
+                super().__init__()
+                self.config = config
+
+        class _MoEBlock(nn.Module):
+            def __init__(self, experts):
+                super().__init__()
+                self.experts = experts
+
+        calls = _split_calls(monkeypatch)
+        experts = self._build_fp8_experts()
+        expected = {
+            name: torch.stack(
+                [
+                    torch.ops.quark.dequantize_fp8_per_block(
+                        getattr(experts, name)[i], getattr(experts, f"{name}_scale_inv")[i], [32, 32]
+                    )
+                    for i in range(experts.num_experts)
+                ]
+            ).to(torch.bfloat16)
+            for name in ("gate_up_proj", "down_proj")
+        }
+        monkeypatch.setattr(model_preparation, "_PACKED_EXPERTS_CLASSES", (_PackedBF16Experts,))
+        model = nn.Sequential(_MoEBlock(experts))
+        model.config = SimpleNamespace(model_type="deepseek_v3")
+        quant_config = LLMTemplate.get("deepseek_v3").get_config(scheme="int4_wo_128", algorithm=["gptq"])
+
+        preprocess_for_quantization(model, quant_config=quant_config)
+
+        packed = model[0].experts
+        assert isinstance(packed, _PackedBF16Experts)
+        assert calls == []
+        for name, value in expected.items():
+            param = getattr(packed, name)
+            assert param.dtype == torch.bfloat16
+            assert torch.equal(param.data, value)
+        assert any(
+            module.endswith("experts.gate_up_proj") for module in quant_config.algo_config[0].inside_layer_modules
+        )
 
     def test_fp8_experts_is_registered(self):
         assert FP8Experts in PREPROCESS_REGISTRY, (

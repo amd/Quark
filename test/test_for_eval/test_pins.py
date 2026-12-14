@@ -16,7 +16,7 @@ from pydantic import ValidationError
 
 from quark_eval import envs
 from quark_eval.backend import BackendAdapter, Capabilities, EnvSpec, Invocation, Phase
-from quark_eval.config import EvalRequest, ServiceConfig
+from quark_eval.config import EvalRequest, ServiceConfig, SubprocessRuntimeSpec
 from quark_eval.docker_runtime import DockerRuntime
 from quark_eval.errors import PinError
 from quark_eval.extensions import ExtensionManifest
@@ -328,7 +328,9 @@ def _every_backend():
 def test_every_built_in_backend_declares_exactly_the_layers_it_uses(name, tmp_path):
     adapter = BackendRegistry().resolve(name)
     service = ServiceConfig(engine={"type": "api", "url": "http://127.0.0.1:8000/v1", "id": "m"})
-    request = EvalRequest.for_backend(name, ["t"], service=service, output_dir=str(tmp_path / "out"))
+    request = EvalRequest.for_backend(
+        name, ["t"], service=service, output_dir=str(tmp_path / "out"), runtime=SubprocessRuntimeSpec()
+    )
     wl = request.workloads[0]
     declared = adapter.declared_pins(request, wl)
     assert set(declared) == set(adapter.layers) <= Layer.backend_layers()
@@ -346,6 +348,7 @@ def test_bfcl_pins_its_data_by_the_lock_its_data_ships_in_and_the_others_say_the
         ["t"],
         service=ServiceConfig(engine={"type": "api", "url": "http://h/v1", "id": "m"}),
         output_dir=str(tmp_path),
+        runtime=SubprocessRuntimeSpec(),
     )
     registry = BackendRegistry()
     bfcl = registry.resolve("bfcl")
@@ -365,6 +368,7 @@ def test_evalscope_says_which_hub_its_datasets_come_from(tmp_path):
             service=ServiceConfig(engine={"type": "api", "url": "http://h/v1", "id": "m"}),
             args=args,
             output_dir=str(tmp_path),
+            runtime=SubprocessRuntimeSpec(),
         )
         return BackendRegistry().resolve("evalscope").declared_pins(request, request.workloads[0])[Layer.BENCHMARK]
 
@@ -387,7 +391,7 @@ class _Fake(BackendAdapter):
         return EnvSpec(python=Path(sys.executable))
 
     def capabilities(self):
-        return Capabilities(needs_url=False)
+        return Capabilities(creates_containers=False, needs_url=False)
 
     def build_invocation(self, request, wl, workdir):
         return Invocation(phases=[Phase(argv=[sys.executable, "-c", "pass"])], cwd=workdir)
@@ -408,7 +412,7 @@ def _request(tmp_path, **extra):
     return EvalRequest.model_validate(
         {
             "services": {"m": {"engine": {"type": "api", "url": "http://user:pw@127.0.0.1:9/v1?k=v", "id": "tiny"}}},
-            "workloads": [{"backend": "fake", "service": "m", "tasks": ["t"]}],
+            "workloads": [{"runtime": {"kind": "subprocess"}, "backend": "fake", "service": "m", "tasks": ["t"]}],
             "output_dir": str(tmp_path / "out"),
             **extra,
         }
@@ -495,6 +499,14 @@ def test_a_backend_that_declares_other_layers_than_it_returns_is_refused_at_plan
         _orchestrator(backend).plan(_request(tmp_path))
 
 
+def test_a_declared_layer_a_workload_does_not_use_is_none_and_absent_from_the_result(tmp_path):
+    backend = _Fake({Layer.BENCHMARK, Layer.AGENT}, {Layer.BENCHMARK: Pin.ref("ds@1"), Layer.AGENT: None})
+    orchestrator = _orchestrator(backend)
+    plan = orchestrator.plan(_request(tmp_path))
+    assert Layer.AGENT not in plan.workload("fake").pins and Layer.BENCHMARK in plan.workload("fake").pins
+    assert "agent" not in orchestrator.run(plan).run("fake").provenance["pins"]
+
+
 @pytest.mark.parametrize("core_layer", [Layer.HARNESS, Layer.SERVER, Layer.MODEL, Layer.EXTENSIONS])
 def test_a_backend_cannot_declare_a_layer_the_core_records(tmp_path, core_layer):
     backend = _Fake({core_layer}, {core_layer: Pin.unpinned("r")})
@@ -512,7 +524,10 @@ def test_a_backend_that_does_not_declare_layers_is_refused_with_how_to_declare_t
 def test_a_workload_with_no_service_has_only_the_harness_and_the_backends_layers(tmp_path):
     backend = _Fake({Layer.BENCHMARK}, {Layer.BENCHMARK: Pin.unpinned("r")})
     request = EvalRequest.model_validate(
-        {"workloads": [{"backend": "fake", "tasks": ["t"]}], "output_dir": str(tmp_path / "out")}
+        {
+            "workloads": [{"runtime": {"kind": "subprocess"}, "backend": "fake", "tasks": ["t"]}],
+            "output_dir": str(tmp_path / "out"),
+        }
     )
     assert list(_orchestrator(backend).plan(request).workload("fake").pins) == [Layer.HARNESS, Layer.BENCHMARK]
 

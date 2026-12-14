@@ -127,7 +127,7 @@ def detect_mx6_nodes(model: onnx.ModelProto, threshold: float = 0.5) -> list[Any
             if not act_preds:
                 continue
             mx6_ratio = sum(1 for p in act_preds if id(p) in mx6_ids) / len(act_preds)
-            if mx6_ratio >= threshold:
+            if mx6_ratio > threshold:
                 mx6_nodes.append(node)
                 mx6_ids.add(id(node))
                 changed = True

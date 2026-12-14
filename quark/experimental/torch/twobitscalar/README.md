@@ -1,6 +1,6 @@
 # TwoBitScalar: 2-Bit Scalar PTQ
 
-> **Requires Python 3.11–3.13** (matches Quark's `requires-python = ">=3.11,<3.14"`).
+> **Requires Python 3.11–3.14** (matches Quark's `requires-python = ">=3.11,<3.15"`).
 
 ## Overview
 

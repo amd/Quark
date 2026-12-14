@@ -205,7 +205,8 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "performance work after the accuracy gate: off skips throughput and "
             "optimization (default), measure records throughput only, and optimize "
-            "runs TraceLens/GEAK when the target is missed"
+            "runs TraceLens/GEAK when the target is missed; optimize without "
+            "--target-gain uses the accepted roofline prediction"
         ),
     )
     p.add_argument(
@@ -236,6 +237,14 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=43200.0,
         help="wall-clock timeout in seconds for isolated mixed-precision search and export",
+    )
+    p.add_argument(
+        "--initial-search-config",
+        type=json.loads,
+        default=None,
+        metavar="JSON",
+        help="complete module recipe to evaluate first, included in --max-search-candidates; "
+        "must belong to the generated, export-compatible search space",
     )
     p.add_argument(
         "--baseline-floor",
@@ -282,8 +291,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--roofline-method",
         choices=["op_roofline", "profile_roofline"],
-        default="op_roofline",
-        help="Mixed-precision candidate scoring method (default: op_roofline).",
+        default=None,
+        help="Mixed-precision candidate scoring method (default: profile_roofline for vLLM, op_roofline for Atom).",
     )
     p.add_argument(
         "--layer-precision-candidates",
@@ -292,10 +301,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="MODE",
         help="mix_precision_search: quantization modes to search for attention/MLP layers "
-        "(e.g. native fp8 ptpc_fp8 mxfp4 mxfp4_fp8). "
+        "(e.g. native fp8 ptpc_fp8 mxfp4 mxfp4_fp8 mxfp6_e2m3). "
         "The native mode is always included as the mixed-precision fallback. "
-        "Default (omit): auto = every scheme the GPU supports except mxfp6_e2m3 "
-        "(gfx942: native/fp8/ptpc_fp8; gfx950: + mxfp4/mxfp4_fp8).",
+        "Default (omit): native ptpc_fp8 mxfp4 on mi350x/mi355x; "
+        "native fp8 ptpc_fp8 on mi300x/mi325x.",
     )
     p.add_argument(
         "--kv-cache-precision-candidates",
@@ -335,6 +344,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         help="Native vLLM engine option shared by search and vLLM inference (repeatable). "
+        "Profiler-config options apply only to profiling and preserve search/accuracy/throughput evidence. "
         "Server options are not supported; set the profiling server port with --server-port. "
         "For model-repository code, use --vllm-extra-arg=--trust-remote-code (default: disabled).",
     )
@@ -476,10 +486,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--kernel-optimizer",
         choices=["geak", "claude"],
-        default="geak",
-        help="optimizer for each ranked kernel with --geak-mode kernel: GEAK's kernel_workflow, or one Claude "
-        "Code session that writes its own harness against a pristine copy of the kernel; --geak-timeout bounds "
-        "either",
+        default=None,
+        help="optimizer for each ranked kernel with --geak-mode kernel: one Claude Code session that writes its "
+        "own harness against a pristine copy of the kernel (claude, the default), or GEAK's kernel_workflow "
+        "(geak); --geak-timeout bounds either",
     )
     p.add_argument(
         "--kernel-optimizer-model",
@@ -528,6 +538,10 @@ def _restore_compatibility_request(parser: argparse.ArgumentParser, argv: list[s
     if checkpoint and "kernel_fusion" not in supplied:
         spec = dataclasses.replace(
             spec, kernel_fusion=bool((checkpoint.state.get("run_spec") or {}).get("kernel_fusion", False))
+        )
+    if checkpoint and "initial_search_config" not in supplied:
+        spec = dataclasses.replace(
+            spec, initial_search_config=(checkpoint.state.get("run_spec") or {}).get("initial_search_config")
         )
     if not spec.retry_compatibility:
         return (
@@ -827,6 +841,7 @@ def main(argv: list[str] | None = None) -> int:
                 "bench_concurrency",
                 *(action.dest for action in parser._actions if action.dest.startswith(("search_", "eval_"))),
                 "max_search_candidates",
+                "initial_search_config",
                 "layer_precision_candidates",
                 "kv_cache_precision_candidates",
             }

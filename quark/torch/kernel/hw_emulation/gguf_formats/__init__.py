@@ -10,6 +10,7 @@ from quark.torch.kernel.hw_emulation.gguf_formats.iq2_xs import IQ2_XS
 from quark.torch.kernel.hw_emulation.gguf_formats.iq2_xxs import IQ2_XXS
 from quark.torch.kernel.hw_emulation.gguf_formats.iq4_nl import IQ4_NL
 from quark.torch.kernel.hw_emulation.gguf_formats.iq4_xs import IQ4_XS
+from quark.torch.kernel.hw_emulation.gguf_formats.q2_0 import Q2_0, Q2_0Imatrix
 from quark.torch.kernel.hw_emulation.gguf_formats.q4_0 import Q4_0
 from quark.torch.kernel.hw_emulation.gguf_formats.q4_1 import Q4_1
 from quark.torch.kernel.hw_emulation.gguf_formats.q4_k import Q4_K
@@ -22,6 +23,8 @@ from quark.torch.kernel.hw_emulation.gguf_formats.q8_0 import Q8_0
 _FORMATS: dict[str, GgufBlockFormat] = {
     fmt.name: fmt
     for fmt in (
+        Q2_0(),
+        Q2_0Imatrix(),
         Q4_0(),
         Q4_1(),
         IQ4_NL(),

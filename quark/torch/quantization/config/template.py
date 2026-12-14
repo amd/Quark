@@ -53,7 +53,7 @@ from quark.torch.quantization.config.gguf_recipe import (
 from quark.torch.quantization.config.type import MX6, MX9, Dtype
 from quark.torch.quantization.constants import MODEL_LEVEL_GGUF_DTYPES
 from quark.torch.quantization.weight_convert import SplitFusedExperts, WeightConverter
-from quark.torch.utils import FUSED_MOE_ALGORITHMS, QUARK_FUSED_MOE_ALGO
+from quark.torch.utils import FUSED_MOE_ALGORITHMS
 
 logger = ScreenLogger(__name__)
 
@@ -114,7 +114,7 @@ def resolve_fused_moe_algo_configs(
     requested = {name.lower() for name in algorithm}
     unsupported = sorted(requested - FUSED_MOE_ALGORITHMS)
     if unsupported:
-        raise ValueError(f"QUARK_FUSED_MOE_ALGO=1 only supports {sorted(FUSED_MOE_ALGORITHMS)}, not {unsupported}.")
+        raise ValueError(f"Packed MoE experts only support {sorted(FUSED_MOE_ALGORITHMS)}, not {unsupported}.")
     if model_type == "gpt_oss":
         raise ValueError("Model type 'gpt_oss' has no fused MoE expert path.")
 
@@ -123,7 +123,7 @@ def resolve_fused_moe_algo_configs(
         algo_config = algo_configs.get(algorithm_name)
         if algo_config is None or not hasattr(algo_config, "inside_layer_modules"):
             raise ValueError(f"No {algorithm_name} MoE configuration is available for '{model_type}'.")
-        _validate_expert_layout(algo_config.inside_layer_modules)
+        _validate_expert_layout(algo_config.inside_layer_modules or [])
         rewritten_modules = rewrite_expert_modules_for_fused(algo_config.inside_layer_modules)
         fused_algo_configs[algorithm_name] = replace(algo_config, **{"inside_layer_modules": rewritten_modules})
     return fused_algo_configs
@@ -707,6 +707,8 @@ class LLMTemplate:
             - mx9
             - bfp16
             - int4_fp8
+            - gguf_q2_0
+            - gguf_q2_0_imatrix
             - gguf_q4_0
             - gguf_q4_1
             - gguf_q5_0
@@ -948,6 +950,7 @@ class LLMTemplate:
             - minimax_m2
             - minimax_m3_vl
             - mistral
+            - mistral_large4
             - mixtral
             - mllama
             - muse_glimmer
@@ -1241,8 +1244,6 @@ class LLMTemplate:
                     f"`template.get_gguf_recipe_config('{scheme}', model_config)` instead."
                 )
             raise ValueError(f"Unsupported quantization scheme: {scheme}")
-        if QUARK_FUSED_MOE_ALGO and not algorithm:
-            raise ValueError("QUARK_FUSED_MOE_ALGO=1 requires gptq, gptaq, or qronos.")
         # Check if the algorithm is supported
         if algorithm:
             if isinstance(algorithm, str):
@@ -1328,11 +1329,6 @@ class LLMTemplate:
         if algo_configs:
             for algo_name, algo_cfg in algo_configs.items():
                 effective_algo_config[algo_name.lower()] = algo_cfg
-
-        if QUARK_FUSED_MOE_ALGO:
-            effective_algo_config.update(
-                resolve_fused_moe_algo_configs(algorithm, self.model_type, effective_algo_config)
-            )
 
         supported_algorithms = get_supported_algorithm_types()
 
@@ -1780,6 +1776,22 @@ DEFAULT_TEMPLATES = {
         "kv_layers_name": ["*k_proj", "*v_proj"],
         "q_layer_name": "*q_proj",
         "exclude_layers_name": ["lm_head"],
+    },
+    "mistral_large4": {
+        # Native file-to-file MXFP4 recipe: quantize routed experts only.
+        "kv_layers_name": None,
+        "q_layer_name": None,
+        "exclude_layers_name": [
+            "*attention.*",
+            "*shared_experts.*",
+            "*feed_forward.*",
+            "*.gate",
+            "output",
+            "vision_encoder.*",
+            "patch_merger.*",
+            "vision_language_adapter.*",
+            "mtp_dspark.*",
+        ],
     },
     "mixtral": {
         "kv_layers_name": ["*k_proj", "*v_proj"],

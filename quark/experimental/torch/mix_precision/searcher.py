@@ -50,7 +50,6 @@ from dataclasses import dataclass
 from itertools import product
 
 from .config import (
-    ALL_QUANT_MODES,
     ATTENTION_MODES,
     KV_CACHE_MODES,
     PRECISION_SCORES,
@@ -60,10 +59,10 @@ from .config import (
     QuantMode,
     get_layer_config,
     get_partition_mode,
-    get_supported_schemes,
     is_native_mode,
     normalize_quant_mode,
 )
+from .hardware import get_default_search_modes
 
 logger = logging.getLogger(__name__)
 
@@ -219,14 +218,12 @@ class ConfigSearcher:
     def _get_hardware_modes(self) -> list[QuantMode]:
         """Get quantization modes for layer partitions.
 
-        Priority: search_config.layer_modes > hardware-derived modes > all modes.
+        Explicit modes take priority over the default hardware-supported subset.
         """
         explicit = getattr(self.search_config, "layer_modes", None)
         if explicit is not None:
             return list(explicit)
-        if self.hardware is None:
-            return list(ALL_QUANT_MODES)
-        return [m for m in ALL_QUANT_MODES if m in get_supported_schemes(self.hardware)]
+        return get_default_search_modes(self.hardware)
 
     def _get_mode(self, config: QuantConfig, partition: str) -> str:
         """Get mode for a partition from config dict."""

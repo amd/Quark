@@ -47,6 +47,7 @@ from quark.experimental.torch.quant_perf.pipeline import (
     LandingStage,
 )
 from quark.experimental.torch.quant_perf.pipeline.model_support import ModelSupportStage
+from quark.experimental.torch.quant_perf.pipeline.performance_policy import resolve_performance_target
 from quark.experimental.torch.quant_perf.quantize.direct_ptq import check_quant_artifacts, run_ptq
 from quark.experimental.torch.quant_perf.quantize.isolated_search import (
     run_isolated_module_search as run_module_search,
@@ -622,6 +623,7 @@ class Orchestrator:
             "modes": (spec.layer_precision_candidates, spec.kv_cache_precision_candidates),
             "backend": spec.effective_search_moe_backend,
             "file2file": spec.file2file_export,
+            **({"initial_config": spec.initial_search_config} if spec.initial_search_config is not None else {}),
         }
         framework_commit = self._framework_commit(spec)
         workspace = (ckpt.state.get("repo_workspaces") or {}).get("framework") or {}
@@ -673,6 +675,7 @@ class Orchestrator:
                 search=prior["search"] != current["search"],
                 inference=prior["inference"] != current["inference"],
             )
+            spec.runtime.performance_target = None
         day0["bindings"] = current
         runtime_key = (spec.runtime_python, _payload_fingerprint(self._effective_runtime_env(spec)))
         identity = self._runtime_identities.get(runtime_key, {})
@@ -2261,6 +2264,11 @@ class Orchestrator:
             ckpt.save()
             return baseline_tps, baseline_tps, 1.0
 
+        roofline = (spec.runtime.performance_target or {}).get("roofline")
+        logger.info(
+            "[throughput] roofline=%s",
+            f"{roofline['gain']:.3f}x ({roofline['method']}, {roofline['scope']})" if roofline else "Unavailable",
+        )
         resumed_pair = self.benchmark_coordinator.reuse_matching_quantized_throughput_pair(spec, ckpt)
         if resumed_pair is not None:
             baseline_tps, quantized_tps, gain = resumed_pair
@@ -2434,7 +2442,7 @@ class Orchestrator:
             retained_sources = list(perf.patch_srcs)
         if not spec.kernel_fusion:
             skipped_fusion = dict(FUSION_DISABLED_STATE)
-        elif spec.target_gain is not None and final_gain >= spec.target_gain:
+        elif spec.effective_target_gain is not None and final_gain >= spec.effective_target_gain:
             skipped_fusion = {"status": "skipped", "reason": "optimization target already met"}
         else:
             skipped_fusion = None
@@ -2505,7 +2513,7 @@ class Orchestrator:
         final_gap: float,
         quant_gain: float,
     ) -> DeployPackage:
-        target_gain = spec.target_gain
+        target_gain = spec.effective_target_gain
         if target_gain is None:
             raise StageError(
                 "perfopt",
@@ -2578,6 +2586,8 @@ class Orchestrator:
         quant_ckpt_dir: str,
         accuracy_gap: float,
     ) -> DeployPackage:
+        spec.runtime.performance_target = resolve_performance_target(spec, ckpt.state)
+        ckpt.save_runtime(spec)
         performance_mode = spec.effective_performance_mode
         if performance_mode == "off":
             ckpt.state["performance_status"] = "not_requested"
@@ -2632,36 +2642,48 @@ class Orchestrator:
                 perf=PerfResult(patches=[], gain=quant_gain),
             )
 
-        if spec.target_gain is None:
+        target = spec.effective_target_gain
+        if target is None:
             raise StageError(
                 "perfopt",
-                "performance_mode='optimize' requires target_gain",
+                "performance_mode='optimize' requires a resolved target",
             )
 
-        if quant_gain >= spec.target_gain:
+        policy = spec.runtime.performance_target
+        assert policy is not None
+        if quant_gain >= target:
+            reason = (
+                "predicted remaining gain <= 10%" if policy["source"] == "roofline_auto" else "optimization target met"
+            )
+            policy.update(decision="skipped", reason=reason)
             ckpt.state["performance_status"] = "target_met"
             ckpt.state["stage"] = "done"
-            ckpt.save()
+            ckpt.save_runtime(spec)
             write_progress(
                 spec.session_dir,
                 stage="done",
+                stage_detail=f"kernel optimization skipped: {reason}",
                 best_so_far={
                     "accuracy_gap": accuracy_gap,
                     "perf_gain": quant_gain,
+                    "roofline_gain": (policy.get("roofline") or {}).get("gain"),
                 },
             )
             return self._build_quantization_only_deploy_package(
                 spec,
                 quant_ckpt_dir,
                 status="success",
-                message=(f"quantization gain {quant_gain:.3f}x >= target {spec.target_gain}x (no kernel opt needed)"),
+                message=(
+                    f"quantization gain {quant_gain:.3f}x >= target {target:.3f}x; {reason} (no kernel opt needed)"
+                ),
                 perf=PerfResult(patches=[], gain=quant_gain),
             )
 
         if self.perfopt is None:
+            policy.update(decision="unavailable", reason="modifiable framework or kernel source is unavailable")
             ckpt.state["performance_status"] = "target_not_met"
             ckpt.state["stage"] = "perf_failed"
-            ckpt.save()
+            ckpt.save_runtime(spec)
             write_progress(
                 spec.session_dir,
                 stage="perf_failed",
@@ -2676,11 +2698,13 @@ class Orchestrator:
                 status="perf_below_target",
                 message=(
                     f"quantization gain {quant_gain:.3f}x < target "
-                    f"{spec.target_gain}x; PerfOpt is unavailable because no "
+                    f"{target:.3f}x; PerfOpt is unavailable because no "
                     "modifiable framework or kernel source was configured."
                 ),
             )
 
+        policy.update(decision="entered", reason="measured gain below effective target")
+        ckpt.save_runtime(spec)
         perf, retained, final_gain, final_gap = self._run_perfopt_and_validate_candidates(
             spec,
             ckpt,
@@ -2703,7 +2727,7 @@ class Orchestrator:
         final_gap: float,
         quant_gain: float,
     ) -> DeployPackage:
-        assert spec.target_gain is not None
+        assert spec.effective_target_gain is not None
         pending = self._fusion_continuation_pending(ckpt)
         if not pending and any(entry.get("active") for entry in ckpt.state.get("fusion_patches", [])):
 
@@ -2723,7 +2747,7 @@ class Orchestrator:
                 measure_final_stack=measure_final_stack,
             )
             retained = list(perf.patches)
-        target_met = final_gain >= spec.target_gain
+        target_met = final_gain >= spec.effective_target_gain
         ckpt.state["performance_status"] = (
             "awaiting_fusion_repair" if pending else "target_met" if target_met else "target_not_met"
         )

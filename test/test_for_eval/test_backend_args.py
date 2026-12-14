@@ -55,7 +55,7 @@ class _Args(BackendArgs):
 
 
 def _wl(**args):
-    return Workload(backend="toy", tasks=["t"], args=args)
+    return Workload(runtime={"kind": "subprocess"}, backend="toy", tasks=["t"], args=args)
 
 
 def test_flags_render_by_type_under_native_names():
@@ -97,7 +97,7 @@ def test_types_are_strict(bad):
 
 def test_a_value_matching_no_union_member_is_one_line():
     with pytest.raises(ValueError) as err:
-        LmEvalArgs.parse(Workload(backend="lm-eval", tasks=["t"], args={"limit": True}))
+        LmEvalArgs.parse(Workload(runtime={"kind": "subprocess"}, backend="lm-eval", tasks=["t"], args={"limit": True}))
     assert str(err.value) == "lm-eval: invalid args:\n  args.limit: Input should be a valid integer or a valid number"
 
 
@@ -144,7 +144,7 @@ class _Recorder(BackendAdapter):
         return EnvSpec(python=Path(sys.executable))
 
     def capabilities(self):
-        return Capabilities()
+        return Capabilities(creates_containers=False)
 
     def build_invocation(self, request, wl, workdir):
         code = f"open({str(self._marker)!r}, 'w').close()"
@@ -163,8 +163,8 @@ def test_a_bad_workload_stops_the_run_before_any_workload_runs(tmp_path):
         {
             "output_dir": str(tmp_path / "out"),
             "workloads": [
-                {"backend": "good", "tasks": ["t"], "args": {"count": 1}},
-                {"backend": "bad", "tasks": ["t"], "args": {"count": "one"}},
+                {"runtime": {"kind": "subprocess"}, "backend": "good", "tasks": ["t"], "args": {"count": 1}},
+                {"runtime": {"kind": "subprocess"}, "backend": "bad", "tasks": ["t"], "args": {"count": "one"}},
             ],
         }
     )

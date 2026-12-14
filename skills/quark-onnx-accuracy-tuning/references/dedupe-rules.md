@@ -24,8 +24,9 @@ For each enumerated config, `plan_configs.py` replays what
 quantizing anything:
 
 1. build the `QConfig` (the same builder every stage uses);
-2. `_check_q_config`, then each algorithm's `_get_config`, then `_map_q_config`.
-   The result is what `quantize_static` would receive.
+2. `_check_q_config`, then `_map_q_config`, with the algorithm configs passed on
+   as they are (a deprecated `LegacyAlgoConfig` has its `_get_config` merged into
+   the options instead). The result is what `quantize_static` would receive.
 
 A config is **invalid** when any step raises, when it names an option nothing in
 Quark reads (a typo; the script suggests the nearest name), or when it breaks the

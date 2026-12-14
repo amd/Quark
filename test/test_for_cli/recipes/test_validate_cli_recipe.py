@@ -17,6 +17,13 @@ import pytest
 from quark.experimental.cli import api
 
 TOOL = Path(__file__).resolve().parents[3] / "tools" / "dev" / "validate_cli_recipe.py"
+# The rows these tests run: llama's int4_wo_128 rows without a KV cache.
+WHERE = ["--where", "quant_scheme=int4_wo_128", "--where", "kv_cache_dtype=none"]
+ALGOS = [
+    r["algo"]
+    for r in api.QuarkCLI().supported("torch-llm-ptq", "llama")
+    if r["quant_scheme"] == "int4_wo_128" and r["kv_cache_dtype"] is None
+]
 
 
 @pytest.fixture
@@ -29,6 +36,9 @@ def tool(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> ModuleType:
     spec.loader.exec_module(module)
     # The previous command, faked: it gives what the faked recipe gives (recipe_kit: perplexity 12.5).
     module.LEGACY["torch-llm-ptq"] = lambda params, output_dir: {"perplexity": 12.5}
+    # Each row in this process, where the fakes apply (a real sweep runs each as its own quark-cli).
+    module.run_as_command = module._run_as_command  # the real one, for the test of it
+    module._run_as_command = lambda plan: module._run_in_process(api.QuarkCLI(), plan)
     return module
 
 
@@ -37,7 +47,7 @@ def test_the_matching_rows_run_and_make_a_table(
 ) -> None:
     baselines: list[Any] = []
     tool.BASELINES["torch-llm-ptq"] = lambda params: baselines.append(params) or {"perplexity": 7.25}
-    argv = ["torch-llm-ptq", "llama", "--model-dir", "m", "--where", "quant_scheme=int4_wo_128"]
+    argv = ["torch-llm-ptq", "llama", "--model-dir", "m", *WHERE]
     argv += ["--set", "num-calib-data=128", "--baseline", "--report-dir", str(tmp_path / "report")]
     assert tool.main(argv) == 0
     table = capsys.readouterr().out
@@ -46,18 +56,18 @@ def test_the_matching_rows_run_and_make_a_table(
     assert "| int4_wo_128 | awq | none | succeeded | 12.5 | 12.5 | pass: matches the previous command |" in table
     assert "`--num-calib-data 128`" in table
     report = json.loads((tmp_path / "report" / "validation.json").read_text(encoding="utf-8"))
-    assert [r["combination"]["algo"] for r in report["rows"]] == [None, ["awq"], ["gptq"]]
+    assert [r["combination"]["algo"] for r in report["rows"]] == ALGOS and ["awq"] in ALGOS
     assert baselines[0].num_calib_data == 128 and baselines[0].multi_device is False  # the recipe's validated Params
     tool.main([*argv[:-2], "--report-dir", str(tmp_path / "half"), "--shard", "1/2"])
     half = json.loads((tmp_path / "half" / "validation.json").read_text(encoding="utf-8"))
-    assert [r["combination"]["algo"] for r in half["rows"]] == [["awq"]]
+    assert [r["combination"]["algo"] for r in half["rows"]] == ALGOS[1::2]
     assert (tmp_path / "report" / "validation.md").read_text(encoding="utf-8") == table.rstrip("\n") + "\n"
     assert fake_flow["calibration"][-1][2] == 128
     # Each row exported into a directory of its own; its model went, its run directory stayed.
     exports = sorted((tmp_path / "report" / "models").iterdir())
-    assert len(exports) == 3 and all([p.name for p in d.iterdir()] == [".quark-cli"] for d in exports)
+    assert len(exports) == len(ALGOS) and all([p.name for p in d.iterdir()] == [".quark-cli"] for d in exports)
     tool.main([*argv[:-2], "--report-dir", str(tmp_path / "report")])  # a rerun never touches earlier exports
-    assert len(list((tmp_path / "report" / "models").iterdir())) == 6
+    assert len(list((tmp_path / "report" / "models").iterdir())) == 2 * len(ALGOS)
 
 
 def test_a_failed_row_is_reported_and_fails_the_run(
@@ -83,7 +93,7 @@ def test_a_failed_row_is_reported_and_fails_the_run(
     markdown = (tmp_path / "r" / "validation.md").read_text(encoding="utf-8")
     assert "| fp8 | none | none | failed |" in markdown and "export failed" in markdown
     with pytest.raises(SystemExit, match="no supported combination"):
-        tool.main(["torch-llm-ptq", "llama", "--model-dir", "m", "--where", "quant_scheme=nvfp4"])
+        tool.main(["torch-llm-ptq", "llama", "--model-dir", "m", "--where", "quant_scheme=bf16"])
     with pytest.raises(SystemExit, match="K/N"):
         tool.main(["torch-llm-ptq", "llama", "--model-dir", "m", "--shard", "2/2"])
     with pytest.raises(SystemExit, match="NAME=VALUE"):
@@ -97,7 +107,7 @@ def test_a_failed_row_is_reported_and_fails_the_run(
 def test_set_takes_json_lists_and_ctrl_c_stops_the_sweep(
     tool: ModuleType, tmp_path: Path, fake_flow: dict[str, list[Any]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    argv = ["torch-llm-ptq", "llama", "--model-dir", "m", "--where", "quant_scheme=int4_wo_128"]
+    argv = ["torch-llm-ptq", "llama", "--model-dir", "m", *WHERE]
     assert tool.main([*argv, "--set", 'exclude_layers=["lm_head", "*gate*"]', "--report-dir", str(tmp_path / "a")]) == 0
     assert fake_flow["config"][-1][-2] == ["lm_head", "*gate*"]
     from quark.experimental.cli.shared.quant_config import llm_template
@@ -181,3 +191,47 @@ def test_the_previous_command_gets_the_rows_settings(
     assert argv[argv.index("--exclude_layers") + 1] == "--layer_quant_scheme"  # an empty list: exclude nothing
     assert "--no_trust_remote_code" in argv and "--multi_device" not in argv
     assert (tmp_path / "row" / "previous-command.log").read_text(encoding="utf-8").startswith("[QUARK-INFO]")
+
+
+def test_resume_keeps_the_reported_rows_and_runs_the_rest(
+    tool: ModuleType, tmp_path: Path, fake_flow: dict[str, list[Any]]
+) -> None:
+    argv = ["torch-llm-ptq", "llama", "--model-dir", "m", *WHERE]
+    report_dir = tmp_path / "r"
+    assert tool.main([*argv, "--shard", "0/2", "--report-dir", str(report_dir)]) == 0  # rows 0, 2, ...
+    first = json.loads((report_dir / "validation.json").read_text(encoding="utf-8"))["rows"]
+    runs = len(fake_flow["export"])
+    assert tool.main([*argv, "--resume", "--report-dir", str(report_dir)]) == 0
+    rows = json.loads((report_dir / "validation.json").read_text(encoding="utf-8"))["rows"]
+    missing = len(ALGOS) - len(first)
+    assert rows[: len(first)] == first and len(rows) == len(ALGOS) and len(fake_flow["export"]) == runs + missing
+    with pytest.raises(SystemExit, match="reports another request"):
+        tool.main([*argv, "--resume", "--set", "seq_len=64", "--report-dir", str(report_dir)])
+
+
+def test_a_row_runs_as_its_own_quark_cli_command(
+    tool: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    commands: list[list[str]] = []
+    answers = iter(
+        [
+            {"kind": "result", "data": {"status": "succeeded", "metrics": {"perplexity": 9.5}, "run_dir": "/r"}},
+            {"kind": "result", "data": {"status": "failed", "metrics": {}, "error": {"message": "boom"}}},
+            {"kind": "error", "error": {"message": "unsupported"}},
+        ]
+    )
+
+    def run(command: list[str], **kwargs: Any) -> Any:
+        commands.append(command)
+        return SimpleNamespace(returncode=0, stdout="log\n" + json.dumps(next(answers)) + "\n", stderr="")
+
+    monkeypatch.setattr(tool.subprocess, "run", run)
+    plan = SimpleNamespace(argv=("quark-cli", "torch-llm-ptq", "llama", "--quant-scheme", "fp8", "--no-venv"))
+    assert tool.run_as_command(plan) == {"status": "succeeded", "metrics": {"perplexity": 9.5}, "run_dir": "/r"}
+    assert commands[0][1:] == ["-m", "quark.experimental.cli.main", *plan.argv[1:], "--yes", "--format", "json"]
+    assert tool.run_as_command(plan)["error"] == "boom"
+    assert tool.run_as_command(plan) == {"status": "refused", "metrics": {}, "error": "unsupported"}
+    monkeypatch.setattr(tool.subprocess, "run", lambda c, **k: SimpleNamespace(returncode=130, stdout="", stderr=""))
+    assert tool.run_as_command(plan)["status"] == "interrupted"

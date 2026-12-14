@@ -41,6 +41,8 @@ SCALED_QUANT_DTYPES = set(INT_QUANT_DTYPES) | {
 # importance weighting) that cannot be expressed as `round(x / scale) + zero_point`, so they are implemented by the
 # non-scaled quantization kernels and carry no `scale` / `zero_point` tensors.
 GGUF_DTYPES = [
+    Dtype.gguf_q2_0,
+    Dtype.gguf_q2_0_imatrix,
     Dtype.gguf_q4_0,
     Dtype.gguf_q4_1,
     Dtype.gguf_q5_0,

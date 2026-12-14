@@ -17,6 +17,7 @@ class PConfig(BaseConfigImpl):
     A class that encapsulates comprehensive pruning configurations for a machine learning model, allowing for detailed and hierarchical control over pruning parameters across different model components.
 
     :param Optional[BaseAlgoConfig] algo_config: Optional configuration for the pruning algorithm, such as OSSCAR. After this process, the params will be reduced. Default is None.
+    :param Optional[BaseAlgoConfig] blockwise_tuning_config: Optional configuration for the blockwise tuning that runs after pruning, such as ``BlockwiseTuningConfig``. When it is set, a copy of the model is kept before pruning and used as the reference to tune the pruned model block by block. Default is None.
     """
 
     # Optional configuration for the pruning algorithm, such as OSSCAR

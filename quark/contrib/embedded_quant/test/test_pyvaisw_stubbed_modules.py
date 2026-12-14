@@ -93,6 +93,7 @@ class _DictReader:
         self.input_name = "input"
         self._samples = samples
         self._index = 0
+        self.nb_rewinds = 0
 
     def get_next(self) -> dict[str, np.ndarray] | None:
         if self._index >= len(self._samples):
@@ -101,8 +102,9 @@ class _DictReader:
         self._index += 1
         return sample
 
-    def reset_iter(self) -> None:
+    def rewind(self) -> None:
         self._index = 0
+        self.nb_rewinds += 1
 
 
 def _tiny_model() -> onnx.ModelProto:
@@ -161,6 +163,62 @@ def test_quantize_model_rejects_an_empty_reader(
     with pytest.raises(RuntimeError, match="returned no sample"):
         module.DeepQModelQuantizer().quantize_model(_tiny_model(), _DictReader([]))
     mocks["iriz_to_onnx"].assert_not_called()
+
+
+def test_get_input_name_reads_a_sample_when_the_reader_has_no_input_name(
+    stubbed_modules: dict[str, types.ModuleType],
+) -> None:
+    module = stubbed_modules["deep_q_model_quantizer"]
+    sample = {"x": np.ones((1, 2))}
+    reader = _DictReader([sample])
+    del reader.input_name  # force the fallback that reads a sample to get the key
+
+    assert module.DeepQModelQuantizer._get_input_name(reader) == "x"
+    # _get_input_name rewinds twice: once to reach the first sample, once to
+    # leave the reader positioned at the start for the caller.
+    assert reader.nb_rewinds == 2
+    assert reader.get_next() is sample
+
+
+def test_equivalence_check_rewinds_the_reader(
+    stubbed_modules: dict[str, types.ModuleType], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = stubbed_modules["deep_q_model_quantizer"]
+    check = MagicMock(name="check_iriz_graph_equivalence")
+    monkeypatch.setattr(module, "check_iriz_graph_equivalence", check)
+    sample = {"input": np.ones((1, 2))}
+    reader = _DictReader([sample])
+
+    module.DeepQModelQuantizer()._run_equivalence_check(MagicMock(), _tiny_model(), reader)
+
+    # _run_equivalence_check consumes one sample for the check, so without
+    # the rewind, Deep Quantization and the export would miss it.
+    assert check.call_args.kwargs["input_array"] is sample["input"]
+    assert reader.nb_rewinds == 1
+    assert reader.get_next() is sample
+
+
+def test_apply_deep_quantization_rewinds_a_partially_consumed_reader(
+    stubbed_modules: dict[str, types.ModuleType], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = stubbed_modules["deep_q_model_quantizer"]
+    run = MagicMock(name="run_deep_quantization")
+    monkeypatch.setattr(module, "build_deep_quantization_cfg", MagicMock(name="build_deep_quantization_cfg"))
+    monkeypatch.setattr(module, "run_deep_quantization", run)
+    samples = [np.ones((1, 2)), np.zeros((1, 2))]
+    reader = _DictReader([{"input": array} for array in samples])
+    reader.get_next()  # simulate a preceding step that consumed the first sample
+    algo = MagicMock(name="algo")
+    algo.loss_options_for.return_value = {}
+    algo.iriz_workspace = None
+
+    result = module.DeepQModelQuantizer()._apply_deep_quantization(MagicMock(), algo, reader)
+
+    # get_next() above consumed sample 1, so without the rewind inside
+    # _apply_deep_quantization, training would only see sample 2.
+    assert result is run.return_value
+    assert reader.nb_rewinds == 1
+    assert list(run.call_args.kwargs["input_data_iterator"]) == samples
 
 
 def test_quantize_model_rejects_a_missing_export(

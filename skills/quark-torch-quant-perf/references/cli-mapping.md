@@ -32,7 +32,9 @@ CLI's options and defaults as authoritative.
 | baseline and exported-checkpoint accuracy samples | `--gsm8k-num-samples N` |
 | no performance work | omit `--performance-mode` and `--target-gain` |
 | throughput measurement only | `--performance-mode measure` |
+| optimize using the accepted roofline prediction | `--performance-mode optimize` without `--target-gain` (fixed 10% remaining-gain tolerance) |
 | target throughput multiplier | `--target-gain MULTIPLIER` (implies optimize) |
+| analytical roofline instead of the vLLM profile default | `--roofline-method op_roofline` |
 | benchmark concurrency | `--bench-concurrency N` |
 
 ## Quantization route
@@ -72,8 +74,9 @@ quark-quant-perf \
 Omitting `--layer-precision-candidates` selects the architecture-aware defaults:
 
 - MI300X / MI325X: `native`, `fp8`, `ptpc_fp8`
-- MI350X / MI355X: `native`, `fp8`, `ptpc_fp8`, `mxfp4`,
-  `mxfp4_fp8`
+- MI350X / MI355X: `native`, `ptpc_fp8`, `mxfp4`
+
+On MI350X / MI355X, `fp8` and `mxfp4_fp8` require explicit opt-in.
 
 `mxfp6_e2m3` is excluded from Quant-Perf's automatic defaults but may be
 requested explicitly on supported hardware.
@@ -148,8 +151,10 @@ may modify sources.
 
 PerfOpt controls matter only when `--performance-mode optimize` is effective.
 Supplying `--target-gain` enables that mode.
-TraceLens is required only if the run misses the quantization-only target and
-enters PerfOpt.
+Default `profile_roofline` search requires PyTorch/Kineto GPU tracing and the
+ROCm profiling runtime, including `off` and `measure` runs. TraceLens is used
+for PerfOpt analysis if the optimization target is missed, not for profile scoring.
+GEAK is optional; the default kernel optimizer uses Claude Code.
 
 | User intent | CLI |
 |---|---|
@@ -157,8 +162,9 @@ enters PerfOpt.
 | differential analysis | `--bottleneck-mode differential` |
 | quantized-only analysis | `--bottleneck-mode absolute` |
 | mixed-precision search timeout | `--search-timeout SECONDS` |
+| kernel optimizer | `--kernel-optimizer claude` (default) or `--kernel-optimizer geak` |
 | GEAK direction budget | `--geak-direction-budget N` |
-| GEAK timeout | `--geak-timeout SECONDS` |
+| per-kernel optimizer timeout (Claude Code or GEAK) | `--geak-timeout SECONDS` |
 | patch retention floor | `--keep-floor FRACTION` |
 | explicit TraceLens architecture | `--tracelens-gpu-arch-json PATH` |
 

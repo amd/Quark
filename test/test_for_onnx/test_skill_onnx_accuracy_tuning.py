@@ -36,7 +36,7 @@ if str(SCRIPTS) not in sys.path:
 
 from plan_configs import plan_configs  # noqa: E402
 from render_repro import config_source  # noqa: E402
-from tuning_lib.dedupe import Internals, classify, quiet_quark  # noqa: E402
+from tuning_lib.dedupe import Internals, classify, quiet_quark, read_option_names  # noqa: E402
 from tuning_lib.qconfig_builder import ConfigError, build_qconfig, convert_exclude  # noqa: E402
 from tuning_lib.records import Records, best_record, drop, standard_error, target_met, threshold  # noqa: E402
 from tuning_lib.stage2 import run_stage2  # noqa: E402
@@ -315,6 +315,9 @@ def test_invalid_configs_are_named(ws: SimpleNamespace, params: dict, reason: st
     assert reason in result["reason"]
 
 
+LEGACY_KEYS = [("SmoothAlpha", 0.6), ("CLESteps", 2), ("RMatrixDim", 64), ("AutoMixprecision", {})]
+
+
 def test_read_but_unlisted_options_are_accepted(ws: SimpleNamespace) -> None:
     """RemoveQDQConvSilu is read by Quark's post-processing but absent from QCONFIG_ALL_PARAMS."""
     internals = Internals()
@@ -324,6 +327,16 @@ def test_read_but_unlisted_options_are_accepted(ws: SimpleNamespace) -> None:
     assert ok["valid"], ok["reason"]
     assert "RemoveQDQConvSilu" in internals.read_but_unlisted
     assert not typo["valid"] and "did you mean FoldRelu" in typo["reason"]
+
+
+def test_legacy_algorithm_keys_are_accepted(ws: SimpleNamespace) -> None:
+    """The algorithms read their configs, so only convert_legacy_arguments reads these keys any more."""
+    internals = Internals()
+    with quiet_quark():
+        results = [classify(merged(A8W8, **{key: value}), ws.model, internals) for key, value in LEGACY_KEYS]
+    assert all(r["valid"] for r in results), [r["reason"] for r in results if not r["valid"]]
+    assert {"SmoothAlpha", "CLESteps", "RMatrixDim", "AutoMixprecision"} <= set(internals.allowed_keys)
+    assert read_option_names()["SmoothAlpha"] == "quark/onnx/quantization/config/legacy_arguments.py"
 
 
 def test_preset_enumeration_counts(ws: SimpleNamespace) -> None:

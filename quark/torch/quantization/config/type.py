@@ -25,6 +25,7 @@ from quark.common.data_type import (
     BaseGguf_IQ2_XXS,
     BaseGguf_IQ4_NL,
     BaseGguf_IQ4_XS,
+    BaseGguf_Q2_0,
     BaseGguf_Q4_0,
     BaseGguf_Q4_1,
     BaseGguf_Q4_K,
@@ -222,6 +223,22 @@ class MX9(BaseMX9):
     torch_packed_dtype = torch.uint8
 
 
+class Gguf_Q2_0(BaseGguf_Q2_0):
+    """GGML Q2_0 block data type (stored as raw GGML block bytes)."""
+
+    torch_packed_dtype = torch.uint8
+
+
+class Gguf_Q2_0_Imatrix(BaseGguf_Q2_0):
+    """GGML Q2_0 blocks whose scales are fitted to the weights and the importance matrix (opt-in encoder variant).
+
+    The bytes are plain GGML ``Q2_0``; only the encoder differs from llama.cpp's ``quantize_q2_0``, which ignores the
+    imatrix.
+    """
+
+    torch_packed_dtype = torch.uint8
+
+
 class Gguf_Q4_0(BaseGguf_Q4_0):
     """GGML Q4_0 block data type (stored as raw GGML block bytes)."""
 
@@ -324,6 +341,8 @@ SUPPORT_DATA_TYPE = [
     MX6,
     MX9,
     BFP16,
+    Gguf_Q2_0,
+    Gguf_Q2_0_Imatrix,
     Gguf_Q4_0,
     Gguf_Q4_1,
     Gguf_Q5_0,
@@ -363,7 +382,7 @@ class Dtype(BaseDtype):
     - `fp4`: FP4 format.
     - `mx`: MX format 8 bit shared exponent with specific element data types.
     - `mx6`, `mx9`: Block data representation with multi-level ultra-fine scaling factors.
-    - `gguf_q4_0`, `gguf_q4_1`, `gguf_q5_0`, `gguf_q5_1`, `gguf_q8_0`, `gguf_q4_k`, `gguf_q5_k`, `gguf_q6_k`, `gguf_iq4_nl`, `gguf_iq4_xs`, `gguf_iq2_xxs`, `gguf_iq2_xs`, `gguf_iq2_s`: llama.cpp / GGML block quantization formats.
+    - `gguf_q2_0`, `gguf_q2_0_imatrix`, `gguf_q4_0`, `gguf_q4_1`, `gguf_q5_0`, `gguf_q5_1`, `gguf_q8_0`, `gguf_q4_k`, `gguf_q5_k`, `gguf_q6_k`, `gguf_iq4_nl`, `gguf_iq4_xs`, `gguf_iq2_xxs`, `gguf_iq2_xs`, `gguf_iq2_s`: llama.cpp / GGML block quantization formats.
 
     """
 
@@ -389,6 +408,8 @@ class Dtype(BaseDtype):
     mx6 = MX6.__name__.lower()
     mx9 = MX9.__name__.lower()
     bfp16 = BFP16.__name__.lower()
+    gguf_q2_0 = Gguf_Q2_0.__name__.lower()
+    gguf_q2_0_imatrix = Gguf_Q2_0_Imatrix.__name__.lower()
     gguf_q4_0 = Gguf_Q4_0.__name__.lower()
     gguf_q4_1 = Gguf_Q4_1.__name__.lower()
     gguf_q5_0 = Gguf_Q5_0.__name__.lower()

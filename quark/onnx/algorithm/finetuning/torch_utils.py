@@ -14,6 +14,7 @@ from numpy.typing import NDArray
 from torch.utils.data import Dataset
 
 from quark.common.utils.log import ScreenLogger
+from quark.onnx.quantization.config.algorithm import FastFinetuneConfig
 
 from .create_torch.create_model import TorchModel
 from .onnx_subgraph import Subgraph
@@ -63,73 +64,28 @@ def convert_onnx_to_torch(
     return torch_model
 
 
-def parse_options_to_params(extra_options: dict[str, Any]) -> TrainParameters:
-    """
-    Get train parameters from extra options
-    """
-    train_params = TrainParameters()
-
-    if "FastFinetune" not in extra_options:
-        logger.warning("Not found extra options for FastFinetune, will use default parameters")
-        return train_params
-    elif not isinstance(extra_options["FastFinetune"], dict):
-        logger.warning(f"Invalid extra options {extra_options['FastFinetune']} for FastFinetune")
-        return train_params
-
-    if "DataSize" in extra_options["FastFinetune"]:
-        train_params.data_size = extra_options["FastFinetune"]["DataSize"]
-    if "FixedSeed" in extra_options["FastFinetune"]:
-        train_params.fixed_seed = extra_options["FastFinetune"]["FixedSeed"]
-
-    # For ordinary applications
-    if "BatchSize" in extra_options["FastFinetune"]:
-        train_params.batch_size = extra_options["FastFinetune"]["BatchSize"]
-    if "NumBatches" in extra_options["FastFinetune"]:
-        train_params.num_batches = extra_options["FastFinetune"]["NumBatches"]
-    if "NumIterations" in extra_options["FastFinetune"]:
-        train_params.num_iterations = extra_options["FastFinetune"]["NumIterations"]
-    if "LearningRate" in extra_options["FastFinetune"]:
-        train_params.lr = extra_options["FastFinetune"]["LearningRate"]
-    if "OptimAlgorithm" in extra_options["FastFinetune"]:
-        train_params.algorithm = extra_options["FastFinetune"]["OptimAlgorithm"].lower()
-    if "OptimDevice" in extra_options["FastFinetune"]:
-        train_params.device = extra_options["FastFinetune"]["OptimDevice"].lower()
-
-    # For advanced applications
-    if "LRAdjust" in extra_options["FastFinetune"]:
-        train_params.lr_adjust = extra_options["FastFinetune"]["LRAdjust"]
-    # if 'SelectiveUpdate' in extra_options['FastFinetune']:
-    #    train_params.selective_update = extra_options['FastFinetune'][
-    #        'SelectiveUpdate']
-    if "EarlyStop" in extra_options["FastFinetune"]:
-        train_params.early_stop = extra_options["FastFinetune"]["EarlyStop"]
-    if "UpdateBias" in extra_options["FastFinetune"]:
-        train_params.update_bias = extra_options["FastFinetune"]["UpdateBias"]
-    if "RegParam" in extra_options["FastFinetune"]:
-        train_params.reg_param = extra_options["FastFinetune"]["RegParam"]
-    if "BetaRange" in extra_options["FastFinetune"]:
-        train_params.beta_range = extra_options["FastFinetune"]["BetaRange"]
-    if "WarmStart" in extra_options["FastFinetune"]:
-        train_params.warm_start = extra_options["FastFinetune"]["WarmStart"]
-    if "DropRatio" in extra_options["FastFinetune"]:
-        train_params.drop_ratio = extra_options["FastFinetune"]["DropRatio"]
-    if "NumWorkers" in extra_options["FastFinetune"]:
-        train_params.num_workers = extra_options["FastFinetune"]["NumWorkers"]
-    if "PinMemory" in extra_options["FastFinetune"]:
-        train_params.pin_memory = extra_options["FastFinetune"]["PinMemory"]
-
-    if "LogPeriod" in extra_options["FastFinetune"]:
-        train_params.log_period = extra_options["FastFinetune"]["LogPeriod"]
-    else:
-        train_params.log_period = train_params.num_iterations / 10
-
-    # default lr for adaquant and adaround is different
-    if train_params.algorithm == "adaquant" and "LearningRate" not in extra_options["FastFinetune"]:
-        train_params.lr = 0.00001
-    if train_params.algorithm == "adaround" and "LearningRate" not in extra_options["FastFinetune"]:
-        train_params.lr = 0.1
-
-    return train_params
+def train_parameters(config: FastFinetuneConfig) -> TrainParameters:
+    """The parameters the torch optimizer trains with, from the config of AdaRound or AdaQuant."""
+    return TrainParameters(
+        data_size=config.data_size,
+        fixed_seed=config.fixed_seed,
+        batch_size=config.batch_size,
+        num_batches=config.num_batches,
+        num_iterations=config.num_iterations,
+        initial_lr=config.learning_rate,
+        optim_algo=config.name,
+        optim_device=config.optim_device.lower(),
+        lr_adjust=config.lr_adjust,
+        early_stop=config.early_stop,
+        log_period=config.log_period,
+        update_bias=config.update_bias,
+        reg_param=config.reg_param,
+        beta_range=config.beta_range,
+        warm_start=config.warm_start,
+        drop_ratio=config.drop_ratio,
+        num_workers=config.num_workers,
+        pin_memory=config.pin_memory,
+    )
 
 
 class TrainDataset(Dataset[Any]):  # type: ignore
@@ -328,16 +284,18 @@ def optimize_module(
     inp_data_quant: NDArray[Any] | list[Any],
     inp_data_float: NDArray[Any] | list[Any],
     out_data_float: NDArray[Any] | list[Any],
-    extra_options: Any,
+    config: FastFinetuneConfig,
     gds_info: dict[str, Any] = {"use_gds": False},
 ) -> Any:
     """
     Optimize the onnx module with fast finetune algorithms by torch optimizer
+
+    :param config: The arguments of the algorithm, an ``AdaRoundConfig`` or an ``AdaQuantConfig``.
     """
 
     torch_module = convert_onnx_to_torch(quant_model, float_weight, float_bias)
 
-    train_params = parse_options_to_params(extra_options)
+    train_params = train_parameters(config)
 
     return train_torch_module_api(torch_module, inp_data_quant, inp_data_float, out_data_float, train_params, gds_info)
 

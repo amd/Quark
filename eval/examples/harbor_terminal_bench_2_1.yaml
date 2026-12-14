@@ -1,0 +1,42 @@
+# v2: Terminal-Bench 2.1 through Harbor, Terminus-2 against a served model.
+# One quark-eval run: `harbor download` pins the tasks, then `harbor run` on that copy.
+# See docs/source/harbor_workflow.md.
+#
+# - Validated for Terminal-Bench (terminal-bench/*): 2.x with terminus-2, 4.0 with mini-swe-agent.
+#   Other Harbor datasets run, but their scores depend on each dataset's verifier, and Harbor
+#   adapters of other benchmarks are not comparable to their native harnesses.
+# - Linux only: Harbor runs every trial as Linux containers through docker compose.
+# - Needs a Docker daemon on this host (`docker ps` must work). Harbor starts one container per
+#   trial; each task's CPU/memory limits x n_concurrent_trials must fit the host.
+# - The metrics are Harbor's: mean reward over every trial, and pass@k for n_attempts > 1.
+# - leaderboard_comparable is an allowlist: a dataset @<ref> reproduced against a model card (none
+#   yet), Terminus-2, n_attempts >= 5 and nothing else changed. Label every number provisional.
+api_version: quark-eval/v1
+services:
+  main:
+    engine:
+      type: api                        # a server you already run; quark-eval only connects to it
+      id: Qwen3-8B                     # vllm --served-model-name; Harbor allows no '/' in it
+      source: hosted_vllm              # a vLLM server: litellm's vLLM provider (without it, openai)
+      url: http://127.0.0.1:8000/v1    # Terminus-2 runs on this host, so 127.0.0.1 works, with no overlay
+      # api_key: ...                   # passed as HOSTED_VLLM_API_KEY, never on the command line
+output_dir: ./out/harbor_tb21
+workloads:
+- backend: harbor
+  runtime: { kind: subprocess }
+  service: main
+  tasks:
+  - terminal-bench/terminal-bench-2-1  # Harbor registry dataset ID (append @<ref> to pin a version)
+  args:                                # Harbor JobConfig names; the filters are DatasetConfig names
+    n_attempts: 1                      # leaderboard: >= 5
+    n_concurrent_trials: 8
+    agents:
+    - name: terminus-2
+      kwargs:
+        model_info:                    # all four required by Harbor for hosted_vllm
+          max_input_tokens: 32768      # served context window; Terminus-2 summarizes before it
+          max_output_tokens: 32768     # not sent as max_tokens on the chat completions path
+          input_cost_per_token: 0.0    # self-hosted: no cost
+          output_cost_per_token: 0.0
+        # collect_rollout_details: true  # token ids and logprobs for the viewer's rollout panels; they are added to the model requests
+    # task_names: [fix-git]            # include filter (globs) for a quick first run

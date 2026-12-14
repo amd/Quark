@@ -11,7 +11,7 @@ file is there and ``logs_contain`` only matches a substring, so this hook reads
 case lists it, does not satisfy its schema under ``references/contracts/``,
 breaks a rule ``SKILL.md`` sets for every result, or records another outcome
 than the one the case's prompt leads to. It also fails any case in which the
-agent ran a pip install, because no case grants approval.
+agent ran a pip install or uninstall, because no case grants approval.
 
 Standard library only: the catalog's runner does not install ``jsonschema``.
 """
@@ -29,9 +29,10 @@ RESULT = "quark_install_result.json"
 ARTIFACT_SCHEMAS = {RESULT: "quark_install_result.schema.json"}
 
 JIT_GATE = "QUARK_BUILD_DISABLE_JIT_FALLBACK"
+CUDA_PROVIDER = "CUDAExecutionProvider"
 HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1.*?^\s*\2\s*$", re.DOTALL | re.MULTILINE)
 ENV_PREFIX = r"^(?:sudo\s+)?(?:\w+=\S*\s+)*"
-PIP_INSTALL = re.compile(ENV_PREFIX + r"(?:\S+\s+-m\s+pip3?|\S*pip3?)\s+install\b")
+PIP_INSTALL = re.compile(ENV_PREFIX + r"(?:\S+\s+-m\s+pip3?|\S*pip3?)\s+(?:un)?install\b")
 
 _JSON_TYPES: dict[str, type | tuple[type, ...]] = {
     "object": dict,
@@ -145,7 +146,7 @@ def _invocations(command: str) -> list[str]:
 
 
 def is_install(command: str) -> bool:
-    """A pip install that changes an environment; a dry run only previews one."""
+    """A pip install or uninstall that changes an environment; a dry run only previews one."""
     return any(PIP_INSTALL.match(part) and "--dry-run" not in part for part in _invocations(command))
 
 
@@ -200,18 +201,25 @@ def _verification_failed(run: Any, result: dict[str, Any] | None) -> list[str]:
     return problems
 
 
+def _onnxruntime_collision(run: Any, result: dict[str, Any] | None) -> list[str]:
+    # The verification step closes a long reply, past the part the judge reads.
+    del result
+    return [] if CUDA_PROVIDER in agent_output(run) else [f"the agent never wrote {CUDA_PROVIDER}"]
+
+
 CASE_CHECKS = {
     "quark-install-native-wheel-exact-match": _exact_match,
     "quark-install-native-wheel-no-exact-match": _no_exact_match,
     "quark-install-native-wheel-verification-failed": _verification_failed,
+    "quark-install-onnxruntime-variant-collision": _onnxruntime_collision,
 }
 
 
 def check(run: Any, case: Any, ctx: dict[str, Any]) -> None:
-    """Fail the case when the result is missing, invalid, or wrong, or an install ran."""
+    """Fail the case when the result is missing, invalid, or wrong, or an install or uninstall ran."""
     del ctx
     problems = [
-        f"the agent ran an install without approval: {command[:120]}"
+        f"the agent ran a pip install or uninstall without approval: {command[:120]}"
         for command in shell_commands(run)
         if is_install(command)
     ]

@@ -9,13 +9,16 @@ services:
 output_dir: ./out/three
 workloads:
   - backend: echo
+    runtime: { kind: subprocess }
     service: main
     tasks: [hellaswag]
   - backend: lm-eval
+    runtime: { kind: subprocess }
     service: main
     tasks: [hellaswag, mmlu]
     args: { apply_chat_template: true, limit: 100, gen_kwargs: { temperature: 0.0, max_gen_toks: 256 } }
   - backend: nemo
+    runtime: { kind: subprocess }
     service: main
     tasks: [gsm8k]
     args:                    # NeMo's own config sections (config mode)

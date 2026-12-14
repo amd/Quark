@@ -6,7 +6,7 @@
 [project]
 name = "quark-cli-torch-llm-ptq"
 version = "0"
-requires-python = ">=3.11,<3.14"
+requires-python = ">=3.11,<3.15"
 dependencies = [
     # Quark's own requirements, requirements.txt as it is (the L1 lint checks it): the host's
     # amd-quark is installed without dependencies, so the lock must hold them.

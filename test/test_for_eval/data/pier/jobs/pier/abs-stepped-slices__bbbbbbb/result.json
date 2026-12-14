@@ -1,0 +1,7 @@
+{
+    "task_name": "abs-stepped-slices",
+    "trial_name": "abs-stepped-slices__bbbbbbb",
+    "source": "tasks",
+    "verifier_result": {"rewards": {"reward": 0.0}},
+    "exception_info": null
+}

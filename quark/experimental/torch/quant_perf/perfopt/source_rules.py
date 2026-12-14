@@ -19,6 +19,9 @@ class SourceRule:
     builder_symbol: str = ""
     build_module: str = ""
     relative_launcher: str = ""
+    # Tracked sources holding the kernel body when ``relative_source`` only wraps them; a
+    # patch that edits one of them modifies the kernel.
+    relative_companions: tuple[str, ...] = ()
     live_call_seam: str = ""
     compiler: str = ""
     parent_op_pattern: str = ""
@@ -226,6 +229,7 @@ SOURCE_RULES: tuple[SourceRule, ...] = (
         repo_role="kernel",
         builder_symbol="compile_mixed_moe_gemm",
         relative_launcher="aiter/ops/flydsl/moe_kernels.py",
+        relative_companions=("aiter/ops/flydsl/kernels/mixed_moe_gemm_2stage_common.py",),
         live_call_seam="aiter::fused_moe_",
         compiler="flydsl",
         label="FlyDSL mixed MoE GEMM",

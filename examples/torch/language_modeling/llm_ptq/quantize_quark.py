@@ -4,7 +4,6 @@
 #
 
 import argparse
-import json
 import os
 import sys
 import warnings
@@ -29,6 +28,7 @@ from quark.torch import (
 )
 from quark.torch.export.api import _move_quantizer_to_dict
 from quark.torch.quantization.config.config import load_quant_algo_config_from_file
+from quark.torch.quantization.file2file_quantization import _get_hf_model_config
 from quark.torch.utils import TPDeviceManager
 
 # TODO: Using sys.path.append is bad practice.
@@ -87,13 +87,6 @@ if "CUDA_VISIBLE_DEVICES" not in os.environ:
 # int8_wo_scheme = QLayerConfig(weight=Int8PerTensorSpec().to_quantization_spec())
 # LLMTemplate.register_scheme("int8_wo", config=int8_wo_scheme)
 # print(f"[INFO]: Registered quantization scheme 'int8_wo'")
-
-
-def _get_hf_model_config(model_dir: str) -> dict:
-    """Read config.json from the model directory without loading the model."""
-    config_path = os.path.join(model_dir, "config.json")
-    with open(config_path) as f:
-        return json.load(f)
 
 
 def _build_quant_config(args: argparse.Namespace, model_config_type: str):
@@ -360,10 +353,6 @@ def main(args: argparse.Namespace) -> None:
 
     # 4. Quantization
     if not args.skip_quantization:
-        # per_block preprocesses inside quantize_model, after preparing any HF device placement.
-        if quant_flow is not QuantFlow.per_block:
-            preprocess_for_quantization(model)
-
         architectures = getattr(model.config, "architectures", None) or []
         model_config_type = (
             model.config.model_type
@@ -372,6 +361,11 @@ def main(args: argparse.Namespace) -> None:
         )
 
         quant_config = _build_quant_config(args, model_config_type)
+
+        # per_block preprocesses inside quantize_model, after preparing any HF device placement.
+        if quant_flow is not QuantFlow.per_block:
+            preprocess_for_quantization(model, quant_config=quant_config)
+
         quant_config.quant_flow = quant_flow
         if quant_flow is QuantFlow.per_block:
             quant_config.gpu_resident_blocks = args.gpu_resident_blocks

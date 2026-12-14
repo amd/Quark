@@ -33,6 +33,19 @@ def make_spec(tmp_path: Path, **overrides):
     return Spec(**{**values, **overrides})
 
 
+def roofline_search_state(method="profile_roofline", gain=2.0):
+    """A faster rejected candidate followed by the accuracy-accepted candidate."""
+    metric = "predicted_speedup" if method == "profile_roofline" else "theoretical_speedup"
+    result = {
+        "roofline_context": dict(gpu_type="mi355x", num_gpus=1, score_batch=64, isl=1024, osl=1024, method=method),
+        "all_results": [
+            {"config": {"self_attn_mode": "mxfp4"}, "roofline": {"source": method, metric: 4.0}},
+            {"config": {"self_attn_mode": "fp8"}, "roofline": {"source": method, metric: gain}},
+        ],
+    }
+    return {"best_candidate": {"self_attn_mode": "fp8"}, "mix_precision_search": {"result": result}}
+
+
 @pytest.fixture(name="mock_vllm_parser")
 def mock_vllm_parser(monkeypatch):
     """Declare exact native-parser inputs/results while exercising Quark's callers."""

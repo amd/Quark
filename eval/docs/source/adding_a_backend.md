@@ -86,7 +86,7 @@ class MyBenchBackend(BackendAdapter):
     )
 
     def capabilities(self) -> Capabilities:
-        return Capabilities(needs_url=True)
+        return Capabilities(creates_containers=False, needs_url=True)
 
     def pins(self, request: EvalRequest, wl: Workload) -> dict[Layer, Pin]:
         return {Layer.BENCHMARK: Pin.unpinned("the dataset is downloaded by name when the run starts")}
@@ -113,6 +113,8 @@ class MyBenchBackend(BackendAdapter):
 | `lock` | The directory with `pyproject.toml` + `uv.lock`, normally `Path(__file__).parent`. A backend with no dependencies overrides `native_env()` instead (see `echo`). |
 | `accelerated` | `True` when the evaluator runs models itself and its lock has `cpu` / `cuda` / `rocm` extras, one torch build each; the virtualenv then gets the machine's accelerator. |
 | `unsupported_hosts` | The hosts the evaluator does not run on (`"Windows"`, `"POSIX"`, spelt so: another name fails when the class is defined), each with the reason, for example NeMo's `{"Windows": "NeMo Evaluator imports the POSIX-only fcntl module ..."}`. A workload for the backend fails there before anything runs, dry runs included, and `info` shows it. The default: it runs everywhere quark-eval does. Every pluggable part of quark-eval declares its hosts this way (`HostSupport`), so a combination that cannot run here fails in one place, before any work. |
+| `result_env` | The environment variables that change this backend's results, as upper-case glob patterns: `("LMEVAL_*",)`, `("NEMO_*",)`, `("BFCL_*",)`. A re-run of a snapshot compares the ones the run's components declare and warns when one differs from the run that wrote it, so two runs of the same snapshot cannot differ with nothing saying why. Declare the prefixes of the variables your evaluator (or the libraries only it uses) reads and that can change a score, and say why in a comment; not a variable that only says where something is (`*_DIR`, `*_PATH`, `*_HOME`, `*_ROOT` and anything with `CACHE` in it are never compared, whoever declares them). The core adds the ones every backend has (`QUARK_EVAL_ACCELERATOR` and the model stack's `HF_*`, `TORCH_*`, ...). A backend that reads none declares `()`; every built-in backend declares its own, which a test checks. See [the environment a re-run compares](overview.md#the-environment-a-re-run-compares). |
+| `unsupported_runtimes` | The `workloads[].runtime` kinds the backend cannot run in, each with the reason. A backend that starts containers of its own on the host's docker daemon sets `{"docker": "..."}`: it cannot run in a container itself (mounting the daemon's socket into it would give it root on the host). A workload that names one fails before anything runs, and `info` shows it. The default: none. |
 | `args_model` | The `BackendArgs` subclass describing `args`. The default accepts no keys. |
 | `layers` | The layers only a backend knows that this one uses: any of `Layer.BENCHMARK` (its dataset or tasks), `Layer.AGENT` (the software of an agent benchmark) and `Layer.IMAGES` (the containers its harness starts); `frozenset()` for one with none. Required: a backend that does not declare it is refused. See [Layers and pins](#layers-and-pins). |
 | `info` | A `BackendInfo`: a one-line `summary`, the upstream `homepage`, `docs` and `license` (SPDX id), the `package` whose pinned version `info` reads from the backend's `uv.lock` (or `packages`, the main one first, for a backend that runs several tools from its venv; see below), the native `command`, and `notes` worth knowing before a run. `quark-eval ls` and `quark-eval <backend> info` show it. |
@@ -121,9 +123,9 @@ class MyBenchBackend(BackendAdapter):
 
 | Method | Must | When it runs |
 |---|---|---|
-| `capabilities()` | Return `Capabilities(needs_url=...)`: `True` when the evaluator can only reach a served endpoint. | Up front, for every workload. |
+| `capabilities()` | Return `Capabilities(creates_containers=..., needs_url=...)`. `creates_containers` is required: `True` when the evaluator or its harness starts containers of its own (a sandbox, a judge server, a task environment), and then `honors_container_labels=True` once every one of them carries the run's `containers.labels`, which the backend reads from the request and passes on. With `containers.labels` set, a backend that creates containers without them is refused before any work, since a scheduler that removes unlabelled containers (Spur's) would remove them mid-run. `needs_url`: `True` when the evaluator can only reach a served endpoint. | Up front, for every workload. |
 | `check(wl, svc)` | Raise `ValueError` for a workload the backend cannot run on its service `svc` (`None` when it has none). The default validates `args` and `extra_args`; override it (calling `super().check(wl, svc)`) to check other fields, such as task names or the service's engine on this machine. | Up front, for every workload, before any runs; dry runs too. |
-| `pins(request, wl)` | Return a `Pin` for exactly each layer in `layers`: how it is pinned for this workload. See [Layers and pins](#layers-and-pins). | Up front, for every workload, after `check`; dry runs too. |
+| `pins(request, wl)` | Return a `Pin` for exactly each layer in `layers`: how it is pinned for this workload, or `None` for one this workload does not use. See [Layers and pins](#layers-and-pins). | Up front, for every workload, after `check`; dry runs too. |
 | `build_invocation(request, wl, workdir)` | Return the `Invocation`: the native argv of each phase, generated files, environment. Read where the model is from `request.endpoint_for(wl)` (see [Reaching the model](#reaching-the-model)), never from the service's config. Raise `ValueError` for anything only the resolved config reveals. Must not run anything or write files. | Up front, for every workload, after all checks. |
 | `client_networks(wl)` | Optional. Return the `ClientNetwork`s the model clients of `wl` run in; the default is the host's own network (`HostNetwork()`: the backend's process calls the model). A backend whose client runs in a container of its own returns `DockerBridgeNetwork()`, and gives that client `network.resolve(request.endpoint_for(wl))` (see [Clients in containers](services.md#clients-in-containers)). Must not run anything. | Up front, for every workload, dry runs too. |
 | `register_extensions(manifest, inv)` | Optional. Wire a `quark_ext` bundle into the evaluator (e.g. lm-eval `--include_path`, nemo `--bench`). The default changes nothing. | Before the workload runs, when the request has `ext`. |
@@ -178,7 +180,13 @@ the reference for `args`. Each schema lists them in `upstream` (`quark_eval.upst
 A command is the main one (`main=True`, the default) unless it is another phase's, such as
 bfcl's `evaluate` (`main=False`). A nested section of `args` that mirrors one of the
 evaluator's models subclasses `NativeSchema` and declares its own `upstream` and `refused`
-(nemo's `NemoBenchmark`, `NemoOutput`).
+(nemo's `NemoBenchmark`, `NemoOutput`). A schema for values that are not fields of their own,
+such as the `key=value` entries of a list that the evaluator reads as config, goes in the parent
+schema's `sections`: the parent's validator checks the values against it, and the upstream check
+compares it with the evaluator like a nested section (swe-bench's `config` entries, checked
+against mini-swe-agent's `AgentConfig`, model and environment configs). A field that only groups
+options for another phase, and is not a name in the evaluator, is declared with
+`SourceLiterals` on the literal that phase's command is called by (swe-bench's `eval`).
 
 `UpstreamCheck(adapter).problems()` builds the backend's venv, reads each source with its
 interpreter and lists every difference: a field the evaluator does not have, an evaluator
@@ -244,6 +252,7 @@ An `Invocation` is a list of `Phase`s run in order, all in `cwd`:
 | `Phase.output_glob` / `Invocation.output_glob` | Where the phase's / the run's results appear. |
 | `Phase.takes_extra_args` | Marks the phase(s) running the evaluator's main command: the workload's `extra_args` are appended to its argv. With no such phase, `extra_args` is rejected. |
 | `Invocation.cwd` | Use the `workdir` you were given: `<output_dir>/workloads/<id>`, the workload's id. |
+| `Invocation.warnings` | What the backend has to say about the workload before it runs, as `QuarkEvalWarning`s (a typed subclass for each kind, such as `UnvalidatedDatasetWarning`): the plan keeps them in `plan.warnings` and issues them with its own. Never call `warnings.warn` in `check` or `build_invocation`: `plan.warnings` would not hold it. |
 
 ## Reaching the model
 
@@ -271,6 +280,16 @@ where that name does not reach a published port). Declaring it is also what make
 launch the server beyond loopback so that client reaches it. Never test the URL for loopback
 yourself, and always add `HOSTS_ENTRY` to the container: it is harmless where the address is used.
 
+A client that calls the model through [litellm](https://docs.litellm.ai/) (an agent such as
+mini-swe-agent or Terminus-2) names it with `LiteLLM(endpoint)` (`quark_eval.endpoint`): `model`
+(`<provider>/<served model name>`), `api_base` (the API's root, `endpoint.base`) and `key_env`
+(the variable litellm reads the key from, `<PROVIDER>_API_KEY`). The provider prefix changes what
+the server receives, not only where it goes (litellm's `hosted_vllm` drops `strict` and
+`additionalProperties` from tool schemas and non-string reasoning from the conversation;
+`openai` sends them as given), so every backend follows one rule: the service's `engine.source`
+when it sets one, else `hosted_vllm` for a vLLM server quark-eval launches, else `openai`, the
+plain OpenAI-compatible client, for an endpoint of unknown kind (`engine.type: api`, SGLang).
+
 ## Layers and pins
 
 A result depends on layers: the evaluator, the model server, the model's weights, the benchmark's
@@ -282,11 +301,17 @@ that your backend uses**, and you do not invent `provenance` keys for them.
 
 - **`layers`**: which of `Layer.BENCHMARK`, `Layer.AGENT` and `Layer.IMAGES` the backend uses.
   A backend with a dataset has `Layer.BENCHMARK`; one that starts containers also
-  `Layer.IMAGES`; an agent benchmark `Layer.AGENT`. A layer you do not use is absent from the
-  result, so never declare it as `unpinned` to be safe.
+  `Layer.IMAGES`; an agent benchmark `Layer.AGENT`, wherever its agent comes from: installed in
+  a container, or from the backend's own lock (`Pin.lock` with the venv's lock digest, the same
+  value as the harness, and the agent's `package` and `version` in its detail), so every agent
+  benchmark's result says which agent ran. A layer you do not use is absent from the result, so
+  never declare it as `unpinned` to be safe.
 - **`pins(request, wl)`** runs before anything does (a dry run too) and returns one `Pin` per
   declared layer, and the answer can depend on the workload (a dataset with or without a
-  `@ref`, an agent run on the host or installed in a container):
+  `@ref`, an agent run on the host or installed in a container). A layer only some workloads use
+  is declared, and `pins()` gives `None` for it where a workload does not (swe-bench's agent,
+  which `eval.gold` leaves out): it is then absent from that result. Leaving a declared layer out
+  of the returned dict is refused, so a forgotten layer is never mistaken for an unused one:
 
   | Pin | Use it when |
   |---|---|
@@ -317,7 +342,7 @@ that your backend uses**, and you do not invent `provenance` keys for them.
 ## What quark-eval assumes and guarantees
 
 - **Order of a run.** Every workload is resolved and checked (`check`, then the
-  `needs_url` gate), then every invocation is built, and only then does the first workload
+  `needs_url` and container-label gates), then every invocation is built, and only then does the first workload
   run. Any error up to that point stops the run with nothing executed and no virtualenv
   built. A dry run stops after printing each invocation.
 - **Isolation.** The evaluator runs in its own virtualenv, built from the lock on first use
@@ -330,14 +355,25 @@ that your backend uses**, and you do not invent `provenance` keys for them.
   the evaluator so its files land in the working directory, and read them from `run_dir` (the
   same directory) in `parse_output`. The orchestrator sets the run's `id`; leave it unset.
 - **Environment.** A phase's environment is, in increasing precedence: quark-eval's own
-  (without settings that point at another Python), `Invocation.env`, `Phase.env`, then the
-  workload's `env`, which always wins.
+  (without settings that point at another Python), `Invocation.env`, `Phase.env`, the
+  workload's `runtime.env`, then the workload's `env`, which always wins.
 - **Secrets.** Prefer passing a service's `api_key` through the environment: a dry run prints
   every command line as it is.
 - **Logs.** quark-eval keeps every phase's stdout and stderr, whether it succeeded or not, as
   `_logs/phase-<n>.stdout.log` / `phase-<n>.stderr.log` under the backend's output directory, and
-  names that directory in the run's `provenance.phase_logs`. They hold whatever the evaluator
-  prints, so log what proves a run (the device it used, say) instead of leaving it out.
+  names that directory in the run's `provenance.phase_logs`. They are written as the phase prints,
+  so a running phase can be followed, and they hold whatever the evaluator prints: log what proves
+  a run (the device it used, say) instead of leaving it out.
+- **How a phase runs.** Through a `PhaseRunner` (`quark_eval.phase_runner`): `HostPhaseRunner`
+  starts it as a process of this machine, in a process group of its own, so that cancelling it,
+  Ctrl-C, a SIGTERM or a closed terminal (SIGHUP) stops the evaluator's children too and none is
+  left holding a GPU. Your adapter does not see the runner: build the command, and the core runs it.
+- **In a container.** A workload's `runtime: {kind: docker, image: ...}` runs the same command in a
+  container of the image, which sees only the output directory, quark-eval's package and the
+  workload's `runtime.volumes` (see [A backend in a container](services.md#a-backend-in-a-container)).
+  When your `args` name a file of this machine (a config file, a local dataset), check it in `check`:
+  for a `DockerRuntimeSpec` runtime, `wl.runtime.missing_volume(path)` gives the `runtime.volumes`
+  entry it needs, or None; raise a `ValueError` that names it, as NeMo and EvalScope do.
 - **Failures.** A phase that exits non-zero stops the workload: the tail of its error becomes the
   run's `error`, verbatim, and `raw_backend_output_ref` points at its stderr log. Other workloads
   still run. Do not re-word the evaluator's errors.
@@ -349,13 +385,23 @@ that your backend uses**, and you do not invent `provenance` keys for them.
   Don't record what the backend ran from: quark-eval records its interpreter (`env_spec`), its
   venv and lock digest, its packages' versions, everything installed and the environment it
   chose, for every backend, and fills `backend.version` from the installed evaluator when the
-  output has none (see [What each run ran from](overview.md#what-each-run-ran-from)). How each
+  output has none (see [What each run ran from](overview.md#what-each-run-ran-from)). It also
+  sets `provenance.run_id` and `provenance.timing`, replacing whatever is under those two names:
+  keep an id or a duration of the evaluator's own under another name, or under
+  `extensions[<backend>]`. How each
   layer is pinned is `provenance.pins`, which you declare through `layers` and `pins()` (see
   [Layers and pins](#layers-and-pins)).
   Report the evaluator's own numbers; quark-eval never re-scores. Return `status="failed"`
-  with an `error` when the expected output is missing. quark-eval adds `backend.argv_sha256`
-  itself, to every run that ran a command: the SHA-256 of each phase's argv as it ran
-  (`extra_args` and extension flags included) and of the files it generated for them.
+  with an `error` when the expected output is missing. Those are the two statuses a backend
+  returns; the third, `interrupted`, is set by quark-eval alone, when the server it launched for
+  the workload was lost (see
+  [When a launched server is lost](overview.md#when-a-launched-server-is-lost)). The statuses are
+  `RunStatus`, a closed set: any other value is refused, and the workload fails (exit code 3).
+  quark-eval adds `backend.argv_sha256` itself, to every run that ran a command: the SHA-256 of each
+  phase's argv as it ran (`extra_args` and extension flags included) and of the files it
+  generated for them, with `<server:NAME>` in place of the address of a server quark-eval
+  launched for it, as the broker and each of your `client_networks` reach it (quark-eval picks
+  that host and port), so the plan's hash is the run's.
 
 ## Checklist
 
@@ -368,8 +414,13 @@ that your backend uses**, and you do not invent `provenance` keys for them.
   `python -m quark_eval.upstream --record <backend>`); the backend is in `BACKENDS` in
   `tests/test_upstream.py`.
 - [ ] The main command's phase has `takes_extra_args=True`.
+- [ ] `capabilities()` says whether the backend starts containers (`creates_containers`, required),
+  and, when it does, passes the run's `containers.labels` to every one of them (`honors_container_labels`).
 - [ ] `layers` and `pins()`: every layer your backend uses declared, each with an honest kind and
   reason (`tests/test_pins.py` checks every built-in backend declares exactly its `layers`).
+- [ ] `result_env`: the prefixes of the variables the evaluator reads that can change a score,
+  each with a comment saying why, or `()` (a test checks every built-in backend declares it, and the
+  table in [the environment a re-run compares](overview.md#the-environment-a-re-run-compares)).
 - [ ] `info` filled in from the upstream's own pages (homepage, docs, license), with `package`
   naming the evaluator in the lock; check `quark-eval <backend> info` shows the pinned version.
 - [ ] Unit tests (`tests/test_<backend>.py`): the argv for typical and edge `args`, refused

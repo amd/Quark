@@ -27,6 +27,7 @@ class SglangServer(EngineServer):
     # The image's interpreter runs SGLang's launcher module, the entry point every SGLang release
     # and image has (the ``sglang serve`` command is newer).
     command_name = "python3"
+    result_env = ("SGLANG_*", "SGL_*")  # SGLang's settings: kernels, attention, JIT (SGL_ENABLE_JIT_DEEPGEMM)
     # Ready once /health answers 200 and /v1/models lists the served name (QUARK-1646, in ServerRuntime).
     health_path = "/health"
     # No ``lock`` and no ``accelerators``: those describe the venvs a subprocess runtime builds from a

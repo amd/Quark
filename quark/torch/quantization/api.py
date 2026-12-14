@@ -96,7 +96,7 @@ from quark.torch.utils import (
     getattr_recursive,
     setattr_recursive,
 )
-from quark.torch.utils.constants import QUARK_ENABLE_FUNCTIONAL_QUANTIZATION, QUARK_FUSED_MOE_ALGO
+from quark.torch.utils.constants import QUARK_ENABLE_FUNCTIONAL_QUANTIZATION
 from quark.torch.utils.per_block_runner.lazy_loader import PerBlockLazyLoader
 
 if is_accelerate_available():
@@ -341,7 +341,7 @@ class ModelQuantizer:
             from torch.utils.data import DataLoader
             from transformers import AutoModelForCausalLM, AutoTokenizer
 
-            from quark.torch.quantization.config.config import QConfig
+            from quark.torch.quantization.config.config import QConfig, QLayerConfig, QTensorConfig
             from quark.torch.quantization.config.type import Dtype, ScaleType, RoundType, QSchemeType
             from quark.torch.quantization.observer.observer import PerGroupMinMaxObserver
 
@@ -369,7 +369,7 @@ class ModelQuantizer:
             calib_dataloader = DataLoader(tokenized_outputs['input_ids'])
 
             quantizer = ModelQuantizer(quant_config)
-            quant_model = quantizer.quantize(model, calib_dataloader)
+            quant_model = quantizer.quantize_model(model, calib_dataloader)
         """
         if self.config.quant_flow is QuantFlow.file2file:
             raise ValueError(
@@ -404,7 +404,7 @@ class ModelQuantizer:
 
             hf_per_block = requires_hf_per_block(model)
         if hf_per_block:
-            if self.config.algo_config or QUARK_ENABLE_FUNCTIONAL_QUANTIZATION or QUARK_FUSED_MOE_ALGO:
+            if self.config.algo_config or QUARK_ENABLE_FUNCTIONAL_QUANTIZATION:
                 raise ValueError(
                     "HF per-block quantization currently supports eager calibration without advanced algorithms."
                 )
@@ -440,7 +440,7 @@ class ModelQuantizer:
             from quark.torch.utils.llm import preprocess_for_quantization
 
             # The CLI leaves per_block preprocessing here; library callers that already ran it are not repeated.
-            preprocess_for_quantization(model)
+            preprocess_for_quantization(model, quant_config=self.config)
 
         # Auto-route pre-quantized layers (FP8Linear / compressed-tensors / HF-dequantized MXFP4)
         # around Quark based on ``self.config.keep_prequantized_layers``. No-op when the model
@@ -553,8 +553,8 @@ class ModelQuantizer:
         files one at a time, without loading the full model into GPU memory. This is particularly
         useful for quantizing very large models that exceed available GPU memory.
 
-        The quantized shards and all configuration files (``config.json``,
-        ``model.safetensors.index.json``, tokenizer files, etc.) are written to ``save_path``.
+        The quantized shards, config and index for the selected checkpoint layout,
+        and auxiliary files such as the tokenizer are written to ``save_path``.
 
         This method sets ``self.config.quant_flow = QuantFlow.file2file`` on entry, regardless
         of the value it was passed in with, so it always reflects which flow actually ran.
@@ -566,8 +566,9 @@ class ModelQuantizer:
             containing safetensors files.
         :param str save_path: Directory path to save the quantized safetensors files.
         :param bool keep_excluded_layers_as_original_model_state: If ``True``, tensors already
-            quantized in the source checkpoint but excluded from Quark quantization keep
-            their original model-state format in the export. Defaults to ``False``.
+            quantized in the source checkpoint but excluded from Quark quantization retain
+            their quantized values. Scale names and metadata may be normalized to Quark's
+            format. Defaults to ``False``.
         :param list | None weight_converters: Optional list of ``WeightConverter`` instances
             to transform tensors after precision recovery and before quantization. For example,
             splitting fused ``gate_up_proj`` into separate ``gate_proj`` and ``up_proj``.
@@ -614,6 +615,7 @@ class ModelQuantizer:
                 "The `imatrix` and `imatrix_apply` algorithms are not supported by `direct_quantize_checkpoint()`; "
                 "use `quantize_model()` instead."
             )
+        start_time = time.perf_counter()
         # Stamp the flow this call actually performs, so `self.config.quant_flow` reflects
         # reality regardless of what the caller set before calling this method.
         self.config.quant_flow = QuantFlow.file2file
@@ -641,7 +643,8 @@ class ModelQuantizer:
                 device=device,
                 presharded_weights=presharded_weights,
             )
-        logger.info(f"File-to-file quantization completed. Output saved to {save_path}")
+        elapsed = time.perf_counter() - start_time
+        logger.info(f"File-to-file quantization completed in {elapsed:.2f} seconds. Output saved to {save_path}")
 
     def _check_model_device(self, model: nn.Module) -> None:
         # using accelerate cause, device can not be cpu or disk, temporarily
@@ -963,8 +966,7 @@ class ModelQuantizer:
     ) -> nn.Module:
         return apply_advanced_quant_algo(model, self.config, self._is_accelerate, dataloader)
 
-    @staticmethod
-    def _validate_gguf_modules(model: nn.Module, before_algorithms: bool = False) -> None:
+    def _validate_gguf_modules(self, model: nn.Module, before_algorithms: bool = False) -> None:
         """Reject layers whose input dimension cannot be split into whole GGUF blocks, and layers of a format that
         needs an importance matrix (``gguf_iq2_xxs``, ``gguf_iq2_xs``) without one.
 
@@ -980,6 +982,10 @@ class ModelQuantizer:
         like ``llama-quantize``, those formats need to encode.
         """
         embedding_dtypes = gguf_embedding_dtypes(model)
+        modules = [
+            m for algo in self.config.algo_config or [] for m in getattr(algo, "inside_layer_modules", None) or []
+        ]
+        packed_experts = any(module.endswith("experts.gate_up_proj") for module in modules)
         for name, module in model.named_modules():
             if not isinstance(module, QuantMixin):
                 continue
@@ -993,14 +999,14 @@ class ModelQuantizer:
                     "through experimental functional parameter quantization, which the GGUF formats do not support. "
                     "Disable QUARK_ENABLE_FUNCTIONAL_QUANTIZATION, or assign this parameter another format."
                 )
-            # Only the packed experts that `QUARK_FUSED_MOE_ALGO=1` keeps for the GPTQ family are refused: the fused
-            # experts of a `transformers` 5 checkpoint (e.g. Qwen3.6-35B-A3B) are also batched modules, and the GGUF
-            # fake quantization and export encode them per expert, so they must stay quantizable without the flag.
-            if QUARK_FUSED_MOE_ALGO and isinstance(module, QuantBatchedExpertLinear):
+            # Only the packed experts that the GPTQ family keeps are refused: the fused experts of a `transformers` 5
+            # checkpoint (e.g. Qwen3.6-35B-A3B) are also batched modules, and the GGUF fake quantization and export
+            # encode them per expert, so they must stay quantizable for the other algorithms.
+            if packed_experts and isinstance(module, QuantBatchedExpertLinear):
                 raise ValueError(
-                    f"Layer '{name}' holds MoE experts fused into one weight (QUARK_FUSED_MOE_ALGO=1), which the GGUF "
-                    "formats do not support. Unset QUARK_FUSED_MOE_ALGO, or give the experts another format through "
-                    "`layer_quant_config`."
+                    f"Layer '{name}' holds MoE experts fused into one weight (the GPTQ family keeps them packed), "
+                    "which the GGUF formats do not support. Set QUARK_UNFUSED_MOE_ALGO=1, or give the experts another "
+                    "format through `layer_quant_config`."
                 )
             block_size = weight_quantizer.dtype.to_block_size()
             # The logical input width: the stored weight of a pre-quantized layer may be packed.

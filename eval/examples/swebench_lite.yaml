@@ -1,0 +1,29 @@
+# SWE-bench Lite: mini-swe-agent writes patches against your served model, then the
+# official SWE-bench harness grades them. One quark-eval run; Docker must run on this host.
+# See docs/source/getting_started_swebench.md.
+#
+# - Serve the model with tool calling (vLLM: --enable-auto-tool-choice --tool-call-parser hermes
+#   for Qwen3); engine.id is the served model name.
+# - `instance` picks instances for the agent and the grader alike; drop it to run the whole split.
+# - eval.gold grades the reference patches instead (no model, so no service, extra_args or agent
+#   options), eval.predictions an existing predictions file.
+api_version: quark-eval/v1
+services:
+  main:
+    engine:
+      type: api                       # a server you already run; quark-eval only connects to it
+      id: Qwen3-8B                    # vllm --served-model-name
+      url: http://127.0.0.1:8000/v1
+output_dir: ./out/swebench_lite
+workloads:
+  - backend: swe-bench
+    runtime: { kind: subprocess }
+    service: main
+    tasks: [lite]
+    args:
+      instance: [astropy__astropy-12907, django__django-11099]
+      workers: 2                      # agent containers at once
+      config:                         # mini-swe-agent configs, merged in order
+        - swebench.yaml               # its built-in SWE-bench config
+        - model.model_kwargs.temperature=0.0
+      eval: { workers: 2 }            # graded at once

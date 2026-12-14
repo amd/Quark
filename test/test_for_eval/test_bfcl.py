@@ -22,7 +22,7 @@ from quark_eval.registry import BackendRegistry
 
 def _one(engine, wl):
     """Request with one ``api`` service; ``engine`` holds its url, id and api_key."""
-    workload = {"backend": "bfcl", "service": "m", **wl}
+    workload = {"runtime": {"kind": "subprocess"}, "backend": "bfcl", "service": "m", **wl}
     service = {"engine": {"type": "api", **engine}}
     request = EvalRequest.model_validate({"services": {"m": service}, "workloads": [workload]})
     return request, request.workloads[0]
@@ -196,7 +196,7 @@ def test_input_errors(tmp_path):
         _inv(request, wl, tmp_path)
     request, wl = _one(
         {"url": "http://h/v1", "id": "M"},
-        {"tasks": ["simple_python"], "args": {"backend": "vllm", "num-gpus": 2}},
+        {"tasks": ["simple_python"], "args": {"runtime": {"kind": "subprocess"}, "backend": "vllm", "num-gpus": 2}},
     )
     with pytest.raises(ValueError, match="running server"):
         _inv(request, wl, tmp_path)

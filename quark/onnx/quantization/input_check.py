@@ -14,6 +14,7 @@ from onnxruntime.quantization.quant_utils import QuantFormat, QuantType
 from quark.common.utils.import_utils import _is_package_available
 from quark.common.utils.log import ScreenLogger, log_errors
 from quark.onnx.calibration import Int16Method, LayerWiseMethod, PowerOfTwoMethod
+from quark.onnx.quantization.config.algorithm import FastFinetuneConfig
 from quark.onnx.quantization.quant_utils import (
     DEQUANT_OP_TYPES,
     FN_OP_TYPES,
@@ -158,6 +159,7 @@ def check_crypto_mode_arguments(
     model_input: str | Path | onnx.ModelProto,
     use_external_data_format: bool,
     extra_options: dict[str, Any],
+    fast_finetune_config: FastFinetuneConfig | None = None,
 ) -> None:
     if not isinstance(model_input, onnx.ModelProto):
         raise ValueError("For the crypto mode, the input model should be in onnx.ModelProto format.")
@@ -175,9 +177,9 @@ def check_crypto_mode_arguments(
                 "cryptography>=48.0.1 floor)."
             )
 
-    if extra_options.get("FastFinetune", {}).get("MemOptLevel", 1) == 2:
+    if fast_finetune_config is not None and fast_finetune_config.mem_opt_level == 2:
         logger.warning("The 'MemOptLevel' cannot be set to 2 in crypto mode, change it back to the default value of 1.")
-        extra_options["FastFinetune"]["MemOptLevel"] = 1
+        fast_finetune_config.mem_opt_level = 1
 
     if extra_options.get("CalibOptimizeMem", True):
         logger.warning("The optimization of memory consumption for calibration will be disabled in crypto mode.")
@@ -187,11 +189,13 @@ def check_crypto_mode_arguments(
 @log_errors
 def check_quantization_preference_arguments(
     calibrate_method: CalibrationMethod | PowerOfTwoMethod | Int16Method | LayerWiseMethod,
-    include_fast_ft: bool,
+    fast_finetune_config: FastFinetuneConfig | None,
     extra_options: dict[str, Any],
 ) -> None:
     """The option 'QuantizationPreference' is used to configure advanced options on top of the user's settings
     for optimization, with the optimizations focused on the calibration and fast fine-tuning stages.
+    The calibration options are adjusted in ``extra_options`` and the fast fine-tuning ones on
+    ``fast_finetune_config``, the config of the AdaRound or AdaQuant about to run, if there is one.
     Options are:
         'accuracy': Prioritize the quantization quality, for high-precision requirements.
         'speed': Accelerate the quantization process, for faster applications.
@@ -204,24 +208,20 @@ def check_quantization_preference_arguments(
     elif preference not in ["accuracy", "speed", "resource_efficiency"]:
         raise ValueError("The 'QuantizationPreference' must be one of 'accuracy', 'speed', or 'resource_efficiency'.")
 
-    if include_fast_ft:
-        if "FastFinetune" not in extra_options:
-            extra_options["FastFinetune"] = {}
-
     if preference == "accuracy":
         if calibrate_method is PowerOfTwoMethod.MinMSE and extra_options.get("MinMSEModePof2Scale", "All") != "All":
             extra_options["MinMSEModePof2Scale"] = "All"
             logger.warning("The 'MinMSEModePof2Scale' has been changed to 'All' for accuracy optimization.")
 
-        if include_fast_ft:
-            if extra_options["FastFinetune"].get("EarlyStop", False):
-                extra_options["FastFinetune"]["EarlyStop"] = False
+        if fast_finetune_config is not None:
+            if fast_finetune_config.early_stop:
+                fast_finetune_config.early_stop = False
                 logger.warning("The 'FastFinetune.EarlyStop' has been disabled for accuracy optimization.")
-            if not extra_options["FastFinetune"].get("UpdateBias", False):
-                extra_options["FastFinetune"]["UpdateBias"] = True
+            if not fast_finetune_config.update_bias:
+                fast_finetune_config.update_bias = True
                 logger.warning("The 'FastFinetune.UpdateBias' has been changed to True for accuracy optimization.")
-            if not extra_options["FastFinetune"].get("OutputQDQ", False):
-                extra_options["FastFinetune"]["OutputQDQ"] = True
+            if not fast_finetune_config.output_qdq:
+                fast_finetune_config.output_qdq = True
                 logger.warning("The 'FastFinetune.OutputQDQ' has been changed to True for accuracy optimization.")
 
     elif preference == "speed":
@@ -243,15 +243,15 @@ def check_quantization_preference_arguments(
                 f"The 'CalibWorkerNum' has been changed to {min(multiprocessing.cpu_count(), 8)} for speed optimization."
             )
 
-        if include_fast_ft:
-            if not extra_options["FastFinetune"].get("EarlyStop", False):
-                extra_options["FastFinetune"]["EarlyStop"] = True
+        if fast_finetune_config is not None:
+            if not fast_finetune_config.early_stop:
+                fast_finetune_config.early_stop = True
                 logger.warning("The 'FastFinetune.EarlyStop' has been enabled for speed optimization.")
-            if extra_options["FastFinetune"].get("MemOptLevel", 1) != 0:
-                extra_options["FastFinetune"]["MemOptLevel"] = 0
+            if fast_finetune_config.mem_opt_level != 0:
+                fast_finetune_config.mem_opt_level = 0
                 logger.warning("The 'FastFinetune.MemOptLevel' has been changed to 0 for speed optimization.")
-            if extra_options["FastFinetune"].get("NumWorkers", 1) == 1:
-                extra_options["FastFinetune"]["NumWorkers"] = min(multiprocessing.cpu_count(), 8)
+            if fast_finetune_config.num_workers == 1:
+                fast_finetune_config.num_workers = min(multiprocessing.cpu_count(), 8)
                 logger.warning(
                     f"The 'FastFinetune.NumWorkers' has been changed to {min(multiprocessing.cpu_count(), 8)} for speed optimization."
                 )
@@ -273,14 +273,14 @@ def check_quantization_preference_arguments(
             extra_options["CalibWorkerNum"] = 1
             logger.warning("The 'CalibWorkerNum' has been changed to 1 for resource efficiency optimization.")
 
-        if include_fast_ft:
-            if extra_options["FastFinetune"].get("MemOptLevel", 1) != 2:
-                extra_options["FastFinetune"]["MemOptLevel"] = 2
+        if fast_finetune_config is not None:
+            if fast_finetune_config.mem_opt_level != 2:
+                fast_finetune_config.mem_opt_level = 2
                 logger.warning(
                     "The 'FastFinetune.MemOptLevel' has been changed to 2 for resource efficiency optimization."
                 )
-            if extra_options["FastFinetune"].get("NumWorkers", 1) > 1:
-                extra_options["FastFinetune"]["NumWorkers"] = 1
+            if fast_finetune_config.num_workers > 1:
+                fast_finetune_config.num_workers = 1
                 logger.warning(
                     "The 'FastFinetune.NumWorkers' has been changed to 1 for resource efficiency optimization."
                 )

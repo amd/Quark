@@ -6,9 +6,11 @@
 
 Two configs with the same key produce the same quantized model, so only the first
 one in run order is quantized. The key replays what ``ModelQuantizer.quantize_model``
-does before it calls ``quantize_static``: ``_check_q_config``, then every legacy
-algorithm's ``_get_config``, then ``_map_q_config``. It then drops every option that
-the effective calibration method or quantizer never reads.
+does before it calls ``quantize_static``: ``_check_q_config``, then ``_map_q_config``,
+with the algorithm configs passed on as they are. (A ``LegacyAlgoConfig``, or any
+algorithm config of a release before the algorithms took their configs whole, has its
+``_get_config`` merged into the options instead.) It then drops every option that the
+effective calibration method or quantizer never reads.
 
 The rules, and the evidence for each, are in references/dedupe-rules.md. They rely
 on Quark internals, so every import is guarded. If an internal moves, the key falls
@@ -169,7 +171,32 @@ def read_option_names() -> dict[str, str]:
         for lineno, line in enumerate(text.splitlines(), 1):
             for m in _OPTION_READ.finditer(line):
                 found.setdefault(m.group(1), f"{path.relative_to(root.parent.parent)}:{lineno}")
+    found.update({k: v for k, v in _legacy_argument_names().items() if k not in found})
     return found
+
+
+def _legacy_argument_names() -> dict[str, str]:
+    """The top-level extra options that ``LEGACY_ARGUMENTS`` reads, with the place that reads them.
+
+    Since the algorithms read their configs, no implementation reads these keys with a literal
+    ``extra_options.get("X")`` any more. ``convert_legacy_arguments`` does, from one table. An older
+    Quark has no table (its literal reads are all found by the scan), so the import is guarded.
+    """
+    try:
+        from quark.onnx.quantization.config import legacy_arguments
+    except ImportError:
+        return {}
+    path = Path(legacy_arguments.__file__)
+    where = f"{path.relative_to(path.parents[4])}"  # quark/onnx/..., as the scan writes its paths
+    names: dict[str, str] = {}
+    for arguments in legacy_arguments.LEGACY_ARGUMENTS:
+        if not arguments.flag.startswith("include_"):
+            names[arguments.flag] = where
+        if arguments.section is not None:
+            names[arguments.section] = where
+        else:
+            names.update(dict.fromkeys(arguments.keys.values(), where))
+    return names
 
 
 def unknown_keys(space_or_params: dict[str, Any], internals: Internals) -> list[str]:
@@ -193,11 +220,17 @@ def effective_mapping(params: dict[str, Any], model_path: str, internals: Intern
         return qc, {}
     probe = copy.deepcopy(qc)
     internals.check_q_config(probe, model_path)
+    algo_config = []
     for algo in probe.algo_config or []:
         get_config = getattr(algo, "_get_config", None)
-        if get_config is not None and internals.recursive_update is not None:
+        if get_config is None:
+            # The algorithm takes its config whole, so the config is part of what runs.
+            algo_config.append(algo.to_dict())
+        elif internals.recursive_update is not None:
             internals.recursive_update(probe.extra_options, get_config(probe.extra_options))
     mapping = internals.map_q_config(probe, model_path)
+    if algo_config:
+        mapping = {**mapping, "algo_config": algo_config}
     return qc, mapping
 
 
@@ -329,6 +362,7 @@ def effective_key(params: dict[str, Any], mapping: dict[str, Any], internals: In
         "nodes_to_exclude": sorted(mapping.get("nodes_to_exclude", [])),
         "subgraphs_to_exclude": sorted(_canonical(s) for s in mapping.get("subgraphs_to_exclude", [])),
         "extra_options": eo,
+        "algo_config": mapping.get("algo_config", []),
         # use_external_data_format changes only the file layout, never the weights.
     }
     return "effective:" + _canonical(key)

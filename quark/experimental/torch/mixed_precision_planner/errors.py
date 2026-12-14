@@ -25,7 +25,7 @@ class InfeasibleBudgetError(SearchError):
 
 
 class SolverUnavailableError(SearchError):
-    """Raised when PuLP or CBC is unavailable."""
+    """Raised when SciPy's HiGHS MILP solver (``scipy.optimize.milp``) is unavailable."""
 
 
 class SensitivityProfileError(MixedPrecisionError):

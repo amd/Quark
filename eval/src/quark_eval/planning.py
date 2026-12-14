@@ -22,8 +22,10 @@ from .errors import QuarkEvalWarning
 from .extensions import ExtensionManifest
 from .overrides import Change, Secrets
 from .pins import PinTable
+from .planned_server import PlannedServers
 
 if TYPE_CHECKING:
+    from .resume import Resume
     from .servers import LaunchedServers
 
 
@@ -31,7 +33,9 @@ if TYPE_CHECKING:
 class PlannedWorkload:
     """One workload, checked and built: its backend, the interpreter it runs in, its working
     directory and its ``invocation``. ``error`` is set when its extensions could not be wired
-    in; the run then records it as failed and runs the others."""
+    in; the run then records it as failed and runs the others. ``served_at`` maps the base URL
+    of the server quark-eval launches for it to the placeholder its ``argv_sha256`` takes instead
+    (``Invocation.argv_sha256``); it is empty for a workload not bound to one."""
 
     workload: Workload
     adapter: BackendAdapter
@@ -42,6 +46,10 @@ class PlannedWorkload:
     pins: PinTable = field(default_factory=PinTable)
     """How each layer of the run is pinned, as far as is known before it runs: the core's four
     layers and the ones its backend declares. A run completes it (``provenance.pins``)."""
+    served_at: dict[str, str] = field(default_factory=dict)
+    container: dict[str, str] = field(default_factory=dict)
+    """What its backend's containers get, as a dry run shows it (``DockerPhaseRunner.describe``:
+    every mount, the labels, the GPUs, the shared memory); empty for a process of this machine."""
 
     @property
     def id(self) -> str:
@@ -62,6 +70,15 @@ class PlannedWorkload:
         and ``links``; ``invocation.cwd`` is where they run."""
         return self.invocation.phases
 
+    @property
+    def argv_sha256(self) -> str:
+        """The hash a run of this workload records as ``backend.argv_sha256``: of every phase's
+        argv and generated files, equal to the run's. For a workload bound to a server quark-eval
+        launches, the plan is built against the server's placeholder URL and the run against its
+        live one; the hash takes ``<server:NAME>`` in place of either, so it is the same in the
+        plan, in every run on a ``port: auto`` server, and wherever the server was placed."""
+        return self.invocation.argv_sha256(self.served_at)
+
     def commands(self) -> str:
         """This workload's part of the dry-run text."""
         named = f", workload '{self.id}'" if self.id != self.backend else ""
@@ -69,8 +86,13 @@ class PlannedWorkload:
             return f"\n── dry-run: backend '{self.backend}'{named} ── cannot be prepared: {self.error}"
         inv = self.invocation
         lines = [f"\n── dry-run: backend '{self.backend}'{named} ── ({len(inv.phases)} phase(s), cwd={inv.cwd})"]
-        if self.workload.env:
-            shown = {k: _mask(k, v) for k, v in self.workload.env.items()}
+        runtime = self.workload.runtime
+        if runtime is not None:
+            image = getattr(runtime, "image", None)
+            lines.append(f"  runtime: {getattr(runtime, 'kind', '?')}{f' (image {image})' if image else ''}")
+        lines += [f"  container {key}: {value}" for key, value in self.container.items()]
+        if self.workload.backend_env:
+            shown = {k: _mask(k, v) for k, v in self.workload.backend_env.items()}
             lines.append(f"  env: {' '.join(f'{k}={v}' for k, v in shown.items())}")
         if self.pins:
             lines.append("  pins:")
@@ -94,9 +116,20 @@ class Plan:
     warnings: tuple[QuarkEvalWarning, ...] = ()
     manifest: ExtensionManifest | None = None
     """The ``ext`` bundle the workloads were wired to, installed into their venvs by a run."""
-    servers: LaunchedServers | None = None
-    """The model servers the run launches (``runtime.kind: docker``), started before its first
-    workload and stopped however it ends; None when it launches none."""
+    servers: PlannedServers = field(default_factory=PlannedServers)
+    """The model servers the run launches (``runtime.kind: docker`` or ``subprocess``), as
+    planned: ``plan.servers["main"]`` is the ``PlannedServer`` of service ``main``. A read-only
+    mapping built when the plan is made, so it does not change when the run starts them; empty
+    (and false) when the run launches none."""
+    _launched: LaunchedServers | None = field(default=None, repr=False, compare=False)
+    """The launchers a run of this plan starts and stops; None when it launches none. Internal:
+    what to inspect is ``servers``."""
+    resume: Resume | None = None
+    """The records an earlier run left in ``output_dir``, and what this run does with each workload:
+    run it, or reuse its finished run (``quark_eval.resume``)."""
+    _env: dict[str, str] = field(default_factory=dict, repr=False, compare=False)
+    """The environment variables that change this run's results, as it has them (``ComparedEnv``),
+    a secret's as ``set``: the run's snapshot records them (``_env``) for a re-run to compare."""
 
     @property
     def changes(self) -> list[Change]:

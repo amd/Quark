@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import yaml
@@ -116,6 +117,26 @@ def test_packaged_recipe_has_no_inert_keys(caplog: pytest.LogCaptureFixture) -> 
     with caplog.at_level("WARNING"):
         run_module.load_config("recipes/eagle4_qwen3_5_4b.yaml", [])
     assert not [record for record in caplog.records if "no consumer" in record.getMessage().lower()]
+
+
+@pytest.mark.parametrize("recipe", ["recipes/eagle4_qwen3_5_4b.yaml", "recipes/eagle4_qwen3_8_27b.yaml"])
+def test_the_documented_run_command_reaches_the_torchspec_runner(recipe: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``run --config recipes/eagle4_*.yaml``, the command in both EAGLE-4 guides, dispatches to TorchSpec."""
+    calls: list[dict] = []
+    monkeypatch.setattr(torchspec_runner, "run_torchspec_from_config", lambda cfg: calls.append(cfg) or {})
+    cfg = run_module.load_config(recipe, [])
+    assert cfg["method"] == "eagle4"
+    run_module.run_from_config(cfg)
+    assert calls == [cfg]
+
+
+def test_eagle4_is_refused_by_the_native_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    native = Mock()
+    monkeypatch.setattr(run_module, "_run_native_from_config", native)
+    cfg = run_module.load_config("recipes/eagle4_qwen3_5_4b.yaml", ["execution.backend=native"])
+    with pytest.raises(ValueError, match="method='eagle4' is not supported by execution.backend=native"):
+        run_module.run_from_config(cfg)
+    native.assert_not_called()
 
 
 @pytest.mark.parametrize("profile", [QUICK, BEST, "eagle4", "eagle4_best_recipe", "qwen3_8_27b_eagle4"])

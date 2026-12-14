@@ -71,7 +71,7 @@ S((host, port), H).serve_forever()
 # daemon runs it; the CLI forwards SIGTERM to it (--sig-proxy); `rm --force` kills it; `inspect`
 # reports the image. Every call is logged to $FAKE_DOCKER_STATE/calls.
 _FAKE_DOCKER = """\
-import json, os, signal, subprocess, sys
+import json, os, signal, subprocess, sys, time
 from pathlib import Path
 state = Path(os.environ["FAKE_DOCKER_STATE"])
 with open(state / "calls", "a") as f:
@@ -82,6 +82,32 @@ if command == "run" and args[args.index("--entrypoint") + 1] == "stat":  # the d
         sys.exit("stat: cannot stat '/dev/kfd': No such file or directory")
     print(os.environ.get("FAKE_DOCKER_STAT_GIDS", "2 1"))
     sys.exit(0)
+if command == "run" and "--publish" not in args:  # a backend's container: its entrypoint runs here
+    if os.environ.get("FAKE_DOCKER_RUN_EXIT"):
+        sys.exit(int(os.environ["FAKE_DOCKER_RUN_EXIT"]))
+    name = args[args.index("--name") + 1]
+    entry = args.index("--entrypoint")
+    program, rest = args[entry + 1], args[entry + 3 :]
+    env = {}
+    if "--env-file" in args:
+        env = dict(line.split("=", 1) for line in Path(args[args.index("--env-file") + 1]).read_text().splitlines())
+        (state / "container-env").write_text(json.dumps(env))
+    cwd = args[args.index("--workdir") + 1] if "--workdir" in args else None
+    # The image's own python (this one), PATH and what this python needs to load (CI's setup-python
+    # links libpython through LD_LIBRARY_PATH); nothing else of the CLI's environment.
+    own = {k: os.environ[k] for k in ("PATH", "LD_LIBRARY_PATH") if k in os.environ}
+    child = subprocess.Popen(
+        [sys.executable if program == "python" else program, *rest],
+        cwd=cwd, env={**own, **env}, start_new_session=True,
+    )
+    (state / name).write_text(str(child.pid))
+    labels = dict(args[i + 1].split("=", 1) for i, a in enumerate(args) if a == "--label")
+    (state / f"{name}.labels").write_text(json.dumps(labels))
+    signal.signal(signal.SIGTERM, lambda *_: os.killpg(child.pid, signal.SIGTERM))
+    code = child.wait()
+    (state / name).unlink(missing_ok=True)  # --rm
+    (state / f"{name}.labels").unlink(missing_ok=True)
+    sys.exit(code)
 if command == "run":
     failing = os.environ.get("FAKE_DOCKER_FAIL_SERVICE")
     if os.environ.get("FAKE_DOCKER_RUN_EXIT") or (failing and f"quark-eval.service={failing}" in args):
@@ -132,6 +158,14 @@ elif command == "ps":  # every container with the owner label: its name, a tab, 
         if owner is not None and (state / name).exists():
             print(f"{name}\t{owner}")
 elif command == "container" and "{{.State.Running}}" in args:  # running while its server is
+    answer = os.environ.get("FAKE_DOCKER_RUNNING")  # what the daemon does with the question, if not answer it
+    if answer == "unreachable":
+        sys.exit("Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?")
+    if answer == "hangs":
+        time.sleep(60)
+    if answer == "false":  # a container that stopped and was not removed
+        print("false")
+        sys.exit(0)
     container = state / args[-1]
     try:
         os.kill(int(container.read_text()), 0)
@@ -145,7 +179,7 @@ elif command == "container":
 elif command == "image" and "{{.Id}}" in args:  # is the image here?
     if os.environ.get("FAKE_DOCKER_IMAGE_MISSING") and not (state / "pulled").exists():
         sys.exit(f"Error: No such image: {args[-1]}")
-    print("sha256:feed")
+    print(os.environ.get("FAKE_DOCKER_IMAGE_ID", "sha256:feed"))  # the tag now; a container records sha256:feed
 elif command == "pull":
     import time
     print(f"pulling {args[-1]}", flush=True)

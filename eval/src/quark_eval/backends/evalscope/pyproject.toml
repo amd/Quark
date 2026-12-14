@@ -5,7 +5,12 @@ name = "quark-eval-env-evalscope"
 version = "0"
 requires-python = "==3.12.*"
 dependencies = [
-    "evalscope==1.15.0",
+    # evalscope 1.15.0 plus the 3 commits of the open upstream pull request modelscope/evalscope#1978
+    # (add SciCode-Verified; draft, by fxmarty-amd), rebased onto v1.15.0 in this fork. Back to
+    # "evalscope[sandbox,ifbench]==<release>" once that pull request is merged and released upstream.
+    # The sandbox extra (ms-enclave) is what runs SciCode-Verified's Docker grading; the ifbench extra
+    # carries IFBench's constraint checkers.
+    "evalscope[sandbox,ifbench] @ git+https://github.com/amd-dlimpus/evalscope.git@081fb53bb729d45c274661ec50c7bf202b7ea918",
 ]
 
 [tool.uv]

@@ -135,7 +135,7 @@ Using the Python API
 
    # ── 1. Build calibration reader ───────────────────────────────────────────
    # Use your own CalibrationDataReader implementation here.
-   calibration_reader = ...  # implements get_next() and reset_iter()
+   calibration_reader = ...  # implements get_next() and rewind()
 
    # ── 2. Quark quantization ─────────────────────────────────────────────────
    quark_config = generate_qconfig(onnx.load("model.onnx"), "Vint8")
@@ -144,7 +144,7 @@ Using the Python API
        model_input="model.onnx",
        calibration_data_reader=calibration_reader,
    )
-   calibration_reader.reset_iter()
+   calibration_reader.rewind()
 
    # ── 3. Deep Quantization ──────────────────────────────────────────────────
    algo = DeepQuantizationAlgoConfig(
@@ -198,7 +198,7 @@ Using the Python API
        model_input="/tmp/resnet34.onnx",
        calibration_data_reader=calibration_reader,
    )
-   calibration_reader.reset_iter()
+   calibration_reader.rewind()
 
    # ── 4. Deep Quantization ──────────────────────────────────────────────────
    algo = DeepQuantizationAlgoConfig(nb_images=100, nb_epochs=50)

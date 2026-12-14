@@ -23,12 +23,11 @@ from .utils import config_to_dict
 def _algo_from_dict(d: dict[str, Any]) -> LegacyAlgoConfig | BaseAlgoConfig:
     """Deserialize one entry of ``algo_config``, by the ``name`` it was written under.
 
-    One public list holds both kinds of algorithm, so the name is what decides which path builds
-    the config — a user writing ``{"name": ...}`` does not have to know whether the algorithm is a
-    built-in or a registered one.
+    The name is looked up in the registry, which holds the built-in algorithms and any other
+    registered one alike, and the algorithm's ``config_class`` builds the config.
 
-    The registry is consulted first, the same precedence the torch backend uses, so a
-    ``QuarkAlgorithm`` can take over a name core also knows.
+    ``ALGO_NAME_TO_CLASS`` is the fallback for a built-in whose algorithm has not been registered,
+    which takes importing ``quark.onnx.algorithm``.
 
     :param dict[str, Any] d: The parsed JSON for one algorithm.
     :return: The deserialized config.
@@ -87,12 +86,12 @@ class QConfig:
     :param Dict[Optional[DataType], List[str]] layer_type_config: Dictionary mapping layer types (e.g., Conv, Gemm) to
         quantization configurations. Overrides ``global_config`` for those operation types. Default is ``None``.
     :param List[Union[str, List[Tuple[List[str]]]]] exclude: List of nodes or subgraphs excluded from quantization. Default is ``None``.
-    :param List[Union[LegacyAlgoConfig, BaseAlgoConfig]] algo_config: Algorithm configuration(s), such as
-        CLE, SmoothQuant or AdaRound. One list for every algorithm the user wants to run, whether it
-        is one of core's built-ins or registered in
-        ``quark.common.algorithm.ALGORITHM_REGISTRY`` — the pipeline routes each entry to the
-        path that implements it, so which internal API an algorithm uses is not the user's problem.
-        Default is ``None``.
+    :param List[Union[BaseAlgoConfig, LegacyAlgoConfig]] algo_config: The algorithms to run, each
+        requested by adding its config: ``CLEConfig``, ``SmoothQuantConfig``, ``AdaRoundConfig`` and
+        the other built-ins, or the config of any algorithm registered in
+        ``quark.common.algorithm.ALGORITHM_REGISTRY``. A config holds its algorithm's arguments.
+        Algorithms run in the order listed, except where one declares it depends on another.
+        A ``LegacyAlgoConfig`` is still accepted but deprecated. Default is ``None``.
     :param bool use_external_data_format: Whether to use ONNX external data format when saving the quantized model.
         Default is ``False``.
         advanced customization and extension.

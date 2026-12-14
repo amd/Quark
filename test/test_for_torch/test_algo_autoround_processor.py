@@ -6,7 +6,7 @@ import copy
 import os
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 import torch.nn as nn
@@ -451,6 +451,193 @@ class TestAutoRoundCheckpointRoundTrip(unittest.TestCase):
             5e-4,
             "AutoRound-tuned weight does not survive export_safetensors -> import_model_from_safetensors",
         )
+
+
+class TestAutoRoundModelQuantizerPath(unittest.TestCase):
+    """``algorithm=["autoround"]`` through ``LLMTemplate`` + ``ModelQuantizer.quantize_model``
+    (QUARK-1985). Runs on CPU: a few tuning iters on a tiny model exercise the whole path."""
+
+    @staticmethod
+    def _tiny_llama():
+        from transformers import LlamaConfig, LlamaForCausalLM
+
+        torch.manual_seed(0)
+        cfg = LlamaConfig(
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            vocab_size=128,
+            max_position_embeddings=64,
+        )
+        dataloader = [torch.randint(0, cfg.vocab_size, (1, 8)) for _ in range(3)]
+        return LlamaForCausalLM(cfg).eval(), dataloader
+
+    @staticmethod
+    def _template_config(scheme, **get_config_kwargs):
+        from quark.torch import LLMTemplate
+
+        config = LLMTemplate.get("llama").get_config(scheme=scheme, algorithm=["autoround"], **get_config_kwargs)
+        ar_cfg = config.algo_config[0]
+        # Enough steps at a small lr for the best-loss step to beat V=0 on this tiny model.
+        ar_cfg.iters = 10
+        ar_cfg.lr = ar_cfg.minmax_lr = 0.05
+        return config, ar_cfg
+
+    def test_template_autoround_matches_blockwise_tuning_algo(self):
+        """The 3-arg ``quantize_model`` path must tune exactly like the reference
+        ``blockwise_tuning_algo`` path (separate FP model, weights calibrated beforehand)."""
+        import random
+
+        from quark.torch import ModelQuantizer
+        from quark.torch.algorithm.api import blockwise_tuning_algo
+        from quark.torch.quantization.config.config import Int2PerGroupSpec
+        from quark.torch.quantization.config.type import Dtype
+
+        int2 = Int2PerGroupSpec(ch_axis=-1, group_size=32, symmetric=False).to_quantization_spec()
+        uint2 = copy.deepcopy(int2)
+        uint2.dtype = Dtype.uint2
+        # INT2/UINT2 have no template scheme: int4_wo_128 with its weight spec replaced.
+        cases = [(scheme, scheme, None) for scheme in ("int4_wo_128", "uint4_wo_128", "mxfp4_weight_only")]
+        cases += [("int2", "int4_wo_128", int2), ("uint2", "int4_wo_128", uint2)]
+        for label, scheme, weight_spec in cases:
+            with self.subTest(scheme=label):
+                base, dataloader = self._tiny_llama()
+                config, ar_cfg = self._template_config(scheme)
+                if weight_spec is not None:
+                    config.global_quant_config.weight = weight_spec
+
+                random.seed(0)
+                model = ModelQuantizer(config).quantize_model(copy.deepcopy(base), dataloader)
+                self.assertTrue(model.config.use_cache)
+
+                ref_config = copy.deepcopy(config)
+                ref_config.algo_config = []
+                ref_model = ModelQuantizer(ref_config).quantize_model(copy.deepcopy(base), dataloader)
+                random.seed(0)
+                ref_model = blockwise_tuning_algo(copy.deepcopy(base), ref_model, ar_cfg, False, dataloader)
+
+                ref_modules = dict(ref_model.named_modules())
+                for layer_idx in range(len(model.model.layers)):
+                    for name in ar_cfg.inside_layer_modules:
+                        full_name = f"model.layers.{layer_idx}.{name}"
+                        linear = model.get_submodule(full_name)
+                        ref_linear = ref_modules[full_name]
+                        torch.testing.assert_close(linear.weight, ref_linear.weight, atol=1e-6, rtol=0)
+                        torch.testing.assert_close(
+                            linear.weight_quantizer.scale, ref_linear.weight_quantizer.scale, atol=1e-6, rtol=0
+                        )
+                        # The written-back qparams reproduce the baked weight on re-quantization.
+                        with torch.no_grad():
+                            linear.weight_quantizer.enable_fake_quant()
+                            requant = linear.weight_quantizer(linear.weight)
+                        torch.testing.assert_close(requant, linear.weight, atol=1e-6, rtol=0)
+
+                # AutoRound actually changed something compared to round-to-nearest.
+                q_proj = model.model.layers[0].self_attn.q_proj
+                rtn_q_proj = ModelQuantizer(ref_config).quantize_model(copy.deepcopy(base), None)
+                rtn_q_proj = rtn_q_proj.model.layers[0].self_attn.q_proj
+                with torch.no_grad():
+                    rtn_weight = rtn_q_proj.weight_quantizer(rtn_q_proj.weight)
+                self.assertFalse(torch.allclose(q_proj.weight, rtn_weight, atol=1e-6))
+
+    def test_shared_model_requires_fake_quant_disabled(self):
+        from quark.experimental.torch.autoround.autoround import AutoRoundQuantProcessor
+        from quark.torch import ModelQuantizer
+
+        base, dataloader = self._tiny_llama()
+        config, ar_cfg = self._template_config("int4_wo_128")
+        config.algo_config = []
+        # quantize_model leaves the fake quantizers enabled, so the model is no FP reference.
+        model = ModelQuantizer(config).quantize_model(base, None)
+        with self.assertRaisesRegex(ValueError, "every fake quantizer must be disabled"):
+            AutoRoundQuantProcessor(model, ar_cfg, dataloader)
+
+    def test_offloaded_model_raises(self):
+        from quark.experimental.torch.autoround.autoround import AutoRoundQuantProcessor
+
+        model, dataloader = self._tiny_llama()
+        _, ar_cfg = self._template_config("int4_wo_128")
+        down_proj = model.model.layers[0].mlp.down_proj
+        down_proj.weight = nn.Parameter(torch.empty_like(down_proj.weight, device="meta"))
+        with self.assertRaisesRegex(NotImplementedError, "offloaded models"):
+            AutoRoundQuantProcessor(model, ar_cfg, dataloader)
+
+    def test_prequantized_model_raises(self):
+        from quark.experimental.torch.autoround import autoround
+        from quark.torch import ModelQuantizer
+
+        base, dataloader = self._tiny_llama()
+        config, ar_cfg = self._template_config("int4_wo_128")
+        config.algo_config = []
+        model = ModelQuantizer(config).quantize_model(base, None)
+        for m in model.modules():
+            if isinstance(m, autoround.FakeQuantizeBase):
+                m.disable_fake_quant()
+        # As loaded from a pre-quantized (e.g. FP8) checkpoint: the stored weight is dequantized on use.
+        model.model.layers[1].mlp.up_proj._weight_quantizer_inv = MagicMock()
+        for build in (
+            lambda: autoround.AutoRoundQuantProcessor(model, ar_cfg, dataloader),
+            lambda: autoround.AutoRoundProcessor(copy.deepcopy(base), model, ar_cfg, dataloader),
+        ):
+            with self.assertRaisesRegex(NotImplementedError, r"pre-quantized.*model\.layers\.1\.mlp\.up_proj"):
+                build()
+
+    def test_weight_activation_scheme_warns(self):
+        from quark.experimental.torch.autoround import autoround
+        from quark.torch import ModelQuantizer
+
+        for scheme, kv_cache_scheme, warns in (
+            ("int4_wa_64", None, True),
+            ("int4_wo_128", "fp8", True),
+            ("int4_wo_128", None, False),
+        ):
+            with self.subTest(scheme=scheme, kv_cache_scheme=kv_cache_scheme):
+                model, dataloader = self._tiny_llama()
+                config, ar_cfg = self._template_config(scheme, kv_cache_scheme=kv_cache_scheme)
+                config.algo_config = []
+                model = ModelQuantizer(config).quantize_model(model, dataloader)
+                for m in model.modules():
+                    if isinstance(m, autoround.FakeQuantizeBase):
+                        m.disable_fake_quant()
+                with patch.object(autoround.logger, "warning") as warning:
+                    autoround.AutoRoundQuantProcessor(model, ar_cfg, dataloader)
+                self.assertEqual(
+                    any("activation quantization disabled" in str(c) for c in warning.call_args_list), warns
+                )
+
+    def test_unsupported_scheme_raises(self):
+        from quark.torch import ModelQuantizer
+
+        for scheme in ("int4_wo_per_channel", "fp8", "nvfp4"):
+            with self.subTest(scheme=scheme):
+                model, dataloader = self._tiny_llama()
+                config, _ = self._template_config(scheme)
+                with self.assertRaisesRegex(NotImplementedError, "AutoRound does not support"):
+                    ModelQuantizer(config).quantize_model(model, dataloader)
+
+    def test_weight_axis_other_than_input_dim_raises(self):
+        from quark.torch import ModelQuantizer
+
+        model, dataloader = self._tiny_llama()
+        config, _ = self._template_config("int4_wo_128")
+        config.global_quant_config.weight.ch_axis = 0
+        with self.assertRaisesRegex(NotImplementedError, "ch_axis=0"):
+            ModelQuantizer(config).quantize_model(model, dataloader)
+
+    def test_excluded_linears_are_skipped(self):
+        from quark.torch import ModelQuantizer
+
+        base, dataloader = self._tiny_llama()
+        # Layer 1 keeps a quantized linear to tune; layer 0 has every configured linear excluded.
+        config, _ = self._template_config(
+            "int4_wo_128", exclude_layers=["lm_head", "model.layers.0.*", "model.layers.1.self_attn.q_proj"]
+        )
+        model = ModelQuantizer(config).quantize_model(copy.deepcopy(base), dataloader)
+        for name in ("model.layers.0.self_attn.q_proj", "model.layers.1.self_attn.q_proj"):
+            torch.testing.assert_close(model.get_submodule(name).weight, base.get_submodule(name).weight)
+        self.assertIsNotNone(model.get_submodule("model.layers.1.self_attn.k_proj").weight_quantizer)
 
 
 if __name__ == "__main__":

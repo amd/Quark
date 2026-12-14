@@ -57,6 +57,10 @@ if is_gguf_available_and_minimum_version():
         Dtype.gguf_iq2_xs: gguf.GGMLQuantizationType.IQ2_XS,
         Dtype.gguf_iq2_s: gguf.GGMLQuantizationType.IQ2_S,
     }
+    # `Q2_0` is not in the released `gguf` package (0.19.0) yet.
+    if hasattr(gguf.GGMLQuantizationType, "Q2_0"):
+        GGUF_DTYPE_TO_GGML_TYPE[Dtype.gguf_q2_0] = gguf.GGMLQuantizationType.Q2_0
+        GGUF_DTYPE_TO_GGML_TYPE[Dtype.gguf_q2_0_imatrix] = gguf.GGMLQuantizationType.Q2_0
 
 logger = ScreenLogger(__name__)
 

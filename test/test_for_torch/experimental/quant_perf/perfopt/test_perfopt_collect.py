@@ -69,6 +69,17 @@ def test_split_steady_state_skips_subprocess_without_tracelens(monkeypatch, tmp_
     assert subprocess_calls == []
 
 
+def test_split_timeout_scales_with_trace_size(tmp_path):
+    small = tmp_path / "small.pt.trace.json.gz"
+    small.write_bytes(b"x")
+    large = tmp_path / "large.pt.trace.json.gz"
+    with open(large, "wb") as handle:
+        handle.truncate(2 * 1024**3)
+
+    assert collect.split_timeout_s(small) == collect._SPLIT_MIN_TIMEOUT_S
+    assert collect.split_timeout_s(large) == 2 * collect._SPLIT_TIMEOUT_S_PER_GIB
+
+
 @pytest.mark.parametrize(
     "fault",
     [

@@ -243,7 +243,11 @@ class CandidateRetentionService:
                 if (spec.active_kernel_repo and os.path.realpath(repo) == os.path.realpath(spec.active_kernel_repo))
                 else spec.framework_source_kind
             )
-            if source_kind == "installed_overlay" and needs_rebuild:
+            # A Git-backed package snapshot is not necessarily an editable project.
+            if needs_rebuild and (
+                source_kind == "installed_overlay"
+                or (repo and not any((Path(repo) / name).is_file() for name in ("setup.py", "pyproject.toml")))
+            ):
                 record_candidate_retention_decision(
                     ckpt,
                     kernel_ids,
@@ -251,7 +255,11 @@ class CandidateRetentionService:
                     source=source,
                     repo=repo,
                     decision="DROP",
-                    reason="source_repo_required",
+                    reason=(
+                        "source_repo_required"
+                        if source_kind == "installed_overlay"
+                        else "build_project_missing: editable rebuild requires setup.py or pyproject.toml"
+                    ),
                 )
                 continue
             eligible_candidates.append(

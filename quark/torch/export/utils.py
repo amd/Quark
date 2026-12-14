@@ -7,6 +7,7 @@ import fnmatch
 import os
 import re
 import shutil
+from collections.abc import Iterator
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -15,7 +16,11 @@ import torch
 import torch.nn as nn
 from tqdm import tqdm
 
-from quark.common.utils.import_utils import is_accelerate_available, is_transformers_available
+from quark.common.utils.import_utils import (
+    is_accelerate_available,
+    is_transformers_available,
+    is_transformers_version_higher_or_equal,
+)
 from quark.common.utils.log import ScreenLogger
 from quark.torch.algorithm.rotation.rotation import RotationProcessor
 from quark.torch.algorithm.rotation.rotation_utils import InputRotationWrapperHadamard, InputRotationWrapperOrthogonal
@@ -25,6 +30,9 @@ from quark.torch.export.constants import (
     LOAD_MAP,
     LOAD_MAP_MULTI,
     MISMATCHING_PARAMETERS_NAMES,
+    MODULE_NAME_EXPORT_MODEL_TYPES,
+    QUARK_AWQ_WEIGHT_CONVERSIONS,
+    QUARK_WEIGHT_CONVERSIONS,
     REVERSE_LOAD_MAP,
     REVERSE_MISMATCHING_PARAMETERS_NAMES,
 )
@@ -52,6 +60,21 @@ from quark.torch.utils import (
 
 if is_accelerate_available():
     from accelerate.utils.modeling import find_tied_parameters, get_state_dict_from_offload, named_module_tensors
+if is_transformers_available() and is_transformers_version_higher_or_equal("4.99"):
+    from transformers import PreTrainedModel
+    from transformers.conversion_mapping import get_model_conversion_mapping
+    from transformers.core_model_loading import (
+        Concatenate,
+        MergeModulelist,
+        WeightConverter,
+        WeightRenaming,
+        rename_source_key,
+    )
+else:
+    Concatenate = None  # type: ignore[assignment]
+    MergeModulelist = None  # type: ignore[assignment]
+    WeightConverter = None  # type: ignore[assignment]
+    WeightRenaming = None  # type: ignore[assignment]
 
 logger = ScreenLogger(__name__)
 
@@ -676,6 +699,576 @@ def _convert_e4m3fn_to_e4m3fnuz(model: nn.Module) -> None:
             setattr_recursive(model, module_name, qparams_linear)
 
 
+def _plain_pattern(pattern: str) -> str:
+    return pattern.replace(r"\.", ".").lstrip("^").lstrip(".")
+
+
+def _leading_name(pattern: str, suffix: str) -> str | None:
+    """Return ``{name}`` from a load-time pattern ``{name}.{suffix}``."""
+    match = re.fullmatch(rf"([^.*]+)\.{suffix}", _plain_pattern(pattern))
+    return match.group(1) if match else None
+
+
+def _expert_source_name(pattern: str, container: str) -> str | None:
+    """Return ``{name}`` from a load-time source pattern ``{container}.*.{name}.weight``."""
+    match = re.fullmatch(rf"{re.escape(container)}\.\*\.([^.*]+)\.weight", _plain_pattern(pattern))
+    return match.group(1) if match else None
+
+
+def _converter_parts(conversion: Any, *operations: tuple[type, int]) -> tuple[list[str], str] | None:
+    """Return ``(sources, target)`` of a recorded ``WeightConverter`` that applies exactly ``operations``.
+
+    Each operation is a ``(class, dim)`` pair. The result is ``None`` for any other conversion.
+    """
+    if not isinstance(conversion, WeightConverter):
+        return None
+    targets = list(getattr(conversion, "_original_target_patterns", None) or [])
+    applied = list(getattr(conversion, "operations", None) or [])
+    if len(targets) != 1 or len(applied) != len(operations):
+        return None
+    if not all(
+        isinstance(op, cls) and getattr(op, "dim", None) == dim
+        for op, (cls, dim) in zip(applied, operations, strict=True)
+    ):
+        return None
+    return list(getattr(conversion, "_original_source_patterns", None) or []), targets[0]
+
+
+def _recorded_expert_fusion(conversions: list[Any]) -> tuple[str, dict[str, str]]:
+    """Return ``(container, names)`` for the expert fusion that the load mapping records.
+
+    The load mapping merges ``{container}.*.{first}.weight`` and ``{container}.*.{second}.weight`` into
+    ``{container}.gate_up_proj`` (``MergeModulelist`` on dim 0, then ``Concatenate`` on dim 1) and
+    ``{container}.*.{third}.weight`` into ``{container}.down_proj``. ``Concatenate`` puts the first
+    source in the first half of ``gate_up_proj``, which Quark's split calls ``gate_proj``, so the first
+    source is the gate and the second the up projection. ``names`` maps each Quark projection to its
+    checkpoint name; ``down_proj`` is only present when its own converter is recorded. The result is
+    ``("", {})`` unless the gate/up fusion is recorded.
+    """
+    if WeightConverter is None:
+        return "", {}
+
+    for conversion in conversions:
+        gate_up = _converter_parts(conversion, (MergeModulelist, 0), (Concatenate, 1))
+        container = _leading_name(gate_up[1], "gate_up_proj") if gate_up and len(gate_up[0]) == 2 else None
+        if container:
+            gate, up = (_expert_source_name(source, container) for source in gate_up[0])
+            if gate and up:
+                break
+    else:
+        return "", {}
+
+    names = {"gate_proj": gate, "up_proj": up}
+    for conversion in conversions:
+        down = _converter_parts(conversion, (MergeModulelist, 0))
+        if down and len(down[0]) == 1 and _leading_name(down[1], "down_proj") == container:
+            name = _expert_source_name(down[0][0], container)
+            if name:
+                names["down_proj"] = name
+    return container, names
+
+
+def _is_transposed_experts(model: nn.Module, path: str) -> bool:
+    try:
+        return bool(getattr(model.get_submodule(path), "is_transposed", False))
+    except AttributeError:
+        return False
+
+
+def _keeps_module_names(model: nn.Module) -> bool:
+    """Whether ``model`` is of a type listed in ``MODULE_NAME_EXPORT_MODEL_TYPES``, which keeps module names as on main."""
+    return getattr(getattr(model, "config", None), "model_type", None) in MODULE_NAME_EXPORT_MODEL_TYPES
+
+
+def _exports_checkpoint_names(conversions: list[Any]) -> bool:
+    """Whether export writes the checkpoint's own tensor names for a model loaded with ``conversions``.
+
+    It does when the model fuses tensors on load (the experts or a dense linear) and import can map
+    every recorded conversion back: renames, the expert fusion and fused dense linears. A model with
+    only renames, with any other converter, or with no recorded conversion keeps the module names.
+    ``fake_quantized`` export does not pass through ``_extend_weight_conversions``, so
+    ``_restore_checkpoint_names`` checks again.
+    """
+    if WeightConverter is None or not conversions:
+        return False
+    container, _ = _recorded_expert_fusion(conversions)
+    expert_targets = (f"{container}.gate_up_proj", f"{container}.down_proj") if container else ()
+    fuses = False
+    for conversion in conversions:
+        if isinstance(conversion, WeightRenaming):
+            continue
+        fuses = True
+        if _fused_linear(conversion) is not None:
+            continue
+        # With an FP8 quantizer, transformers also fuses ``weight_scale_inv`` into ``gate_up_proj_scale_inv``.
+        experts = _converter_parts(conversion, (MergeModulelist, 0), (Concatenate, 1)) or _converter_parts(
+            conversion, (MergeModulelist, 0)
+        )
+        if not (experts and _plain_pattern(experts[1]).startswith(expert_targets)):
+            return False
+    return fuses
+
+
+def _group_per_expert_keys(
+    model: nn.Module, state_dict: dict[str, torch.Tensor], container: str
+) -> dict[str, dict[int, dict[str, dict[str, str]]]]:
+    """Group ``{prefix}.{container}.{i}.{proj}.{leaf}`` keys as ``prefix -> index -> proj -> leaf -> key``."""
+    per_expert_key = re.compile(
+        rf"^(?P<prefix>.+)\.{re.escape(container)}\.(?P<index>\d+)\.(?P<proj>gate_proj|up_proj|down_proj)\.(?P<leaf>.+)$"
+    )
+    grouped: dict[str, dict[int, dict[str, dict[str, str]]]] = {}
+    transposed: dict[str, bool] = {}
+    for key in state_dict:
+        match = per_expert_key.match(key)
+        if match is None:
+            continue
+        prefix = match.group("prefix")
+        if prefix not in transposed:
+            transposed[prefix] = _is_transposed_experts(model, f"{prefix}.{container}")
+        if transposed[prefix]:
+            continue
+        grouped.setdefault(prefix, {}).setdefault(int(match.group("index")), {}).setdefault(match.group("proj"), {})[
+            match.group("leaf")
+        ] = key
+    return grouped
+
+
+def _fused_linear(conversion: Any) -> tuple[str, tuple[str, ...]] | None:
+    """Return ``(fused, parts)`` if ``conversion`` concatenates the same tensor of several linears on dim 0.
+
+    ``("gate_up_proj", ("gate_proj", "up_proj"))`` for MiniMax-M3, from its ``weight`` converter and, with an
+    FP8 quantizer, its ``weight_scale_inv`` one.
+    """
+    parts = _converter_parts(conversion, (Concatenate, 0)) if WeightConverter is not None else None
+    if not parts or len(parts[0]) < 2:
+        return None
+    leaf = _plain_pattern(parts[1]).rpartition(".")[2]
+    if not re.fullmatch(r"\w+", leaf):
+        return None
+    fused, sources = _leading_name(parts[1], leaf), tuple(_leading_name(source, leaf) for source in parts[0])
+    return (fused, sources) if fused and all(sources) else None  # type: ignore[return-value]
+
+
+def _recorded_fused_linears(conversions: list[Any]) -> list[tuple[str, tuple[str, ...]]]:
+    return list(dict.fromkeys(fused for fused in map(_fused_linear, conversions) if fused is not None))
+
+
+def _converted_leaves(conversions: list[Any], fused: str) -> set[str]:
+    """The tensors of ``fused`` that a recorded converter concatenates itself, such as ``weight`` and a
+    loaded FP8 ``weight_scale_inv``."""
+    return {
+        _plain_pattern(parts[1]).rpartition(".")[2]
+        for conversion in conversions
+        if (linear := _fused_linear(conversion)) is not None
+        and linear[0] == fused
+        and (parts := _converter_parts(conversion, (Concatenate, 0)))
+    }
+
+
+def _fused_quantizer_tensors(
+    state_dict: dict[str, torch.Tensor], conversions: list[Any]
+) -> Iterator[tuple[str, tuple[str, ...], str, re.Match[str]]]:
+    """Yield ``(fused, parts, key, match)`` for each quantizer tensor of a recorded fused dense linear.
+
+    A tensor that a recorded converter concatenates is left to that converter, unless the converter
+    cannot split it: a 0-d tensor, or one with fewer rows than parts, such as Quark's per-tensor
+    ``weight_scale`` under the name of a loaded FP8 ``weight_scale``.
+    """
+    for fused, parts in _recorded_fused_linears(conversions):
+        pattern = _fused_quantizer_key(fused)
+        converted = _converted_leaves(conversions, fused)
+        for key in list(state_dict):
+            match = pattern.match(key)
+            if match and (match["rest"] not in converted or not _splittable(state_dict[key], len(parts))):
+                yield fused, parts, key, match
+
+
+def _splittable(tensor: torch.Tensor, parts: int) -> bool:
+    """Whether a converter can cut ``tensor`` along dim 0 into ``parts`` pieces."""
+    return tensor.ndim > 0 and tensor.shape[0] >= parts
+
+
+def _is_fp8(tensor: torch.Tensor) -> bool:
+    return tensor.is_floating_point() and tensor.element_size() == 1
+
+
+# Export-only name for a fused dense linear while ``save_pretrained`` runs. Its recorded converter
+# matches ``{fused}.weight`` without checking where the name ends, so it also reaches
+# ``{fused}.weight_quantizer.scale`` (on versions that match this way) and cuts the scale in two.
+# The quantizer tensors are written under this name instead, which no converter matches, and the
+# renaming below puts ``{fused}`` back once the converters are done.
+_FUSED_QUANTIZER_SUFFIX = "_quark_fused"
+_FUSED_QUANTIZER_RENAMINGS: dict[str, Any] = {}
+
+
+def _fused_quantizer_key(fused: str) -> re.Pattern[str]:
+    """Match ``{prefix}.{fused}.{quantizer}.{leaf}`` for a quantizer or inverse quantizer of ``fused``."""
+    # The flattened names that ``QuantLinear.state_dict`` writes under ``export_enabled``, such as
+    # ``{fused}.weight_scale`` and ``{fused}.input_scale``, have no ``_quantizer`` in them. A loaded FP8
+    # ``weight_scale_inv`` is not one of them: transformers records its own converter for it.
+    return re.compile(
+        rf"^(?P<prefix>.+)\.{re.escape(fused)}\.(?P<rest>[^.]+_quantizer(?:_inv)?\..+"
+        r"|(?:weight|input|output|bias)_(?:scale|zero_point)(?:_\d+)?)$"
+    )
+
+
+def _fused_quantizer_renamings(conversions: list[Any]) -> list[Any]:
+    """The export-only renamings that undo ``_hide_fused_linear_quantizers``, one per recorded fused linear.
+
+    The renamings are cached, so ``_extend_weight_conversions`` can tell its own from the recorded ones.
+    """
+    if WeightRenaming is None:
+        return []
+    for fused, _ in _recorded_fused_linears(conversions):
+        _FUSED_QUANTIZER_RENAMINGS.setdefault(
+            fused, WeightRenaming(source_patterns=fused, target_patterns=f"{fused}{_FUSED_QUANTIZER_SUFFIX}")
+        )
+    return [_FUSED_QUANTIZER_RENAMINGS[fused] for fused, _ in _recorded_fused_linears(conversions)]
+
+
+def _is_fused_quantizer_renaming(conversion: Any) -> bool:
+    return any(conversion is renaming for renaming in _FUSED_QUANTIZER_RENAMINGS.values())
+
+
+def _hide_fused_linear_quantizers(state_dict: dict[str, torch.Tensor], conversions: list[Any]) -> None:
+    """Keep ``{fused}.*_quantizer.*`` tensors on the fused linear, as the model has them.
+
+    ``from_pretrained`` fuses the parts of a dense linear back into one module with one quantizer, so a
+    scale written under the fused name loads as it is, for any scale shape. The weight is still
+    written as its parts. The tensors are renamed for the duration of ``save_pretrained`` only (see
+    ``_FUSED_QUANTIZER_SUFFIX``).
+    """
+    for fused, _, key, match in list(_fused_quantizer_tensors(state_dict, conversions)):
+        state_dict[f"{match['prefix']}.{fused}{_FUSED_QUANTIZER_SUFFIX}.{match['rest']}"] = state_dict.pop(key)
+
+
+def _hide_transposed_fused_weights(
+    model: nn.Module, state_dict: dict[str, torch.Tensor], conversions: list[Any]
+) -> None:
+    """Keep the weight of a fused dense linear on the fused linear when it is not stored as ``[out, ...]``.
+
+    A packed int4 weight is ``[in_features, out_features // 8]``. The recorded converter cuts dim 0,
+    which is then the input dimension, so the pieces would not be the weights of the parts.
+    """
+    for fused, _ in _recorded_fused_linears(conversions):
+        for key in [key for key in state_dict if key.endswith(f".{fused}.weight")]:
+            prefix = key.removesuffix(".weight")
+            try:
+                out_features = getattr(model.get_submodule(prefix), "out_features", None)
+            except AttributeError:
+                continue
+            if out_features is not None and state_dict[key].shape[0] != out_features:
+                state_dict[f"{prefix}{_FUSED_QUANTIZER_SUFFIX}.weight"] = state_dict.pop(key)
+
+
+def _split_fused_linear_quantizers(state_dict: dict[str, torch.Tensor], conversions: list[Any]) -> None:
+    """Move ``{fused}.*_quantizer.*`` and ``*_quantizer_inv.*`` tensors onto the linears that the recorded
+    converter concatenates.
+
+    This is the layout of the checkpoint itself, used when the export-only renamings of
+    ``_hide_fused_linear_quantizers`` are not in the conversions (``fake_quantized`` export). A scale
+    that export copied or cut here is joined again on import.
+
+    The recorded converter splits ``{fused}.weight`` back into ``{part}.weight``, but a
+    ``weight_quantizer.scale`` next to it is not a weight. Whether transformers still reaches it
+    depends on the version, and a 0-d scale makes ``torch.chunk`` raise. The scale is split here
+    instead. An input quantizer sees the same input for every part, so it is copied. So is a scale
+    that is too short to split. Any other scale is cut along dim 0, like the weight.
+    """
+    for _, parts, key, match in list(_fused_quantizer_tensors(state_dict, conversions)):
+        tensor = state_dict.pop(key)
+        shared = match["rest"].startswith("input_") or tensor.ndim == 0 or tensor.shape[0] < len(parts)
+        pieces = [tensor] * len(parts) if shared else tensor.tensor_split(len(parts), dim=0)
+        for part, piece in zip(parts, pieces, strict=True):
+            state_dict[f"{match['prefix']}.{part}.{match['rest']}"] = piece.detach().clone()
+
+
+def _restore_checkpoint_names(model: nn.Module, state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Write the tensor names that the checkpoint uses, when import can read them back.
+
+    ``save_pretrained`` reverses the recorded load conversions. A quantized export no longer has the
+    fused parameters they expect, so those names are written here, on the state dict, and
+    ``save_pretrained`` only has the weights left to split. Expert tensors are renamed in place. A
+    quantizer tensor of a fused dense linear stays on the fused linear (see
+    ``_hide_fused_linear_quantizers``), or is split or copied onto each part without the export-only renamings.
+    """
+    conversions = getattr(model, "_weight_conversions", None) or []
+    if _keeps_module_names(model) or not _exports_checkpoint_names(conversions):
+        return state_dict
+    if any(_is_fused_quantizer_renaming(conversion) for conversion in conversions):
+        _hide_fused_linear_quantizers(state_dict, conversions)
+        _hide_transposed_fused_weights(model, state_dict, conversions)
+    else:
+        _split_fused_linear_quantizers(state_dict, conversions)
+
+    # ``experts.gate_up_proj`` / ``experts.down_proj`` would be reversed into the checkpoint's gate, up
+    # and down names. Preprocessing replaced them with ``experts.{i}.gate_proj`` / ``up_proj`` / ``down_proj``.
+    container, names = _recorded_expert_fusion(conversions)
+    blocks = _group_per_expert_keys(model, state_dict, container) if names else {}
+    renamed_blocks = sum(
+        _rename_expert_block(state_dict, f"{prefix}.{container}", e, names) for prefix, e in blocks.items()
+    )
+    if renamed_blocks:
+        logger.info("Renamed per-expert linears in %d MoE block(s) to %s.", renamed_blocks, "/".join(names.values()))
+    return state_dict
+
+
+def _rename_expert_block(
+    state_dict: dict[str, torch.Tensor],
+    prefix: str,
+    experts: dict[int, dict[str, dict[str, str]]],
+    names: dict[str, str],
+) -> bool:
+    """Rename one MoE block's expert projection keys to the checkpoint names in ``names``.
+
+    ``names`` maps ``gate_proj`` / ``up_proj`` (and ``down_proj`` when the load mapping reads it) to
+    the checkpoint name. A projection missing from ``names`` already has its checkpoint name, and
+    one whose checkpoint name equals the module name needs no rename. Each projection is renamed with
+    its own tensors (``weight``, scales, zero points), so the tensors may differ between projections
+    and experts. Every expert must have a ``weight`` for each projection in ``names``, and no
+    checkpoint key may exist yet. Otherwise this raises before any key is renamed: a block that is
+    renamed only in part, or whose outer prefix is renamed while its experts keep module names, is
+    not a checkpoint that import or a loader can read. Returns whether any key was renamed.
+    """
+    renames: list[tuple[str, str]] = []
+    for index, projections in sorted(experts.items()):
+        for proj, official in names.items():
+            found = projections.get(proj, {})
+            if "weight" not in found:
+                raise ValueError(
+                    f"Cannot export {prefix}.{index}: {proj} has no 'weight' tensor (found: "
+                    f"{', '.join(sorted(found)) or 'none'}), so its experts cannot be written with the checkpoint "
+                    f"names ({' / '.join(names.values())}). A projection whose weight is stored under another name, "
+                    "such as 'weight_packed', is not written under the checkpoint names."
+                )
+            if official == proj:
+                continue
+            for leaf, key in projections[proj].items():
+                new_key = f"{prefix}.{index}.{official}.{leaf}"
+                if new_key in state_dict:
+                    raise ValueError(
+                        f"Cannot export {prefix}.{index}: {new_key} already exists, so {proj} cannot take its "
+                        "checkpoint name."
+                    )
+                renames.append((key, new_key))
+
+    for old_key, new_key in renames:
+        state_dict[new_key] = state_dict.pop(old_key)
+    return bool(renames)
+
+
+def _checkpoint_layer_names(model: nn.Module, name: str) -> list[str]:
+    """Return the names under which the checkpoint stores the layer that the model calls ``name``.
+
+    These follow the tensor names that ``_restore_checkpoint_names`` and the reversed load conversions
+    write, so ``quantization_config`` names the same layers as the checkpoint. A fused dense linear is
+    written as its parts and gives one name per part. Quark's own suffix renames are left out: they
+    only rename tensors.
+    """
+    conversions = getattr(model, "_weight_conversions", None) or []
+    if not _exports_checkpoint_names(conversions) or not _renamable_layer_name(name):
+        return [name]
+    container, expert_names = _recorded_expert_fusion(conversions)
+    expert = re.fullmatch(
+        rf"(?P<prefix>.+)\.{re.escape(container)}\.(?P<index>\d+|\*)\.(?P<proj>gate_proj|up_proj|down_proj)", name
+    )
+    if expert and expert["proj"] in expert_names:
+        names = [f"{expert['prefix']}.{container}.{expert['index']}.{expert_names[expert['proj']]}"]
+    else:
+        fused = next(((f, p) for f, p in _recorded_fused_linears(conversions) if name.endswith(f".{f}")), None)
+        names = [f"{name.removesuffix(fused[0])}{part}" for part in fused[1]] if fused else [name]
+
+    quark = {id(conversion) for conversion in (*QUARK_WEIGHT_CONVERSIONS, *QUARK_AWQ_WEIGHT_CONVERSIONS)}
+    renamings = [
+        conversion.reverse_transform()
+        for conversion in conversions[::-1]
+        if isinstance(conversion, WeightRenaming)
+        and id(conversion) not in quark
+        and not _is_fused_quantizer_renaming(conversion)
+    ]
+    return [
+        rename_source_key(f"{name}.weight", renamings, [], reverse=True)[0].removesuffix(".weight") for name in names
+    ]
+
+
+def _renamable_layer_name(name: str) -> bool:
+    """Whether ``name`` can go through the recorded renames: a ``*`` must stand for whole segments.
+
+    The recorded patterns hold unescaped dots, which would match the ``*`` of ``model.vision_tower*``.
+    """
+    return all(segment == "*" or "*" not in segment for segment in name.split("."))
+
+
+def _use_checkpoint_layer_names(model: nn.Module) -> None:
+    """Also list the layers of ``model.config.quantization_config`` under the checkpoint names.
+
+    The module names stay: ``from_pretrained`` matches the layers against module names, an inference
+    engine against the checkpoint names, and a name that matches no layer is ignored.
+    """
+    quant_config = getattr(getattr(model, "config", None), "quantization_config", None)
+    if not isinstance(quant_config, dict) or _keeps_module_names(model):
+        return
+    for field in ("exclude", "ignored_layers"):
+        if isinstance(quant_config.get(field), list):
+            quant_config[field] = list(
+                dict.fromkeys(
+                    [
+                        *quant_config[field],
+                        *(new for old in quant_config[field] for new in _checkpoint_layer_names(model, old)),
+                    ]
+                )
+            )
+    if isinstance(quant_config.get("layer_quant_config"), dict):
+        quant_config["layer_quant_config"] = {
+            **quant_config["layer_quant_config"],
+            **{
+                new: layer_config
+                for old, layer_config in quant_config["layer_quant_config"].items()
+                for new in _checkpoint_layer_names(model, old)
+            },
+        }
+
+
+def _model_depth(key: str, names: set[str]) -> int:
+    """Number of leading segments of ``key`` that name a module or tensor of the model."""
+    parts = key.split(".")
+    return next((depth for depth in range(len(parts), 0, -1) if ".".join(parts[:depth]) in names), 0)
+
+
+def _checkpoint_names_to_module_names(
+    weights: dict[str, torch.Tensor], conversions: list[Any], names: set[str]
+) -> dict[str, torch.Tensor]:
+    """Map tensors that export wrote under the checkpoint's own names back to the module names.
+
+    This undoes ``_restore_checkpoint_names`` and the reversed load conversions: expert projections get
+    their Quark names back, the recorded renames are applied as on load, and the parts of a fused
+    dense linear are concatenated again (a scale that export copied onto every part is taken once).
+    ``names`` holds the module and tensor names of the model. ``weights`` is returned unchanged when
+    export would not have written checkpoint names for these conversions.
+    """
+    if not _exports_checkpoint_names(conversions):
+        return weights
+    renamings = [conversion for conversion in conversions if isinstance(conversion, WeightRenaming)]
+    container, expert_names = _recorded_expert_fusion(conversions)
+    module_names = {official: proj for proj, official in expert_names.items() if official != proj}
+    expert_key = (
+        re.compile(
+            rf"^(?P<prefix>.+)\.{re.escape(container)}\.(?P<index>\d+)\."
+            rf"(?P<name>{'|'.join(map(re.escape, module_names))})\.(?P<leaf>.+)$"
+        )
+        if module_names
+        else None
+    )
+    converted: dict[str, torch.Tensor] = {}
+    for key, tensor in weights.items():
+        match = expert_key.match(key) if expert_key else None
+        # The split experts do not exist yet on the model being imported into, so an expert name is
+        # renamed whenever it matches and is not checked against the module tree.
+        renamed = (
+            f"{match['prefix']}.{container}.{match['index']}.{module_names[match['name']]}.{match['leaf']}"
+            if match
+            else key
+        )
+        fully_renamed = rename_source_key(renamed, renamings, [])[0]
+        # The recorded renames are not idempotent (``.e_score_correction_bias`` ->
+        # ``.gate.e_score_correction_bias``), so they are kept only when they reach deeper.
+        converted[fully_renamed if _model_depth(fully_renamed, names) > _model_depth(renamed, names) else renamed] = (
+            tensor
+        )
+
+    for fused, parts in _recorded_fused_linears(conversions):
+        quantizer_key = _fused_quantizer_key(fused)
+        first_part = re.compile(rf"^(?P<prefix>.+)\.{re.escape(parts[0])}\.(?P<leaf>.+)$")
+        for key in [key for key in converted if first_part.match(key)]:
+            match = first_part.match(key)
+            keys = [f"{match['prefix']}.{part}.{match['leaf']}" for part in parts]
+            fused_key = f"{match['prefix']}.{fused}.{match['leaf']}"
+            if f"{match['prefix']}.{fused}" not in names or not all(key in converted for key in keys):
+                continue
+            weight = converted.get(
+                f"{match['prefix']}.{parts[0]}.weight", converted.get(f"{match['prefix']}.{fused}.weight")
+            )
+            pieces = [converted.pop(key) for key in keys]
+            # Export copies only Quark's own quantizer tensors onto the parts. Any other tensor, such as
+            # a loaded FP8 ``weight_scale_inv``, was cut by a converter that import may not have. So was
+            # a scale next to an FP8 weight: it is the source's own, under the name a converter reads.
+            copied = quantizer_key.match(fused_key) and not (weight is not None and _is_fp8(weight))
+            converted[fused_key] = _join_fused_pieces(match["leaf"], pieces) if copied else torch.cat(pieces)
+    return converted
+
+
+def _join_fused_pieces(leaf: str, pieces: list[torch.Tensor]) -> torch.Tensor:
+    """Join one tensor of a fused dense linear from its parts, the way export split it.
+
+    ``weight`` and ``bias`` are concatenated. Export copies a quantizer tensor that is shared by the parts
+    (an input quantizer, a 0-d tensor, or one with a single row, see ``_split_fused_linear_quantizers``),
+    and splits any other one along dim 0. So a shared tensor is taken once and must be equal on every
+    part, and any other tensor with one row per part is concatenated.
+    """
+    if leaf in ("weight", "bias"):
+        return torch.cat(pieces)
+    shared = leaf.startswith("input_") or pieces[0].ndim == 0 or pieces[0].shape[0] < 2
+    if all(torch.equal(piece, pieces[0]) for piece in pieces) and shared:
+        return pieces[0]
+    if leaf.startswith("input_") or pieces[0].ndim == 0:
+        raise ValueError(f"Cannot import the fused linear's {leaf}: the parts hold different copies of it.")
+    # One row per part with different values is a split of a single row per part of the fused tensor.
+    return torch.cat(pieces)
+
+
+def _module_layer_name(name: str, conversions: list[Any], names: set[str]) -> str:
+    """Inverse of ``_checkpoint_layer_names`` for one name; both parts of a fused dense linear give the fused name."""
+    if not _renamable_layer_name(name):
+        return name
+    container, expert_names = _recorded_expert_fusion(conversions)
+    module_names = {official: proj for proj, official in expert_names.items()}
+    expert = re.fullmatch(rf"(?P<prefix>.+)\.{re.escape(container)}\.(?P<index>\d+|\*)\.(?P<name>[^.]+)", name)
+    if expert and expert["name"] in module_names:
+        name = f"{expert['prefix']}.{container}.{expert['index']}.{module_names[expert['name']]}"
+    renamings = [conversion for conversion in conversions if isinstance(conversion, WeightRenaming)]
+    renamed = rename_source_key(f"{name}.weight", renamings, [])[0].removesuffix(".weight")
+    # As for tensors, a name that already names the model is kept. Layer names may hold ``*``, so a
+    # renamed name that reaches as deep into the model is taken as well.
+    if _model_depth(renamed, names) < _model_depth(name, names):
+        renamed = name
+    for fused, parts in _recorded_fused_linears(conversions):
+        prefix, _, part = renamed.rpartition(".")
+        if part in parts and _names_a_layer(f"{prefix}.{fused}", names):
+            return f"{prefix}.{fused}"
+    return renamed
+
+
+def _names_a_layer(name: str, names: set[str]) -> bool:
+    """Whether ``name`` is one of ``names``, or, holding a ``*``, matches one of them as ``fnmatch`` does."""
+    if "*" not in name:
+        return name in names
+    pattern = re.compile(fnmatch.translate(name))
+    return any(pattern.match(candidate) for candidate in names)
+
+
+def _use_module_layer_names(quant_config: dict[str, Any] | None, conversions: list[Any], names: set[str]) -> None:
+    """Rename the layers listed in an imported ``quantization_config`` from the checkpoint names to the module names."""
+    if not isinstance(quant_config, dict) or not _exports_checkpoint_names(conversions):
+        return
+    for field in ("exclude", "ignored_layers"):
+        if isinstance(quant_config.get(field), list):
+            quant_config[field] = list(
+                dict.fromkeys(_module_layer_name(name, conversions, names) for name in quant_config[field])
+            )
+    if isinstance(quant_config.get("layer_quant_config"), dict):
+        quant_config["layer_quant_config"] = {
+            _module_layer_name(name, conversions, names): layer_config
+            for name, layer_config in quant_config["layer_quant_config"].items()
+        }
+
+
+def _import_conversions(model: nn.Module) -> list[Any]:
+    """The conversions ``from_pretrained`` would record for ``model``, or ``[]`` without them."""
+    if WeightConverter is None or not isinstance(model, PreTrainedModel) or _keeps_module_names(model):
+        return []
+    return list(get_model_conversion_mapping(model))
+
+
 def get_state_dict_for_export(model: nn.Module) -> dict[str, torch.Tensor]:
     """
     We call `model.save_pretrained(dir, state_dict=state_dict)` when exporting Quark models with Transformers library.
@@ -714,7 +1307,7 @@ def get_state_dict_for_export(model: nn.Module) -> dict[str, torch.Tensor]:
                 module = module_map[module_name]
                 state_dict = get_state_dict_from_offload(module, module_name, state_dict)
 
-    return state_dict
+    return _restore_checkpoint_names(model, state_dict)
 
 
 def _fix_loaded_weights_key_mismatch(

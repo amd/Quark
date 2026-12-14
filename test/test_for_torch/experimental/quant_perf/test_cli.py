@@ -45,9 +45,19 @@ def test_default_session_dir_is_absolute():
     assert os.path.isabs(spec.session_dir)
 
 
-def test_default_framework_is_vllm():
-    spec = build_spec(build_parser().parse_args(["--model", "some/model"]))
-    assert spec.framework == "vllm"
+@pytest.mark.parametrize(
+    "extra,framework,method",
+    [
+        ([], "vllm", "profile_roofline"),
+        (["--framework", "atom"], "atom", "op_roofline"),
+        (["--roofline-method", "op_roofline"], "vllm", "op_roofline"),
+    ],
+)
+def test_framework_roofline_defaults_and_explicit_override(extra, framework, method):
+    spec = build_spec(build_parser().parse_args(["--model", "some/model", *extra]))
+    assert spec.framework == framework
+    assert spec.roofline_method == method
+    assert spec.kv_cache_precision_candidates == ["native", "fp8"]
 
 
 @pytest.mark.parametrize(
@@ -77,6 +87,53 @@ def test_resume_preserves_saved_fusion_policy_unless_explicitly_overridden(tmp_p
     current_argv = [*argv, *extra]
     spec = cli._restore_compatibility_request(parser, current_argv, build_spec(parser.parse_args(current_argv)))
     assert spec.kernel_fusion is (saved_enabled if not extra else extra == ["--kernel-fusion"])
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("extra", [[], ["--performance-mode", "measure"], ["--target-gain", "2.5"]])
+def test_resume_restores_method_and_target_before_spec_validation(tmp_path, legacy, extra):
+    parser = build_parser()
+    argv = ["--model", "some/model", "--framework", "atom", "--session-dir", str(tmp_path)]
+    saved = build_spec(parser.parse_args([*argv, "--roofline-method", "op_roofline", "--target-gain", "1.7"]))
+    checkpoint = Checkpoint.fresh(saved)
+    if legacy:
+        checkpoint.state["run_spec"].pop("roofline_method")
+        checkpoint.state["run_spec"]["performance_mode"] = None
+    checkpoint.save()
+
+    restored = build_spec(parser.parse_args([*argv, *extra]))
+
+    assert restored.roofline_method == "op_roofline"
+    assert restored.performance_mode == ("measure" if extra == ["--performance-mode", "measure"] else "optimize")
+    assert restored.target_gain == (None if extra == ["--performance-mode", "measure"] else 2.5 if extra else 1.7)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_vllm_resume_preserves_or_explicitly_overrides_roofline_method(tmp_path, legacy):
+    parser = build_parser()
+    argv = ["--model", "m", "--session-dir", str(tmp_path)]
+    checkpoint = Checkpoint.fresh(build_spec(parser.parse_args([*argv, "--roofline-method", "op_roofline"])))
+    if legacy:
+        checkpoint.state["run_spec"].pop("roofline_method")
+    checkpoint.save()
+
+    assert build_spec(parser.parse_args(argv)).roofline_method == "op_roofline"
+    restored = build_spec(parser.parse_args([*argv, "--roofline-method", "profile_roofline"]))
+    assert restored.roofline_method == "profile_roofline"
+
+
+@pytest.mark.parametrize("route", [["--quant-strategy", "fp8"], ["--skip-quantization"]])
+def test_atom_resume_retains_non_search_route(tmp_path, route):
+    parser = build_parser()
+    argv = ["--model", "m", "--framework", "atom", "--session-dir", str(tmp_path)]
+    spec = build_spec(
+        parser.parse_args([*argv, *route, "--roofline-method", "profile_roofline", "--target-gain", "1.7"])
+    )
+    checkpoint = Checkpoint.fresh(spec)
+    checkpoint.save()
+    restored = build_spec(parser.parse_args(argv))
+    assert restored.roofline_method == "profile_roofline"
+    assert (restored.quant_strategy, restored.skip_quantization) == (spec.quant_strategy, spec.skip_quantization)
 
 
 @pytest.mark.parametrize("retries", [None, 0, 4])
@@ -257,7 +314,8 @@ def test_geak_direction_budget_is_the_canonical_cli_name():
 @pytest.mark.parametrize(
     ("args", "env_model", "expected"),
     [
-        ([], None, ("geak", "claude-opus-5-5")),
+        ([], None, ("claude", "claude-opus-5-5")),
+        (["--kernel-optimizer", "geak"], None, ("geak", "claude-opus-5-5")),
         (["--kernel-optimizer", "claude"], None, ("claude", "claude-opus-5-5")),
         (["--kernel-optimizer", "claude"], "claude-sonnet-5-5", ("claude", "claude-sonnet-5-5")),
         (
@@ -281,6 +339,16 @@ def test_kernel_optimizer_and_its_model_are_selectable(monkeypatch, args, env_mo
     summary = resolved_config_summary(spec)["optimization"]
     assert summary["kernel_optimizer"] == expected[0]
     assert summary["kernel_optimizer_model"] == (expected[1] if expected[0] == "claude" else spec.geak_model)
+
+
+def test_e2e_mode_does_not_default_to_the_claude_kernel_optimizer():
+    spec = build_spec(build_parser().parse_args(["--model", "some/model", "--geak-mode", "e2e"]))
+
+    assert spec.kernel_optimizer == "geak"
+    with pytest.raises(ValueError, match="requires geak_mode='kernel'"):
+        build_spec(
+            build_parser().parse_args(["--model", "some/model", "--geak-mode", "e2e", "--kernel-optimizer", "claude"])
+        )
 
 
 @pytest.mark.parametrize(
@@ -364,11 +432,14 @@ def test_default_benchmark_is_1k_1k_at_concurrency_64():
     assert spec.bench_concurrency == 64
 
 
-def test_performance_is_opt_in_by_default():
-    spec = build_spec(build_parser().parse_args(["--model", "some/model"]))
+@pytest.mark.parametrize("mode", [None, "optimize"])
+def test_performance_is_opt_in_by_default(mode):
+    extra = ["--performance-mode", mode] if mode else []
+    spec = build_spec(build_parser().parse_args(["--model", "some/model", *extra]))
 
-    assert spec.performance_mode == "off"
+    assert spec.performance_mode == (mode or "off")
     assert spec.target_gain is None
+    assert spec.effective_target_gain is None
 
 
 def test_target_gain_enables_performance_optimization():
@@ -592,8 +663,8 @@ def test_explicit_absolute_session_dir_is_unchanged():
 
 
 def test_mi350x_gpu_type_aliases_to_mi355x_arch():
-    # MI350 and MI355X are the same gfx950 silicon; mi350x is accepted as a
-    # --gpu-type and resolves to the MI355X hardware profile downstream.
+    # Preserve the MI350X identity while selecting the existing MI355X parameter
+    # model. This checks compatibility behavior, not performance equivalence.
     args = build_parser().parse_args(["--model", "some/model", "--gpu-type", "mi350x"])
     spec = build_spec(args)
     assert spec.gpu_type == "mi350x"
@@ -1050,8 +1121,10 @@ def test_main_defers_runtime_checks_to_managed_orchestrator(tmp_path):
             return_value=DeployPackage(status="execution_failed"),
         ) as run,
     ):
-        assert main(["--model", "m", "--framework", "atom", "--session-dir", str(tmp_path)]) == 1
+        argv = ["--model", "m", "--framework", "atom"]
+        assert main([*argv, "--session-dir", str(tmp_path)]) == 1
     assert run.call_args.args[0].model_dir == "m"
+    assert run.call_args.args[0].roofline_method == "op_roofline"
 
 
 def test_gc_subcommand_reports_owned_workspace_scan(tmp_path, capsys):

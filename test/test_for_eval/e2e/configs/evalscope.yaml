@@ -8,6 +8,7 @@ services:
 output_dir: ${OUT}
 workloads:
   - backend: evalscope
+    runtime: { kind: subprocess }
     service: main
     tasks: [gsm8k]
     args:

@@ -32,12 +32,51 @@ from quark.experimental.torch.quant_perf.perfopt.kernel_source import (
 from quark.experimental.torch.quant_perf.perfopt.service import (
     OptimizationService,
     _dominant_bound,
+    _explicit_patch_files,
 )
 
 
 def _write_kernel_trace(path, events):
     with gzip.open(path, "wt", encoding="utf-8") as handle:
         json.dump({"traceEvents": events}, handle)
+
+
+# -- perfopt/service.py -------------------------------------------------------
+
+
+def test_explicit_patch_files_include_companion_sources(tmp_path):
+    repo = tmp_path / "aiter"
+    launcher = repo / "aiter/ops/flydsl/moe_kernels.py"
+    common = repo / "aiter/ops/flydsl/kernels/mixed_moe_gemm_2stage_common.py"
+    candidate = tmp_path / "candidate"
+
+    explicit, in_candidate = _explicit_patch_files(
+        {
+            "launcher_source_file": str(launcher),
+            "config_file": "",
+            "companion_source_files": [str(common), str(tmp_path / "elsewhere.py")],
+        },
+        str(repo),
+        candidate,
+    )
+
+    assert explicit == ["aiter/ops/flydsl/moe_kernels.py", "aiter/ops/flydsl/kernels/mixed_moe_gemm_2stage_common.py"]
+    assert in_candidate == {
+        "launcher_source_file": str(candidate / "aiter/ops/flydsl/moe_kernels.py"),
+        "companion_source_files": [str(candidate / "aiter/ops/flydsl/kernels/mixed_moe_gemm_2stage_common.py")],
+    }
+
+
+def test_explicit_patch_files_without_companions_keep_launcher_and_config(tmp_path):
+    repo = tmp_path / "vllm"
+    explicit, in_candidate = _explicit_patch_files(
+        {"launcher_source_file": str(repo / "pkg/launch.py"), "config_file": str(repo / "pkg/configs/a.json")},
+        str(repo),
+        tmp_path / "candidate",
+    )
+
+    assert explicit == ["pkg/launch.py", "pkg/configs/a.json"]
+    assert set(in_candidate) == {"launcher_source_file", "config_file"}
 
 
 # -- perfopt/__init__.py ------------------------------------------------------

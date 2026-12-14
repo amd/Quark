@@ -22,7 +22,12 @@ from quark.torch.algorithm.common import (
     BaseHessianAlgorithm,
     BaseHessianProcessor,
     RestoreOriginalWeights,
+    dynamic_input_fake_quant,
     get_column_quantizer,
+    hessian_collect_forward_context,
+    is_batched_moe_expert_ids,
+    iter_expert_token_groups,
+    quantize_statistics_input,
 )
 from quark.torch.algorithm.gptq.gptq import _compute_hinv_cholesky_factor
 from quark.torch.algorithm.utils.module import get_device, get_moe_layers
@@ -30,6 +35,7 @@ from quark.torch.algorithm.utils.utils import clear_memory
 from quark.torch.quantization.config.config import GPTAQConfig
 
 logger = ScreenLogger(__name__)
+
 
 __all__ = ["GptaqProcessor"]
 
@@ -72,6 +78,10 @@ class Gptaq(BaseHessianAlgorithm):
     def add_batch_quantized(
         self, quant_inp: torch.Tensor, out: torch.Tensor, name: str, expert_idx: torch.Tensor | None = None
     ) -> None:
+        if is_batched_moe_expert_ids(quant_inp, expert_idx):
+            for x_e, y_e, e_idx in iter_expert_token_groups(quant_inp, out, expert_idx):
+                self.add_batch_quantized(x_e, y_e if y_e is not None else out, name, e_idx)
+            return
         assert self.H is not None
         quant_inp = quant_inp.float()
         if len(quant_inp.shape) == 2:
@@ -96,6 +106,10 @@ class Gptaq(BaseHessianAlgorithm):
     def add_batch_nonquantized(
         self, original_input: torch.Tensor, out: torch.Tensor, name: str, expert_idx: torch.Tensor | None = None
     ) -> None:
+        if is_batched_moe_expert_ids(original_input, expert_idx):
+            for x_e, y_e, e_idx in iter_expert_token_groups(original_input, out, expert_idx):
+                self.add_batch_nonquantized(x_e, y_e if y_e is not None else out, name, e_idx)
+            return
         assert self.delta_X_Xt is not None
         key = int(expert_idx) if expert_idx is not None else -1
         q_input = self.q_inputs[key]
@@ -139,6 +153,18 @@ class Gptaq(BaseHessianAlgorithm):
             W = W.unsqueeze(0)
             H = H.unsqueeze(0)
             delta_X_Xt = delta_X_Xt.unsqueeze(0)
+
+        # An expert no calibration token was routed to has an all-zero H, which would mark every column dead and zero
+        # its whole weight. Identity H (with delta_X_Xt == 0, so P == 0) reduces GPTAQ to round-to-nearest for it.
+        cold = (self.nsamples.reshape(-1) == 0).to(H.device)
+        if cold.any():
+            eye = torch.eye(H.shape[-1], device=H.device, dtype=H.dtype)
+            H[cold] = eye
+            delta_X_Xt[cold] = 0
+            logger.warning(
+                f"{int(cold.sum())} of {cold.numel()} experts received no calibration tokens; "
+                "quantizing them with round-to-nearest instead of zeroing their weights."
+            )
 
         H_diag = torch.diagonal(H, dim1=-2, dim2=-1)
         dead = H_diag == 0
@@ -297,73 +323,78 @@ class GptaqProcessor(BaseHessianProcessor):
 
         # Process one sample at a time to ensure the quantized input from each sample's
         # quantized forward pass is available for the corresponding G calculation
-        for batch_idx in tqdm(range(num_batches), desc="Collecting GPTAQ statistics"):
-            replay[0] = False
-            # block_forward expectes List[torch.Tensor] as input.
-            # tensor shape: [1, seq_length, dim]
-            batch_input = [layer_inputs[batch_idx]]
-            orig_batch_input = [orig_layer_inputs[batch_idx]]
+        with hessian_collect_forward_context(layer, grouped_inner_layers):
+            for batch_idx in tqdm(range(num_batches), desc="Collecting GPTAQ statistics"):
+                replay[0] = False
+                # block_forward expectes List[torch.Tensor] as input.
+                # tensor shape: [1, seq_length, dim]
+                batch_input = [layer_inputs[batch_idx]]
+                orig_batch_input = [orig_layer_inputs[batch_idx]]
 
-            # define hook to collect H = \tilde{X} @ \tilde{X}^T
-            def add_batch_quantized_hook(
-                name: str,
-            ) -> Callable[[nn.Module, tuple[torch.Tensor, ...], torch.Tensor], None]:
-                def hook(module: nn.Module, input: tuple[torch.Tensor, ...], output: torch.Tensor) -> None:
-                    expert_idx = input[1] if len(input) > 1 else None
-                    algo_instances[name].add_batch_quantized(input[0].data, output.data, name, expert_idx)
+                # define hook to collect H = \tilde{X} @ \tilde{X}^T
+                def add_batch_quantized_hook(
+                    name: str,
+                ) -> Callable[[nn.Module, tuple[torch.Tensor, ...], torch.Tensor], None]:
+                    def hook(module: nn.Module, input: tuple[torch.Tensor, ...], output: torch.Tensor) -> None:
+                        expert_idx = input[1] if len(input) > 1 else None
+                        x = quantize_statistics_input(module, input[0].data, expert_idx)
+                        algo_instances[name].add_batch_quantized(x, output.data, name, expert_idx)
 
-                return hook  # noqa: B023 — hook is local, not a captured loop variable  # pragma: no cover
+                    return hook  # noqa: B023 — hook is local, not a captured loop variable  # pragma: no cover
 
-            # define hook to collect G = X @ \tilde{X}^T
-            def add_batch_nonquantized_hook(
-                name: str,
-            ) -> Callable[[nn.Module, tuple[torch.Tensor, ...], torch.Tensor], None]:
-                def hook(module: nn.Module, input: tuple[torch.Tensor, ...], output: torch.Tensor) -> None:
-                    expert_idx = input[1] if len(input) > 1 else None
-                    algo_instances[name].add_batch_nonquantized(input[0].data, output.data, name, expert_idx)
+                # define hook to collect G = X @ \tilde{X}^T
+                def add_batch_nonquantized_hook(
+                    name: str,
+                ) -> Callable[[nn.Module, tuple[torch.Tensor, ...], torch.Tensor], None]:
+                    def hook(module: nn.Module, input: tuple[torch.Tensor, ...], output: torch.Tensor) -> None:
+                        expert_idx = input[1] if len(input) > 1 else None
+                        algo_instances[name].add_batch_nonquantized(input[0].data, output.data, name, expert_idx)
 
-                return hook  # noqa: B023 — hook is local, not a captured loop variable  # pragma: no cover
+                    return hook  # noqa: B023 — hook is local, not a captured loop variable  # pragma: no cover
 
-            hook_handles_H = []
-            for name in grouped_inner_layers:
-                hook_handles_H.append(grouped_inner_layers[name].register_forward_hook(add_batch_quantized_hook(name)))
+                hook_handles_H = []
+                for name in grouped_inner_layers:
+                    hook_handles_H.append(
+                        grouped_inner_layers[name].register_forward_hook(add_batch_quantized_hook(name))
+                    )
 
-            # calculate H = \tilde{X} @ \tilde{X}^T
-            _ = block_forward(
-                layer=layer,
-                module_kwargs=self.module_kwargs,
-                num_batches=1,
-                device=current_layer_device,
-                layer_inputs=batch_input,  # type: ignore[arg-type]
-                fp_layer_outputs=[],
-                cache_examples_on_gpu=True,
-            )
+                # calculate H = \tilde{X} @ \tilde{X}^T
+                with dynamic_input_fake_quant(layer):
+                    _ = block_forward(
+                        layer=layer,
+                        module_kwargs=self.module_kwargs,
+                        num_batches=1,
+                        device=current_layer_device,
+                        layer_inputs=batch_input,  # type: ignore[arg-type]
+                        fp_layer_outputs=[],
+                        cache_examples_on_gpu=True,
+                    )
 
-            for hook in hook_handles_H:
-                hook.remove()
+                for hook in hook_handles_H:
+                    hook.remove()
 
-            replay[0] = True
+                replay[0] = True
 
-            hook_handles_G = []
-            for name in grouped_inner_layers:
-                hook_handles_G.append(
-                    grouped_inner_layers[name].register_forward_hook(add_batch_nonquantized_hook(name))
-                )
+                hook_handles_G = []
+                for name in grouped_inner_layers:
+                    hook_handles_G.append(
+                        grouped_inner_layers[name].register_forward_hook(add_batch_nonquantized_hook(name))
+                    )
 
-            with RestoreOriginalWeights(layer):
-                # calculate ∆(XX.T) = (\tilde{X} - X)X^T
-                _ = block_forward(
-                    layer=layer,
-                    module_kwargs=self.module_kwargs,
-                    num_batches=1,
-                    device=current_layer_device,
-                    layer_inputs=orig_batch_input,  # type: ignore[arg-type]
-                    fp_layer_outputs=[],
-                    cache_examples_on_gpu=True,
-                )
+                with RestoreOriginalWeights(layer):
+                    # calculate ∆(XX.T) = (\tilde{X} - X)X^T
+                    _ = block_forward(
+                        layer=layer,
+                        module_kwargs=self.module_kwargs,
+                        num_batches=1,
+                        device=current_layer_device,
+                        layer_inputs=orig_batch_input,  # type: ignore[arg-type]
+                        fp_layer_outputs=[],
+                        cache_examples_on_gpu=True,
+                    )
 
-            for hook in hook_handles_G:
-                hook.remove()
+                for hook in hook_handles_G:
+                    hook.remove()
 
         for hook in gate_handles:
             hook.remove()

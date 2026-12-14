@@ -32,7 +32,7 @@ def test_adapter_missing_a_method_cannot_be_instantiated():
         name = "partial"
 
         def capabilities(self):
-            return Capabilities()
+            return Capabilities(creates_containers=False)
 
     with pytest.raises(TypeError, match="build_invocation"):
         Partial()
@@ -61,7 +61,7 @@ def _one(backend, service, wl, engine_type="api"):
     r = EvalRequest.model_validate(
         {
             "services": {"m": {"engine": {"type": engine_type, **service}}},
-            "workloads": [{"backend": backend, "service": "m", **wl}],
+            "workloads": [{"runtime": {"kind": "subprocess"}, "backend": backend, "service": "m", **wl}],
         }
     )
     return r, r.workloads[0]
@@ -97,7 +97,9 @@ def test_lmeval_in_process_args(tmp_path):
 
 
 def test_lmeval_without_a_service_runs_the_default_model_in_process(tmp_path):
-    r = EvalRequest.model_validate({"workloads": [{"backend": "lm-eval", "tasks": ["t"]}]})
+    r = EvalRequest.model_validate(
+        {"workloads": [{"runtime": {"kind": "subprocess"}, "backend": "lm-eval", "tasks": ["t"]}]}
+    )
     argv = _argv(LmEvalBackend(), r, r.workloads[0], tmp_path)
     assert "--model hf --model_args pretrained=EleutherAI/pythia-14m,dtype=float32" in argv
     assert "--device cpu" in argv  # the demo model runs on CPU
@@ -175,8 +177,8 @@ def test_each_workload_runs_where_its_own_service_says(tmp_path):
                 "local": {"engine": {"type": "pytorch", "model": "/m"}},
             },
             "workloads": [
-                {"backend": "nemo", "service": "served", "tasks": ["gsm8k"]},
-                {"backend": "lm-eval", "service": "local", "tasks": ["t"]},
+                {"runtime": {"kind": "subprocess"}, "backend": "nemo", "service": "served", "tasks": ["gsm8k"]},
+                {"runtime": {"kind": "subprocess"}, "backend": "lm-eval", "service": "local", "tasks": ["t"]},
             ],
         }
     )
@@ -185,13 +187,26 @@ def test_each_workload_runs_where_its_own_service_says(tmp_path):
     assert "--model hf --model_args pretrained=/m" in _argv(LmEvalBackend(), r, r.workloads[1], tmp_path)
 
 
-def test_capabilities_are_needs_url_only():
-    # Lean v1: the only universal, enforced requirement.
+def test_capabilities_are_the_url_and_the_containers():
+    # The universal, enforced requirements: a served endpoint, and labels on the backend's containers.
     for adapter, needs in [(EchoBackend(), False), (LmEvalBackend(), False), (NemoBackend(), True)]:
         caps = adapter.capabilities()
         assert isinstance(caps, Capabilities)
         assert caps.needs_url is needs
-        assert list(Capabilities.__dataclass_fields__) == ["needs_url"]
+        assert not caps.creates_containers and not caps.honors_container_labels
+        assert list(Capabilities.__dataclass_fields__) == ["creates_containers", "needs_url", "honors_container_labels"]
+
+
+def test_every_backend_says_whether_it_creates_containers():
+    # No default: a backend that started containers without saying so would leave them unlabelled.
+    with pytest.raises(TypeError, match="creates_containers"):
+        Capabilities(needs_url=True)  # type: ignore[call-arg]
+    reg = BackendRegistry()
+    caps = {name: reg.resolve(name).capabilities() for name in reg.available()}
+    assert all(isinstance(c.creates_containers, bool) for c in caps.values())
+    # The built-in ones that start containers; none carries containers.labels yet (QUARK-1930).
+    assert {name for name, c in caps.items() if c.creates_containers} == {"harbor", "pier", "swe-bench"}
+    assert not any(c.honors_container_labels for c in caps.values())
 
 
 def test_echo_build_invocation_is_single_phase(tmp_path):
@@ -223,7 +238,7 @@ def test_lmeval_args_map_one_to_one_onto_lm_eval_flags(tmp_path):
     assert '--metadata {"max_seq_lengths": [4096]}' in argv
     assert '--gen_kwargs {"until": ["\\nclass", "\\ndef"], "max_gen_toks": 2048}' in argv
     assert "--confirm_run_unsafe_code" in argv
-    assert "HF_ALLOW_CODE_EVAL" not in inv.phases[0].env  # the user sets it in workloads[].env
+    assert "HF_ALLOW_CODE_EVAL" not in inv.phases[0].env  # the user sets it in workloads[].runtime.env
 
 
 def test_lmeval_adapter_args_are_consumed_not_forwarded(tmp_path):

@@ -286,12 +286,17 @@ class MatMulNBitsQuantizer:
             self.model.clean_initializers()
         elif self.algo_config.algorithm in ["GPTQ"]:
             from quark.onnx.algorithm.gptq.gptq import GptqProcessor
+            from quark.onnx.quantization.config.algorithm import GPTQConfig
+            from quark.onnx.quantization.config.legacy_arguments import config_from_legacy_options
 
+            # This quantizer's GPTQ is configured with the `GPTQParams` extra option, like the rest of
+            # the quantizer's settings.
             gptq_processor = GptqProcessor(
                 self.model_gptq,
                 self.model_gptq,
                 self.algo_config.calibration_data_reader,  # type: ignore[attr-defined]
-                self.extra_options,
+                config_from_legacy_options(GPTQConfig, self.extra_options),
+                matmul_nbits_bits=self.extra_options.get("MatMulNBitsParams", {}).get("Bits", 4),
             )
             self.model = gptq_processor.apply_matmul4bits()
 

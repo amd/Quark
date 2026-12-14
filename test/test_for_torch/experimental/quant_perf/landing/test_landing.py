@@ -542,10 +542,14 @@ def test_managed_profiling_samples_within_the_workload(osl, delay, limit):
 
 
 @pytest.mark.parametrize(
-    "requested",
-    [{"max_iterations": 0}, {"max_iterations": 256, "delay_iterations": 200, "warmup_iterations": 2}],
+    "requested,directory",
+    [
+        ({"max_iterations": 0}, "/trace"),
+        ({"max_iterations": 256, "delay_iterations": 200, "warmup_iterations": 2}, "/trace"),
+        ({"max_iterations": 4, "torch_profiler_dir": "/old-trace"}, "/trace_baseline"),
+    ],
 )
-def test_managed_profiling_preserves_explicit_capture_options(requested, mock_vllm_parser):
+def test_managed_profiling_preserves_explicit_capture_options(requested, directory, mock_vllm_parser):
     from quark.experimental.torch.quant_perf.landing.vllm_adapter import serve
 
     tokens = ["--profiler-config", json.dumps(requested)]
@@ -556,12 +560,11 @@ def test_managed_profiling_preserves_explicit_capture_options(requested, mock_vl
         patch("quark.experimental.torch.quant_perf.landing.vllm_adapter.wait_ready", return_value=True),
         patch("quark.experimental.torch.quant_perf.landing.vllm_adapter.subprocess.Popen") as popen,
     ):
-        serve("model", spec, profiler_dir="/trace")
+        serve("model", spec, profiler_dir=directory)
     cmd = popen.call_args.args[0]
-    index = len(cmd) - 1 - cmd[::-1].index("--profiler-config")
-    profiler = json.loads(cmd[index + 1])
-    assert profiler.items() >= requested.items()
-    assert profiler["torch_profiler_dir"] == "/trace"
+    assert cmd.count("--profiler-config") == 1
+    profiler = json.loads(cmd[cmd.index("--profiler-config") + 1])
+    assert profiler.items() >= {**requested, "torch_profiler_dir": directory}.items()
     assert profiler["ignore_frontend"] is True
     if requested["max_iterations"] == 0:
         assert profiler.get("delay_iterations", 0) == 0

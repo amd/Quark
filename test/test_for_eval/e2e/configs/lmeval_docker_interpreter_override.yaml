@@ -1,0 +1,22 @@
+# lmeval_docker's vLLM server in a container of ${IMAGE}, with QUARK_EVAL_VLLM_PYTHON set (the test sets
+# it for the command line): no server of the run runs from an interpreter of this machine, so the
+# variable would change nothing, and the run is refused when it is planned, dry runs included, naming
+# the server and the variable. Nothing is pulled, started or written.
+api_version: quark-eval/v1
+services:
+  main:
+    engine:
+      type: vllm
+      model: "${MODEL}"
+      startup_timeout: 900
+    runtime:
+      kind: docker
+      image: "${IMAGE}"
+output_dir: ${OUT}
+workloads:
+  - backend: lm-eval
+    runtime: { kind: subprocess }
+    service: main
+    tasks: [gsm8k]
+    args:
+      limit: 2

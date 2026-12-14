@@ -17,15 +17,18 @@ services:
 output_dir: ./out/repeated_backend
 workloads:
   - backend: lm-eval
+    runtime: { kind: subprocess }
     id: llama-8b               # ./out/repeated_backend/workloads/llama-8b/  (unnamed: lm-eval-1/)
     service: llama
     tasks: [gsm8k]
     args: { num_fewshot: 5, limit: 100 }
   - backend: lm-eval
+    runtime: { kind: subprocess }
     id: qwen-8b                # ./out/repeated_backend/workloads/qwen-8b/   (unnamed: lm-eval-2/)
     service: qwen
     tasks: [gsm8k]
     args: { num_fewshot: 5, limit: 100 }
   - backend: echo              # no id, the only echo workload: ./out/repeated_backend/workloads/echo/
+    runtime: { kind: subprocess }
     service: llama
     tasks: [hellaswag]

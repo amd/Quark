@@ -1,0 +1,36 @@
+# SWE-bench Lite against a model server quark-eval starts itself, in a vLLM container, for this
+# run only (runtime.kind: docker); mini-swe-agent writes the patches, the official harness
+# grades them. Docker must run on this host. See docs/source/getting_started_swebench.md.
+#
+# - The agent runs on this host, so it reaches the server on 127.0.0.1, where quark-eval
+#   publishes it.
+# - mini-swe-agent speaks in tool calls: the server needs a tool-call parser (hermes for Qwen3).
+# - Name the image by digest, so the server is pinned too; the result records the digest it ran.
+api_version: quark-eval/v1
+services:
+  main:
+    engine:
+      type: vllm
+      model: Qwen/Qwen3-30B-A3B-Instruct-2507   # an HF id (from the shared HF cache) or a local directory
+      served_model_name: Qwen3-30B-A3B-Instruct-2507
+      startup_timeout: 1800
+      args: ["--max-model-len", "65536", "--enable-auto-tool-choice", "--tool-call-parser", "hermes", "--seed", "0"]
+    runtime:
+      kind: docker
+      image: vllm/vllm-openai-rocm:v0.25.0       # better: vllm/vllm-openai-rocm@sha256:<digest>
+      env:
+        HIP_VISIBLE_DEVICES: "0"                 # CUDA_VISIBLE_DEVICES on NVIDIA
+output_dir: ./out/swebench_lite_docker
+workloads:
+  - backend: swe-bench
+    runtime: { kind: subprocess }
+    id: swe
+    service: main
+    tasks: [lite]
+    args:
+      instance: [pytest-dev__pytest-5227, django__django-11099]
+      workers: 2                                 # agent containers at once
+      config:                                    # mini-swe-agent configs, merged in order
+        - swebench.yaml                          # its built-in SWE-bench config
+        - model.model_kwargs.temperature=0.0
+      eval: { workers: 2 }                       # graded at once

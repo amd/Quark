@@ -1,0 +1,44 @@
+# SciCode-Verified (64 problems, 287 scored steps; expert-corrected SciCode) on a served reasoning model, graded by
+# unit tests in Docker sandboxes. See docs/source/evalscope.md#scicode-verified.
+# `scicode_verified` is not in EvalScope 1.15.0: the pinned evaluator is 1.15.0 plus the open upstream pull request
+# modelscope/evalscope#1978 (draft). The machine running quark-eval needs Docker (the grading image is built on the
+# first run, about 5 to 10 minutes) and network access to Hugging Face and Docker Hub.
+# The settings below are the eval team's protocol (8 repeats, greedy, 200k tokens, background on), not adapter defaults.
+api_version: quark-eval/v1
+
+services:
+  model:
+    engine:
+      type: api              # serve the model WITH its reasoning parser: the code is read from the answer text
+      url: http://localhost:8000/v1
+      id: MiniMax-M3.1-Flash # the served model name; sent as evalscope --model
+
+output_dir: ./results/evalscope_scicode_verified
+
+workloads:
+  - backend: evalscope
+    runtime: { kind: subprocess }
+    service: model
+    tasks: [scicode_verified]
+    args:
+      dataset-hub: huggingface   # the only hub with the dataset; EvalScope forces it, this makes the result's pin say so
+      repeats: 8             # mean@8
+      eval-batch-size: 128   # problems in flight; each step is graded in a sandbox, see pool_size below
+      dataset-args:          # benchmark options go under extra_params; a key outside it is silently ignored
+        scicode_verified:
+          extra_params:
+            provide_background: true
+            prompt_mode: official
+            grading_envs: "or"   # pass if the step passes in the 2024 or the 2025 environment
+      generation-config:     # the model card's sampling: replace temperature / top_p with the served model's
+        temperature: 0.0     # greedy, as in the eval team's SciCode runs
+        top_p: 0.95
+        max_tokens: 200000
+        timeout: 7200        # seconds per request
+        stream: true
+      sandbox:               # EvalScope's --sandbox: each step is graded in a Docker container, network off
+        enabled: true
+        engine: docker
+        pool_size: 128
+        default_config:
+          network_enabled: false

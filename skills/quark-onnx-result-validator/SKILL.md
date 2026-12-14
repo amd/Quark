@@ -25,7 +25,9 @@ modify any model, and it does not modify Quark package/source files.
 
 ## Prerequisites
 
-- The `onnx` Python package in the supported range (`onnx>=1.21.0,<=1.22.0`).
+- The `onnx` Python package. When `amd-quark` is installed, the supported range is the `onnx`
+  range it declares, which the script below prints; without `amd-quark` there is no declared range,
+  and any `onnx` that imports and loads both models will do.
 - Read access to the quantized `.onnx` and, for steps 2 and 3, the source `.onnx` — plus their
   sibling external-weights files (`<name>.onnx_data`) when present.
 
@@ -33,10 +35,21 @@ Neither `onnxruntime` nor `amd-quark` needs to be installed: every check parses 
 and file bytes directly.
 
 ```bash
-python3 -c "import onnx; print(onnx.__version__)"
+python3 - <<'PY'
+import re
+from importlib.metadata import PackageNotFoundError, requires
+
+import onnx
+
+print("onnx:", onnx.__version__)
+try:
+    print("declared:", [r for r in requires("amd-quark") or [] if re.match(r"onnx\b", r)])
+except PackageNotFoundError:
+    print("declared: none (amd-quark is not installed)")
+PY
 ```
 
-If that import fails, install `onnx` in the supported range before running any step; do not run a
+If the `onnx` import fails, install `onnx` in the supported range before running any step; do not run a
 step against a partially working environment and report its result as a pass.
 
 ## Bundled scripts
@@ -195,7 +208,7 @@ All four functions are in `__all__`. Other public-named helpers are internal uti
 | Failure | Recovery |
 |---------|----------|
 | Self-test exits non-zero | Report script integrity failure; do not run further steps |
-| `onnx` import fails | Install `onnx` in the supported range (`onnx>=1.21.0,<=1.22.0`); do not run any step until it imports |
+| `onnx` import fails | Install `onnx`, within the range `amd-quark` declares when it is installed; do not run any step until it imports |
 | `onnx` installed but outside the supported range | Report the version; results may be unreliable — align the version before trusting a pass |
 | `source_model_path` missing | Mark steps 2, 3 as skipped; run steps 1, 4 if quantized path is available |
 | `quant_config` missing exclude rules | Mark step 2 as skipped |
@@ -262,7 +275,6 @@ Heuristics only — not mandatory pass/fail rules:
 Maintainer drift-check references into the Quark source tree. These are **not** runtime
 dependencies of this skill:
 
-- `examples/onnx/yolo_quantization/quantize_yolo.py`
 - `examples/onnx/language_models/opt/quantize_model.py`
 - `examples/onnx/weights_only_quantization/int4_matmul_nbits/llama2/quantize_model.py`
 - `quark/onnx/quantization/api.py`

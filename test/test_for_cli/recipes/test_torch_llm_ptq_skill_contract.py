@@ -103,7 +103,7 @@ def test_quark_cli_answers_as_a_process(tmp_path: Path) -> None:
     assert described.returncode == 0, described.stderr
     assert json.loads(described.stdout)["kind"] == "describe"
     checked = subprocess.run(
-        [*command, "--quant-scheme", "int8", "--algo", "awq", "--check", "--format", "json"],
+        [*command, "--quant-scheme", "nvfp4", "--algo", "awq", "--check", "--format", "json"],
         capture_output=True,
         text=True,
         env=env,
@@ -128,9 +128,9 @@ def test_check_answers_0_or_3_with_near_matches(capsys: pytest.CaptureFixture[st
     code, checked = quark_cli(capsys, "--quant-scheme", "fp8", "--kv-cache-dtype", "fp8", "--check")
     assert code == 0 and checked["kind"] == "check" and checked["data"]["ok"] is True
 
-    code, checked = quark_cli(capsys, "--quant-scheme", "int8", "--algo", "awq", "--check")
+    code, checked = quark_cli(capsys, "--quant-scheme", "nvfp4", "--algo", "awq", "--check")
     assert code == 3 and checked["data"]["ok"] is False
-    assert {"quant_scheme": "int8", "algo": None, "kv_cache_dtype": None} in checked["data"]["near_matches"]
+    assert {"quant_scheme": "nvfp4", "algo": None, "kv_cache_dtype": None} in checked["data"]["near_matches"]
 
 
 def test_dry_run_shows_the_command_and_where_it_runs(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -211,7 +211,7 @@ def test_a_run_runs_the_dry_run_and_records_its_progress_and_result(
 def test_a_failed_run_exits_5_with_the_error_and_its_log(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], fake_flow: dict[str, list[Any]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def out_of_memory(*args: Any) -> None:
+    def out_of_memory(*args: Any, **kwargs: Any) -> None:
         raise RuntimeError("HIP out of memory")
 
     monkeypatch.setattr("quark.experimental.cli.shared.model_loaders.hf.load_llm", out_of_memory)

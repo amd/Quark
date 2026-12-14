@@ -12,15 +12,12 @@ from __future__ import annotations
 import torch
 
 from quark.torch.kernel.hw_emulation.gguf_formats import gpu_encoders
-from quark.torch.kernel.hw_emulation.gguf_formats.base import GgufBlockFormat, bytes_to_fp16, fp16_to_bytes
-
-
-def _round_half_away(t: torch.Tensor) -> torch.Tensor:
-    """C ``roundf``: ties go away from zero (``torch.round`` ties to even; ``floor(|t| + 0.5)`` misrounds 0.49999997)."""
-    truncated = t.trunc()
-    # t - trunc(t) is exact in float32, so the comparison with 0.5 is exact too.
-    away = (t - truncated).abs() >= 0.5
-    return truncated + torch.where(away, torch.sign(t), torch.zeros_like(t))
+from quark.torch.kernel.hw_emulation.gguf_formats.base import (
+    GgufBlockFormat,
+    bytes_to_fp16,
+    fp16_to_bytes,
+    round_half_away,
+)
 
 
 class Q8_0(GgufBlockFormat):
@@ -40,7 +37,7 @@ class Q8_0(GgufBlockFormat):
         amax = blocks.abs().amax(dim=-1, keepdim=True)
         d = torch.div(amax, torch.full_like(amax, 127.0))
         inv_d = torch.where(d != 0, 1.0 / d, torch.zeros_like(d))
-        levels = _round_half_away(blocks * inv_d).to(torch.int8).view(torch.uint8)
+        levels = round_half_away(blocks * inv_d).to(torch.int8).view(torch.uint8)
         return torch.cat([fp16_to_bytes(d), levels], dim=-1).reshape(*lead, -1)
 
     def _dequantize(self, packed: torch.Tensor) -> torch.Tensor:

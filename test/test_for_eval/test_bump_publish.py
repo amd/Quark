@@ -641,7 +641,7 @@ def test_a_real_lock_refuses_a_fork_in_place_of_its_evaluator():
 
 def test_nothing_in_the_publish_script_needs_an_installed_package():
     # It runs in the job that holds the push token, with nothing installed: standard library only.
-    allowed = set(sys.stdlib_module_names) | {"lockdiff", "tomli"}
+    allowed = set(sys.stdlib_module_names) | {"lockdiff"}
     imported = {
         line.split()[1].split(".")[0]
         for path in (ROOT / "scripts" / "bump_publish.py", ROOT / "scripts" / "lockdiff.py")

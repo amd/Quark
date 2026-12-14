@@ -195,9 +195,9 @@ class DeepQModelQuantizer:
             return calibration_data_reader.input_name
         if hasattr(calibration_data_reader, "data_reader"):
             return calibration_data_reader.data_reader.input_name
-        calibration_data_reader.reset_iter()
+        calibration_data_reader.rewind()
         sample = calibration_data_reader.get_next()
-        calibration_data_reader.reset_iter()
+        calibration_data_reader.rewind()
         if sample is None or not isinstance(sample, dict):
             raise ValueError(
                 "Cannot determine input name from calibration_data_reader. "
@@ -268,7 +268,7 @@ class DeepQModelQuantizer:
             atol=1e-4,
         )
         logger.info("Equivalence check passed between ONNX and Iriz.")
-        calibration_data_reader.reset_iter()
+        calibration_data_reader.rewind()
 
     def _apply_deep_quantization(
         self,
@@ -320,9 +320,9 @@ class DeepQModelQuantizer:
 
         # ── Rewind before iterating ───────────────────────────────────────────────
         # The reader may have been partially consumed by a preceding step
-        # (e.g. equivalence check). reset_iter() guarantees that
+        # (e.g. equivalence check). rewind() guarantees that
         # run_deep_quantization receives the full nb_images samples.
-        calibration_data_reader.reset_iter()
+        calibration_data_reader.rewind()
 
         input_iterator = _calibration_reader_to_iterator(calibration_data_reader, input_name)
         workspace = str(algo.iriz_workspace) if algo.iriz_workspace is not None else None
@@ -391,7 +391,7 @@ class DeepQModelQuantizer:
             raise RuntimeError("calibration_data_reader is required for Iriz → ONNX export.")
 
         input_name = self._get_input_name(calibration_data_reader)
-        calibration_data_reader.reset_iter()
+        calibration_data_reader.rewind()
         sample = calibration_data_reader.get_next()
 
         if sample is None:

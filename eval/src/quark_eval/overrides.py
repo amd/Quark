@@ -7,7 +7,8 @@ An override edits the loaded config before it is validated, so the request quark
 is the one it validated and records. The path reaches any node: ``output_dir``,
 ``services.main.engine.url``, ``workloads.0.args.num_fewshot``. A list item is chosen by
 position (``workloads.0`` or ``workloads[0]``) or by a field (``workloads[backend=lm-eval]``,
-``workloads[id=qwen-8b]``), which must match exactly one item. On the command line the value
+``workloads[id=qwen-8b]``), which must match exactly one item (a workload's ``id`` matches
+ignoring case, as ids are unique ignoring case). On the command line the value
 is inline YAML: ``0.7``, ``true``, ``[a, b]``, ``{k: v}``; quote one that must stay a string
 (``'"0"'``). From Python it is the value itself.
 """
@@ -16,13 +17,13 @@ from __future__ import annotations
 
 import copy
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, TypeAlias
 
 import yaml
 
-from .errors import ConfigError, OverrideReplacedWarning
+from .errors import ConfigError, FieldError, OverrideReplacedWarning
 
 REDACTED = "<not recorded>"
 
@@ -146,7 +147,8 @@ class Match(Step):
 
     def index_in(self, items: list[Any], where: list[str]) -> int:
         values = self._values(items, where)
-        found = [i for i, value in enumerate(values) if value == self.value]
+        same = self._equal(items, where)
+        found = [i for i, value in enumerate(values) if value is not None and same(value, self.value)]
         if len(found) == 1:
             self._check_stable(items, where, found[0])
             return found[0]
@@ -163,7 +165,7 @@ class Match(Step):
         if not self._selects_workload_ids(items, where):
             return
         item = items[index]
-        if item.get("id") is None and self.value != str(item.get("backend")):
+        if item.get("id") is None and not self._equal(items, where)(self.value, str(item.get("backend"))):
             raise OverrideError(
                 f"{_render(where)}{self.render()} is a default id: it follows config order, like "
                 f"{_render(where)}[{index}], so adding or reordering {item.get('backend')} workloads retargets it. "
@@ -172,6 +174,14 @@ class Match(Step):
 
     def _selects_workload_ids(self, items: list[Any], where: list[str]) -> bool:
         return where == ["workloads"] and self.field == "id" and all(isinstance(i, dict) for i in items)
+
+    def _equal(self, items: list[Any], where: list[str]) -> Callable[[str, str], bool]:
+        """How this selector compares a value with the one it names. Workload ids are unique
+        ignoring case (``Foo`` and ``foo`` share a directory on macOS and Windows), so ``[id=foo]``
+        selects ``Foo`` and still selects exactly one; any other field compares exactly."""
+        if self._selects_workload_ids(items, where):
+            return lambda a, b: a.casefold() == b.casefold()
+        return lambda a, b: a == b
 
     def _values(self, items: list[Any], where: list[str]) -> list[str | None]:
         if self._selects_workload_ids(items, where):
@@ -240,13 +250,14 @@ class Override:
             raise OverrideError(f"{cls.shown(text)}: unclosed '['")
         raise OverrideError(f"{cls.shown(text)}: expected <path>=<value>, e.g. workloads.0.args.limit=10")
 
-    def quoted(self) -> str | None:
-        """This ``-O`` with its value in double quotes, so YAML reads it as a string; None for an
-        override from Python, whose value is not YAML."""
+    def quoted(self, value: str | None = None) -> str | None:
+        """This ``-O`` with its value in double quotes, so YAML reads it as a string, or ``value``
+        in its place (a placeholder for a secret); None for an override from Python, whose value
+        is not YAML."""
         if self.text is None:
             return None
         split = self._split(self.text)
-        return f'{self.text[:split]}="{self.text[split + 1 :]}"'
+        return f'{self.text[:split]}="{self.text[split + 1 :] if value is None else value}"'
 
     def reported(self) -> str:
         """The label for a message that outlives the call (a warning kept in ``request.warnings``,
@@ -370,11 +381,13 @@ class Overrides:
         replaced: list[OverrideReplacedWarning] | None = None,
         *,
         notice_from: int = 0,
+        setters: Setters | None = None,
     ) -> dict[str, Any]:
         """A copy of ``data`` with every override applied. ``claims`` maps the fields the caller
         set itself (the one-backend form's ``tasks``, …) to what set them. An override that sets
         a field an earlier override or claim set, or a field above it, replaces that value; each
-        such override from ``notice_from`` on is reported in ``replaced``, so none goes unsaid."""
+        such override from ``notice_from`` on is reported in ``replaced``, so none goes unsaid.
+        ``setters`` learns which override or claim set each field, in the end."""
         out: dict[str, Any] = _unshared(data)
         claimed = dict(claims or {})
         for n, item in enumerate(self.items):
@@ -390,26 +403,50 @@ class Overrides:
             for field in [field for field in claimed if _covers(path, field)]:
                 del claimed[field]
             claimed[path] = shown
+        if setters is not None:
+            setters.fields = claimed
         return out
 
-    def quote_hint(self, errors: Iterable[Mapping[str, Any]]) -> str:
-        """For validation ``errors`` where a string field got a number, a boolean or nothing
-        from an ``-O``, how to quote it: the value was read as YAML. Overrides from Python get
-        none; their values are used as given."""
+    def quote_hint(self, errors: Iterable[FieldError]) -> str:
+        """How to quote each ``-O`` value that YAML read as a number, a boolean or nothing where
+        a string was due, for a :py:class:`ConfigError`'s ``errors``: an error is matched to the
+        ``-O`` that set its field (``FieldError.set_by``), so an error no ``-O`` caused gets none.
+        The empty string when there is none. Overrides from Python get none: their values are not
+        YAML. The command line adds this to the errors it shows."""
+        typed = {item.reported(): item for item in self.items if item.text is not None}
         hints = []
-        for item in self.items:
-            quoted = item.quoted()
-            if (
-                quoted is not None
-                and isinstance(item.value, bool | int | float | None)
-                and any(error["type"] == "string_type" and _same(error.get("input"), item.value) for error in errors)
-            ):
-                kind = "nothing" if item.value is None else f"the {type(item.value).__name__} {_flow(item.value)}"
+        for error in errors:
+            item = typed.get(error.set_by) if error.set_by is not None else None
+            if item is None or "string_type" not in error.types:
+                continue
+            if not isinstance(item.value, bool | int | float | None):
+                continue
+            if item.reported() != item.label:  # a secret: the hint shows neither its value nor what YAML made of it
                 hints.append(
-                    f"{item.label} gave {kind}, not a string: -O values are YAML, so quote one that "
-                    f"must stay a string: -O '{quoted}'"
+                    f"{item.reported()} is not a string: -O values are YAML, so quote one that must stay a "
+                    f"string: -O '{item.quoted('<value>')}'"
                 )
+                continue
+            kind = "nothing" if item.value is None else f"the {type(item.value).__name__} {_flow(item.value)}"
+            hints.append(
+                f"{item.label} gave {kind}, not a string: -O values are YAML, so quote one that "
+                f"must stay a string: -O '{item.quoted()}'"
+            )
         return "".join(f"\n{hint}" for hint in dict.fromkeys(hints))
+
+
+class Setters:
+    """Who set each field of a request, besides its config: the override, or the flag of the
+    one-backend form (``--tasks``), that set it last, by the field it set (a selector resolved to
+    its index: ``workloads[0].tasks``), as it is shown (``Override.reported``)."""
+
+    def __init__(self, fields: Mapping[str, str] | None = None) -> None:
+        self.fields = dict(fields or {})
+
+    def of(self, path: str) -> str | None:
+        """What set ``path``, the field itself or one above it (``-O 'workloads.0.args={...}'``
+        sets ``workloads[0].args.model``); None when the config did."""
+        return next((label for field, label in reversed(self.fields.items()) if _covers(field, path)), None)
 
 
 @dataclass(frozen=True)

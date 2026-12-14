@@ -67,7 +67,7 @@ from evidence; never assume earlier tasks succeeded.
 - For `--quantize-only`, show `Accuracy: not_requested. Performance: not_requested.`
 - Before requested measurements exist, use one line: `Accuracy: Pending. Throughput:
   Pending.` Omit throughput when performance mode is `off`.
-- Show measured values, not estimates. Report screening as count/budget,
+- Label measured values and roofline estimates separately. Report screening as count/budget,
   configuration, score, and outcome, separately from full exported-model accuracy.
 - During execution, surface concrete steps such as loading, calibration,
   candidate evaluation, export, full accuracy evaluation, and profiling when
@@ -78,6 +78,12 @@ from evidence; never assume earlier tasks succeeded.
 - Report throughput with baseline and quantized tokens/s, measured gain,
   the target, and met/missed. Separate quantization-only and final retained
   results when optimization changes the measurement.
+  Read the effective target from `runtime_context.performance_target.gain`.
+  Add the roofline estimate and its method/scope to this same task row; keep
+  the existing Task/Status and Usage layout. Use `Unavailable` for missing
+  estimates and `not_requested` for unrequested measurements. An automatic
+  skip can say `Skipped: predicted remaining gain <= 10%`; distinguish meeting
+  that condition from reaching the full roofline prediction in the report.
 - Distinguish local kernel speedup from retained end-to-end gain. Keep complete
   logs in the session; surface milestones, blockers, and actionable errors.
 - In the final response, prioritize the outcome, selected configuration,
@@ -112,7 +118,7 @@ shown as frozen-rate estimates in USD.
 | Benchmark throughput at input/output length 1024/1024, concurrency 64 | Not started |
 | Check throughput gain ≥1.6× | Not started |
 | Analyze bottlenecks with TraceLens if the target is missed | Conditional |
-| Optimize kernels with GEAK/vendor tuning | Conditional |
+| Optimize kernels with Claude Code/vendor tuning | Conditional |
 | Validate accuracy and throughput; retain qualifying optimizations | Conditional |
 | Generate final reports and model artifact links | Not started |
 

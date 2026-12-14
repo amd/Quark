@@ -34,7 +34,7 @@ class ONNXCrossLayerEqualizationPass(ONNXPass):
 
         Returns:
             dict[str, PassConfigParam]: Configuration parameters. The keys map onto
-            the arguments / ``extra_options`` consumed by the built-in CLE.
+            the fields of the built-in CLE's ``CLEConfig``.
         """
         config: dict[str, PassConfigParam] = {
             "cross_layer_equalization": PassConfigParam(
@@ -112,8 +112,8 @@ class ONNXCrossLayerEqualizationPass(ONNXPass):
         """Execute Cross-Layer Equalization on the supplied model.
 
         If ``cross_layer_equalization`` is disabled, the model is returned
-        unchanged. Otherwise the pass builds the ``extra_options`` dict expected by
-        the built-in CLE and runs it.
+        unchanged. Otherwise the pass builds the ``CLEConfig`` of the built-in CLE
+        and runs it.
 
         Args:
             model: The ONNX model to process.
@@ -128,7 +128,8 @@ class ONNXCrossLayerEqualizationPass(ONNXPass):
 
         # Imported lazily to avoid an import cycle
         # (quark.shapeshifter.__init__ -> passes -> quark.onnx).
-        from quark.onnx.algorithm.legacy_adapters import run_cle
+        from quark.onnx.algorithm.builtin import run_cle
+        from quark.onnx.quantization.config.algorithm import CLEConfig
 
         # Empty op_types would make CLE a no-op (see Optimizer.should_quantize_node),
         # so fall back to the CLE-supported operator types.
@@ -136,15 +137,15 @@ class ONNXCrossLayerEqualizationPass(ONNXPass):
         nodes_to_quantize = config.get("nodes_to_quantize", [])
         nodes_to_exclude = config.get("nodes_to_exclude", [])
 
-        extra_options = {
-            "ReplaceClip6Relu": config.get("replace_clip6_relu", False),
-            "CLESteps": config.get("cle_steps", 1),
-            "CLEBalanceMethod": config.get("cle_balance_method", "max"),
-            "CLEWeightThreshold": config.get("cle_weight_threshold", 0.5),
-            "CLEScaleAppendBias": config.get("cle_scale_append_bias", True),
-            "CLEScaleUseThreshold": config.get("cle_scale_use_threshold", True),
-            "CLETotalLayerDiffThreshold": config.get("cle_total_layer_diff_threshold", 2e-7),
-        }
+        cle_config = CLEConfig(
+            cle_balance_method=config.get("cle_balance_method", "max"),
+            cle_steps=config.get("cle_steps", 1),
+            cle_weight_threshold=config.get("cle_weight_threshold", 0.5),
+            cle_scale_append_bias=config.get("cle_scale_append_bias", True),
+            cle_scale_use_threshold=config.get("cle_scale_use_threshold", True),
+            cle_total_layer_diff_threshold=config.get("cle_total_layer_diff_threshold", 2e-7),
+            replace_clip6_relu=config.get("replace_clip6_relu", False),
+        )
 
-        # CLE alone: the stem equalization that include_cle adds is not part of this pass.
-        return run_cle(model, op_types_to_quantize, nodes_to_quantize, nodes_to_exclude, extra_options)
+        # CLE alone: the stem equalization that the cle algorithm adds is not part of this pass.
+        return run_cle(model, op_types_to_quantize, nodes_to_quantize, nodes_to_exclude, cle_config)

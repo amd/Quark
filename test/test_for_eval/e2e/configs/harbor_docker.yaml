@@ -1,0 +1,40 @@
+# Harbor with Terminus-2 against a vLLM server quark-eval starts itself in a container of ${IMAGE}
+# (runtime.kind: docker), serving the tiny model: one agent turn, then the verifier. The model is
+# random, so the score is not checked; the trial must reach the verifier. The test sets
+# engine.api_key, so every request Terminus-2 sends must carry it.
+api_version: quark-eval/v1
+services:
+  main:
+    engine:
+      type: vllm
+      model: "${MODEL}"
+      served_model_name: tiny-qwen3   # Harbor's hosted_vllm names allow no '/'
+      startup_timeout: 900
+      # A 21 MB model: a sliver of the GPU, no graph capture, seeded, as lmeval_docker's server.
+      args: ["--max-model-len", "8192", "--seed", "0", "--gpu-memory-utilization", "0.05", "--enforce-eager"]
+    runtime:
+      kind: docker
+      image: "${IMAGE}"
+      gpus: ${GPUS}             # [QUARK_EVAL_E2E_GPUS], on ROCm and NVIDIA alike
+      # The test adds QUARK_EVAL_E2E_DOCKER_ARGS here as runtime.args, its --label options (CI's, so
+      # its cleanup finds the container) as runtime.labels: Harbor's trial containers take no
+      # containers.labels yet, so a run that sets them refuses it.
+output_dir: ${OUT}
+workloads:
+  - backend: harbor
+    runtime: { kind: subprocess }
+    service: main
+    tasks: [./tests/e2e/harbor_dataset]
+    args:
+      n_attempts: 1
+      n_concurrent_trials: 1
+      agents:
+        - name: terminus-2
+          kwargs:
+            max_turns: 1
+            temperature: 0.0
+            model_info:
+              max_input_tokens: 7936
+              max_output_tokens: 256
+              input_cost_per_token: 0.0
+              output_cost_per_token: 0.0

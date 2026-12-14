@@ -1,0 +1,41 @@
+# mini-swe-agent against a vLLM server quark-eval starts itself, in a container of ${IMAGE}
+# (runtime.kind: docker), on one SWE-bench Lite instance for two steps; then the official harness
+# grades its patch. It runs on the runner, as the other *_docker cases, so the agent reaches the
+# server on 127.0.0.1, where the container publishes it. The model is random and never submits,
+# so the patch is empty (the harness copies nothing into the instance) and the score meaningless:
+# the case checks the launched server's endpoint and key reach the agent, with vLLM parsing its
+# tool calls. The test sets engine.api_key: the server refuses any request without it.
+api_version: quark-eval/v1
+services:
+  main:
+    engine:
+      type: vllm
+      model: "${MODEL}"
+      served_model_name: tiny
+      startup_timeout: 900
+      # A 21 MB model: a sliver of the GPU, no graph capture, seeded, as the served cases' server;
+      # mini-swe-agent speaks in tool calls, so the server parses them.
+      args: ["--max-model-len", "8192", "--seed", "0", "--gpu-memory-utilization", "0.05", "--enforce-eager",
+             "--enable-auto-tool-choice", "--tool-call-parser", "hermes"]
+    runtime:
+      kind: docker
+      image: "${IMAGE}"
+      gpus: ${GPUS}             # [QUARK_EVAL_E2E_GPUS], on ROCm and NVIDIA alike
+      # The test adds QUARK_EVAL_E2E_DOCKER_ARGS here as runtime.args, its --label options (CI's, so
+      # its cleanup finds the container) as runtime.labels: swe-bench's own containers take no
+      # containers.labels yet, so a run that sets them refuses it.
+output_dir: ${OUT}
+workloads:
+  - backend: swe-bench
+    runtime: { kind: subprocess }
+    service: main
+    tasks: [lite]
+    args:
+      instance: [pytest-dev__pytest-5227]   # a small image; its tests need no network
+      workers: 1
+      config:
+        - swebench.yaml
+        - agent.step_limit=2                # two steps: enough to reach the model and stop
+        - model.model_kwargs.temperature=0.0
+        - model.model_kwargs.max_tokens=64
+      eval: { workers: 1 }

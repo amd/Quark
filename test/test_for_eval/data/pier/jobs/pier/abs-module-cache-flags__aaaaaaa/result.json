@@ -1,0 +1,7 @@
+{
+    "task_name": "abs-module-cache-flags",
+    "trial_name": "abs-module-cache-flags__aaaaaaa",
+    "source": "tasks",
+    "verifier_result": {"rewards": {"reward": 1.0}},
+    "exception_info": null
+}

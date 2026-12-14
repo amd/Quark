@@ -1,0 +1,7 @@
+{
+    "task_name": "bandit-structured-nosec-directives",
+    "trial_name": "bandit-structured-nosec-directives__ddddddd",
+    "source": "tasks",
+    "verifier_result": null,
+    "exception_info": {"exception_type": "AgentTimeoutError"}
+}

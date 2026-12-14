@@ -109,6 +109,14 @@ def sequential_sum(t: torch.Tensor) -> torch.Tensor:
     return acc
 
 
+def round_half_away(t: torch.Tensor) -> torch.Tensor:
+    """C ``roundf``: ties go away from zero (``torch.round`` ties to even; ``floor(|t| + 0.5)`` misrounds 0.49999997)."""
+    truncated = t.trunc()
+    # t - trunc(t) is exact in float32, so the comparison with 0.5 is exact too.
+    away = (t - truncated).abs() >= 0.5
+    return truncated + torch.where(away, torch.sign(t), torch.zeros_like(t))
+
+
 def fp16_to_bytes(t: torch.Tensor) -> torch.Tensor:
     """``(..., 1)`` float tensor -> ``(..., 2)`` uint8, little endian IEEE fp16."""
     return t.to(torch.float16).contiguous().view(torch.uint8)

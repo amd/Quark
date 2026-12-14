@@ -18,7 +18,7 @@ import torch.nn.functional as F
 
 from quark.experimental.torch.autoround.mxfp_quant import mxfp4_fake_quantize, mxfp4_scale, round_ste
 from quark.torch.kernel.hw_emulation.hw_emulation_interface import fake_quantize_per_channel_affine
-from quark.torch.quantization.config.type import Dtype
+from quark.torch.quantization.config.type import Dtype, QSchemeType, ScaleType
 from quark.torch.quantization.utils import clamp_inclusive_grad
 
 
@@ -436,6 +436,46 @@ class WrapperLinearMXFP4(_WrapperLinearBase):
 # Backward-compatible alias: existing call sites/tests refer to the INT4 wrapper as
 # `WrapperLinear` (the name predates MXFP4 support).
 WrapperLinear = WrapperLinearInt
+
+
+def check_weight_quantizer_supported(linear: nn.Module, name: str) -> None:
+    """Raise if ``linear``'s weight quantization is not one the wrappers implement: static
+    per-group INT2/UINT2/INT4/UINT4 with a float scale (``WrapperLinearInt``), or static OCP MXFP4
+    (``WrapperLinearMXFP4``).
+
+    ``make_wrapper`` dispatches on ``dtype`` alone and treats anything that is not FP4 as INT,
+    so without this check e.g. a per-tensor FP8, a per-channel INT4 or an NVFP4 linear would be
+    tuned against the wrong quantization grid.
+    """
+    weight_quantizer = getattr(linear, "weight_quantizer", None)
+    spec = getattr(weight_quantizer, "quant_spec", None)
+    # A list spec is a multi-stage quantizer (e.g. NVFP4's FP4 + FP8 scale), none supported.
+    # The wrappers group along the last weight dim (in_features), so only that axis is supported.
+    if spec is not None and not isinstance(spec, list) and not spec.is_dynamic and spec.ch_axis in (-1, 1):
+        if spec.is_ocp_mxfp4():
+            return
+        if (
+            spec.dtype in (Dtype.int2, Dtype.uint2, Dtype.int4, Dtype.uint4)
+            and spec.qscheme == QSchemeType.per_group
+            and spec.group_size is not None
+            and spec.group_size > 0
+            and spec.scale_type == ScaleType.float
+        ):
+            return
+    if weight_quantizer is None:
+        found = "no weight quantizer"
+    elif spec is None or isinstance(spec, list):
+        found = type(weight_quantizer).__name__
+    else:
+        qscheme = getattr(spec.qscheme, "value", spec.qscheme)
+        found = f"dtype={spec.dtype.value}, qscheme={qscheme}, group_size={spec.group_size}"
+        found += f", scale_type={getattr(spec.scale_type, 'value', spec.scale_type)}, is_dynamic={spec.is_dynamic}"
+        found += f", ch_axis={spec.ch_axis}"
+    raise NotImplementedError(
+        f"AutoRound does not support the weight quantization of '{name}' ({found}). Supported, grouped along "
+        f"the input dim (ch_axis=-1 or 1): static per-group INT2/UINT2/INT4/UINT4 with a float scale (e.g. int4_wo_128, "
+        f"uint4_wo_128), and static OCP MXFP4 (e.g. mxfp4, mxfp4_weight_only)."
+    )
 
 
 def make_wrapper(linear: nn.Module, enable_minmax_tuning: bool = False) -> _WrapperLinearBase:

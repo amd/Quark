@@ -5,8 +5,8 @@
 """Tests for the ONNX half of the algorithm registry.
 
 No model downloads and no accelerator: registration, deserialization and stage dispatch, over graphs
-built in-process. Quark registers no ONNX algorithms of its own, so every test that needs one
-installs a test double through the :py:func:`register` fixture.
+built in-process. The :py:func:`register` fixture swaps the registry's contents for one test, so a
+test sees the test doubles it installs and the built-ins only where it installs them too.
 """
 
 import copy
@@ -20,7 +20,7 @@ import pytest
 import torch
 import torch.nn as nn
 from onnx import TensorProto, helper
-from onnxruntime.quantization import CalibrationDataReader
+from onnxruntime.quantization import CalibrationDataReader, QuantType
 from onnxruntime.quantization.calibrate import CalibrationMethod, TensorsData
 
 from quark.common.algorithm import (
@@ -35,23 +35,29 @@ from quark.common.algorithm import registry as registry_module
 from quark.common.config import BaseAlgoConfig
 from quark.onnx import ModelQuantizer, QConfig, QLayerConfig, XInt8Spec
 from quark.onnx.algorithm import (
+    BUILTIN_ALGORITHMS,
     apply_algorithms,
+    builtin,
     check_config_class,
     checked_model,
-    copy_options,
-    legacy_adapters,
-    merge_legacy_options,
 )
-from quark.onnx.algorithm.legacy_adapters import LEGACY_ALGORITHM_FLAGS, LegacyAlgorithmConfig, legacy_algorithm_configs
 from quark.onnx.quantization import api
+from quark.onnx.quantization.config import legacy_arguments
 from quark.onnx.quantization.config.algorithm import (
     ALGO_NAME_TO_CLASS,
     AdaQuantConfig,
     AdaRoundConfig,
+    AutoMixprecisionConfig,
+    BiasCorrectionConfig,
     CLEConfig,
+    GPTQConfig,
+    LegacyAlgoConfig,
+    QuarotConfig,
+    SmoothQuantConfig,
     from_dict,
 )
-from quark.onnx.quantization.input_check import check_crypto_mode_arguments
+from quark.onnx.quantization.config.legacy_arguments import LEGACY_ARGUMENTS, convert_legacy_arguments
+from quark.onnx.quantization.input_check import check_crypto_mode_arguments, check_quantization_preference_arguments
 from quark.onnx.quantization.pipeline_model import OnnxPipelineModel, PipelineFieldNotSetError
 from quark.onnx.quantization.quantize import quantize_static
 from quark.torch.algorithm.api import PROCESSOR_MAP, get_processor
@@ -185,7 +191,7 @@ def test_a_base_algo_config_is_accepted() -> None:
 
 def test_algo_rejects_a_config_that_is_not_a_base_algo_config() -> None:
     with pytest.raises(TypeError, match="config_class"):
-        make_algo(config_class=CLEConfig).validate()
+        make_algo(config_class=LegacyAlgoConfig).validate()
 
 
 def test_algo_rejects_a_stage_that_is_not_one() -> None:
@@ -465,24 +471,42 @@ def test_get_algorithms_for_stage_keeps_registration_order(register: Register) -
 def test_the_built_ins_keep_the_order_the_hard_coded_ifs_ran_in(register: Register) -> None:
     """The built-ins run in the old ``if`` order however the configs were listed; an algorithm that depends on
     none of them stays where it was listed."""
-    late = make_algo(name="after_gptq", stage=AlgorithmStage.POST_QUANT, dependencies=("legacy_gptq",))
+    late = make_algo(name="after_gptq", stage=AlgorithmStage.POST_QUANT, dependencies=("gptq",))
     user = [make_algo(name="user_pre"), make_algo(name="user_post", stage=AlgorithmStage.POST_QUANT)]
-    register(*legacy_adapters.LEGACY_ALGORITHMS, late, *user)
-    builtins = [LegacyAlgorithmConfig(name=name) for name in reversed(LEGACY_ALGORITHM_FLAGS.values())]
+    register(*BUILTIN_ALGORITHMS, late, *user)
+    builtins = [
+        AdaRoundConfig(),
+        AutoMixprecisionConfig(target_layer_config=None),
+        BiasCorrectionConfig(),
+        GPTQConfig(),
+        QuarotConfig(),
+        SmoothQuantConfig(),
+        CLEConfig(),
+    ]
     listed = [named_config("after_gptq"), named_config("user_pre"), named_config("user_post"), *builtins]
 
     pre = ALGORITHM_REGISTRY.in_dependency_order(Backend.ONNX, listed, AlgorithmStage.PRE_QUANT)
     post = ALGORITHM_REGISTRY.in_dependency_order(Backend.ONNX, listed, AlgorithmStage.POST_QUANT)
 
-    assert [c.name for c in pre] == ["user_pre", "legacy_cle", "legacy_smooth_quant", "legacy_quarot"]
+    assert [c.name for c in pre] == ["user_pre", "cle", "smooth_quant", "quarot"]
     assert [c.name for c in post] == [
         "user_post",
-        "legacy_gptq",
+        "gptq",
         "after_gptq",
-        "legacy_bias_correction",
-        "legacy_auto_mixprecision",
-        "legacy_fast_finetune",
+        "bias_correction",
+        "auto_mixprecision",
+        "adaround",
     ]
+
+
+def test_adaquant_runs_where_adaround_would(register: Register) -> None:
+    register(*BUILTIN_ALGORITHMS)
+
+    post = ALGORITHM_REGISTRY.in_dependency_order(
+        Backend.ONNX, [AdaQuantConfig(), BiasCorrectionConfig(), GPTQConfig()], AlgorithmStage.POST_QUANT
+    )
+
+    assert [c.name for c in post] == ["gptq", "bias_correction", "adaquant"]
 
 
 def test_a_dependency_the_config_does_not_request_is_skipped(register: Register) -> None:
@@ -571,8 +595,19 @@ def test_a_post_quant_algorithm_may_depend_on_a_pre_quant_one(register: Register
 
 def test_the_built_ins_register_without_a_cycle(register: Register) -> None:
     register()
-    for algorithm in legacy_adapters.LEGACY_ALGORITHMS:
+    for algorithm in BUILTIN_ALGORITHMS:
         ALGORITHM_REGISTRY.register(algorithm)
+
+
+def test_every_built_in_takes_the_config_class_its_legacy_arguments_convert_to() -> None:
+    """The conversion and the registry have to agree, name for name, or a converted flag would be
+    handed to no algorithm."""
+    converted = {config_class for arguments in LEGACY_ARGUMENTS for config_class in arguments.config_classes}
+
+    assert converted == {algorithm.config_class for algorithm in BUILTIN_ALGORITHMS}
+    for algorithm in BUILTIN_ALGORITHMS:
+        assert algorithm.config_class.name == algorithm.name
+        assert ALGORITHM_REGISTRY.get(Backend.ONNX, algorithm.name) is algorithm
 
 
 # ------------------------------------------------------------------ dispatch from the two passes
@@ -803,126 +838,226 @@ def test_the_rejection_names_the_algorithm_the_config_asked_for(register: Regist
 @pytest.fixture
 def warnings_logged(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     logged: list[str] = []
-    monkeypatch.setattr(legacy_adapters.logger, "warning", logged.append)
+    monkeypatch.setattr(legacy_arguments.logger, "warning", logged.append)
     return logged
 
 
-def test_every_legacy_flag_becomes_an_adapter_config_silently(warnings_logged: list[str]) -> None:
-    """``include_cle`` defaults to on, so a warning here would greet every default run."""
+def test_every_legacy_flag_becomes_its_algorithms_config(warnings_logged: list[str]) -> None:
+    """Only the flags that live in ``extra_options`` warn: ``include_cle`` defaults to on, so a
+    warning for the ``include_*`` flags would greet every default run."""
     extra_options = {"UseGPTQ": True, "BiasCorrection": True, "SomeKey": 1}
     flags = {"include_cle": True, "include_sq": True, "include_rotation": True}
     flags |= {"include_auto_mp": True, "include_fast_ft": True}
 
-    configs = legacy_algorithm_configs(flags, extra_options, [])
+    configs = convert_legacy_arguments(flags, extra_options, [])
 
-    assert [c.name for c in configs] == list(LEGACY_ALGORITHM_FLAGS.values())
-    assert warnings_logged == []
-    for config in configs:
-        assert isinstance(config, LegacyAlgorithmConfig)
-        # The built-ins read the run's options; a converted flag carries none of its own.
-        assert config.legacy_options == {}
-
-
-def test_the_built_ins_are_listed_in_the_order_of_the_old_ifs() -> None:
-    assert list(LEGACY_ALGORITHM_FLAGS) == [
-        "include_cle",
-        "include_sq",
-        "include_rotation",
-        "UseGPTQ",
-        "BiasCorrection",
-        "include_auto_mp",
-        "include_fast_ft",
+    assert [type(c) for c in configs] == [
+        CLEConfig,
+        SmoothQuantConfig,
+        QuarotConfig,
+        GPTQConfig,
+        BiasCorrectionConfig,
+        AutoMixprecisionConfig,
+        AdaRoundConfig,
     ]
+    assert len(warnings_logged) == 2
+    assert "'UseGPTQ' in extra_options was converted to GPTQConfig()" in warnings_logged[0]
+    assert "'BiasCorrection'" in warnings_logged[1]
+    assert extra_options == {"UseGPTQ": True, "BiasCorrection": True, "SomeKey": 1}
+
+
+def test_a_flag_configured_with_legacy_keys_warns_with_the_config_to_write(warnings_logged: list[str]) -> None:
+    convert_legacy_arguments({"include_cle": True}, {"CLESteps": 3}, [])
+
+    (warning,) = warnings_logged
+    assert "'CLESteps' in extra_options was converted to" in warning
+    # Actionable: the config to write, where it goes, and where it is documented.
+    assert "algo_config=[CLEConfig(cle_steps=3, cle_total_layer_diff_threshold=2e-07)]" in warning
+    assert legacy_arguments.API_REFERENCE in warning
+
+
+def test_a_flag_converts_to_what_the_flag_used_to_run_with() -> None:
+    """Where a flag's defaults were not the config's, the conversion sets them: the config keeps
+    its documented defaults and the flag keeps its behaviour."""
+    flags = {"include_cle": True, "include_fast_ft": True, "include_auto_mp": True}
+
+    cle, auto_mp, fast_ft = convert_legacy_arguments(flags, {}, [])
+
+    assert cle == CLEConfig(cle_total_layer_diff_threshold=2e-7)
+    assert auto_mp == AutoMixprecisionConfig(target_layer_config=None, data_size=1000)
+    assert fast_ft == AdaRoundConfig(num_iterations=1000, update_bias=True, log_period=100)
+
+
+def test_the_legacy_keys_become_the_fields_of_the_config() -> None:
+    extra_options = {
+        "CLESteps": 3,
+        "ReplaceClip6Relu": True,
+        "SmoothAlpha": 0.7,
+        "GPTQParams": {"Bits": 4, "ActOrder": True},
+        "UseGPTQ": True,
+        "FastFinetune": {"OptimAlgorithm": "AdaQuant", "NumIterations": 50, "OutputIndex": 1},
+    }
+    flags = {"include_cle": True, "include_sq": True, "include_fast_ft": True}
+
+    cle, smooth_quant, gptq, fast_ft = convert_legacy_arguments(flags, extra_options, [])
+
+    assert (cle.cle_steps, cle.replace_clip6_relu) == (3, True)
+    assert smooth_quant == SmoothQuantConfig(alpha=0.7)
+    assert gptq == GPTQConfig(bits=4, act_order=True)
+    # The selector picks the config class; the log period follows the iterations as it did.
+    assert isinstance(fast_ft, AdaQuantConfig)
+    assert (fast_ft.num_iterations, fast_ft.output_index, fast_ft.log_period) == (50, 1, 5)
+
+
+def test_an_unknown_optim_algorithm_is_rejected_by_the_conversion() -> None:
+    with pytest.raises(ValueError, match=r"'FastFinetune.OptimAlgorithm' must be one of \['adaquant', 'adaround'\]"):
+        convert_legacy_arguments({"include_fast_ft": True}, {"FastFinetune": {"OptimAlgorithm": "sgd"}}, [])
 
 
 def test_an_unset_flag_converts_to_nothing(warnings_logged: list[str]) -> None:
     flags = {"include_cle": False, "include_sq": False}
 
-    assert legacy_algorithm_configs(flags, {"UseGPTQ": False}, []) == []
+    assert convert_legacy_arguments(flags, {"UseGPTQ": False}, []) == []
     assert warnings_logged == []
 
 
-def test_an_algorithm_already_requested_is_not_converted_again() -> None:
-    """``ModelQuantizer`` converts a ``CLEConfig`` itself, and the legacy ``Config`` path also sets
-    ``include_cle`` for it; CLE must still run once."""
+def test_an_algorithm_already_requested_is_not_converted_again(warnings_logged: list[str]) -> None:
+    """The legacy ``Config`` path sets ``include_cle`` and may list a ``CLEConfig`` too; CLE must
+    still run once, as the config says."""
     dummy = DummyAlgoConfig()
-    already = [LegacyAlgorithmConfig(name="legacy_cle"), dummy]
+    already = [CLEConfig(cle_steps=2), dummy]
 
-    configs = legacy_algorithm_configs({"include_cle": True}, {"UseGPTQ": True}, already)
+    configs = convert_legacy_arguments({"include_cle": True}, {"UseGPTQ": True}, already)
 
-    assert [c.name for c in configs] == ["legacy_gptq", "legacy_cle", "dummyonnx"]
-    assert configs[1] is already[0]
-
-
-def test_an_algorithm_already_requested_is_matched_the_way_the_registry_matches_it() -> None:
-    already: list[BaseAlgoConfig] = [LegacyAlgorithmConfig(name=" Legacy_CLE ")]
-
-    assert legacy_algorithm_configs({"include_cle": True}, {}, already) == already
+    assert [c.name for c in configs] == ["gptq", "cle", "dummyonnx"]
+    assert configs[1] == CLEConfig(cle_steps=2)
+    assert len(warnings_logged) == 1
+    assert "'UseGPTQ'" in warnings_logged[0]
 
 
-def test_requesting_gptq_by_config_tells_the_quantizer() -> None:
-    """The quantizer leaves the activations in float for GPTQ only on ``UseGPTQ``, which a
-    ``legacy_gptq`` config handed over directly never set."""
-    extra_options: dict[str, Any] = {}
+def test_an_algorithm_already_requested_is_matched_the_way_the_registry_matches_it(warnings_logged: list[str]) -> None:
+    already: list[BaseAlgoConfig] = [named_config(" CLE ")]
 
-    merge_legacy_options([LegacyAlgorithmConfig(name=" Legacy_GPTQ ")], extra_options)
-
-    assert extra_options == {"UseGPTQ": True}
+    assert convert_legacy_arguments({"include_cle": True}, {}, already) == already
+    assert warnings_logged == []
 
 
-def test_options_are_left_alone_by_configs_without_options() -> None:
-    extra_options: dict[str, Any] = {"FastFinetune": {"NumIterations": 3}}
+def test_configs_alone_convert_to_themselves_without_a_warning(warnings_logged: list[str]) -> None:
+    """Listing a config is the supported request, so there is nothing to warn about. A built-in's
+    config comes back as a copy the pipeline may adjust; any other algorithm's is passed through."""
+    dummy = DummyAlgoConfig()
+    requested = [AdaRoundConfig(num_iterations=3), CLEConfig(), dummy]
 
-    merge_legacy_options(
-        [
-            LegacyAlgorithmConfig(name="legacy_cle"),
-            LegacyAlgorithmConfig(name="legacy_fast_finetune"),
-            DummyAlgoConfig(),
-        ],
-        extra_options,
-    )
+    configs = convert_legacy_arguments({}, {}, requested)
 
-    assert extra_options == {"FastFinetune": {"NumIterations": 3}}
-
-
-def test_a_configs_options_join_the_runs_options_section_by_section() -> None:
-    run_section = {"NumIterations": 3, "LearningRate": 0.1}
-    extra_options: dict[str, Any] = {"FastFinetune": run_section, "CLESteps": 1}
-    config = LegacyAlgorithmConfig(
-        name="legacy_fast_finetune", legacy_options={"FastFinetune": {"LearningRate": 0.2}, "CLESteps": 2}
-    )
-
-    merge_legacy_options([config], extra_options)
-
-    assert extra_options == {"FastFinetune": {"NumIterations": 3, "LearningRate": 0.2}, "CLESteps": 2}
-    # Copied on the way: normalizing the run's options must change neither the config nor the user's section.
-    extra_options["FastFinetune"]["MemOptLevel"] = 1
-    assert config.legacy_options == {"FastFinetune": {"LearningRate": 0.2}, "CLESteps": 2}
-    assert run_section == {"NumIterations": 3, "LearningRate": 0.1}
+    assert configs == requested
+    assert configs[0] is not requested[0]
+    assert configs[1] is not requested[1]
+    assert configs[2] is dummy
+    assert warnings_logged == []
 
 
-def test_the_crypto_check_reaches_a_fast_finetune_config_with_options_of_its_own() -> None:
-    """Merged before the checks run, the options fast finetuning reads are the checked ones."""
-    config = LegacyAlgorithmConfig(name="legacy_fast_finetune", legacy_options={"FastFinetune": {"MemOptLevel": 2}})
-    extra_options: dict[str, Any] = {}
+def test_a_legacy_key_overrides_the_config_it_used_to_configure(warnings_logged: list[str]) -> None:
+    """The keys were the only way to configure a built-in listed in ``algo_config``, so they still
+    win over the field --- on the run's copy, and with a warning that names them."""
+    requested = CLEConfig(cle_steps=2)
 
-    merge_legacy_options([config], extra_options)
-    check_crypto_mode_arguments(make_model(), False, extra_options)
+    (config,) = convert_legacy_arguments({}, {"CLESteps": 4}, [requested])
 
-    assert extra_options["FastFinetune"]["MemOptLevel"] == 1
+    assert config == CLEConfig(cle_steps=4)
+    assert requested == CLEConfig(cle_steps=2)
+    assert len(warnings_logged) == 1
+    assert "'CLESteps'" in warnings_logged[0]
+    assert "CLEConfig(cle_steps=4)" in warnings_logged[0]
 
 
-def test_copy_options_copies_containers_and_shares_everything_else() -> None:
-    reader = object()
-    options = {"FastFinetune": {"Layers": ["a"]}, "Overrides": [{"x": 1}], "Reader": reader}
+def test_a_legacy_key_that_agrees_with_the_config_does_not_warn(warnings_logged: list[str]) -> None:
+    (config,) = convert_legacy_arguments({}, {"CLESteps": 2}, [CLEConfig(cle_steps=2)])
 
-    copied = copy_options(options)
+    assert config == CLEConfig(cle_steps=2)
+    assert warnings_logged == []
 
-    assert copied == options
-    assert copied["FastFinetune"] is not options["FastFinetune"]
-    assert copied["FastFinetune"]["Layers"] is not options["FastFinetune"]["Layers"]
-    assert copied["Overrides"][0] is not options["Overrides"][0]
-    assert copied["Reader"] is reader
+
+def test_the_optim_algorithm_key_overrides_which_fast_finetune_config_runs(warnings_logged: list[str]) -> None:
+    extra_options = {"FastFinetune": {"OptimAlgorithm": "adaquant"}}
+
+    (config,) = convert_legacy_arguments({}, extra_options, [AdaRoundConfig(num_iterations=7)])
+
+    assert config == AdaQuantConfig(num_iterations=7, learning_rate=1e-1)
+    assert "'FastFinetune.OptimAlgorithm'" in warnings_logged[0]
+
+
+def test_a_built_in_listed_twice_runs_once(warnings_logged: list[str]) -> None:
+    configs = convert_legacy_arguments({}, {}, [CLEConfig(cle_steps=1), DummyAlgoConfig(), CLEConfig(cle_steps=2)])
+
+    assert configs == [CLEConfig(cle_steps=1), DummyAlgoConfig()]
+    assert any("More than one CLEConfig" in warning for warning in warnings_logged)
+
+
+def test_a_subclass_of_a_built_in_config_counts_as_that_built_in(warnings_logged: list[str]) -> None:
+    @dataclass
+    class MyCLEConfig(CLEConfig):
+        pass
+
+    configs = convert_legacy_arguments({}, {}, [CLEConfig(cle_steps=1), MyCLEConfig(cle_steps=2)])
+
+    assert configs == [CLEConfig(cle_steps=1)]
+    assert any("More than one MyCLEConfig" in warning for warning in warnings_logged)
+
+
+def test_bias_correction_takes_its_options_by_keyword() -> None:
+    """A caller that still passes the old extra_options dict positionally must fail, not get symmetric activations."""
+    from quark.onnx.algorithm import bias_correction
+
+    with pytest.raises(TypeError):
+        bias_correction("float.onnx", "quant.onnx", False, None, QuantType.QInt8, CalibrationMethod.MinMax, {})
+
+
+def test_only_the_first_of_adaround_and_adaquant_is_kept() -> None:
+    configs = convert_legacy_arguments({}, {}, [AdaQuantConfig(), CLEConfig(), AdaRoundConfig()])
+
+    assert [c.name for c in configs] == ["adaquant", "cle"]
+
+
+def test_a_built_in_config_serializes_as_its_name_and_what_differs_from_the_defaults() -> None:
+    config = AdaRoundConfig(num_iterations=5, lr_adjust=(0.5, 0.1))
+
+    assert config.to_dict() == {"name": "adaround", "num_iterations": 5, "lr_adjust": (0.5, 0.1)}
+    assert AdaRoundConfig.from_dict(config.to_dict()) == config
+    assert CLEConfig().to_dict() == {"name": "cle"}
+
+
+def test_a_built_in_config_cannot_be_built_from_another_algorithms_dict() -> None:
+    with pytest.raises(ValueError, match="A CLEConfig configures 'cle'"):
+        CLEConfig.from_dict({"name": "adaround"})
+
+
+def test_get_options_still_returns_the_legacy_options() -> None:
+    """Deprecated, and kept for the callers that built ``extra_options`` out of a config."""
+    assert SmoothQuantConfig(alpha=0.7).get_options() == {"SmoothAlpha": 0.7}
+    assert GPTQConfig(bits=4).get_options()["GPTQParams"]["Bits"] == 4
+    assert GPTQConfig().get_options()["UseGPTQ"] is True
+    assert AdaQuantConfig().get_options()["FastFinetune"]["OptimAlgorithm"] == "adaquant"
+
+
+def test_the_preference_check_adjusts_the_fast_finetune_config() -> None:
+    """The fast finetuning half of the preference lands on the config the algorithm is handed, and
+    nowhere in ``extra_options``."""
+    config = AdaRoundConfig()
+    extra_options: dict[str, Any] = {"QuantizationPreference": "accuracy"}
+
+    check_quantization_preference_arguments(CalibrationMethod.MinMax, config, extra_options)
+
+    assert (config.update_bias, config.output_qdq) == (True, True)
+    assert "FastFinetune" not in extra_options
+
+
+def test_the_crypto_check_adjusts_the_fast_finetune_config() -> None:
+    config = AdaRoundConfig(mem_opt_level=2)
+
+    check_crypto_mode_arguments(make_model(), False, {}, config)
+
+    assert config.mem_opt_level == 1
 
 
 def _tiny_conv_model(tmp_path: Any) -> tuple[str, CalibrationDataReader]:
@@ -949,44 +1084,65 @@ def _tiny_conv_model(tmp_path: Any) -> tuple[str, CalibrationDataReader]:
     return float_path, Reader()
 
 
-@pytest.mark.parametrize(
-    ("request_by", "expected"),
-    [
-        ("include_fast_ft", {"UpdateBias": True, "OutputQDQ": True}),
-        ("algo_config", {"UpdateBias": True, "OutputQDQ": True}),
-        ("algo_config_with_options", {"NumIterations": 7, "UpdateBias": True, "OutputQDQ": True}),
-    ],
-)
-def test_fast_finetune_runs_with_the_options_quantize_static_normalized(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, request_by: str, expected: dict[str, Any]
+@pytest.mark.parametrize("by_config", [False, True], ids=["include_fast_ft", "algo_config"])
+def test_fast_finetune_runs_with_the_config_quantize_static_normalized(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, by_config: bool
 ) -> None:
-    """Through a real run, requested each way --- by config under a name only the registry's
-    matching recognizes --- and with the caller's options left as they were."""
+    """Through a real run, requested either way: the algorithm is handed a config, and the config
+    carries what the preference check changed."""
     seen: dict[str, Any] = {}
 
-    def record(float_model: Any, quant_model: Any, external_data: bool, reader: Any, options: dict[str, Any]) -> Any:
-        seen.update(options)
+    def record(float_model: Any, quant_model: Any, external_data: bool, reader: Any, config: Any, **facts: Any) -> Any:
+        seen.update(config=config, **facts)
         return quant_model
 
-    monkeypatch.setattr(legacy_adapters, "fast_finetune", record)
+    monkeypatch.setattr(builtin, "fast_finetune", record)
     float_path, reader = _tiny_conv_model(tmp_path)
-    legacy_options = {"FastFinetune": {"NumIterations": 7}} if request_by == "algo_config_with_options" else {}
-    configs = [LegacyAlgorithmConfig(name="Legacy_Fast_Finetune", legacy_options=legacy_options)]
-    extra_options: dict[str, Any] = {"QuantizationPreference": "accuracy", "FastFinetune": {}}
+    requested = AdaRoundConfig(num_iterations=7)
 
     quantize_static(
         float_path,
         str(tmp_path / "model_quantized.onnx"),
         reader,
         include_cle=False,
-        include_fast_ft=request_by == "include_fast_ft",
-        _registered_algo_config=None if request_by == "include_fast_ft" else configs,
+        include_fast_ft=not by_config,
+        algo_config=[requested] if by_config else None,
+        extra_options={"QuantizationPreference": "accuracy"},
+    )
+
+    config = seen["config"]
+    assert isinstance(config, AdaRoundConfig)
+    assert (config.update_bias, config.output_qdq) == (True, True)
+    assert config.num_iterations == (7 if by_config else 1000)
+    assert seen["quantize_bias"] is True
+    # The run adjusted its own copy.
+    assert requested == AdaRoundConfig(num_iterations=7)
+
+
+def test_requesting_gptq_by_config_tells_the_quantizer(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    """The quantizer leaves the activations in float for GPTQ only on ``UseGPTQ``, which a
+    ``GPTQConfig`` in ``algo_config`` has to set as the flag did."""
+    seen: dict[str, Any] = {}
+
+    def record(self: Any) -> onnx.ModelProto:
+        seen.update(config=self.config, use_gptq=self.model.applied.legacy_options.get("UseGPTQ"))
+        return self.model.model  # type: ignore[no-any-return]
+
+    monkeypatch.setattr(builtin.GPTQAlgorithm, "apply", record)
+    float_path, reader = _tiny_conv_model(tmp_path)
+    extra_options: dict[str, Any] = {}
+
+    quantize_static(
+        float_path,
+        str(tmp_path / "model_quantized.onnx"),
+        reader,
+        include_cle=False,
+        algo_config=[GPTQConfig(bits=4)],
         extra_options=extra_options,
     )
 
-    assert seen["FastFinetune"] == expected
-    assert extra_options == {"QuantizationPreference": "accuracy", "FastFinetune": {}}
-    assert configs[0].legacy_options == legacy_options
+    assert seen == {"config": GPTQConfig(bits=4), "use_gptq": True}
+    assert extra_options == {}
 
 
 def test_the_built_ins_give_the_same_model_requested_by_flag_or_by_config_in_any_order(tmp_path: Any) -> None:
@@ -1014,19 +1170,22 @@ def test_the_built_ins_give_the_same_model_requested_by_flag_or_by_config_in_any
     torch.onnx.export(
         TwoConvs(), torch.randn(1, 3, 8, 8), float_path, input_names=["input"], opset_version=17, dynamo=False
     )
-    fast_finetune_options = {"NumIterations": 2, "OptimAlgorithm": "adaround", "OptimDevice": "cpu"}
 
     def run(name: str, **kwargs: Any) -> bytes:
         kwargs = copy.deepcopy(kwargs)
         torch.manual_seed(0)
         output = tmp_path / f"{name}.onnx"
         quantize_static(float_path, str(output), Reader(), **kwargs)
-        return onnx.load(str(output)).SerializeToString(deterministic=True)
+        serialized: bytes = onnx.load(str(output)).SerializeToString(deterministic=True)
+        return serialized
 
     flag_request: dict[str, Any] = {
         "include_cle": True,
         "include_fast_ft": True,
-        "extra_options": {"BiasCorrection": True, "FastFinetune": dict(fast_finetune_options)},
+        "extra_options": {
+            "BiasCorrection": True,
+            "FastFinetune": {"NumIterations": 2, "OptimAlgorithm": "adaround", "OptimDevice": "cpu"},
+        },
     }
     # The first fast finetuning of a process differs from every later one, on main as well, so it
     # is run once before the runs compared.
@@ -1035,27 +1194,24 @@ def test_the_built_ins_give_the_same_model_requested_by_flag_or_by_config_in_any
     by_config_reversed = run(
         "by_config",
         include_cle=False,
-        _registered_algo_config=[
-            LegacyAlgorithmConfig(name="legacy_fast_finetune", legacy_options={"FastFinetune": fast_finetune_options}),
-            LegacyAlgorithmConfig(name="legacy_bias_correction"),
-            LegacyAlgorithmConfig(name="legacy_cle"),
+        # What the flags convert to, listed in reverse.
+        algo_config=[
+            AdaRoundConfig(num_iterations=2, optim_device="cpu", update_bias=True, log_period=0.2),
+            BiasCorrectionConfig(),
+            CLEConfig(cle_total_layer_diff_threshold=2e-7),
         ],
-        extra_options={"BiasCorrection": True},
     )
 
     assert by_flag == by_config_reversed
 
 
-def test_the_built_in_configs_become_adapter_configs_without_options() -> None:
-    """``_get_config`` has already merged each built-in config's settings into the run's options.
-    AdaRound and AdaQuant both run through the one fast-finetune adapter."""
-    dummy = DummyAlgoConfig()
+def test_quantize_static_leaves_the_callers_nested_options_alone(tmp_path: Any) -> None:
+    float_path, reader = _tiny_conv_model(tmp_path)
+    extra_options: dict[str, Any] = {"QuantizationPreference": "accuracy", "TensorQuantOverrides": {}}
 
-    configs = api._as_algorithm_configs([AdaRoundConfig(), CLEConfig(), AdaQuantConfig()], [dummy])
+    quantize_static(float_path, str(tmp_path / "model_quantized.onnx"), reader, extra_options=extra_options)
 
-    assert [c.name for c in configs] == ["legacy_fast_finetune", "legacy_cle", "dummyonnx"]
-    assert configs[0].legacy_options == {}
-    assert configs[-1] is dummy
+    assert extra_options == {"QuantizationPreference": "accuracy", "TensorQuantOverrides": {}}
 
 
 def _stem_model() -> onnx.ModelProto:
@@ -1092,26 +1248,25 @@ def _stem_model() -> onnx.ModelProto:
 
 
 def test_the_shapeshifter_cle_pass_runs_cle_without_stem_equalization(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``include_cle`` adds stem equalization; the ShapeShifter pass never did, and must not start to."""
-    from quark.onnx.algorithm.legacy_adapters import LegacyCLE
+    """The ``cle`` algorithm adds stem equalization; the ShapeShifter pass never did, and must not start to."""
+    from quark.onnx.algorithm.cle.equalization import stem_equalize_transforms as real_stem
     from quark.onnx.quantization.pipeline_model import NodeSelection
     from quark.shapeshifter.passes.onnx_cross_layer_equalization import ONNXCrossLayerEqualizationPass
 
     stem_calls: list[str] = []
-    real_stem = legacy_adapters.stem_equalize_transforms
 
     def stem(*args: Any) -> Any:
         stem_calls.append("stem")
         return real_stem(*args)
 
-    monkeypatch.setattr(legacy_adapters, "stem_equalize_transforms", stem)
+    monkeypatch.setattr(builtin, "stem_equalize_transforms", stem)
 
     ONNXCrossLayerEqualizationPass({})._run_for_config(_stem_model(), {})
     assert stem_calls == []
 
     pipeline_model = OnnxPipelineModel(_stem_model())
     pipeline_model.node_selection = NodeSelection([], [], ["Conv"])
-    LegacyCLE(pipeline_model, LegacyAlgorithmConfig(name="legacy_cle"), None).apply()
+    builtin.CLEAlgorithm(pipeline_model, CLEConfig(), None).apply()
     assert stem_calls == ["stem"]
 
 
@@ -1422,44 +1577,78 @@ def test_an_algo_config_that_is_neither_kind_is_rejected(tmp_path: Any) -> None:
     surface much later, as a stage failing to find an algorithm for a config it was handed."""
     quantizer, float_path, quant_path = _quantizer_for(tmp_path, [{"name": "dummyonnx", "alpha": 0.25}])
 
-    with pytest.raises(ValueError, match="neither a built-in LegacyAlgoConfig nor a BaseAlgoConfig"):
+    with pytest.raises(ValueError, match="neither a BaseAlgoConfig of a registered algorithm nor a deprecated"):
         quantizer.quantize_model(float_path, quant_path)
 
 
-def test_one_list_of_both_kinds_splits_by_what_each_entry_is(
+def test_one_list_carries_the_built_ins_and_the_registered_algorithms_alike(
     register: Register, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
 ) -> None:
-    """The check rejects only the third case: one list holding one of each still reaches
-    ``quantize_static`` as one ``_registered_algo_config`` list --- the built-in converted to its adapter's
-    config, ahead of the registered one."""
-    register(make_algo())
-    dummy = DummyAlgoConfig(alpha=0.25)
-    quantizer, float_path, quant_path = _quantizer_for(tmp_path, [CLEConfig(), dummy])
+    """A built-in's config is a registered algorithm's config like any other: the list reaches
+    ``quantize_static`` as it was written, and nothing is requested by flag."""
+    register(*BUILTIN_ALGORITHMS, make_algo())
+    cle, dummy = CLEConfig(cle_steps=2), DummyAlgoConfig(alpha=0.25)
+    quantizer, float_path, quant_path = _quantizer_for(tmp_path, [cle, dummy])
 
     captured: dict[str, Any] = {}
     monkeypatch.setattr(api, "quantize_static", lambda **kwargs: captured.update(kwargs))
     quantizer.quantize_model(float_path, quant_path)
 
-    algo_config = captured["_registered_algo_config"]
-    assert [c.name for c in algo_config] == ["legacy_cle", "dummyonnx"]
-    assert isinstance(algo_config[0], LegacyAlgorithmConfig)
-    assert algo_config[1] is dummy
+    assert captured["algo_config"] == [cle, dummy]
+    assert captured["algo_config"][0] is cle
+    assert captured["algo_config"][1] is dummy
     assert captured["include_cle"] is False
+    # No algorithm setting travels in extra_options.
+    assert "CLESteps" not in captured["extra_options"]
 
 
-def test_a_registered_name_wins_over_a_built_in_config_passed_directly(
+class OptionsOnlyConfig(LegacyAlgoConfig):
+    """A config written against the deprecated contract: it reaches the pipeline as ``extra_options`` keys."""
+
+    def __init__(self, name: str = "options_only", alpha: float = 0.5) -> None:
+        self.name = name
+        self.alpha = alpha
+
+    def _get_config(self, extra_options: dict[str, Any]) -> dict[str, Any]:
+        return {"OptionsOnlyAlpha": self.alpha}
+
+
+def test_a_legacy_algo_config_is_still_merged_into_extra_options_with_a_warning(
+    register: Register, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    register(*BUILTIN_ALGORITHMS)
+    quantizer, float_path, quant_path = _quantizer_for(tmp_path, [OptionsOnlyConfig(alpha=0.75)])
+
+    captured: dict[str, Any] = {}
+    warnings: list[str] = []
+    monkeypatch.setattr(api, "quantize_static", lambda **kwargs: captured.update(kwargs))
+    monkeypatch.setattr(api.logger, "warning", warnings.append)
+    quantizer.quantize_model(float_path, quant_path)
+
+    assert captured["algo_config"] == []
+    assert captured["extra_options"]["OptionsOnlyAlpha"] == 0.75
+    assert any("OptionsOnlyConfig is a LegacyAlgoConfig, which is deprecated" in warning for warning in warnings)
+
+
+def test_a_legacy_algo_config_naming_a_registered_algorithm_becomes_that_algorithms_config(
     register: Register, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
 ) -> None:
     """Same precedence as ``from_dict``, so a config runs the same algorithm before and after a save/load."""
-    register(make_algo(name="cle"))
-    quantizer, float_path, quant_path = _quantizer_for(tmp_path, [CLEConfig()])
+    register(make_algo())
+    quantizer, float_path, quant_path = _quantizer_for(tmp_path, [OptionsOnlyConfig(name="dummyonnx", alpha=0.75)])
 
     captured: dict[str, Any] = {}
     monkeypatch.setattr(api, "quantize_static", lambda **kwargs: captured.update(kwargs))
     quantizer.quantize_model(float_path, quant_path)
 
-    assert captured["_registered_algo_config"] == [DummyAlgoConfig(name="cle")]
-    assert not captured.get("include_cle")
+    assert captured["algo_config"] == [DummyAlgoConfig(alpha=0.75)]
+    assert "OptionsOnlyAlpha" not in captured["extra_options"]
+
+
+def test_the_name_of_a_built_in_is_taken() -> None:
+    """The built-ins are registered algorithms, so the registry's one-name-one-algorithm rule covers them."""
+    with pytest.raises(ValueError, match="An algorithm named 'cle' is already registered for the onnx backend"):
+        ALGORITHM_REGISTRY.register(make_algo(name="cle"))
 
 
 def test_a_registered_config_naming_nothing_is_rejected_before_the_model_is_read(

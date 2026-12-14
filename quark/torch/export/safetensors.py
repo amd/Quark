@@ -17,6 +17,7 @@ import torch
 from quark.common.utils.import_utils import is_safetensors_available, is_transformers_available
 from quark.common.utils.log import ScreenLogger
 from quark.torch.export.utils import (
+    _use_checkpoint_layer_names,
     get_source_name_or_path,
     get_state_dict_for_export,
     resolve_checkpoint_dir,
@@ -35,6 +36,11 @@ if is_safetensors_available():
     from safetensors.torch import load_file
 
 _DEFAULT_IGNORE_PATTERNS = [r"^mtp.*"]
+_FP8_WEIGHT_DTYPES = tuple(
+    dtype
+    for name in ("float8_e4m3fn", "float8_e4m3fnuz", "float8_e5m2", "float8_e5m2fnuz")
+    if isinstance((dtype := getattr(torch, name, None)), torch.dtype)
+)
 
 # High-precision (unquantized) floating dtypes. A restored weight in one of these
 # dtypes is BF16-on-disk with no quantization scales, so downstream loaders (vLLM)
@@ -396,26 +402,29 @@ def _quantizer_detached_for_save(model: "torch.nn.Module", restored_tensor_count
     """Detach a no-op ``hf_quantizer`` for the duration of ``save_pretrained``.
 
     ``save_pretrained`` rebinds its ``state_dict`` argument from
-    ``hf_quantizer.get_state_dict_and_metadata()`` whenever a quantizer is attached, so for
-    pre-quantized sources (e.g. Qwen3.5-*-FP8, which carry a ``quantization_config`` and
-    therefore get a quantizer) the restored tensors would be dropped on the floor.
+    ``hf_quantizer.get_state_dict_and_metadata()`` whenever a quantizer is attached. The base
+    implementation returns ``None``, and ``save_pretrained`` then rebuilds the dict from the live
+    modules, discarding the caller's dict. Pre-quantized sources (e.g. Qwen3.5-*-FP8 and
+    MiniMax-M3 MXFP8) carry a quantizer, so restored weights and scales removed from the caller's
+    dict would otherwise be written back.
 
     Quantizers that only inherit the base no-op have nothing to contribute and are detached.
     mxfp4/torchao build their own state dict and must keep ownership, so they are left alone
     and the caller is warned that the restored weights will not make it into the checkpoint.
     """
     hf_quantizer = getattr(model, "hf_quantizer", None)
-    if not restored_tensor_count or hf_quantizer is None or not hf_quantizer.is_serializable():
+    if hf_quantizer is None or not hf_quantizer.is_serializable():
         yield
         return
 
     if _quantizer_builds_own_state_dict(model):
-        logger.warning(
-            "Cannot restore %d weight(s) (e.g. mtp.*) because quant_method=%s builds its own export "
-            "state_dict; they will be missing from the exported checkpoint.",
-            restored_tensor_count,
-            hf_quantizer.quantization_config.quant_method,
-        )
+        if restored_tensor_count:
+            logger.warning(
+                "Cannot restore %d weight(s) (e.g. mtp.*) because quant_method=%s builds its own export "
+                "state_dict; they will be missing from the exported checkpoint.",
+                restored_tensor_count,
+                hf_quantizer.quantization_config.quant_method,
+            )
         yield
         return
 
@@ -437,6 +446,7 @@ def export_hf_model(
 
     if state_dict is None:
         state_dict = get_state_dict_for_export(model)
+    _use_checkpoint_layer_names(model)
 
     # Patch `state_dict` adding any weight that may have been silently dropped (e.g. mtp.* in Qwen3.5 that is part of `_keys_to_ignore_on_load_unexpected` in Transformers).
     missing_tensors = _find_missing_weights_from_source(model, state_dict.keys())
@@ -478,12 +488,33 @@ def export_hf_model(
             )
             generation_config.do_sample = True
 
+    _drop_scales_without_fp8_weights(state_dict)
+
     # Save model to safetensors.
     # NOTE: Tied weights sharing the same `tensor.data_ptr()` are removed in the `save_pretrained` call.
     with _quantizer_detached_for_save(model, len(missing_tensors)):
         model.save_pretrained(export_dir, state_dict=state_dict)  # type: ignore[attr-defined]
 
     logger.info(f"hf_format quantized model exported to {export_dir} successfully.")
+
+
+def _drop_scales_without_fp8_weights(state_dict: dict[str, torch.Tensor]) -> None:
+    """Drop ``weight_scale_inv`` tensors whose sibling weight is not FP8.
+
+    Fine-grained FP8 loading allocates a scale on every linear, including bf16 layers the
+    checkpoint never quantized. Those scales are not part of the original file.
+    """
+    drop = []
+    for key in state_dict:
+        if not key.endswith(".weight_scale_inv"):
+            continue
+        weight = state_dict.get(f"{key.removesuffix('.weight_scale_inv')}.weight")
+        if weight is None or weight.dtype not in _FP8_WEIGHT_DTYPES:
+            drop.append(key)
+    for key in drop:
+        del state_dict[key]
+    if drop:
+        logger.info("Dropped %d weight_scale_inv tensor(s) whose weight is not FP8.", len(drop))
 
 
 def _load_weights_from_safetensors(model_info_dir: str) -> dict[str, torch.Tensor]:

@@ -1,0 +1,52 @@
+{
+    "id": "00000000-0000-4000-8000-000000000001",
+    "started_at": "2026-11-04T12:00:00Z",
+    "updated_at": "2026-11-04T12:00:00Z",
+    "finished_at": "2026-11-04T12:00:00Z",
+    "n_total_trials": 4,
+    "stats": {
+        "n_completed_trials": 4,
+        "n_errored_trials": 1,
+        "n_running_trials": 0,
+        "n_pending_trials": 0,
+        "n_cancelled_trials": 0,
+        "n_retries": 0,
+        "evals": {
+            "mini-swe-agent__openai/MiniMax-M3.1-Flash-mxfp4__tasks": {
+                "n_trials": 3,
+                "n_errors": 1,
+                "metrics": [
+                    {
+                        "reward": 0.25,
+                        "f2p": 0.3,
+                        "p2p": 0.8,
+                        "partial": 0.55
+                    }
+                ],
+                "pass_at_k": {},
+                "reward_stats": {
+                    "reward": {
+                        "1": [
+                            "abs-module-cache-flags__aaaaaaa"
+                        ],
+                        "0": [
+                            "abs-stepped-slices__bbbbbbb"
+                        ],
+                        "-1": [
+                            "anko-typed-variable-bindings__ccccccc"
+                        ]
+                    }
+                },
+                "exception_stats": {
+                    "AgentTimeoutError": [
+                        "bandit-structured-nosec-directives__ddddddd"
+                    ]
+                }
+            }
+        },
+        "n_input_tokens": null,
+        "n_cache_tokens": null,
+        "n_output_tokens": null,
+        "cost_usd": null
+    }
+}

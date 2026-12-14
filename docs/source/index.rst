@@ -136,7 +136,7 @@ Key Features
    Accuracy Improvement <onnx/accuracy_improvement>
    Efficiency Improvement <onnx/efficiency_improvement>
    Tooling <onnx/tooling>
-   Using Quark Agent Skills (Claude Code) <onnx/agent_skills_onnx>
+   Using Quark Agent Skills (Claude Code, Cursor, and Codex) <onnx/agent_skills_onnx>
 
 .. toctree::
    :hidden:

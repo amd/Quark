@@ -2,13 +2,12 @@
 # Copyright (C) 2023 - 2026 Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
 #
-"""Packed MoE expert GPTQ-family algos are selected by QUARK_FUSED_MOE_ALGO, not by scanning module names."""
+"""Packed MoE expert GPTQ-family algos are selected from the algorithm configurations, not by scanning module names."""
 
 from dataclasses import replace
 
 import pytest
 
-from quark.common.utils.testing_utils import PatchEverywhere
 from quark.torch.quantization.config.algo_configs import GPTAQ_MAP, GPTQ_MAP, QRONOS_MAP
 from quark.torch.quantization.config.template import (
     LLMTemplate,
@@ -136,37 +135,7 @@ def test_resolve_accepts_routed_experts_with_shared_experts_mlp():
     ]
 
 
-def test_get_config_without_flag_keeps_unfused_gemma4_gptaq():
-    config = LLMTemplate.get("gemma4").get_config(scheme="mxfp4_weight_only", algorithm=["gptaq"])
-    assert config.algo_config is not None
-    assert "experts.*.gate_proj" in config.algo_config[0].inside_layer_modules
-    assert "experts.gate_up_proj" not in config.algo_config[0].inside_layer_modules
-
-
-def test_get_config_with_flag_requires_algorithm():
-    with (
-        PatchEverywhere("QUARK_FUSED_MOE_ALGO", True, module_name_prefix="quark"),
-        pytest.raises(ValueError, match="requires gptq"),
-    ):
-        LLMTemplate.get("gemma4").get_config(scheme="mxfp4_weight_only")
-
-
-def test_get_config_with_flag_rewrites_gemma4_gptaq():
-    with PatchEverywhere("QUARK_FUSED_MOE_ALGO", True, module_name_prefix="quark"):
-        config = LLMTemplate.get("gemma4").get_config(scheme="mxfp4_weight_only", algorithm=["gptaq"])
-    assert config.algo_config is not None
-    modules = config.algo_config[0].inside_layer_modules
-    assert "experts.gate_up_proj" in modules
-    assert "experts.down_proj" in modules
-    assert "mlp.gate_proj" in modules
-    assert "experts.*.gate_proj" not in modules
-    # Cached map stays unfused for later callers.
-    assert "experts.*.gate_proj" in GPTAQ_MAP["gemma4"].inside_layer_modules
-
-
-def test_get_config_with_flag_rejects_gpt_oss():
-    with (
-        PatchEverywhere("QUARK_FUSED_MOE_ALGO", True, module_name_prefix="quark"),
-        pytest.raises(ValueError, match="gpt_oss"),
-    ):
-        LLMTemplate.get("gpt_oss").get_config(scheme="mxfp4_weight_only", algorithm=["gptq"])
+def test_get_config_keeps_the_per_expert_patterns():
+    """``preprocess_for_quantization`` decides whether the experts stay packed, and rewrites them then."""
+    config = LLMTemplate.get("gemma4").get_config(scheme="mxfp4_weight_only", algorithm=["gptq"])
+    assert config.algo_config[0].inside_layer_modules == GPTQ_MAP["gemma4"].inside_layer_modules

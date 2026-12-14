@@ -10,6 +10,7 @@ import multiprocessing
 import os
 import sys
 import types
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +22,12 @@ from safetensors.torch import save_file
 
 from quark.common.utils.testing_utils import torch_device
 from quark.torch.quantization.config.config import FP8E4M3PerTensorSpec, QConfig, QLayerConfig
+from quark.torch.quantization.config.template import MXFP4Scheme
 from quark.torch.quantization.config.type import Dtype, QSchemeType, ScaleType
+from quark.torch.quantization.file2file.mistral import (
+    MISTRAL_LARGE_4_MODEL_TYPE,
+    MISTRAL_SCALE_SUFFIX,
+)
 from quark.torch.quantization.file2file_quantization import (
     _apply_weight_converters,
     _assert_no_fused_quantized_experts,
@@ -34,6 +40,8 @@ from quark.torch.quantization.file2file_quantization import (
     _converted_weight_names,
     _export_config,
     _export_quant_config,
+    _get_checkpoint_index,
+    _get_hf_model_config,
     _get_layer_quant_config_by_tensor_name,
     _get_model_dtype_from_hf_model_config,
     _get_non_quantized_tensor_names_from_model_safetensors,
@@ -41,6 +49,7 @@ from quark.torch.quantization.file2file_quantization import (
     _is_linear_weight_tensor,
     _is_mxfp4_source_pattern,
     _load_safetensor_with_recover,
+    _load_weight_map,
     _non_quantized_module_names,
     _quantize_and_save_safetensor_shard,
     _recover_compressed_tensors_weights,
@@ -2309,7 +2318,7 @@ def test_quantize_model_per_safetensor_loads_and_cleans_fp8_scale_inv_cache(
     )
     monkeypatch.setattr(
         "quark.torch.quantization.file2file_quantization._load_weight_map",
-        lambda _path: fake_weight_map,
+        lambda _path, _index_name: fake_weight_map,
     )
     monkeypatch.setattr(
         "quark.torch.quantization.file2file_quantization._build_cross_file_scale_inv_cache",
@@ -3433,17 +3442,20 @@ def test_weight_dequant_fp8_e8m0_upcast_preserves_scale_values_bitexactly(
 
             return launcher
 
-    monkeypatch.setitem(sys.modules, "triton", fake_triton)
-    monkeypatch.setitem(sys.modules, "triton.language", fake_tl)
-    monkeypatch.setattr(import_utils, "is_triton_available", lambda: True)
-    # Re-import the module so the `is_triton_available()` gate now picks up
-    # the real `_weight_dequant_fp8` triton branch with our patched kernel.
-    importlib.reload(f2f)
-    monkeypatch.setattr(f2f, "_weight_dequant_kernel", _CapturingKernel(), raising=False)
+    try:
+        with monkeypatch.context() as context:
+            context.setitem(sys.modules, "triton", fake_triton)
+            context.setitem(sys.modules, "triton.language", fake_tl)
+            context.setattr(import_utils, "is_triton_available", lambda: True)
+            # Define the Triton recovery path against the fake launcher.
+            importlib.reload(f2f)
+            context.setattr(f2f, "_weight_dequant_kernel", _CapturingKernel(), raising=False)
 
-    # 1×4 weight, 1×4 scale (one-block-per-element to keep things simple);
-    weight = torch.zeros((1, 4), dtype=torch.float8_e4m3fn)
-    f2f._weight_dequant_fp8(weight, scale_e8m0, block_size=1)
+            weight = torch.zeros((1, 4), dtype=torch.float8_e4m3fn)
+            f2f._weight_dequant_fp8(weight, scale_e8m0, block_size=1)
+    finally:
+        # Rebuild the real kernel after the fake Triton modules have been restored.
+        importlib.reload(f2f)
 
     # The kernel was launched with the upcasted scale, not the original e8m0.
     assert "s" in captured, "triton kernel launcher was not invoked"
@@ -3786,7 +3798,7 @@ def test_quantize_model_per_safetensor_distributes_shards_across_devices(
     )
     monkeypatch.setattr(
         "quark.torch.quantization.file2file_quantization._load_weight_map",
-        lambda _path: _weight_map_no_cross_shard(
+        lambda _path, _index_name: _weight_map_no_cross_shard(
             [
                 "model-00001-of-00004.safetensors",
                 "model-00002-of-00004.safetensors",
@@ -3895,7 +3907,7 @@ def test_quantize_model_per_safetensor_warns_when_devices_exceed_shards(
     )
     monkeypatch.setattr(
         "quark.torch.quantization.file2file_quantization._load_weight_map",
-        lambda _path: _weight_map_no_cross_shard(
+        lambda _path, _index_name: _weight_map_no_cross_shard(
             ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"]
         ),
     )
@@ -3979,7 +3991,7 @@ def test_quantize_model_per_safetensor_cleans_up_partial_files_on_worker_failure
     )
     monkeypatch.setattr(
         "quark.torch.quantization.file2file_quantization._load_weight_map",
-        lambda _path: _weight_map_no_cross_shard(all_shards),
+        lambda _path, _index_name: _weight_map_no_cross_shard(all_shards),
     )
     monkeypatch.setattr(
         "quark.torch.quantization.file2file_quantization._build_exclude_aware_quant_config",
@@ -4074,7 +4086,7 @@ def test_quantize_model_per_safetensor_uses_spawn_context(monkeypatch: pytest.Mo
     )
     monkeypatch.setattr(
         "quark.torch.quantization.file2file_quantization._load_weight_map",
-        lambda _path: _weight_map_no_cross_shard(
+        lambda _path, _index_name: _weight_map_no_cross_shard(
             ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"]
         ),
     )
@@ -4132,7 +4144,7 @@ def test_quantize_model_per_safetensor_worker_hf_config_is_picklable(
     )
     monkeypatch.setattr(
         "quark.torch.quantization.file2file_quantization._load_weight_map",
-        lambda _path: _weight_map_no_cross_shard(
+        lambda _path, _index_name: _weight_map_no_cross_shard(
             ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"]
         ),
     )
@@ -4264,7 +4276,7 @@ def test_quantize_model_per_safetensor_single_element_devices_uses_serial_path(
     )
     monkeypatch.setattr(
         "quark.torch.quantization.file2file_quantization._load_weight_map",
-        lambda _path: _weight_map_no_cross_shard(
+        lambda _path, _index_name: _weight_map_no_cross_shard(
             ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"]
         ),
     )
@@ -4344,7 +4356,7 @@ def test_direct_quantize_checkpoint_multi_device_runs_end_to_end(
     )
     monkeypatch.setattr(
         "quark.torch.quantization.file2file_quantization._load_weight_map",
-        lambda _path: _weight_map_no_cross_shard(
+        lambda _path, _index_name: _weight_map_no_cross_shard(
             ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"]
         ),
     )
@@ -4474,7 +4486,7 @@ def test_quantize_model_per_safetensor_falls_back_to_single_device_on_cross_shar
     )
     monkeypatch.setattr(
         "quark.torch.quantization.file2file_quantization._load_weight_map",
-        lambda _path: cross_shard_weight_map,
+        lambda _path, _index_name: cross_shard_weight_map,
     )
     monkeypatch.setattr(
         "quark.torch.quantization.file2file_quantization._build_exclude_aware_quant_config",
@@ -4536,7 +4548,7 @@ def test_quantize_model_per_safetensor_multi_device_cleanup_survives_rmtree_erro
     )
     monkeypatch.setattr(
         "quark.torch.quantization.file2file_quantization._load_weight_map",
-        lambda _path: _weight_map_no_cross_shard(shards),
+        lambda _path, _index_name: _weight_map_no_cross_shard(shards),
     )
     monkeypatch.setattr(
         "quark.torch.quantization.file2file_quantization._build_exclude_aware_quant_config",
@@ -4584,3 +4596,231 @@ def test_quantize_model_per_safetensor_multi_device_cleanup_survives_rmtree_erro
             save_path=str(tmp_path / "export"),
             device=["cpu", "cpu"],
         )
+
+
+def _write_native_mistral_checkpoint(model_dir: Path) -> dict[str, str]:
+    """Write a small native Mistral checkpoint and return its weight_map."""
+    from safetensors.torch import save_file
+
+    params = {
+        "dim": 128,
+        "n_layers": 2,
+        "mtp": {"n_layers": 1, "depth": 3},
+        "quantization": {
+            "qscheme_act": "BLOCK",
+            "qformat_weight": "fp8_e4m3",
+            "qdynamic_act": True,
+            "qscheme_weight": "BLOCK",
+            "use_ue8m0_for_qscales": True,
+            "block_size_out": 128,
+            "block_size_in": 128,
+        },
+    }
+    model_dir.mkdir(parents=True, exist_ok=True)
+    (model_dir / "params.json").write_text(json.dumps(params))
+    (model_dir / "config.json").write_text(
+        json.dumps({"model_type": "mistral_large4", "architectures": ["MistralLarge4ForConditionalGeneration"]})
+    )
+    (model_dir / ".cache").mkdir(exist_ok=True)
+
+    shard = "consolidated-00001-of-00001.safetensors"
+    tensors = {
+        "layers.0.attention.wq.weight": ((torch.arange(256 * 256).reshape(256, 256) % 15) - 7).to(torch.float8_e4m3fn),
+        "layers.0.attention.wq.qscale_weight": torch.tensor([[0.25, 0.5], [1.0, 2.0]], dtype=torch.float32),
+        "layers.0.attention_norm.weight": torch.randn(128, dtype=torch.bfloat16),
+        "mtp_dspark.backbone.final_norm.weight": torch.randn(128, dtype=torch.bfloat16),
+    }
+    save_file(tensors, str(model_dir / shard))
+    weight_map = dict.fromkeys(tensors, shard)
+    (model_dir / "consolidated.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": weight_map})
+    )
+    return weight_map
+
+
+def test_native_mistral_uses_sidecar_identity_and_native_quantization(tmp_path: Path) -> None:
+    model_dir = tmp_path / "native"
+    weight_map = _write_native_mistral_checkpoint(model_dir)
+
+    config = _get_hf_model_config(str(model_dir))
+    assert config["model_type"] == MISTRAL_LARGE_4_MODEL_TYPE
+    assert config["architectures"] == ["MistralLarge4ForConditionalGeneration"]
+    assert config["quantization_config"]["quant_method"] == "fp8"
+    assert config["quantization_config"]["activation_scheme"] == "dynamic"
+    assert config["quantization_config"]["weight_block_size"] == [128, 128]
+
+    hf_weight_map = {"model.layers.0.self_attn.q_proj.weight": "model-00001-of-00001.safetensors"}
+    (model_dir / "model.safetensors.index.json").write_text(json.dumps({"weight_map": hf_weight_map}))
+    config = _get_hf_model_config(str(model_dir))
+    assert _load_weight_map(str(model_dir), _get_checkpoint_index(config)) == weight_map
+
+    # Older Mistral models with both indexes still use the HF config and index.
+    (model_dir / "config.json").write_text(json.dumps({"model_type": "mistral"}))
+    config = _get_hf_model_config(str(model_dir))
+    assert config["model_type"] == "mistral"
+    assert "quantization_config" not in config
+    assert _load_weight_map(str(model_dir), _get_checkpoint_index(config)) == hf_weight_map
+
+
+@pytest.mark.parametrize(
+    ("params", "error", "message"),
+    [
+        pytest.param(None, FileNotFoundError, r"config\.json", id="missing-hf-config"),
+        pytest.param({}, FileNotFoundError, r"requires a config\.json sidecar", id="missing-native-sidecar"),
+        pytest.param(
+            {"quantization_config": {"quant_method": "quark"}},
+            NotImplementedError,
+            "Re-quantizing a native Mistral Quark export is not supported",
+            id="native-quark-export",
+        ),
+    ],
+)
+def test_file2file_reports_missing_model_config(
+    tmp_path: Path, params: dict[str, Any] | None, error: type[Exception], message: str
+) -> None:
+    if params is not None:
+        (tmp_path / "params.json").write_text(json.dumps(params))
+    with pytest.raises(error, match=message):
+        _get_hf_model_config(str(tmp_path))
+
+
+@pytest.mark.parametrize("native", [True, False], ids=["native-rejects", "hf-passes-through"])
+def test_fp8_shard_with_unpaired_sibling_scale(tmp_path: Path, native: bool) -> None:
+    if native:
+        _write_native_mistral_checkpoint(tmp_path)
+        config = dict(_get_hf_model_config(str(tmp_path)))
+        suffix = MISTRAL_SCALE_SUFFIX
+    else:
+        config = {"quantization_config": {"quant_method": "fp8"}}
+        suffix = ".scale"
+    name = "layers.0.attention.wq" + suffix
+    scale = torch.tensor([[0.5]], dtype=torch.float32)
+    shard = tmp_path / "orphan.safetensors"
+    save_file({name: scale}, str(shard))
+    expectation = pytest.raises(ValueError, match="has no matching weight") if native else nullcontext()
+    with expectation:
+        recovered = _load_safetensor_with_recover(
+            str(shard),
+            _build_minimal_quant_config(),
+            device="cpu",
+            keep_excluded_layers_as_original_model_state=False,
+            model_dtype=torch.bfloat16,
+            hf_model_config=config,
+        )
+        assert recovered.keys() == {name}
+        torch.testing.assert_close(recovered[name], scale)
+
+
+@pytest.mark.parametrize("keep", [False, True], ids=["dequantize", "keep-excluded"])
+@pytest.mark.parametrize(
+    ("scale", "indexed_shard", "message"),
+    [
+        pytest.param(None, None, "missing a same-shard", id="missing"),
+        pytest.param(None, "other.safetensors", r"indexed in 'other\.safetensors'", id="cross-shard"),
+        pytest.param(torch.ones((2, 1), dtype=torch.float32), None, r"float32 with shape \(1, 1\)", id="wrong-shape"),
+        pytest.param(torch.ones((1, 1), dtype=torch.bfloat16), None, r"float32.*BF16", id="wrong-dtype"),
+    ],
+)
+def test_native_mistral_rejects_missing_or_malformed_fp8_scale(
+    tmp_path: Path, keep: bool, scale: torch.Tensor | None, indexed_shard: str | None, message: str
+) -> None:
+    _write_native_mistral_checkpoint(tmp_path)
+    name = "layers.0.attention.wq.weight"
+    scale_name = name.removesuffix(".weight") + MISTRAL_SCALE_SUFFIX
+    tensors = {name: torch.ones((128, 128)).to(torch.float8_e4m3fn)}
+    if scale is not None:
+        tensors[scale_name] = scale
+    shard = tmp_path / "invalid.safetensors"
+    save_file(tensors, str(shard))
+
+    with pytest.raises(ValueError, match=message):
+        _load_safetensor_with_recover(
+            str(shard),
+            _build_minimal_quant_config(exclude=["*attention.*"] if keep else None),
+            device="cpu",
+            keep_excluded_layers_as_original_model_state=keep,
+            model_dtype=torch.bfloat16,
+            hf_model_config=_get_hf_model_config(str(tmp_path)),
+            weight_map={name: shard.name, scale_name: indexed_shard} if indexed_shard else None,
+            keep_original_model_state_tensor_names_set={name} if keep else None,
+        )
+
+
+@pytest.mark.parametrize(
+    "keep",
+    [
+        pytest.param(True, id="keep-excluded"),
+        pytest.param(
+            False,
+            id="dequantize",
+            marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="FP8 Triton dequantization requires a GPU"),
+        ),
+    ],
+)
+def test_recover_mistral_fp8_weights(tmp_path: Path, keep: bool) -> None:
+    weight_map = _write_native_mistral_checkpoint(tmp_path)
+    name = "layers.0.attention.wq.weight"
+    shard = tmp_path / weight_map[name]
+    with safe_open(str(shard), framework="pt", device="cpu") as source:
+        weight = source.get_tensor(name)
+        scale = source.get_tensor(name.removesuffix(".weight") + MISTRAL_SCALE_SUFFIX)
+        passthrough = {
+            key: source.get_tensor(key)
+            for key in ("layers.0.attention_norm.weight", "mtp_dspark.backbone.final_norm.weight")
+        }
+
+    recovered = _load_safetensor_with_recover(
+        str(shard),
+        _build_minimal_quant_config(exclude=["*attention.*"] if keep else None),
+        device="cpu" if keep else "cuda",
+        keep_excluded_layers_as_original_model_state=keep,
+        model_dtype=torch.bfloat16,
+        hf_model_config=_get_hf_model_config(str(tmp_path)),
+        weight_map=weight_map,
+        keep_original_model_state_tensor_names_set={name} if keep else None,
+    )
+
+    if keep:
+        assert recovered[name].dtype == weight.dtype
+        assert torch.equal(recovered[name].view(torch.uint8), weight.view(torch.uint8))
+        torch.testing.assert_close(recovered[name + "_scale"], scale, rtol=0, atol=0)
+    else:
+        expected = weight.float() * scale.repeat_interleave(128, dim=0).repeat_interleave(128, dim=1)
+        torch.testing.assert_close(recovered[name].cpu(), expected, rtol=0, atol=0)
+        assert name + "_scale" not in recovered
+    for key, tensor in passthrough.items():
+        torch.testing.assert_close(recovered[key].cpu(), tensor, rtol=0, atol=0)
+    assert not any(name.endswith(MISTRAL_SCALE_SUFFIX) for name in recovered)
+
+
+def test_export_config_writes_native_mistral_layout(tmp_path: Path) -> None:
+    model_dir = tmp_path / "native"
+    weight_map = _write_native_mistral_checkpoint(model_dir)
+    config = _get_hf_model_config(str(model_dir))
+
+    quant_config = QConfig(global_quant_config=MXFP4Scheme().config, exclude=["*attention.*"])
+    refined = _build_exclude_aware_quant_config(str(model_dir), quant_config, config, True)
+
+    save_path = tmp_path / "export"
+    save_path.mkdir()
+    (save_path / "params.json").write_text((model_dir / "params.json").read_text())
+
+    _export_config(str(model_dir), refined, str(save_path), weight_map, config)
+
+    # Preserve the native index without copying the Hugging Face index or private dirs.
+    assert not (save_path / "model.safetensors.index.json").exists()
+    assert (save_path / "consolidated.safetensors.index.json").exists()
+    assert not (save_path / ".cache").exists()
+
+    exported = json.loads((save_path / "params.json").read_text())
+    assert "quantization" not in exported
+    assert exported["mtp"] == {"n_layers": 1, "depth": 3}
+    quantization_config = exported["quantization_config"]
+    assert quantization_config["quant_method"] == "quark"
+    source_sidecar = json.loads((model_dir / "config.json").read_text())
+    assert json.loads((save_path / "config.json").read_text()) == {
+        **source_sidecar,
+        "quantization_config": quantization_config,
+    }
+    # Excluded-but-quantized layers are described per layer, as native checkpoints do.
+    assert "layers.0.attention.wq" in quantization_config["layer_quant_config"]

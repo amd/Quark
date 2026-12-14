@@ -45,7 +45,7 @@ model input, train or fine-tune a model, or modify Quark package/source files.
 
 ## Prerequisites
 
-- Python 3.11 to 3.13, accelerator-matched PyTorch 2.2 or newer, and
+- Python 3.11 to 3.14, accelerator-matched PyTorch 2.2 or newer, and
   `amd-quark`. Standard PTQ also needs `amd-quark[cli]` and `datasets`;
   file2file also needs `safetensors`. Validating a checkpoint needs only
   Python.
@@ -58,7 +58,7 @@ model input, train or fine-tune a model, or modify Quark package/source files.
   each visible device with its free memory and its architecture (`gfx...` on
   AMD), and the variables that change device visibility, architecture, memory
   allocation, or what Quark accepts, such as `HIP_VISIBLE_DEVICES` and
-  `QUARK_FUSED_MOE_ALGO`, with the host kernel and driver. Record what it
+  `QUARK_UNFUSED_MOE_ALGO`, with the host kernel and driver. Record what it
   prints in the manifest, preserve those variables, and put any required
   change to them into the confirmed plan.
 

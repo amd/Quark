@@ -484,7 +484,7 @@ class LimitedImageDataReader(CalibrationDataReader):
         self.count += 1
         return item
 
-    def reset_iter(self) -> None:
+    def rewind(self) -> None:
         """Recreate the underlying reader so it can iterate again."""
         self.data_reader = ImageDataReader(
             calibration_image_folder=self.calibration_image_folder,
@@ -932,7 +932,7 @@ def main() -> None:
             model_output=quant_onnx_path,
             calibration_data_reader=calibration_reader,
         )
-        calibration_reader.reset_iter()
+        calibration_reader.rewind()
 
     # ── Step 4: Deep Quantization ─────────────────────────────────────────────
     deepq_algo_config = deepq_algo_config_build(args)

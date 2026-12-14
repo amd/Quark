@@ -51,6 +51,12 @@ DECODED_GGUF_ROLES = {"attn_q", "ffn_down"}
 # The export path does not depend on the IQ2 variant, so the default run encodes gguf_iq2_s only: the slower variants
 # run with QUARK_TEST_WITH_SLOW=1.
 SLOW_GGUF_DTYPES = {Dtype.gguf_iq2_xs, Dtype.gguf_iq2_xxs}
+# The GGUF dtypes the installed `gguf` package can write: the releases up to 0.19.0 lack the GGML type `Q2_0`.
+EXPORTABLE_GGUF_DTYPES = [
+    dtype
+    for dtype in MODEL_LEVEL_GGUF_DTYPES
+    if is_gguf_available_and_minimum_version() and dtype in GGUF_DTYPE_TO_GGML_TYPE
+]
 
 
 @pytest.fixture(autouse=True)
@@ -155,6 +161,19 @@ def _export(
     return gguf.GGUFReader(str(output_dir / "llama.gguf")), encoded_blocks_by_module
 
 
+@pytest.mark.parametrize("dtype", [Dtype.gguf_q2_0, Dtype.gguf_q2_0_imatrix])
+def test_missing_q2_0_type_fails_before_encoding(dtype: Dtype, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reject an unsupported GGUF block type before building or encoding the export."""
+    model = _quantized_llama(dtype, tmp_path)
+    monkeypatch.delitem(GGUF_DTYPE_TO_GGML_TYPE, dtype, raising=False)
+    with (
+        patch.object(NativeModelInfoBuilder, "build_model_info") as build_model_info,
+        pytest.raises(ValueError, match=rf"{dtype.value} requires gguf-py from llama.cpp a946eb541a6d"),
+    ):
+        export_gguf(model, output_dir=tmp_path, model_type="llama", tokenizer_path=tmp_path)
+    build_model_info.assert_not_called()
+
+
 LINEAR_DTYPE_PARAMS = [
     pytest.param(
         dtype,
@@ -163,7 +182,7 @@ LINEAR_DTYPE_PARAMS = [
             dtype in SLOW_GGUF_DTYPES and not TEST_WITH_SLOW, reason="Slow test; set QUARK_TEST_WITH_SLOW=1 to enable."
         ),
     )
-    for dtype in MODEL_LEVEL_GGUF_DTYPES
+    for dtype in EXPORTABLE_GGUF_DTYPES
 ]
 
 
@@ -182,7 +201,8 @@ def test_linears_are_written_as_the_blocks_of_the_model(dtype: Dtype, tmp_path: 
     model = _quantized_llama(dtype, tmp_path)
     reader, encoded_blocks_by_module = _export(model, tmp_path)
     tensors = {tensor.name: tensor for tensor in reader.tensors}
-    expected_type = gguf.GGMLQuantizationType[dtype.value.removeprefix("gguf_").upper()]
+    # `gguf_q2_0_imatrix` is another encoder of the `Q2_0` blocks.
+    expected_type = gguf.GGMLQuantizationType[dtype.value.removeprefix("gguf_").removesuffix("_imatrix").upper()]
 
     for layer_index in range(model.config.num_hidden_layers):
         for module_suffix, gguf_role in LINEAR_SUFFIXES.items():
@@ -214,7 +234,7 @@ def test_linears_are_written_as_the_blocks_of_the_model(dtype: Dtype, tmp_path: 
 # The formats llama.cpp also quantizes without an importance matrix, its default (e.g. `llama-quantize ... Q4_K_M`).
 UNWEIGHTED_DTYPE_PARAMS = [
     pytest.param(dtype, id=dtype.value)
-    for dtype in MODEL_LEVEL_GGUF_DTYPES
+    for dtype in EXPORTABLE_GGUF_DTYPES
     if not get_gguf_format(dtype.value.removeprefix("gguf_")).requires_importance
 ]
 # A width that is a multiple of the 32-wide blocks but not of the 256-wide ones (K-quants, IQ4_XS, IQ2).
@@ -314,9 +334,11 @@ def test_every_gguf_dtype_maps_to_the_ggml_type_of_the_same_format() -> None:
     Verify that the writer maps every GGUF dtype to the GGML type of the same format, so that a dtype added to
     `GGUF_DTYPES` cannot be exported without its GGML type.
     """
-    assert list(GGUF_DTYPE_TO_GGML_TYPE) == GGUF_DTYPES
+    assert sorted(GGUF_DTYPE_TO_GGML_TYPE, key=GGUF_DTYPES.index) == EXPORTABLE_GGUF_DTYPES
+    assert set(GGUF_DTYPES) - set(GGUF_DTYPE_TO_GGML_TYPE) <= {Dtype.gguf_q2_0, Dtype.gguf_q2_0_imatrix}
     for dtype, ggml_type in GGUF_DTYPE_TO_GGML_TYPE.items():
-        assert dtype.value == f"gguf_{ggml_type.name.lower()}"
+        # `gguf_q2_0_imatrix` is another encoder of the `Q2_0` blocks.
+        assert dtype.value.removesuffix("_imatrix") == f"gguf_{ggml_type.name.lower()}"
 
 
 # Non-idempotent formats, so that encoding an already quantized weight would show.

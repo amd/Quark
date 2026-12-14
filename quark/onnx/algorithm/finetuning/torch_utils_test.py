@@ -13,10 +13,11 @@ import torch
 from torch import nn
 
 from quark.onnx.calibration import PowerOfTwoMethod
+from quark.onnx.quantization.config.algorithm import AdaRoundConfig
 from quark.onnx.quantization.quantize import quantize_static
 from quark.onnx.utils.model_utils import create_infer_session_for_onnx_model
 
-from .torch_utils import convert_onnx_to_torch, parse_options_to_params, train_torch_module_api
+from .torch_utils import convert_onnx_to_torch, train_parameters, train_torch_module_api
 
 data_shape = [1, 3, 56, 56]
 input_data = np.random.randint(0, high=256, size=data_shape).astype(np.float32)
@@ -154,24 +155,20 @@ def train_torch_model(quant_torch_model: nn.Module, out_data_float: Any) -> nn.M
     weight = quant_torch_model.get_weight()
     print("weight before optimize: ", weight[0, 0, 0, :])
 
-    extra_options = {
-        "FastFinetune": {
-            "BatchSize": 1,
-            "NumBatches": 1,
-            "NumIterations": 500,
-            "LearningRate": 0.001,
-            "OptimAlgorithm": "adaround",
-            "OptimDevice": "cpu",
-            "LRAdjust": (),
-            "EarlyStop": False,
-            "DropRatio": 0.5,
-            "RegParam": 0.01,
-            "BetaRange": (20, 2),
-            "WarmStart": 0.2,
-            "LogPeriod": 100,
-        }
-    }
-    params = parse_options_to_params(extra_options)
+    config = AdaRoundConfig(
+        batch_size=1,
+        num_batches=1,
+        num_iterations=500,
+        learning_rate=0.001,
+        optim_device="cpu",
+        early_stop=False,
+        drop_ratio=0.5,
+        reg_param=0.01,
+        beta_range=(20, 2),
+        warm_start=0.2,
+        log_period=100,
+    )
+    params = train_parameters(config)
 
     weight, _ = train_torch_module_api(quant_torch_model, inp_data_quant, inp_data_float, out_data_float, params)
 

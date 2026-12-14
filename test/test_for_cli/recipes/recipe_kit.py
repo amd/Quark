@@ -65,7 +65,7 @@ def fake_torch_llm(monkeypatch: pytest.MonkeyPatch, model_type: str) -> Calls:
         def freeze(self, model: Any) -> Any:
             return model
 
-    def load(*args: Any) -> hf.LoadedLLM:
+    def load(*args: Any, **kwargs: Any) -> hf.LoadedLLM:
         calls["load"].append(args)
         return hf.LoadedLLM(model=SimpleNamespace(), tokenizer=SimpleNamespace(), model_type=model_type, device="cpu")
 

@@ -78,6 +78,8 @@ _IQ4_RECIPES = ("iq4_nl", "iq4_xs")
 
 # Mirrors `tensor_type_fallback` of llama.cpp, restricted to the types a Quark plan can contain.
 _FALLBACK_DTYPES: dict[Dtype, Dtype] = {
+    Dtype.gguf_q2_0: Dtype.gguf_q4_0,
+    Dtype.gguf_q2_0_imatrix: Dtype.gguf_q4_0,
     Dtype.gguf_q4_k: Dtype.gguf_q5_0,
     Dtype.gguf_q5_k: Dtype.gguf_q5_1,
     Dtype.gguf_q6_k: Dtype.gguf_q8_0,

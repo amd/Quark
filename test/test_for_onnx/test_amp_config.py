@@ -6,6 +6,7 @@
 import pytest
 
 from quark.onnx.algorithm.mprecision.mprecision_config import AutoMixprecisionConfig
+from quark.onnx.quantization.config.legacy_arguments import convert_legacy_arguments
 from quark.onnx.quantization.config.spec import Int8Spec, QLayerConfig
 
 
@@ -22,10 +23,10 @@ def test_default_target_op_types():
     assert "MatMul" in cfg.target_op_type
 
 
-def test_get_config_contains_required_keys():
+def test_get_options_contains_the_legacy_keys():
+    # get_options() is deprecated; it returns the extra_options the config replaces.
     cfg = _make_config(metric_threshold=0.3, data_size=10)
-    result = cfg._get_config({})
-    amp = result["AutoMixprecision"]
+    amp = cfg.get_options()["AutoMixprecision"]
     assert amp["MetricThreshold"] == 0.3
     assert amp["DataSize"] == 10
 
@@ -33,28 +34,32 @@ def test_get_config_contains_required_keys():
 def test_metric_threshold_none_stored():
     cfg = _make_config(metric_threshold=None)
     assert cfg.metric_threshold is None
-    result = cfg._get_config({})
-    assert result["AutoMixprecision"]["MetricThreshold"] is None
+    assert cfg.get_options()["AutoMixprecision"]["MetricThreshold"] is None
 
 
-def test_get_config_skips_keys_already_in_extra_options():
-    # _get_config only emits keys that are NOT already present in extra_options.
-    # A key supplied by the caller is left in extra_options untouched and is
-    # absent from the returned dict — it is not overwritten.
+def test_legacy_keys_override_the_config_they_used_to_configure():
+    # A legacy key in extra_options wins over the field of the config, as it always did --
+    # on the copy the run uses, never on the caller's config.
     cfg = _make_config(data_size=10)
     extra = {"AutoMixprecision": {"DataSize": 999}}
-    result = cfg._get_config(extra)
-    assert "DataSize" not in result["AutoMixprecision"]
-    # The caller's value in extra_options is preserved unchanged.
-    assert extra["AutoMixprecision"]["DataSize"] == 999
+    (converted,) = convert_legacy_arguments({}, extra, [cfg])
+    assert converted.data_size == 999
+    assert cfg.data_size == 10
+    assert extra == {"AutoMixprecision": {"DataSize": 999}}
 
 
 def test_target_layer_config_none_is_stored():
     # AutoMixprecisionConfig does not validate target_layer_config at
-    # construction or in _get_config; None is stored and emitted as-is.
+    # construction; None is stored and serialized as-is.
     cfg = AutoMixprecisionConfig(target_layer_config=None)
-    result = cfg._get_config({})
-    assert result["AutoMixprecision"]["TargetLayerConfig"] is None
+    assert cfg.target_layer_config is None
+    assert cfg.get_options()["AutoMixprecision"]["TargetLayerConfig"] is None
+
+
+def test_target_layer_config_accepts_the_dict_form():
+    target = QLayerConfig(activation=Int8Spec(), weight=Int8Spec())
+    cfg = AutoMixprecisionConfig(target_layer_config=target.to_dict())
+    assert isinstance(cfg.target_layer_config, QLayerConfig)
 
 
 def test_name_attribute():
@@ -70,8 +75,7 @@ def test_worker_num_default_is_one():
 def test_worker_num_custom():
     cfg = _make_config(worker_num=4)
     assert cfg.worker_num == 4
-    result = cfg._get_config({})
-    assert result["AutoMixprecision"]["WorkerNum"] == 4
+    assert cfg.get_options()["AutoMixprecision"]["WorkerNum"] == 4
 
 
 def test_metric_optimize_object_invalid_raises():
@@ -96,15 +100,12 @@ def test_shared_param_mode_valid_values():
         assert cfg.shared_param_mode == mode
 
 
-def test_from_extra_options_missing_target_layer_config_warns():
-    import unittest
-
-    # _from_extra_options with no TargetLayerConfig should log a warning and still
-    # return a config with target_layer_config=None.
-    with unittest.TestCase().assertLogs("quark.onnx.quantization.config.algorithm_screen", level="WARNING") as cm:
-        cfg = AutoMixprecisionConfig._from_extra_options({"AutoMixprecision": {}})
+def test_include_auto_mp_without_a_target_layer_config_converts_to_a_config_with_none():
+    # The legacy flag with no TargetLayerConfig still converts; the algorithm warns and
+    # returns the quantized model unchanged when it runs (see the test below).
+    (cfg,) = convert_legacy_arguments({"include_auto_mp": True}, {"AutoMixprecision": {}}, [])
+    assert isinstance(cfg, AutoMixprecisionConfig)
     assert cfg.target_layer_config is None
-    assert any("target_layer_config is required" in m for m in cm.output)
 
 
 def test_auto_mixprecision_returns_quant_model_when_no_data_reader():
@@ -126,7 +127,7 @@ def test_auto_mixprecision_returns_quant_model_when_no_data_reader():
             use_external_data_format=False,
             data_reader=None,
             tensors_range=None,
-            extra_options={},
+            config=_make_config(),
         )
     assert result is quant_proto
     assert any("No data reader" in m for m in cm.output)
@@ -134,7 +135,7 @@ def test_auto_mixprecision_returns_quant_model_when_no_data_reader():
 
 def test_auto_mixprecision_returns_quant_model_when_no_target_layer_config():
     """auto_mixprecision warns and returns the quantized model unchanged when
-    target_layer_config is absent from extra_options."""
+    the config has no target_layer_config."""
     import unittest
 
     import onnx
@@ -151,7 +152,7 @@ def test_auto_mixprecision_returns_quant_model_when_no_target_layer_config():
             use_external_data_format=False,
             data_reader=object(),  # non-None, passes the data_reader check
             tensors_range=None,
-            extra_options={"AutoMixprecision": {}},  # no TargetLayerConfig → target_layer_config=None
+            config=AutoMixprecisionConfig(target_layer_config=None),
         )
     assert result is quant_proto
     assert any("No target_layer_config" in m for m in cm.output)

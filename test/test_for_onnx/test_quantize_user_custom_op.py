@@ -9,11 +9,15 @@ from pathlib import Path
 import numpy as np
 import onnx
 import onnxruntime
+import pytest
 from onnx import helper
 from onnx.onnx_ml_pb2 import TensorProto
 from onnxruntime.quantization import CalibrationDataReader
-from onnxruntime_extensions import PyCustomOpDef, onnx_op
-from onnxruntime_extensions import get_library_path as ext_lib_path
+
+# test/requirements.txt skips onnxruntime_extensions on Python 3.14, which it has no wheel for.
+pytest.importorskip("onnxruntime_extensions")
+from onnxruntime_extensions import PyCustomOpDef, onnx_op  # noqa: E402
+from onnxruntime_extensions import get_library_path as ext_lib_path  # noqa: E402
 
 from quark.common.utils.testing_utils import use_temporary_directory
 from quark.onnx import Config, ModelQuantizer

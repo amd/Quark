@@ -183,9 +183,9 @@ class QuarkCLI:
         (``"false"`` is ``False``), so an invalid one raises ``ValidationError``; an unsupported
         combination never raises.
 
-        >>> result = QuarkCLI().check("torch-llm-ptq", "llama", quant_scheme="int8", algo="awq")
+        >>> result = QuarkCLI().check("torch-llm-ptq", "llama", quant_scheme="nvfp4", algo="awq")
         >>> result.ok, result.near_matches[0]
-        (False, {'quant_scheme': 'int8', 'algo': None, 'kv_cache_dtype': None})
+        (False, {'quant_scheme': 'nvfp4', 'algo': None, 'kv_cache_dtype': None})
         """
         loaded = self.registry.load(subcommand, recipe)
         fields = loaded.recipe.params.model_fields

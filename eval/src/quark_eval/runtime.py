@@ -54,6 +54,12 @@ class ServiceRuntime(HostSupport, ABC):
     spec_type: ClassVar[SpecClass]
     """The ``runtime`` spec class this runtime runs."""
 
+    creates_containers: ClassVar[bool] = False
+    """The runtime runs the model in containers it creates."""
+    honors_container_labels: ClassVar[bool] = False
+    """Each container the runtime creates carries the run's ``containers.labels``. A run that sets
+    them refuses a runtime that creates containers without them."""
+
     _registry: ClassVar[dict[SpecClass, RuntimeClass]] = {}
 
     @staticmethod

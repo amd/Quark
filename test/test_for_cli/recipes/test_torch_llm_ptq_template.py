@@ -33,8 +33,14 @@ TEMPLATE_RECIPES = [
 ]
 ROWS = [(loaded, row) for loaded in TEMPLATE_RECIPES for row in loaded.recipe.support.rows]
 
-DATA_FREE = {"ptpc_fp8", "mxfp4", "int4_wo_32", "int4_wo_64", "int4_wo_128"}
-"""Schemes calibrated from the weights alone (dynamic activations, or none) when no algorithm is used."""
+DATA_FREE = {
+    *("int4_wo_32", "int4_wo_64", "int4_wo_128", "int4_wo_per_channel", "int4_wa_64"),
+    *("uint4_wo_32", "uint4_wo_64", "uint4_wo_128", "uint4_wo_per_channel", "ptpc_fp8", "mxfp4_weight_only"),
+    *("mxfp4", "mxfp6_e3m2", "mxfp6_e2m3", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4_mxfp6_e2m3", "amdfp4", "amdfp4_g32"),
+    "int4_fp8",
+}
+"""Schemes calibrated from the weights alone (dynamic activations, or none) when no algorithm is used.
+mx6, mx9 and bfp16 are not: ModelQuantizer reads calibration data for them."""
 
 
 def test_llama_is_a_template_recipe() -> None:

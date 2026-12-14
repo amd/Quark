@@ -42,6 +42,7 @@ from quark.torch.quantization import QLayerConfig
 from quark.torch.quantization.config.config import QTensorConfig
 from quark.torch.quantization.config.type import Dtype, QSchemeType, RoundType, ScaleType
 from quark.torch.quantization.nn.modules.quantize_fused_experts import QuantBatchedExpertLinear
+from quark.torch.quantization.nn.modules.quantize_linear import QuantLinear
 from quark.torch.quantization.observer.observer import PerGroupMinMaxObserver
 from quark.torch.quantization.tensor_quantize import FakeQuantizeBase
 
@@ -230,3 +231,78 @@ def test_batched_gptq_matches_pristine_per_expert(actorder: bool, symmetric: boo
         # Only the batched-vs-single cuSOLVER/bmm reductions differ in low bits; the two
         # paths otherwise perform identical math on identical (float32) Hessians.
         torch.testing.assert_close(Q_batched[e], Q_ref, rtol=1e-4, atol=1e-4)
+
+
+def _quantize_gptq(gptq: GPTQ, group_size: int) -> None:
+    gptq.quantize(
+        blocksize=16,
+        percdamp=0.01,
+        group_size=group_size,
+        actorder=False,
+        static_groups=True,
+        use_cuda_graphs=False,
+        graphs={},
+    )
+
+
+@require_torch_higher_or_equal("2.6")
+@skip_if_no_gpu
+def test_batched_gptq_cold_expert_is_quantized_not_zeroed() -> None:
+    """An expert no calibration token reached keeps (quantized) weights, and the others do not change."""
+    torch.manual_seed(0)
+    device = torch_device
+    E, rows, cols, group_size, n_tokens = 4, 32, 64, 32, 128
+    dead_col = 5
+
+    W_full = torch.randn(E, rows, cols, device=device)
+    X = [torch.randn(n_tokens, cols, device=device) for _ in range(E)]
+    X[1][:, dead_col] = 0  # a partially dead input channel on a warm expert
+    dummy_out = torch.empty(n_tokens, rows, device=device)
+    cfg = QLayerConfig(weight=_build_weight_spec(group_size, symmetric=False))
+
+    def run(warm: list[int]) -> torch.Tensor:
+        layer = QuantBatchedExpertLinear(E, rows, cols, device, cfg).to(device)
+        layer.weight.data.copy_(W_full)
+        gptq = GPTQ(layer)
+        for e in warm:
+            gptq.add_batch_quantized(X[e], dummy_out, "gate_up_proj", expert_idx=torch.tensor(e))
+        _quantize_gptq(gptq, group_size)
+        return layer.weight.data.clone()
+
+    Q_all_warm = run(warm=[0, 1, 2, 3])
+    Q_cold = run(warm=[0, 1, 3])  # expert 2 stays cold
+
+    cold_q = Q_cold[2]
+    assert torch.isfinite(cold_q).all()
+    assert not torch.equal(cold_q, torch.zeros_like(cold_q))
+    # Round-to-nearest of a 4-bit group stays within one quantization step of the float weight.
+    assert torch.allclose(cold_q, W_full[2], atol=0.5, rtol=0)
+
+    # Experts are solved independently: making expert 2 cold must not move the other experts.
+    for e in (0, 1, 3):
+        torch.testing.assert_close(Q_cold[e], Q_all_warm[e], rtol=1e-4, atol=1e-4)
+    # A dead input channel of a warm expert is still zeroed.
+    assert torch.equal(Q_cold[1][:, dead_col], torch.zeros(rows, device=device))
+
+
+@require_torch_higher_or_equal("2.6")
+@skip_if_no_gpu
+def test_unfused_gptq_linear_without_calibration_tokens_is_quantized_not_zeroed() -> None:
+    """The per-expert ``nn.Linear`` layout (``QUARK_UNFUSED_MOE_ALGO=1``) has the same cold-expert case."""
+    torch.manual_seed(0)
+    device = torch_device
+    rows, cols, group_size = 32, 64, 32
+
+    W = torch.randn(rows, cols, device=device)
+    cfg = QLayerConfig(weight=_build_weight_spec(group_size, symmetric=False))
+    linear = QuantLinear(cols, rows, device, False, cfg).to(device)
+    linear.weight.data.copy_(W)
+
+    gptq = GPTQ(linear)
+    assert float(gptq.nsamples) == 0.0
+    _quantize_gptq(gptq, group_size)
+
+    q = linear.weight.data
+    assert torch.isfinite(q).all()
+    assert not torch.equal(q, torch.zeros_like(q))
+    assert torch.allclose(q, W, atol=0.5, rtol=0)

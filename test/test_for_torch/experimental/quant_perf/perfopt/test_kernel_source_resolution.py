@@ -428,6 +428,10 @@ def test_operator_rule_maps_mixed_moe_kernel_launcher(tmp_path):
         kernel_repo / "aiter" / "ops" / "flydsl" / "moe_kernels.py",
         "from .kernels.mixed_moe_gemm_2stage import compile_mixed_moe_gemm\n",
     )
+    common = _write(
+        kernel_repo / "aiter" / "ops" / "flydsl" / "kernels" / "mixed_moe_gemm_2stage_common.py",
+        "def compile_mixed_moe_gemm2_body():\n    pass\n",
+    )
 
     resolution = resolve_kernel_source_repo(
         {
@@ -441,8 +445,27 @@ def test_operator_rule_maps_mixed_moe_kernel_launcher(tmp_path):
     assert resolution.source_file == str(expected)
     assert resolution.builder_symbol == "compile_mixed_moe_gemm"
     assert resolution.launcher_source_file == str(launcher)
+    assert resolution.companion_source_files == (str(common),)
+    assert resolution.to_dict()["companion_source_files"] == [str(common)]
     assert resolution.live_call_seam == "aiter::fused_moe_"
     assert resolution.confidence is ResolutionConfidence.OPERATOR_RULE
+
+
+def test_operator_rule_omits_missing_companion_sources(tmp_path):
+    kernel_repo = tmp_path / "aiter"
+    _write(
+        kernel_repo / "aiter" / "ops" / "flydsl" / "kernels" / "mixed_moe_gemm_2stage.py",
+        "def compile_mixed_moe_gemm():\n    pass\n",
+    )
+
+    resolution = resolve_kernel_source_repo(
+        {"op_name": "mfma_moe1_silu_mul_afp4_wfp4_bf16.kd", "kernel_names": ["mfma_moe1_silu_mul_afp4_wfp4_bf16.kd"]},
+        "",
+        str(kernel_repo),
+    )
+
+    assert resolution.confidence is ResolutionConfidence.OPERATOR_RULE
+    assert resolution.companion_source_files == ()
 
 
 def test_anonymous_flydsl_kernel_without_parent_context_is_ambiguous(tmp_path):

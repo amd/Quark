@@ -6,12 +6,14 @@
 from __future__ import annotations
 
 import importlib
+import importlib.metadata
 import math
-import os
-import shutil
+from collections.abc import Sequence
 from dataclasses import replace
 from types import ModuleType
 from typing import Any, ClassVar
+
+import numpy as np
 
 from quark.common.utils.log import ScreenLogger
 
@@ -42,25 +44,54 @@ _LOSS_OBJECTIVE_SCALE = 10**15
 logger = ScreenLogger(__name__)
 
 
-def _load_pulp() -> ModuleType:
+# One constraint row: its non-zero coefficients by variable index, and its lower and upper bounds.
+_Row = tuple[dict[int, float], float, float]
+
+
+def _load_scipy() -> tuple[ModuleType, ModuleType]:
+    """Return ``scipy.optimize`` and ``scipy.sparse``; ``milp`` (the HiGHS MILP solver) needs SciPy 1.9 or later."""
     try:
-        return importlib.import_module("pulp")
+        optimize = importlib.import_module("scipy.optimize")
+        sparse = importlib.import_module("scipy.sparse")
     except ImportError as exc:
-        raise SolverUnavailableError("PuLP and CBC are required for mixed-precision search.") from exc
+        raise SolverUnavailableError("SciPy is required for mixed-precision search.") from exc
+    if not hasattr(optimize, "milp"):
+        raise SolverUnavailableError("Mixed-precision search needs scipy.optimize.milp (SciPy 1.9 or later).")
+    return optimize, sparse
 
 
-def _cbc_path() -> str | None:
-    system_path = shutil.which("cbc")
-    if system_path is not None:
-        return system_path
-    try:
-        coin_api = importlib.import_module("pulp.apis.coin_api")
-    except ImportError:
-        return None
-    bundled_path = getattr(coin_api, "pulp_cbc_path", None)
-    if isinstance(bundled_path, str) and os.path.isfile(bundled_path) and os.access(bundled_path, os.X_OK):
-        return bundled_path
-    return None
+def _solve_milp(
+    objective: Sequence[float], rows: Sequence[_Row], timeout_seconds: int, *, presolve: bool = True
+) -> tuple[str, Any]:
+    """Minimize ``objective`` over binary variables subject to ``rows`` with HiGHS.
+
+    Returns ``("Optimal", values)``, ``("Infeasible", None)``, or HiGHS's message and ``None`` for any other outcome
+    (a time limit included, even when HiGHS holds a feasible solution: it is not proven optimal). HiGHS is
+    deterministic, and ``milp`` exposes no random seed.
+    """
+    optimize, sparse = _load_scipy()
+    data: list[float] = []
+    row_indices: list[int] = []
+    column_indices: list[int] = []
+    for row_index, (coefficients, _lower, _upper) in enumerate(rows):
+        for column_index, coefficient in coefficients.items():
+            data.append(coefficient)
+            row_indices.append(row_index)
+            column_indices.append(column_index)
+    matrix = sparse.csr_matrix((data, (row_indices, column_indices)), shape=(len(rows), len(objective)))
+    result = optimize.milp(
+        c=np.asarray(objective, dtype=np.float64),
+        integrality=np.ones(len(objective)),
+        bounds=optimize.Bounds(0, 1),
+        constraints=optimize.LinearConstraint(matrix, [row[1] for row in rows], [row[2] for row in rows]),
+        # The default relative gap (1e-4) would accept a solution that is not loss-optimal.
+        options={"disp": False, "time_limit": float(timeout_seconds), "mip_rel_gap": 0.0, "presolve": presolve},
+    )
+    if result.status == 0:
+        return "Optimal", result.x
+    if result.status == 2:
+        return "Infeasible", None
+    return str(result.message), None
 
 
 def _validate_inputs(decision_space: DecisionSpace, profile: SensitivityProfile) -> None:
@@ -161,15 +192,13 @@ def _make_candidate(
 
 
 def _read_assignment(
-    decision_space: DecisionSpace, variables: dict[tuple[str, str], Any], pulp: ModuleType
+    decision_space: DecisionSpace, variables: dict[tuple[str, str], int], values: Any
 ) -> dict[str, str] | None:
     """Return the solved scheme per unit, or None if any unit does not have exactly one selected scheme."""
     selected: dict[str, str] = {}
     for unit in decision_space.payload.decision_units:
         chosen = [
-            scheme
-            for scheme in unit.selectable_schemes
-            if float(pulp.value(variables[(unit.unit_id, scheme)]) or 0.0) > 0.5
+            scheme for scheme in unit.selectable_schemes if float(values[variables[(unit.unit_id, scheme)]]) > 0.5
         ]
         if len(chosen) != 1:
             return None
@@ -265,92 +294,75 @@ def search_candidates(
     )
     budget_limit_bits = _check_minimum_bits(minimum_feasible_bits, accounting, strategy)
 
-    pulp = _load_pulp()
-    cbc_path = _cbc_path()
-    if cbc_path is None:
-        raise SolverUnavailableError("PuLP is installed but the CBC executable is unavailable.")
-    solver = pulp.COIN_CMD(
-        path=cbc_path,
-        msg=False,
-        timeLimit=timeout_seconds,
-        # No `threads` option: CBC is serial by default, and passing it (even `threads=1`) makes
-        # CBC 2.10.3 intermittently idle for 10 s of wall time on a solve that needs milliseconds.
-        options=[f"randomSeed {strategy.seed}", f"randomCbcSeed {strategy.seed}"],
-    )
-    if not solver.available():
-        raise SolverUnavailableError("PuLP is installed but the CBC executable is unavailable.")
-    # The storage tie-break row `loss - optimal_loss <= 0.5` has coefficients up to ~1e13. CBC's MIP preprocessing
-    # can derive an invalid cut from it and report a feasible problem Infeasible, so solve that step without it.
-    tie_break_solver = pulp.COIN_CMD(
-        path=cbc_path,
-        msg=False,
-        timeLimit=timeout_seconds,
-        options=[f"randomSeed {strategy.seed}", f"randomCbcSeed {strategy.seed}", "preprocess off"],
+    _load_scipy()
+    loss_coefficients = {pair: round(record.loss * _LOSS_OBJECTIVE_SCALE) for pair, record in records.items()}
+    # One binary variable per (unit, selectable scheme); exactly one scheme per unit; storage within the budget.
+    variables: dict[tuple[str, str], int] = {}
+    base_rows: list[_Row] = []
+    for unit in decision_space.payload.decision_units:
+        unit_columns = []
+        for scheme in unit.selectable_schemes:
+            variables[(unit.unit_id, scheme)] = len(variables)
+            unit_columns.append(variables[(unit.unit_id, scheme)])
+        base_rows.append((dict.fromkeys(unit_columns, 1.0), 1.0, 1.0))
+    loss_objective = [float(loss_coefficients[pair]) for pair in variables]
+    storage_objective = [float(records[pair].cost.total_bits) for pair in variables]
+    base_rows.append(
+        (dict(enumerate(storage_objective)), -math.inf, float(budget_limit_bits) - float(fixed_native_bits))
     )
 
-    loss_coefficients = {pair: round(record.loss * _LOSS_OBJECTIVE_SCALE) for pair, record in records.items()}
     candidates: list[Candidate] = []
     no_good_solutions: list[tuple[tuple[str, str], ...]] = []
     for _ in range(strategy.search.num_candidates):
-        problem = pulp.LpProblem("quark_mixed_precision", pulp.LpMinimize)
-        variables: dict[tuple[str, str], Any] = {}
-        for unit_index, unit in enumerate(decision_space.payload.decision_units):
-            unit_variables = []
-            for scheme_index, scheme in enumerate(unit.selectable_schemes):
-                variable = problem.add_variable(f"x_{unit_index}_{scheme_index}", lowBound=0, upBound=1, cat="Binary")
-                variables[(unit.unit_id, scheme)] = variable
-                unit_variables.append(variable)
-            problem += pulp.lpSum(unit_variables) == 1
-
-        loss_objective = pulp.lpSum(loss_coefficients[pair] * variable for pair, variable in variables.items())
-        storage_objective = fixed_native_bits + pulp.lpSum(
-            records[pair].cost.total_bits * variable for pair, variable in variables.items()
-        )
-        problem.setObjective(loss_objective)
-        problem += storage_objective <= budget_limit_bits
+        rows = list(base_rows)
         for solution in no_good_solutions:
-            problem += pulp.lpSum(variables[pair] for pair in solution) <= len(solution) - 1
+            rows.append((dict.fromkeys((variables[pair] for pair in solution), 1.0), -math.inf, len(solution) - 1.0))
             diversity_pairs = [pair for pair in solution if pair[0] in diversity_unit_set]
-            problem += (
-                pulp.lpSum(variables[pair] for pair in diversity_pairs)
-                <= len(diversity_pairs) - min_diversity_differences
+            rows.append(
+                (
+                    dict.fromkeys((variables[pair] for pair in diversity_pairs), 1.0),
+                    -math.inf,
+                    float(len(diversity_pairs) - min_diversity_differences),
+                )
             )
 
         try:
-            problem.solve(solver)
+            status, values = _solve_milp(loss_objective, rows, timeout_seconds)
+        except SolverUnavailableError:
+            raise
         except Exception as exc:
-            raise SearchError(f"CBC failed: {exc}") from exc
-        status = str(pulp.LpStatus.get(problem.status, problem.status))
+            raise SearchError(f"HiGHS failed: {exc}") from exc
         if status == "Infeasible":
             if not candidates:
-                raise InfeasibleBudgetError("CBC found no assignment satisfying the requested budget.")
+                raise InfeasibleBudgetError("HiGHS found no assignment satisfying the requested budget.")
             break
         if status != "Optimal":
-            raise SearchError(f"CBC did not finish optimally: {status}.")
+            raise SearchError(f"HiGHS did not finish optimally: {status}.")
 
-        loss_optimal = _read_assignment(decision_space, variables, pulp)
+        loss_optimal = _read_assignment(decision_space, variables, values)
         if loss_optimal is None:
-            raise SearchError("CBC returned an invalid one-hot assignment.")
+            raise SearchError("HiGHS returned an invalid one-hot assignment.")
         unit_loss_offsets = {unit_id: loss_coefficients[(unit_id, scheme)] for unit_id, scheme in loss_optimal.items()}
-        # One-hot constraints make this exactly loss - optimal_loss. Centering keeps
-        # the bound at 0.5, avoiding MPS rounding of a large integer optimum.
-        centered_loss = loss_objective - pulp.lpSum(
-            unit_loss_offsets[pair[0]] * variable for pair, variable in variables.items()
-        )
-        problem += centered_loss <= 0.5, f"lex_loss_{len(candidates)}"
-        problem.setObjective(storage_objective)
+        # One-hot constraints make this row exactly loss - optimal_loss. Centering keeps the bound at 0.5, so the
+        # solver never compares against a large integer optimum.
+        centered_loss = {
+            column: float(loss_coefficients[pair] - unit_loss_offsets[pair[0]]) for pair, column in variables.items()
+        }
+        rows.append(({column: value for column, value in centered_loss.items() if value}, -math.inf, 0.5))
         # The tie-break only saves storage; the loss-optimal assignment is already a valid candidate. Accept the
         # tie-break result only if it passes an exact integer check, otherwise keep the loss-optimal assignment.
-        # A fixed seed makes the result reproducible. Avoid a third exact canonical MILP here: it can time out on
-        # the 196 decision units in Qwen3-0.6B.
+        # Avoid a third exact canonical MILP here: it can time out on the 196 decision units in Qwen3-0.6B.
+        # The centered-loss row has coefficients up to ~1e14. With them, HiGHS presolve makes this step run into the
+        # time limit or fail on the 196 decision units of Qwen3-0.6B, so solve it without presolve.
         try:
-            problem.solve(tie_break_solver)
-            storage_status = str(pulp.LpStatus.get(problem.status, problem.status))
+            storage_status, storage_values = _solve_milp(storage_objective, rows, timeout_seconds, presolve=False)
         except Exception as exc:
-            storage_status = f"solver error: {exc}"
-        tie_broken = _read_assignment(decision_space, variables, pulp) if storage_status == "Optimal" else None
+            storage_status, storage_values = f"solver error: {exc}", None
+        tie_broken = (
+            _read_assignment(decision_space, variables, storage_values) if storage_status == "Optimal" else None
+        )
         if storage_status != "Optimal":
-            rejection: str | None = f"CBC status {storage_status}"
+            rejection: str | None = f"HiGHS status {storage_status}"
         else:
             rejection = _tie_break_rejection(
                 tie_broken,
@@ -372,7 +384,7 @@ def search_candidates(
             rank=len(candidates) + 1,
         )
         if candidate.total_bits > budget_limit_bits + 1e-6:
-            raise SearchError("CBC candidate failed exact post-solve budget verification.")
+            raise SearchError("HiGHS candidate failed exact post-solve budget verification.")
         if rejection is not None:
             # Candidates are re-ranked after the search, so identify the candidate by its id, not its solve order.
             logger.warning(
@@ -390,8 +402,8 @@ def search_candidates(
         sensitivity_profile_id=profile.artifact_id,
         model_state_fingerprint=profile.payload.model_state_fingerprint,
         model_behavior_fingerprint=profile.payload.model_behavior_fingerprint,
-        solver_name="pulp_cbc",
-        solver_version=f"pulp-{getattr(pulp, '__version__', 'unknown')}",
+        solver_name="scipy_highs",
+        solver_version=f"scipy-{importlib.metadata.version('scipy')}",
         termination_reason=(
             SearchTerminationReason.REQUESTED_CANDIDATE_COUNT_REACHED
             if complete
@@ -410,9 +422,9 @@ def search_candidates(
         candidates=ranked,
     )
     if not ranked:
-        raise SearchError("CBC returned no candidates.")
+        raise SearchError("HiGHS returned no candidates.")
     if any(not math.isfinite(candidate.predicted_loss) for candidate in ranked):
-        raise SearchError("CBC returned a non-finite objective.")
+        raise SearchError("HiGHS returned a non-finite objective.")
     return Candidates.create(
         payload,
         decision_space=decision_space,
@@ -422,7 +434,7 @@ def search_candidates(
 
 
 class LinearProgrammingSearch(SearchAlgorithmImpl):
-    """Fixed-budget one-hot ILP solved with PuLP/CBC, with pairwise high-impact Top-K diversity."""
+    """Fixed-budget one-hot ILP solved with SciPy's HiGHS, with pairwise high-impact Top-K diversity."""
 
     name: ClassVar[SearchAlgorithm] = SearchAlgorithm.LINEAR_PROGRAMMING
 

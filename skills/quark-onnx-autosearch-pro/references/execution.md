@@ -10,7 +10,6 @@ Maintainer source paths in the Quark repository:
 - `quark/onnx/quantization/auto_search/auto_search_pro.py`
 - `quark/experimental/cli/quark_onnx/onnx_ptq_autosearch.py`
 - `examples/onnx/auto_search/auto_search_pro_model.py`
-- `tutorials/onnx/auto_search/`
 
 These paths are provenance only. At runtime, confirm the API with the installed
 package.

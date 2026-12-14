@@ -15,6 +15,12 @@ if is_transformers_available() and is_transformers_version_higher_or_equal("4.99
 else:
     WeightRenaming = None  # type: ignore
 
+# Model types that keep module names on export, as on main: their checkpoint names are not written and
+# import does not read them back, because ``import_model_from_safetensors`` cannot read them yet.
+MODULE_NAME_EXPORT_MODEL_TYPES = frozenset(
+    {"deepseek_v4", "minimax", "minimax_m2", "mistral_large4_text", "mixtral", "phimoe"}
+)
+
 AWQ_QUANT_DTYPES = [Dtype.int4, Dtype.uint4, Dtype.int8, Dtype.uint8]
 AWQ_LOAD_MAP = {
     "scales": "weight_quantizer.scale",

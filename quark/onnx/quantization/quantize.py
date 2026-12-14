@@ -28,14 +28,7 @@ from quark.common.algorithm import ALGORITHM_REGISTRY, AlgorithmStage, Backend
 from quark.common.config import BaseAlgoConfig
 from quark.common.profiler import GlobalProfiler, ProfileStep
 from quark.common.utils.log import ScreenLogger, log_errors
-from quark.onnx.algorithm import (
-    LEGACY_ALGORITHM_FLAGS,
-    apply_algorithms,
-    check_config_class,
-    copy_options,
-    legacy_algorithm_configs,
-    merge_legacy_options,
-)
+from quark.onnx.algorithm import apply_algorithms, check_config_class
 from quark.onnx.calibration import (
     CachedDataReader,
     Int16Method,
@@ -48,6 +41,8 @@ from quark.onnx.calibration import (
 )
 from quark.onnx.postprocess import apply_post_optimization_after_algo, apply_post_optimization_before_algo
 from quark.onnx.preprocess import apply_pre_optimization_after_algo, apply_pre_optimization_before_algo
+from quark.onnx.quantization.config.algorithm import FastFinetuneConfig
+from quark.onnx.quantization.config.legacy_arguments import convert_legacy_arguments
 from quark.onnx.quantization.input_check import (
     check_crypto_mode_arguments,
     check_fast_fintune_arguments,
@@ -153,6 +148,32 @@ def prune_stale_tensor_quant_overrides(
     return stale
 
 
+_QDQ_BASIC_QUANT_TYPES = frozenset([QuantType.QInt8, QuantType.QUInt8, QuantType.QFLOAT8E4M3FN])
+
+
+def has_advanced_tensor_quant_overrides(extra_options: dict[str, Any]) -> bool:
+    """Return True if any ``TensorQuantOverrides`` entry uses a quant type beyond
+    ``QInt8``, ``QUInt8``, or ``QFLOAT8E4M3FN``.
+
+    Standard ``QuantizeLinear`` / ``DequantizeLinear`` only supports those three
+    types below opset 21. When a user override requests a wider type (e.g.
+    ``QInt16``, ``QUInt16``, ``QInt4``, or an ``ExtendedQuantType``), the
+    quantizer must switch to ``ExtendedQuantFormat.QDQ`` to emit the
+    ``com.microsoft`` domain operators that handle them.
+
+    :param extra_options: ``quantize_static`` extra_options dict.
+    :return: True if at least one override carries an advanced quant type.
+    """
+    overrides = extra_options.get("TensorQuantOverrides")
+    if overrides:
+        for per_tensor in overrides.values():
+            if isinstance(per_tensor, list) and per_tensor:
+                qt = per_tensor[0].get("quant_type")
+                if qt is not None and qt not in _QDQ_BASIC_QUANT_TYPES:
+                    return True
+    return False
+
+
 def apply_align_eltwise_quant_type(
     model: onnx.ModelProto,
     extra_options: dict[str, Any],
@@ -214,6 +235,22 @@ def apply_align_eltwise_quant_type(
     )
 
 
+def _copy_options(options: dict[str, Any]) -> dict[str, Any]:
+    """Copy ``options``, and every dict and list in it, so that normalizing the copy leaves ``options`` alone.
+
+    Anything else, such as a data reader, is shared rather than copied.
+    """
+
+    def copied(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {key: copied(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [copied(item) for item in value]
+        return value
+
+    return copied(options)
+
+
 @log_errors
 def quantize_static(
     model_input: str | Path | onnx.ModelProto,
@@ -250,13 +287,13 @@ def quantize_static(
     include_fast_ft: bool = False,
     include_auto_mp: bool = False,
     print_summary: bool = True,
+    # The algorithms to run, each requested by adding its config: CLEConfig, AdaRoundConfig and
+    # the other built-ins, or the config of any registered algorithm. A config holds its
+    # algorithm's arguments. The include_* arguments above, and the extra_options keys that used
+    # to request and configure the built-ins, are deprecated: they are converted to these configs.
+    algo_config: list[BaseAlgoConfig] | None = None,
     # Private kwargs used by ModelQuantizer. Not part of the public quantize_static()
     # contract; do not rely on them externally.
-    #   _registered_algo_config:  QConfig.algo_config, as ModelQuantizer resolved it:
-    #                             every config names a registered algorithm, the
-    #                             built-in ones converted to LegacyAlgorithmConfig.
-    #                             The supported way to request an algorithm is
-    #                             QConfig(algo_config=[...]).
     #   _print_effective_summary: True  -> categorized 11-section summary printed
     #                                      after run_static_quantization (on both
     #                                      success and failure), used by the
@@ -268,7 +305,6 @@ def quantize_static(
     #                             mutation, so the effective summary can show the
     #                             original user input alongside the normalized
     #                             effective values.
-    _registered_algo_config: list[BaseAlgoConfig] | None = None,
     _print_effective_summary: bool = False,
     _user_extra_snapshot: dict[str, Any] | None = None,
     extra_options: dict[str, Any] | None = {},
@@ -293,9 +329,11 @@ def quantize_static(
 
     skip_pre_process_graph_optimization = extra_options.get("SkipPreprocess", False)
 
-    # Every algorithm requested the legacy way -- an include_* argument, or the UseGPTQ /
-    # BiasCorrection keys -- becomes an algorithm config.
-    algo_configs = legacy_algorithm_configs(
+    # The legacy way to request a built-in algorithm -- an include_* argument, or the UseGPTQ /
+    # BiasCorrection keys -- and the legacy way to configure one -- its extra_options keys -- are
+    # converted to the algorithm's config here, before any algorithm runs. An algorithm is handed
+    # its config and never reads extra_options.
+    algo_configs = convert_legacy_arguments(
         {
             "include_cle": include_cle,
             "include_sq": include_sq,
@@ -304,13 +342,10 @@ def quantize_static(
             "include_fast_ft": include_fast_ft,
         },
         extra_options,
-        _registered_algo_config or [],
+        algo_config or [],
     )
     # Normalized in place from here on; the caller's dict, and the dicts and lists in it, are left alone.
-    extra_options = copy_options(extra_options)
-    # The built-ins read their settings from these options, so what their configs carry joins them
-    # before the checks below normalize them.
-    merge_legacy_options(algo_configs, extra_options)
+    extra_options = _copy_options(extra_options)
 
     # ShapeShifter: the 'ShapeShifterYaml' spec (or the deprecated 'PreprocessYAML' alias) runs its
     # 'preprocess_passes' on the float model first thing, and its 'postprocess_passes' on the
@@ -322,9 +357,12 @@ def quantize_static(
         skip_pre_process_graph_optimization = True
         pre_passes, post_passes, preprocessed_model_path = load_shapeshifter_pass_groups(spec)
         # Names are compared as the registry looks them up: stripped and lower-cased.
-        without_cle = [config for config in algo_configs if config.name.strip().lower() != "legacy_cle"]
+        without_cle = [config for config in algo_configs if config.name.strip().lower() != "cle"]
         if "onnx_cross_layer_equalization" in pre_passes and len(without_cle) != len(algo_configs):
-            logger.warning("CLE is declared in ShapeShifterYaml; ignoring include_cle to avoid running it twice.")
+            logger.warning(
+                "CLE is declared in ShapeShifterYaml; ignoring the CLE requested with include_cle or a "
+                "CLEConfig to avoid running it twice."
+            )
             algo_configs = without_cle
 
     # A typo, a name from the other backend or a config of the wrong class fails here, before the model is read.
@@ -334,10 +372,16 @@ def quantize_static(
     post_quant_configs = ALGORITHM_REGISTRY.in_dependency_order(Backend.ONNX, algo_configs, AlgorithmStage.POST_QUANT)
     # The checks and the summary below still speak in flags.
     requested = {config.name.strip().lower() for config in algo_configs}
-    include_cle, include_sq, include_rotation, include_fast_ft, include_auto_mp = (
-        LEGACY_ALGORITHM_FLAGS[flag] in requested
-        for flag in ("include_cle", "include_sq", "include_rotation", "include_fast_ft", "include_auto_mp")
+    include_cle, include_sq, include_rotation, include_auto_mp = (
+        name in requested for name in ("cle", "smooth_quant", "quarot", "auto_mixprecision")
     )
+    # The config of the AdaRound or AdaQuant about to run, which the checks below adjust. It is the
+    # run's own copy, not the caller's.
+    fast_finetune_config = next((config for config in algo_configs if isinstance(config, FastFinetuneConfig)), None)
+    include_fast_ft = fast_finetune_config is not None
+    if "gptq" in requested:
+        # GPTQ needs the quantizer to quantize the weights only, however GPTQ was requested.
+        extra_options["UseGPTQ"] = True
 
     float_model: onnx.ModelProto = model_input if isinstance(model_input, onnx.ModelProto) else onnx.load(model_input)
 
@@ -356,7 +400,7 @@ def quantize_static(
         float_model, quant_format, activation_type, weight_type, calibrate_method, extra_options
     )
 
-    check_quantization_preference_arguments(calibrate_method, include_fast_ft, extra_options)
+    check_quantization_preference_arguments(calibrate_method, fast_finetune_config, extra_options)
 
     # Auto-bump opset for FP8: float8 QuantizeLinear/DequantizeLinear only load in
     # ONNX Runtime at opset >= 21. Converting the float model here (before QDQ
@@ -376,7 +420,7 @@ def quantize_static(
         check_fast_fintune_arguments(activation_type, weight_type, extra_options)
 
     if crypto_mode:
-        check_crypto_mode_arguments(model_input, use_external_data_format, extra_options)
+        check_crypto_mode_arguments(model_input, use_external_data_format, extra_options, fast_finetune_config)
         if optimize_model:
             optimize_model = False
             logger.warning("Can not optimize the model since we can't save exposed data to disk in crypto mode.")
@@ -462,6 +506,7 @@ def quantize_static(
             include_sq=include_sq,
             include_rotation=include_rotation,
             include_fast_ft=include_fast_ft,
+            algo_config=algo_configs,
             extra_options=extra_options,
         )
 
@@ -504,13 +549,6 @@ def quantize_static(
             )
             return None
 
-    if extra_options.get("TensorQuantOverrides") and quant_format is QuantFormat.QDQ:
-        logger.warning(
-            "The option 'TensorQuantOverrides' is enabled, the quant_format will be forced to ExtendedQuantFormat.QDQ, "
-            "and flags enable_npu_cnn and enable_npu_transformer will be unavailable."
-        )
-        quant_format = ExtendedQuantFormat.QDQ
-
     # TODO: to remove this patch
     if (
         enable_npu_cnn
@@ -535,9 +573,7 @@ def quantize_static(
 
     # From here on the model, and what the run learns about it, travel together: every algorithm, and
     # the quantizer, is handed this one object.
-    pipeline_model = OnnxPipelineModel(
-        float_model, use_external_data_format=use_external_data_format, extra_options=extra_options
-    )
+    pipeline_model = OnnxPipelineModel(float_model, use_external_data_format=use_external_data_format)
     pipeline_model.node_selection = NodeSelection(nodes_to_quantize, nodes_to_exclude, op_types_to_quantize)
 
     with GlobalProfiler().scope(ProfileStep.PRE_PROCESS):
@@ -574,6 +610,14 @@ def quantize_static(
     # Drop TensorQuantOverrides entries whose tensor names are not present in
     # the (post-pre-process) graph. Almost always typos in user-supplied keys.
     prune_stale_tensor_quant_overrides(float_model, extra_options)
+
+    if extra_options.get("TensorQuantOverrides") and quant_format is QuantFormat.QDQ:
+        if has_advanced_tensor_quant_overrides(extra_options):
+            logger.warning(
+                "The option 'TensorQuantOverrides' is enabled, the quant_format will be forced to "
+                "ExtendedQuantFormat.QDQ to provide advanced mixed precision."
+            )
+            quant_format = ExtendedQuantFormat.QDQ
 
     # AlignEltwiseQuantType eltwise-input override injection. Run AFTER pre-process
     # (and after prune) so that get_eltwise_op() sees the final tensor names;

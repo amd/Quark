@@ -3,7 +3,7 @@
 """Adapt these docs for a project that mounts quark-eval as a package of its own (Quark: ``quark.eval``).
 
     python docs/embed.py --package quark.eval --command "quark-cli eval" --host "AMD Quark" \\
-        --install-command 'pip install "amd-quark[eval]"' --python-range "3.11 to 3.13" --out DIR
+        --install-command 'pip install "amd-quark[eval]"' --python-range "3.11 to 3.14" --out DIR
 
 copies ``docs/source/*.md`` into DIR, changing only what is true of the standalone repository alone:
 
@@ -42,7 +42,7 @@ GROUPS = ("backends", "engines", "runtimes", "executions")
 
 # What a user types after the command in the docs: a verb, or a backend (the built-in ones, or the placeholder).
 VERBS = ("run", "ls", "envs", "--help")
-BACKENDS = ("lm-eval", "nemo", "evalscope", "bfcl", "echo")
+BACKENDS = ("lm-eval", "nemo", "evalscope", "bfcl", "harbor", "pier", "swe-bench", "echo")
 
 # What docs/source/conf.py gives every ``automodule`` by default, so a directive written without them still gets them.
 AUTODOC_OPTIONS = (":members:", ":show-inheritance:", ":member-order: bysource")

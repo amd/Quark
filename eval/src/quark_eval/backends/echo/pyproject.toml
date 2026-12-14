@@ -5,7 +5,7 @@
 name = "quark-eval-env-echo"
 version = "0"
 # Any Python quark-eval supports, so building it never needs a download.
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = []
 
 [tool.uv]

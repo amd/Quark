@@ -10,8 +10,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
-import pulp
 import pytest
+import scipy.optimize
 import torch
 from torch import nn
 
@@ -167,7 +167,7 @@ def test_evaluator_choice_does_not_change_search_artifacts() -> None:
     assert hf_candidates.artifact_id == vllm_candidates.artifact_id
 
 
-def test_pulp_top_k_search_is_complete_deterministic_and_round_trips(tmp_path: Path) -> None:
+def test_top_k_search_is_complete_deterministic_and_round_trips(tmp_path: Path) -> None:
     space, profile = build_inputs()
     strategy = make_strategy(budget=16.0, num_candidates=6)
     first = search_candidates(space, profile, strategy)
@@ -184,6 +184,8 @@ def test_pulp_top_k_search_is_complete_deterministic_and_round_trips(tmp_path: P
         == ["lm_head", "model.layers.0.k_proj", "model.layers.0.q_proj"]
         for candidate in first.payload.candidates
     )
+    assert first.payload.solver_name == "scipy_highs"
+    assert first.payload.solver_version.startswith("scipy-")
     assert first.payload.diversity_unit_ids == ("model.layers.0.k_proj",)
     assert first.payload.min_diversity_differences == 1
     skeleton_schemes = {
@@ -340,7 +342,7 @@ def test_vllm_forced_native_group_is_costed_and_expanded() -> None:
         linear_programming._validate_inputs(space, incomplete_profile)
 
 
-# The loss MILP for 196 decision units takes CBC about 47 s to prove optimal, close to the 60 s solver limit.
+# The largest search problem in the tests: the 196 decision units of Qwen3-0.6B.
 @slow_test
 def test_search_scales_to_qwen3_decision_count() -> None:
     torch.manual_seed(6)
@@ -447,7 +449,8 @@ def test_lexicographic_loss_is_not_traded_for_storage() -> None:
 
 
 # Per-layer (mxfp4, mxfp8_e4m3) losses x 1e15 of the 57 routed-expert units of MiniMax-M3.1-Flash (output_fisher,
-# 16 pileval samples). With these, CBC preprocessing reports a storage tie-break Infeasible.
+# 16 pileval samples). With these, the preprocessing of CBC (the previous solver) reported a storage tie-break
+# Infeasible.
 _MINIMAX_EXPERT_LOSSES = (
     (66938819022995, 4057352011955),
     (53841822346784, 3489599190040),
@@ -567,16 +570,29 @@ def test_storage_tie_break_survives_minimax_losses(monkeypatch: pytest.MonkeyPat
     assert warnings == []
 
 
-def test_storage_tie_break_falls_back_when_cbc_reports_infeasible(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Without "preprocess off", CBC reports one storage tie-break Infeasible on these losses. The search must
-    # keep the loss-optimal assignment for that candidate instead of failing.
-    real_coin_cmd = pulp.COIN_CMD
+def _fail_tie_break(monkeypatch: pytest.MonkeyPatch, outcome: object) -> None:
+    """Make the second solve (the first candidate's storage tie-break) return ``outcome``, or raise it."""
+    real_solve = linear_programming._solve_milp
+    calls = 0
 
-    def coin_cmd_with_preprocessing(**kwargs: object) -> object:
-        options = [option for option in cast(list[str], kwargs.pop("options")) if option != "preprocess off"]
-        return real_coin_cmd(options=options, **kwargs)
+    def solve(*args: object, **kwargs: object) -> object:
+        nonlocal calls
+        calls += 1
+        if calls != 2:
+            return real_solve(*args, **kwargs)  # type: ignore[arg-type]
+        # The storage tie-break has coefficients too large for HiGHS presolve.
+        assert kwargs == {"presolve": False}
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
 
-    monkeypatch.setattr(pulp, "COIN_CMD", coin_cmd_with_preprocessing)
+    monkeypatch.setattr(linear_programming, "_solve_milp", solve)
+
+
+def test_storage_tie_break_falls_back_when_solver_reports_infeasible(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A solver can report a feasible storage tie-break Infeasible on losses this large. The search must keep the
+    # loss-optimal assignment for that candidate instead of failing.
+    _fail_tie_break(monkeypatch, ("Infeasible", None))
     warnings: list[str] = []
     monkeypatch.setattr(linear_programming.logger, "warning", warnings.append)
     space, profile, strategy = build_minimax_tie_break_inputs()
@@ -589,17 +605,7 @@ def test_storage_tie_break_solver_error_keeps_loss_optimal_assignment(monkeypatc
     space, profile = build_inputs()
     strategy = make_strategy(num_candidates=1)
     expected = search_candidates(space, profile, strategy).payload.candidates[0].assignment
-    real_solve = pulp.LpProblem.solve
-    calls = 0
-
-    def fail_tie_break(problem: pulp.LpProblem, solver: object) -> int:
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            raise RuntimeError("solver crashed")
-        return cast(int, real_solve(problem, solver))
-
-    monkeypatch.setattr(pulp.LpProblem, "solve", fail_tie_break)
+    _fail_tie_break(monkeypatch, RuntimeError("solver crashed"))
     warnings: list[str] = []
     monkeypatch.setattr(linear_programming.logger, "warning", warnings.append)
     result = search_candidates(space, profile, strategy)
@@ -672,33 +678,33 @@ def test_search_rejects_invalid_timeout_and_missing_solver(monkeypatch: pytest.M
     with pytest.raises(SchemaValidationError, match="timeout"):
         search_candidates(space, profile, strategy, timeout_seconds=0)
 
-    monkeypatch.setattr(linear_programming, "_cbc_path", lambda: None)
-    with pytest.raises(SolverUnavailableError, match="CBC"):
+    monkeypatch.delattr(scipy.optimize, "milp")
+    with pytest.raises(SolverUnavailableError, match="SciPy 1.9"):
         search_candidates(space, profile, strategy)
 
 
-def test_optional_solver_discovery_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_missing_scipy_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
     def missing_module(_name: str) -> object:
         raise ImportError
 
     monkeypatch.setattr(linear_programming.importlib, "import_module", missing_module)
-    with pytest.raises(SolverUnavailableError, match="PuLP"):
-        linear_programming._load_pulp()
-    monkeypatch.setattr(linear_programming.shutil, "which", lambda _name: None)
-    assert linear_programming._cbc_path() is None
+    with pytest.raises(SolverUnavailableError, match="SciPy is required"):
+        linear_programming._load_scipy()
 
 
-def test_system_cbc_path_is_preferred(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(linear_programming.shutil, "which", lambda _name: "/usr/bin/cbc")
-    assert linear_programming._cbc_path() == "/usr/bin/cbc"
-
-
-def test_search_rejects_unavailable_coin_solver(monkeypatch: pytest.MonkeyPatch) -> None:
-    space, profile = build_inputs()
-    monkeypatch.setattr(linear_programming, "_cbc_path", lambda: "/bin/true")
-    monkeypatch.setattr(pulp, "COIN_CMD", lambda **_kwargs: SimpleNamespace(available=lambda: False))
-    with pytest.raises(SolverUnavailableError, match="CBC"):
-        search_candidates(space, profile, make_strategy())
+def test_solve_milp_maps_solver_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    one_hot = ({0: 1.0, 1: 1.0}, 1.0, 1.0)
+    status, values = linear_programming._solve_milp([2.0, 1.0], [one_hot], 60)
+    assert status == "Optimal" and [round(value) for value in values] == [0, 1]
+    assert linear_programming._solve_milp([2.0, 1.0], [one_hot, ({0: 1.0, 1: 1.0}, 2.0, 2.0)], 60) == (
+        "Infeasible",
+        None,
+    )
+    # A time limit is not an optimum, even when HiGHS holds a feasible solution.
+    monkeypatch.setattr(
+        scipy.optimize, "milp", lambda **_kwargs: SimpleNamespace(status=1, message="Time limit reached.", x=[0, 1])
+    )
+    assert linear_programming._solve_milp([2.0, 1.0], [one_hot], 60) == ("Time limit reached.", None)
 
 
 def test_search_input_compatibility_checks() -> None:
@@ -744,36 +750,36 @@ def test_search_maps_non_optimal_and_solver_exception(monkeypatch: pytest.Monkey
     space, profile = build_inputs()
     strategy = make_strategy()
 
-    def not_solved(problem: object, _solver: object) -> int:
-        problem.status = pulp.LpStatusNotSolved  # type: ignore[attr-defined]
-        return problem.status  # type: ignore[attr-defined,no-any-return]
-
-    monkeypatch.setattr(pulp.LpProblem, "solve", not_solved)
-    with pytest.raises(SearchError, match="Not Solved"):
+    monkeypatch.setattr(linear_programming, "_solve_milp", lambda *_args, **_kwargs: ("Time limit reached.", None))
+    with pytest.raises(SearchError, match="did not finish optimally: Time limit reached"):
         search_candidates(space, profile, strategy)
 
-    def fail(_problem: object, _solver: object) -> int:
+    def fail(*_args: object, **_kwargs: object) -> object:
         raise RuntimeError("solver crashed")
 
-    monkeypatch.setattr(pulp.LpProblem, "solve", fail)
+    monkeypatch.setattr(linear_programming, "_solve_milp", fail)
     with pytest.raises(SearchError, match="solver crashed"):
         search_candidates(space, profile, strategy)
 
+    def unavailable(*_args: object, **_kwargs: object) -> object:
+        raise SolverUnavailableError("no solver")
 
-def test_search_maps_solver_infeasible_and_tie_break_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(linear_programming, "_solve_milp", unavailable)
+    with pytest.raises(SolverUnavailableError, match="no solver"):
+        search_candidates(space, profile, strategy)
+
+
+def test_search_maps_solver_infeasible_and_invalid_assignment(monkeypatch: pytest.MonkeyPatch) -> None:
     space, profile = build_inputs()
     strategy = make_strategy()
 
-    def infeasible(problem: object, _solver: object) -> int:
-        problem.status = pulp.LpStatusInfeasible  # type: ignore[attr-defined]
-        return problem.status  # type: ignore[attr-defined,no-any-return]
-
-    monkeypatch.setattr(pulp.LpProblem, "solve", infeasible)
-    with pytest.raises(InfeasibleBudgetError, match="CBC"):
+    monkeypatch.setattr(linear_programming, "_solve_milp", lambda *_args, **_kwargs: ("Infeasible", None))
+    with pytest.raises(InfeasibleBudgetError, match="HiGHS"):
         search_candidates(space, profile, strategy)
 
-    monkeypatch.undo()
-    monkeypatch.setattr(pulp, "value", lambda _value: 0.0)
+    monkeypatch.setattr(
+        linear_programming, "_solve_milp", lambda objective, *_args, **_kwargs: ("Optimal", [0.0] * len(objective))
+    )
     with pytest.raises(SearchError, match="one-hot"):
         search_candidates(space, profile, strategy)
 
@@ -852,7 +858,7 @@ def test_candidate_envelope_validation() -> None:
 
     invalid_changes = [
         ({"decision_space_id": "bad"}, "input ids"),
-        ({"solver_name": "other"}, "PuLP"),
+        ({"solver_name": "other"}, "SciPy"),
         ({"candidates": candidates[:-1]}, "requested candidate count"),
         (
             {

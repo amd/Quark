@@ -35,6 +35,7 @@ TENSOR_OPERATIONS = (
     "transpose",
     "force_float32",
     "force_float16",
+    "force_bfloat16",
     "elementwise",
     "squeeze",
 )
@@ -86,6 +87,7 @@ _TENSOR_RULE_OPERATION_FIELDS: dict[str, tuple[set[str], set[str]]] = {
     "transpose": ({"pattern", "dims"}, set()),
     "force_float32": ({"suffix"}, set()),
     "force_float16": ({"suffix"}, set()),
+    "force_bfloat16": ({"suffix"}, set()),
     "elementwise": ({"pattern", "function"}, {"axis"}),
     "squeeze": ({"pattern"}, {"axis"}),
 }
@@ -173,6 +175,10 @@ class TensorRule:
     ``llama-quantize`` does to a weight whose row length fits no block size, such as the ``[4, 10240]`` convolution of
     the per-layer embedding of Qwen3.8-Flash-Next: every fallback of its quantization chain ends at ``F16``
     (``llama_tensor_get_type`` of src/llama-quant.cpp), while ``--outtype f32`` leaves it at ``F32``.
+
+    ``"force_bfloat16"`` writes the floating point tensors whose name ends with ``suffix`` as ``BF16``, as the floats of
+    a file converted with ``convert_hf_to_gguf.py --outtype bf16`` that ``llama-quantize`` leaves unquantized. A
+    ``bfloat16`` checkpoint keeps its exact values. Put it after the rules that rearrange the tensor.
     """
 
     operation: str

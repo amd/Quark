@@ -6,5 +6,6 @@ services:
 output_dir: ${OUT}
 workloads:
   - backend: echo
+    runtime: { kind: subprocess }
     service: main
     tasks: [a]

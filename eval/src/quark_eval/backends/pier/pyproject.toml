@@ -1,0 +1,14 @@
+# The pier backend's own environment. quark-eval builds its venv with `uv sync --frozen`
+# from the uv.lock next to this file; update pins with `uv lock --project <this dir>`.
+[project]
+name = "quark-eval-env-pier"
+version = "0"
+requires-python = "==3.12.*"
+dependencies = [
+    # DeepSWE's harness at the commit the eval team ran: 0.3.1 plus 8 commits that change what the
+    # result files hold, which PyPI's 0.3.1 predates. Bump to a `==` pin once Pier releases them.
+    "datacurve-pier @ git+https://github.com/datacurve-ai/pier@b26211ed2bbee6d145f6b8c5b80e39f18b296f08",
+]
+
+[tool.uv]
+package = false

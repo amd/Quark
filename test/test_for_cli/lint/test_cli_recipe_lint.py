@@ -161,7 +161,7 @@ VALID_PROJECT = """\
 [project]
 name = "quark-cli-fam"
 version = "0"
-requires-python = ">=3.11,<3.14"
+requires-python = ">=3.11,<3.15"
 dependencies = ["amd-quark==0.13", "transformers==5.15.0", "lm-eval @ git+https://github.com/org/lm-eval@0123456789abcdef0123456789abcdef01234567"]
 
 [project.optional-dependencies]

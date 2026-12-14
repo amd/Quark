@@ -15,11 +15,10 @@ from onnxruntime.quantization.calibrate import CalibrationDataReader
 from quark.common.algorithm import ALGORITHM_REGISTRY, Backend
 from quark.common.config import BaseAlgoConfig
 from quark.common.utils.log import ScreenLogger, log_errors
-from quark.onnx.algorithm import LegacyAlgorithmConfig
 from quark.onnx.algorithm.model_io import check_config_class
 
 from ..utils.print_utils import print_user_supplied_configuration
-from .config.algorithm import LegacyAlgoConfig, _resolove_algo_conflict
+from .config.algorithm import LegacyAlgoConfig
 from .config.config import Config, QConfig, _algo_from_dict
 from .config.legacy import QuantizationConfig
 from .config.maps import _check_q_config, _map_mixed_precision_tensors, _map_q_config
@@ -29,20 +28,6 @@ from .quantize import quantize_dynamic, quantize_static
 __all__ = ["ModelQuantizer"]
 
 logger = ScreenLogger(__name__)
-
-
-def _as_algorithm_configs(
-    legacy_algo_config: list[LegacyAlgoConfig], registered_algo_config: list[BaseAlgoConfig]
-) -> list[BaseAlgoConfig]:
-    """Turn each built-in config (AdaRound and AdaQuant share one) into its adapter's config, ahead of the
-    registered ones. The adapter configs carry no options: ``_get_config`` has already merged each built-in's
-    settings into the ``extra_options`` the run reads.
-    """
-    configs: list[BaseAlgoConfig] = []
-    for algo in legacy_algo_config:
-        if all(config.name != algo._adapter_name for config in configs):
-            configs.append(LegacyAlgorithmConfig(name=algo._adapter_name))
-    return configs + registered_algo_config
 
 
 class ModelQuantizer:
@@ -96,10 +81,10 @@ class ModelQuantizer:
         :param Union[str, Path, onnx.ModelProto] model_input: Path to the input ONNX model file or a ModelProto.
         :param Optional[Union[str, Path]] model_output: Path where the quantized ONNX model will be saved. Defaults to ``None``, in which case the model is not saved but the function returns a ModelProto.
         :param Union[CalibrationDataReader, None] calibration_data_reader: Data reader for model calibration. Defaults to ``None``.
-        :param List[Union[LegacyAlgoConfig, BaseAlgoConfig]] algorithms: List of built-in algorithms like CLE, SmoothQuant and AdaRound, and/or configs of registered algorithms. Defaults to ``None``.
+        :param List[Union[BaseAlgoConfig, LegacyAlgoConfig]] algorithms: The algorithms to run, each requested by adding its config: ``CLEConfig``, ``SmoothQuantConfig``, ``AdaRoundConfig`` and the other built-ins, or the config of any registered algorithm. Read only with the old ``Config``; a ``QConfig`` lists them in its ``algo_config``. Defaults to ``None``.
 
         :return: None
-        :raises ValueError: If an entry of ``algorithms`` is neither a built-in ``LegacyAlgoConfig`` nor a registered algorithm's ``BaseAlgoConfig``.
+        :raises ValueError: If an entry of ``algorithms`` is neither a registered algorithm's ``BaseAlgoConfig`` nor a deprecated ``LegacyAlgoConfig``.
         :raises ValueError: As ``UnknownAlgorithmError``, if a ``BaseAlgoConfig`` entry names no algorithm registered for the ONNX backend.
         :raises TypeError: If a ``BaseAlgoConfig`` entry is not an instance of the config class the algorithm it names declares.
         """
@@ -121,47 +106,46 @@ class ModelQuantizer:
             raise FileNotFoundError(f"Input model file {model_input} does not exist.")
 
         if not (isinstance(self.config, QuantizationConfig) and self.config.use_dynamic_quant):
-            # One public `algo_config` holds both kinds of algorithm, so the split happens here
-            # rather than in the user's config. Everything below — conflict resolution,
-            # `_get_config`, the conversion to adapter configs — is built-ins only, and a registered config has
-            # none of that machinery. Registered entries also keep the order the user listed them
-            # in, which `_resolove_algo_conflict`'s `set()` would discard.
-            # Classified by what each entry *is*, not by what it is not: an object that is neither
-            # kind is a user error (a bare dict, a `QuarkAlgorithm` passed instead of its config),
-            # and treating it as registered would defer the failure to a much less obvious place.
-            legacy_algo_config: list[LegacyAlgoConfig] = []
-            registered_algo_config: list[BaseAlgoConfig] = []
+            # Snapshot the raw user input before a deprecated `LegacyAlgoConfig` is merged into
+            # it, so the effective-config summary (QConfig path only) can show both "what the
+            # user passed" and "what quantize_static will actually run with".
+            user_extra_snapshot = copy.deepcopy(self.config.extra_options) if isinstance(self.config, QConfig) else None
+
+            # Every algorithm, built-in or not, is requested with its own config, and the configs
+            # go to `quantize_static` as they are. Classified by what each entry *is*, not by what
+            # it is not: an object that is neither kind is a user error (a bare dict, a
+            # `QuarkAlgorithm` passed instead of its config), and passing it on would defer the
+            # failure to a much less obvious place.
+            algo_configs: list[BaseAlgoConfig] = []
             for algo in algorithms or []:
-                # Check for the name in the registry, use the built-in as fallback.
+                # A `LegacyAlgoConfig` that names a registered algorithm is that algorithm's
+                # config written the old way, so it is rebuilt as the config the algorithm takes.
                 if isinstance(algo, LegacyAlgoConfig) and ALGORITHM_REGISTRY.resolve(Backend.ONNX, algo.name):
                     algo = _algo_from_dict(algo.to_dict())
 
-                if isinstance(algo, LegacyAlgoConfig):
-                    legacy_algo_config.append(algo)
-                elif isinstance(algo, BaseAlgoConfig):
-                    # Being a `BaseAlgoConfig` only says the entry is the registered *kind*, not
-                    # that any algorithm claims it: the two passes dispatch by `name`, and any
-                    # config can carry any name. Checked here, before the model is read, so an
-                    # unknown name and a config of the wrong class for the algorithm named are both
-                    # reported against the entry the user wrote -- rather than after preprocessing
-                    # has rewritten the graph, or, for a post-quant algorithm, after the whole
-                    # quantization. The algorithm itself is looked up again at dispatch; what this
-                    # call is for is the failure, not the result.
+                if isinstance(algo, BaseAlgoConfig):
+                    # Being a `BaseAlgoConfig` does not say that any algorithm claims it: the two
+                    # passes dispatch by `name`, and any config can carry any name. Checked here,
+                    # before the model is read, so an unknown name and a config of the wrong class
+                    # for the algorithm named are both reported against the entry the user wrote --
+                    # rather than after preprocessing has rewritten the graph, or, for a post-quant
+                    # algorithm, after the whole quantization. The algorithm itself is looked up
+                    # again at dispatch; what this call is for is the failure, not the result.
                     check_config_class(ALGORITHM_REGISTRY.get(Backend.ONNX, algo.name), algo)
-                    registered_algo_config.append(algo)
+                    algo_configs.append(algo)
+                elif isinstance(algo, LegacyAlgoConfig):
+                    # The old contract: the config names no registered algorithm, and what it
+                    # holds reaches whoever reads it as `extra_options` keys.
+                    logger.warning(
+                        f"{type(algo).__name__} is a LegacyAlgoConfig, which is deprecated: its options are merged "
+                        "into extra_options. Register a QuarkAlgorithm and give it a BaseAlgoConfig instead."
+                    )
+                    recursive_update(self.config.extra_options, algo._get_config(self.config.extra_options))
                 else:
                     raise ValueError(
-                        f"Algorithm config of type {type(algo).__name__!r} is neither a built-in "
-                        f"LegacyAlgoConfig nor a BaseAlgoConfig of a registered algorithm: {algo!r}"
+                        f"Algorithm config of type {type(algo).__name__!r} is neither a BaseAlgoConfig of a "
+                        f"registered algorithm nor a deprecated LegacyAlgoConfig: {algo!r}"
                     )
-
-            legacy_algo_config = _resolove_algo_conflict(legacy_algo_config)
-            # Snapshot the raw user input before algorithm configs mutate it, so the
-            # effective-config summary (QConfig path only) can show both "what the
-            # user passed" and "what quantize_static will actually run with".
-            user_extra_snapshot = copy.deepcopy(self.config.extra_options) if isinstance(self.config, QConfig) else None
-            for algo in legacy_algo_config:
-                recursive_update(self.config.extra_options, algo._get_config(self.config.extra_options))
 
             if isinstance(self.config, QuantizationConfig):
                 if self.config.specific_tensor_precision and "MixedPrecisionTensor" in self.config.extra_options:
@@ -209,7 +193,7 @@ class ModelQuantizer:
                     # summary; only QConfig opts into the categorized one below.
                     _print_effective_summary=False,
                     extra_options=self.config.extra_options,
-                    _registered_algo_config=_as_algorithm_configs(legacy_algo_config, registered_algo_config),
+                    algo_config=algo_configs,
                 )
             if isinstance(self.config, QConfig):
                 mapping = _map_q_config(self.config, model_input)
@@ -260,11 +244,11 @@ class ModelQuantizer:
                     subgraphs_to_exclude=mapping["subgraphs_to_exclude"],
                     per_channel=mapping["per_channel"],
                     use_external_data_format=mapping["use_external_data_format"],
-                    # Every algorithm arrives in `_registered_algo_config`; none is requested by flag.
+                    # Every algorithm arrives in `algo_config`; none is requested by flag.
                     # CLE is the one flag that defaults to on, so it is turned off explicitly.
                     include_cle=False,
                     extra_options=mapping["extra_options"],
-                    _registered_algo_config=_as_algorithm_configs(legacy_algo_config, registered_algo_config),
+                    algo_config=algo_configs,
                 )
         else:
             return quantize_dynamic(

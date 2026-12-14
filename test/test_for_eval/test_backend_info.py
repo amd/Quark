@@ -19,7 +19,7 @@ from quark_eval.description import BackendDescription
 from quark_eval.envs import CACHE_VAR, LockedPackage, Venv, VenvCache, override_var
 from quark_eval.registry import BackendRegistry
 
-BUILTIN = ["bfcl", "echo", "evalscope", "lm-eval", "nemo"]
+BUILTIN = ["bfcl", "echo", "evalscope", "harbor", "lm-eval", "nemo", "pier", "swe-bench"]
 
 _SHA = "b48eea3d6dabb7a082f0fe3d234672da2aadcff4"
 _LOCK = f"""
@@ -72,7 +72,7 @@ class _TwoTools(BackendAdapter):
     info = BackendInfo(summary="two tools", packages=("from-pypi", "from-git"))
 
     def capabilities(self) -> Capabilities:
-        return Capabilities()
+        return Capabilities(creates_containers=False)
 
     def build_invocation(self, request, wl, workdir):  # pragma: no cover
         raise AssertionError
@@ -226,7 +226,7 @@ class _Bare(BackendAdapter):
         return EnvSpec(python=Path(sys.executable))
 
     def capabilities(self):
-        return Capabilities()
+        return Capabilities(creates_containers=False)
 
     def build_invocation(self, request, wl, workdir):  # pragma: no cover
         raise AssertionError

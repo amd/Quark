@@ -277,3 +277,58 @@ def test_the_host_says_whether_a_group_has_members_left():
         host.stop_process_group(child.pid, force=True)
         child.wait()
     assert host.group_has_members(child.pid) is False
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/stat"), reason="needs /proc to tell a zombie from a live process")
+def test_a_group_whose_only_member_is_a_zombie_has_none_left():
+    # A dead server's killed worker is a zombie until init or a subreaper reaps it, which on a loaded
+    # machine takes a while; a zombie holds nothing and cannot be signalled, so it is no member left
+    # (QUARK-1966). Here the child is its group's only member, and this test, its parent, reaps it
+    # only at the end: a zombie for as long as the test needs.
+    host = Host.current()
+    child = subprocess.Popen([sys.executable, "-c", "pass"], **host.group_popen_kwargs())
+    try:
+        deadline = time.monotonic() + 30
+        while host.process_is_zombie(child.pid) is not True and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert host.process_is_zombie(child.pid) is True, "the child did not end"
+        os.killpg(child.pid, 0)  # signal 0 still finds the group: it counts the zombie, the old answer
+        assert host.group_has_members(child.pid) is False
+    finally:
+        child.wait()
+    assert host.group_has_members(child.pid) is False
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/stat"), reason="needs /proc to tell a zombie from a live process")
+def test_a_member_whose_main_thread_exited_while_another_runs_is_left():
+    # /proc shows such a process as a zombie (Z), with its live threads counted: it still runs.
+    host = Host.current()
+    code = (
+        "import ctypes, threading, time\n"
+        "threading.Thread(target=time.sleep, args=(60,)).start()\n"
+        "ctypes.CDLL(None).pthread_exit(None)\n"
+    )
+    child = subprocess.Popen([sys.executable, "-c", code], **host.group_popen_kwargs())
+    try:
+        deadline = time.monotonic() + 30
+        while host.process_is_zombie(child.pid) is not True and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert host.process_is_zombie(child.pid) is True, "the main thread did not exit"
+        assert host.group_has_members(child.pid) is True
+    finally:
+        host.stop_process_group(child.pid, force=True)
+        child.wait()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="process groups are POSIX")
+def test_a_group_proc_does_not_show_is_answered_by_signal_0(monkeypatch):
+    # /proc that hides the members (or cannot be read) is no proof the group is empty.
+    host = Host.current()
+    monkeypatch.setattr(type(host), "_proc_stat", lambda self, pid: None)
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], **host.group_popen_kwargs())
+    try:
+        assert host.group_has_members(child.pid) is True
+    finally:
+        host.stop_process_group(child.pid, force=True)
+        child.wait()
+    assert host.group_has_members(child.pid) is False

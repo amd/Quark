@@ -1,5 +1,5 @@
 # ── Core dependency ────────────────────────────────────────────────────────────
 # Iriz Deep Quantization runtime — primary dependency of this contrib.
---extra-index-url https://pypi.amd.com/vai/6.3/simple
+--extra-index-url https://pypi.amd.com/acas/pyvaisw/simple/
 amd-pyvaisw-vitis-ai
 timm

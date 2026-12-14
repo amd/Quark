@@ -494,7 +494,7 @@ def test_functional_parameter_target_is_rejected() -> None:
     model = nn.Module()
     model.target = FunctionalParameterTarget(config, nn.Parameter(torch.randn(OUT_FEATURES, IN_FEATURES)), "w")
     with pytest.raises(NotImplementedError, match="functional parameter quantization"):
-        ModelQuantizer._validate_gguf_modules(model)
+        ModelQuantizer(QConfig(global_quant_config=config))._validate_gguf_modules(model)
 
 
 @pytest.mark.parametrize("weight_format", ["real_quantized", "fake_quantized"])

@@ -413,7 +413,7 @@ def _prompt(
     sources = f"tracked source files ({', '.join(sorted(EDITABLE_SOURCE_SUFFIXES))})"
     scope = f"{sources} under {kernel_dir}/" if kernel_dir else f"{sources} in the repository"
     extra = (
-        "\nYou may also edit these tracked files, the kernel's launcher or config: "
+        "\nYou may also edit these tracked files, the kernel's launcher, config or companion sources: "
         + ", ".join(explicitly_allowed_files)
         if explicitly_allowed_files
         else ""

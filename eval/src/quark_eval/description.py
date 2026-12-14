@@ -85,6 +85,8 @@ class BackendDescription:
     accelerated: bool = False
     unsupported_hosts: Mapping[str, str] = field(default_factory=dict)
     """The hosts the evaluator does not run on (``Host.name``), each with the reason."""
+    unsupported_runtimes: Mapping[str, str] = field(default_factory=dict)
+    """The ``workloads[].runtime`` kinds the backend cannot run in, each with the reason."""
     python: InterpreterDescription | None = None
     notes: tuple[str, ...] = ()
     args: tuple[ArgDescription, ...] = ()
@@ -108,6 +110,7 @@ class BackendDescription:
             needs_url=d["needs_url"],
             accelerated=d["accelerated"],
             unsupported_hosts=dict(d["unsupported_hosts"]),
+            unsupported_runtimes=dict(d.get("unsupported_runtimes", {})),
             python=InterpreterDescription(**d["python"]),
             notes=tuple(d["notes"]),
             args=tuple(ArgDescription(**arg) for arg in d["args"]),
@@ -143,6 +146,7 @@ class BackendDescription:
             "needs_url": self.needs_url,
             "accelerated": self.accelerated,
             "unsupported_hosts": dict(self.unsupported_hosts),
+            "unsupported_runtimes": dict(self.unsupported_runtimes),
             "python": {"path": self.python.path, "source": self.python.source, "ready": self.python.ready},
             "notes": list(self.notes),
             "args": [{"name": a.name, "type": a.type, "description": a.description} for a in self.args],
@@ -183,6 +187,7 @@ class BackendDescription:
             else None,
             "python": self.python.describe(self.name),
             "not on": "; ".join(f"{host}: {why}" for host, why in self.unsupported_hosts.items()),
+            "not in": "; ".join(f"runtime {kind}: {why}" for kind, why in self.unsupported_runtimes.items()),
         }
         lines = [f"{self.name} — {self.summary}" if self.summary else self.name, ""]
         lines += [f"  {key:<12} {value}" for key, value in facts.items() if value]

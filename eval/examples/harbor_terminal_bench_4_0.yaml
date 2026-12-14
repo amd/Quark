@@ -1,0 +1,55 @@
+# Terminal-Bench 4.0 through Harbor with mini-swe-agent: the Artificial Analysis methodology as
+# the eval team runs it. The metrics are Harbor's own. See docs/source/harbor_workflow.md.
+#
+# Team protocol (this file), not leaderboard settings: mini-swe-agent 2.4.6 with 500 steps,
+# temperature 1.0 / top_p 0.95, 3 attempts per task, the 3 tasks that need an H100 excluded
+# (66 - 3 = 63 tasks), 1800 s agent setup, 32 GB memory and 100 GB disk per task container.
+# leaderboard_comparable stays false: only a Terminus-2 run of a dataset ref reproduced against a
+# model card can be, and none has been. Label every number "provisional".
+# kwargs.version is the mini-swe-agent release Harbor installs in each trial container; the
+# packages it installs with it (litellm and the rest) are not pinned (QUARK-1704).
+#
+# Host prerequisites, none of them quark-eval's:
+# - a Docker daemon with enough address pools for n_concurrent_trials networks and registry
+#   access (Docker Hub login or a mirror) for the task images; tasks that need a VM need /dev/kvm;
+# - the model server reachable from inside the trial containers: mini-swe-agent runs in each
+#   container, and quark-eval gives it the server's address as Docker's bridge network sees it. A
+#   server you run on this machine must listen beyond loopback (vllm --host 0.0.0.0);
+# - the served model name without '/' (vllm --served-model-name).
+# Task or verifier fixes, and Harbor patches, are not part of this config: a patched dataset
+# is a local path in tasks, a patched Harbor is QUARK_EVAL_HARBOR_PYTHON.
+api_version: quark-eval/v1
+services:
+  main:
+    engine:
+      type: api
+      id: MiniMax-M3.1-Flash-base      # vllm --served-model-name
+      source: hosted_vllm              # a vLLM server: litellm's vLLM provider (without it, openai)
+      url: http://172.17.0.1:8000/v1   # the host as the trial containers reach it (the docker bridge on a single host)
+output_dir: ./out/harbor_tb4
+workloads:
+- backend: harbor
+  runtime: { kind: subprocess }
+  service: main
+  tasks:
+  - terminal-bench/terminal-bench@4.0.0   # Harbor Hub dataset, tag v4.0.0 (commit 452bf30)
+  args:
+    n_attempts: 3
+    n_concurrent_trials: 32
+    exclude_task_names: [jax-speedrun-gpu, fp8-rmsnorm-gemm, math-eval-grader]
+    environment:
+      override_memory_mb: 32768
+      override_storage_mb: 102400
+    agents:
+    - name: mini-swe-agent
+      override_setup_timeout_sec: 1800
+      kwargs:
+        version: "2.4.6"
+        config:                        # layered over mini-swe-agent's built-in mini.yaml
+          agent:
+            step_limit: 500
+          model:
+            model_kwargs:
+              temperature: 1.0
+              top_p: 0.95
+              timeout: 3600

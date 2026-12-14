@@ -2,13 +2,15 @@
 # Copyright (C) 2023 - 2026 Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
 #
+import fnmatch
 import json
 import os
 import random
+import re
 import sys
 from collections import defaultdict
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -29,7 +31,6 @@ from quark.torch.integrations.compressed_tensors.loading import (
     _is_meta_device_map,
     _load_from_compressed_tensors,
 )
-from quark.torch.utils.constants import QUARK_FUSED_MOE_ALGO
 from quark.torch.utils.llm.preprocessing import maybe_save_preprocessors
 
 if is_psutil_available():
@@ -73,7 +74,7 @@ elif is_transformers_available():  # pragma: no cover
     _hf_loader_module = None  # type: ignore[assignment]
 
 if is_transformers_available() and is_transformers_version_higher_or_equal("4.55.1"):
-    from transformers import FineGrainedFP8Config, Mxfp4Config  # type: ignore[attr-defined]
+    from transformers import Mxfp4Config  # type: ignore[attr-defined]
     from transformers.models.gpt_oss.modeling_gpt_oss import GptOssExperts, GptOssMLP
     from transformers.models.granitemoehybrid.modeling_granitemoehybrid import GraniteMoeHybridMoE
 
@@ -93,13 +94,19 @@ if is_transformers_available() and is_transformers_version_higher_or_equal("5.16
 if TYPE_CHECKING:
     from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
+    from quark.torch.quantization.config.config import QConfig
+
 from quark.common.utils.log import ScreenLogger
-from quark.torch.utils.constants import QUARK_ENABLE_FUNCTIONAL_QUANTIZATION
+from quark.torch.utils.constants import (
+    QUARK_ENABLE_FUNCTIONAL_QUANTIZATION,
+    QUARK_UNFUSED_MOE_ALGO,
+)
 
 from ..torch_utils import setattr_recursive
 from .device_mapping import build_skeleton_from_config, create_auto_adjusted_device_map
 from .module_replacement import PREPROCESS_REGISTRY
 from .module_replacement.dbrx_expert import DbrxExperts_
+from .module_replacement.quark_experts import _PACKED_EXPERTS_CLASSES, _FP8Experts
 from .module_replacement.replacement_utils import (
     replace_gptoss_experts_with_linear,
     replace_gptoss_mlp_with_linear_router,
@@ -109,6 +116,9 @@ from .module_replacement.replacement_utils import (
 )
 
 logger = ScreenLogger(__name__)
+
+# `*.experts.0.*` or `*experts.*.down_proj`: a pattern naming single experts.
+_PER_EXPERT_PATTERN_RE = re.compile(r"(?:^|[.*])experts\.(?:\d+|\*)(?:\.|$)")
 
 
 # Throttle the HF loader once the model is estimated to produce more quantized
@@ -451,8 +461,70 @@ def _dequantize_fp8_embeddings(model: nn.Module) -> None:
         logger.info(f"Dequantized the FP8 embedding `{', '.join(module_names)}` to {table.dtype} for quantization.")
 
 
+_PACKED_EXPERT_PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
+
+
+def _patterns_split_the_experts(model: nn.Module, patterns: list[str]) -> bool:
+    """Whether a pattern names a single expert, or a projection of experts that are packed or FP8.
+
+    Packed experts are one module, so their projections have no module names of their own and a
+    pattern like ``*.down_proj`` would silently match nothing; the experts are split for those.
+    """
+    if any(_PER_EXPERT_PATTERN_RE.search(pattern) for pattern in patterns):
+        return True
+    fp8_classes = (_FP8Experts,) if _FP8Experts is not None else ()
+    for name, module in model.named_modules():
+        if isinstance(module, (*_PACKED_EXPERTS_CLASSES, *fp8_classes)):
+            for projection in _PACKED_EXPERT_PROJECTIONS:
+                full_name = f"{name}.{projection}"
+                if any(fnmatch.fnmatch(full_name, pattern) for pattern in patterns):
+                    return True
+    return False
+
+
+def _fp8_experts_to_pack(model: nn.Module) -> list[tuple[nn.Module, str, nn.Module, type[nn.Module]]] | None:
+    """The FP8 experts of *model* with the packed class of their modeling file, as (parent, name, experts, class).
+
+    ``None`` when one of them has no packed class to become.
+    """
+    found: list[tuple[nn.Module, str, nn.Module, type[nn.Module]]] = []
+    for parent in model.modules():
+        for name, child in parent.named_children():
+            if _FP8Experts is None or not isinstance(child, _FP8Experts):
+                continue
+            packed_cls = next(
+                (cls for cls in _PACKED_EXPERTS_CLASSES if cls.__module__ == type(parent).__module__), None
+            )
+            if packed_cls is None or not child.has_gate:
+                return None
+            found.append((parent, name, child, packed_cls))
+    return found
+
+
+def _dequantize_fp8_experts(experts: nn.Module, packed_cls: type[nn.Module]) -> nn.Module:
+    """A ``packed_cls`` module whose packed bf16 weights are the block-dequantized FP8 weights of *experts*."""
+
+    def dequantize(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+        block_size = list(experts.block_size)
+        return torch.stack(
+            [torch.ops.quark.dequantize_fp8_per_block(weight[e], scale[e], block_size) for e in range(weight.shape[0])]
+        ).to(torch.bfloat16)
+
+    with torch.device("meta"):
+        packed = packed_cls(experts.config)
+    packed.gate_up_proj = nn.Parameter(
+        dequantize(experts.gate_up_proj, experts.gate_up_proj_scale_inv), requires_grad=False
+    )
+    packed.down_proj = nn.Parameter(dequantize(experts.down_proj, experts.down_proj_scale_inv), requires_grad=False)
+    return packed
+
+
 def preprocess_for_quantization(
-    model: nn.Module, reload: bool = False, *, dequantize_fp8_embeddings: bool = False
+    model: nn.Module,
+    reload: bool = False,
+    *,
+    dequantize_fp8_embeddings: bool = False,
+    quant_config: "QConfig | None" = None,
 ) -> None:
     """
     Transform modules in-place for quantization (fused params → per-expert nn.Linear).
@@ -464,27 +536,61 @@ def preprocess_for_quantization(
         reload: Whether preprocessing is being reapplied while loading a quantized model.
         dequantize_fp8_embeddings: Whether to replace FP8 embeddings with dequantized ``nn.Embedding`` modules
             for subsequent quantization. Defaults to ``False`` to preserve existing preprocessing behavior.
+        quant_config: The configuration the model is quantized with. When all its algorithms are GPTQ, GPTAQ or
+            Qronos and the model holds packed MoE experts, they are kept and its per-expert patterns are rewritten to them
+            (``experts.*.gate_proj`` to ``experts.gate_up_proj``). FP8 experts are dequantized to bf16 to be packed.
+            Experts named by a pattern of ``exclude`` or ``layer_quant_config`` (``*.experts.0.*``, ``*.down_proj``) are split.
     """
-    _preprocess_for_quantization(model, reload, dequantize_fp8_embeddings)
+    _preprocess_for_quantization(model, reload, dequantize_fp8_embeddings, quant_config)
     # Lets ``ModelQuantizer.quantize_model`` skip its own preprocessing for ``QuantFlow.per_block``.
     model._quark_preprocessed = True
 
 
-def _preprocess_for_quantization(model: nn.Module, reload: bool, dequantize_fp8_embeddings: bool) -> None:
+def _preprocess_for_quantization(
+    model: nn.Module, reload: bool, dequantize_fp8_embeddings: bool, quant_config: "QConfig | None"
+) -> None:
     adapter = getattr(model, "_quark_hf_per_block", None)
     if adapter is not None:
         adapter.apply(
             lambda view: preprocess_for_quantization(
-                view, reload=reload, dequantize_fp8_embeddings=dequantize_fp8_embeddings
+                view,
+                reload=reload,
+                dequantize_fp8_embeddings=dequantize_fp8_embeddings,
+                quant_config=quant_config,
             )
         )
         return
     if dequantize_fp8_embeddings:
         _dequantize_fp8_embeddings(model)
 
-    if QUARK_FUSED_MOE_ALGO:
-        logger.info("Keeping packed MoE experts as QUARK_FUSED_MOE_ALGO=1.")
-        return
+    if (
+        quant_config is not None
+        and quant_config.algo_config
+        and not QUARK_UNFUSED_MOE_ALGO
+        # Patterns naming single experts or their projections only match split experts.
+        and not _patterns_split_the_experts(
+            model, [*(quant_config.layer_quant_config or {}), *(quant_config.exclude or [])]
+        )
+    ):
+        from quark.torch.quantization.config.template import resolve_fused_moe_algo_configs
+
+        fp8_experts = _fp8_experts_to_pack(model)
+        # Packed only when the model holds packed experts, or FP8 experts that can be packed once dequantized.
+        if fp8_experts is not None and (
+            fp8_experts or any(isinstance(m, _PACKED_EXPERTS_CLASSES) for m in model.modules())
+        ):
+            algo_configs = quant_config.algo_config
+            model_type = getattr(getattr(model, "config", None), "model_type", "")
+            # Other algorithms, `gpt_oss` and configurations without experts keep the experts split.
+            with suppress(ValueError):
+                fused = resolve_fused_moe_algo_configs(
+                    [algo.name for algo in algo_configs], model_type, {algo.name.lower(): algo for algo in algo_configs}
+                )
+                for parent, name, experts, packed_cls in fp8_experts:
+                    setattr(parent, name, _dequantize_fp8_experts(experts, packed_cls))
+                quant_config.algo_config = [fused[algo.name.lower()] for algo in algo_configs]
+                logger.info("Keeping the packed MoE experts for the GPTQ family.")
+                return
 
     if QUARK_ENABLE_FUNCTIONAL_QUANTIZATION:
         # TODO: Relax this `set_experts_implementation` once `FunctionalBatchedMMExpertsTarget`
@@ -758,22 +864,10 @@ def get_model(
             # VLM wrapper, not registered under AutoModelForCausalLM.
             model = AutoModelForImageTextToText.from_pretrained(ckpt_path, **load_kwargs)  # type: ignore[no-untyped-call]
         elif config.model_type == "glm5_next":
-            fp8_kwargs = {}
-            checkpoint_quant_config = getattr(config, "quantization_config", None) or {}
-            if not isinstance(checkpoint_quant_config, dict):
-                checkpoint_quant_config = checkpoint_quant_config.to_dict()
-            # Fused QuantFusedExperts.from_float reads gate_up_proj/down_proj as plain weights and
-            # ignores *_scale_inv, so FP8 must be dequantized first. The unfused path keeps FP8
-            # (QuarkFP8Experts) so we do not inflate resident memory or rewrite dense FP8 MLPs.
-            if QUARK_FUSED_MOE_ALGO and checkpoint_quant_config.get("quant_method") == "fp8":
-                fp8_kwargs["quantization_config"] = FineGrainedFP8Config(
-                    dequantize=True,
-                    weight_block_size=tuple(checkpoint_quant_config.get("weight_block_size") or (128, 128)),
-                )
+            # FP8 experts stay FP8 here; preprocess_for_quantization dequantizes them when it packs them.
             model = AutoModelForImageTextToText.from_pretrained(
                 ckpt_path,
                 experts_implementation="eager",
-                **fp8_kwargs,
                 **load_kwargs,
             )  # type: ignore[no-untyped-call]
         elif config.model_type == "qwen3_vl_moe":

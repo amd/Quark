@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -214,6 +215,12 @@ class _Elsewhere:
     """The other host, to check against."""
 
     name = _ELSEWHERE
+
+
+def test_a_run_stops_on_sigterm_everywhere_and_on_sighup_where_there_is_one():
+    # QUARK-1764: a closed terminal or a dropped SSH session sends SIGHUP; Windows has none.
+    stops = {signum.name for signum in Host.current().stop_signals}
+    assert stops == ({"SIGTERM", "SIGHUP"} if hasattr(signal, "SIGHUP") else {"SIGTERM"})
 
 
 def test_this_host_is_one_a_part_can_name():

@@ -9,8 +9,18 @@ hardware data in the packet are program-owned facts.
 
 Schema version 2 preserves every native kernel call and its duration separately
 in packet.json. The prompt shows a compact invocation index, without per-call
-durations. Its rows record kernel, geometry, native workload fields, annotation
+durations. Its rows record kernel, geometry, fixed workload fields, annotation
 contexts and per-step ordinals. This is a display index, not timing aggregation.
+
+`per_call_workload_fields` lists numeric inputs available on every call in a row.
+Use these names in workload expressions; the program substitutes each call's
+recorded values. Do not freeze a changing field at one step's value.
+`total_sequence_length` sums request lengths; `min_sequence_length` and
+`max_sequence_length` record the minimum and maximum. `model_max_sequence_length` is the
+configured model limit. Individual `sequence_lengths` remain in packet.json
+and are not scalar expression inputs. If costs or dispatch require individual
+lengths that cannot be expressed with the supplied inputs, return unsupported
+instead of guessing the length distribution.
 
 First follow the model forward and backend dispatch to associate those calls
 with their execution configurations. For each modeled region provide a
@@ -105,6 +115,8 @@ If necessary, request available sources using
 `{"status":"need_sources","paths":["exact catalog path", ...]}`. Files are
 read by the caller from the source catalog. Do not request traces, benchmark
 logs, historical predictions or target measurements as source evidence.
+The prompt catalog is a directory tree; `.` lists files in the current directory.
+Join directory keys and a file name to request an exact catalog path.
 
 If dispatch, operands, work quantities or required capacity cannot be
 established, return `{"status":"unsupported","reason":"specific gap"}`.

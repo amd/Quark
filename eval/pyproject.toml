@@ -7,7 +7,7 @@ name = "quark-eval"
 dynamic = ["version"]
 description = "Quark-branded, vendor-neutral evaluation broker that dispatches benchmark requests to pluggable evaluation backends (lm-eval-harness, NeMo Evaluator)."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = "MIT"
 authors = [{ name = "AMD Quark" }]
 keywords = ["evaluation", "benchmarks", "llm", "lm-eval", "nemo", "broker"]
@@ -15,7 +15,6 @@ dependencies = [
     "click>=8.0",
     "pyyaml>=6.0",
     "pydantic>=2.7",  # use_attribute_docstrings
-    "tomli>=1.1; python_version < '3.11'",  # reads backend uv.lock files
     "uv>=0.12",   # builds each backend's own venv; no separate install needed
 ]
 
@@ -35,23 +34,24 @@ dev = [
 quark-eval = "quark_eval.cli:cli"
 
 # Version is derived from the latest git tag (hatch-vcs → setuptools-scm), never written into a
-# source file. The release workflow only pushes a `vX.Y.Z` tag — it never commits to main — so the
-# build works with branch protection / a merge queue. A clean checkout at tag vX.Y.Z builds X.Y.Z;
-# commits past the tag build a PEP 440 dev version. Override with SETUPTOOLS_SCM_PRETEND_VERSION
-# (the nightly job does this to stamp a dated `.devYYYYMMDD` wheel).
+# source file. The release workflow only pushes a `quark-eval-vX.Y.Z` tag — it never commits to main —
+# so the build works with branch protection / a merge queue. A clean checkout at tag quark-eval-vX.Y.Z
+# builds X.Y.Z; commits past the tag build a PEP 440 dev version. Override with
+# SETUPTOOLS_SCM_PRETEND_VERSION (the nightly job does this to stamp a dated `.devYYYYMMDD` wheel).
 [tool.hatch.version]
 source = "vcs"
-# Limit `git describe` to release tags `vX.Y.Z` and exclude the immutable `nightly-*` tags the
-# nightly workflow pushes — otherwise, once any nightly tag exists, git describe picks the closest
-# one (an already-.dev version setuptools-scm can't bump, which hard-fails a plain `pip install .`).
-raw-options = { git_describe_command = "git describe --dirty --tags --long --match v[0-9]* --exclude nightly-*" }
+# Only quark-eval's own release tags `quark-eval-vX.Y.Z` are versions (TAG_PREFIX in
+# scripts/compute_version.py). The `vX.Y.Z` and `nightly-*` tags here are Quark's, at the commits Quark
+# ships, and the nightly workflow's `quark-eval-nightly-*` tags carry an already-.dev version
+# setuptools-scm can't bump (a plain `pip install .` would hard-fail on one).
+raw-options = { git_describe_command = "git describe --dirty --tags --long --match quark-eval-v[0-9]*", tag_regex = "^quark-eval-v(?P<version>[0-9]+\\.[0-9]+\\.[0-9]+)$" }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/quark_eval"]
 
 [tool.ruff]
 line-length = 120
-target-version = "py310"
+target-version = "py311"
 
 [tool.ruff.lint]
 select = ["B", "C", "E", "F", "G", "I", "SIM", "UP", "W"]
@@ -70,6 +70,12 @@ plugins = ["pydantic.mypy"]
 module = ["onnxruntime", "quark_hip_ep", "quark_hip_ep.*"]
 ignore_missing_imports = true
 
+# Imported only by code a backend's own interpreter runs (backends/swebench/_steps.py); they
+# are installed in that backend's venv, not in quark-eval's.
+[[tool.mypy.overrides]]
+module = ["docker", "docker.*", "huggingface_hub", "huggingface_hub.*", "swebench", "swebench.*"]
+ignore_missing_imports = true
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = ["--strict-markers", "--strict-config", "-ra"]
@@ -86,9 +92,9 @@ plugins.md034.enabled = false              # bare URLs allowed
 plugins.md041.enabled = false              # first line need not be a top-level heading
 extensions.front-matter.enabled = true     # agent skills (skills/) start with YAML front matter
 
-# git-cliff: the release workflow (.github/workflows/release.yml) renders the commit range since the
-# last tag into Markdown grouped by Conventional-Commit type; scripts/ai_highlights.py optionally
-# prepends an AI "Highlights" block. git-cliff is a static binary fetched in CI, never a runtime
+# git-cliff: relkit's build_notes stage (release/policy.yaml) renders the commit range since the last
+# release into Markdown grouped by Conventional-Commit type, with this table, and prepends an AI
+# "Highlights" block when configured. git-cliff is installed with relkit in CI, never a runtime
 # dependency. Section order borrows PyTorch's release notes: Breaking Changes, then Deprecations, then
 # the change groups, then Community Contributions. Commit conventions: CONTRIBUTING "Releases & versioning".
 [tool.git-cliff.changelog]
@@ -194,6 +200,6 @@ commit_parsers = [
 ]
 protect_breaking_commits = true
 filter_commits = false
-tag_pattern = "v[0-9]*"
+tag_pattern = "quark-eval-v[0-9]*"
 topo_order = false
 sort_commits = "newest"

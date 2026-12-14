@@ -17,11 +17,11 @@ services:
       args: ["--max-model-len", "8192", "--seed", "0", "--gpu-memory-utilization", "0.05", "--enforce-eager"]
     runtime:
       kind: subprocess
-      env:
-        ${GPU_VAR}: "${GPUS}"   # HIP_ or CUDA_VISIBLE_DEVICES, the machine's
+      gpus: ${GPUS}             # [QUARK_EVAL_E2E_GPUS], on ROCm and NVIDIA alike
 output_dir: ${OUT}
 workloads:
   - backend: lm-eval
+    runtime: { kind: subprocess }
     service: main
     tasks: [gsm8k]
     args:

@@ -60,7 +60,7 @@ the user, so the ambiguity travels with the facts instead of being silently drop
 ### OS and Python
 
 - OS family and version (Linux distro, Windows version, WSL)
-- Python version — Quark requires `>=3.11, <3.14`
+- Python version — Quark requires `>=3.11, <3.15`
 - Whether running inside conda/venv/virtualenv, and the environment name
 - Container state: Docker, Podman, or bare metal
 
@@ -137,7 +137,7 @@ environment; it is not permission to install the missing utility.
 - If a detection command cannot run (for example no permission for `nvidia-smi`), report exactly
   which signal is blocked and suggest the smallest manual check: "Run `nvidia-smi` in a terminal
   with GPU access and paste the output."
-- If the Python version is outside `3.11`–`3.13`, flag it immediately — Quark will not work there.
+- If the Python version is outside `3.11`–`3.14`, flag it immediately — Quark will not work there.
 - If no accelerator evidence is found at all, report `unknown` and ask whether the user intends a
   CPU-only setup; do not record `cpu` on their behalf.
 

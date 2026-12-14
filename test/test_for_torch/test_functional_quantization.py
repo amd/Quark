@@ -22,6 +22,7 @@ import quark.torch.utils.llm.model_preparation as model_preparation
 from quark.common.utils.import_utils import export_for_training
 from quark.common.utils.testing_utils import skip_if_no_gpu, torch_device
 from quark.torch import LLMTemplate, ModelQuantizer, export_safetensors
+from quark.torch.export.utils import _checkpoint_names_to_module_names, _import_conversions
 from quark.torch.quantization.config.config import (
     Int8PerChannelSpec,
     Int8PerGroupSpec,
@@ -765,7 +766,12 @@ def test_moe_functional_quantization_export_matches_legacy(
         return tensors
 
     functional_tensors = exported_tensors(functional_dir)
-    legacy_tensors = exported_tensors(legacy_dir)
+    # The legacy export writes the checkpoint names (``block_sparse_moe.experts.{i}.w1``); the functional
+    # one keeps module names, so the legacy tensors are compared under the names import gives them.
+    base_names = {name for name, _ in base_model.named_modules() if name} | set(base_model.state_dict())
+    legacy_tensors = _checkpoint_names_to_module_names(
+        exported_tensors(legacy_dir), _import_conversions(base_model), base_names
+    )
 
     def assert_exported_tensor_equal(name: str, actual: torch.Tensor, expected: torch.Tensor) -> None:
         # Transformers evaluates a fused Mixtral expert projection as one GEMM:

@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: MIT
 #
 """Config-driven entry point: YAML recipe + CLI dotlist overrides (``--base_model`` aliases
-``model.target_model_path``). EAGLE-3 by default; ``method: dspark`` and ``method: dflash2`` recipes use TorchSpec only.
+``model.target_model_path``). EAGLE-3 by default; ``method: eagle4``, ``method: dspark`` and ``method: dflash2``
+recipes use TorchSpec only.
 """
 
 from __future__ import annotations
@@ -262,14 +263,18 @@ def _run_native_from_config(cfg: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+# EAGLE methods share the EAGLE-3 recipe path; an EAGLE-4 recipe selects its draft through execution.runner_profile.
+_EAGLE_METHODS: tuple[str, ...] = ("eagle3", "eagle4")
+
+
 def _recipe_method(cfg: dict[str, Any]) -> str:
     """The recipe's method; a recipe without one is an EAGLE-3 recipe."""
     method = cfg.get("method")
     if method is None:
         return "eagle3"
-    if method == "eagle3" or method in DFLASH_FAMILY_METHODS:
+    if method in _EAGLE_METHODS or method in DFLASH_FAMILY_METHODS:
         return str(method)
-    known = ", ".join(repr(name) for name in ("eagle3", *DFLASH_FAMILY_METHODS))
+    known = ", ".join(repr(name) for name in (*_EAGLE_METHODS, *DFLASH_FAMILY_METHODS))
     raise ValueError(f"unknown method={method!r}; expected one of {known}.")
 
 
@@ -301,6 +306,11 @@ def run_from_config(cfg: dict[str, Any]) -> dict[str, Any]:
 
         return run_torchspec_from_config(cfg)
     if backend == "native":
+        if method != "eagle3":
+            raise ValueError(
+                f"method={method!r} is not supported by execution.backend=native, which trains EAGLE-3 drafts only. "
+                f"{method} runs with execution.backend=torchspec, e.g. --config recipes/eagle4_qwen3_5_4b.yaml."
+            )
         return _run_native_from_config(cfg)
     raise ValueError(f"unknown execution.backend={backend!r}; expected 'torchspec' or 'native'.")
 

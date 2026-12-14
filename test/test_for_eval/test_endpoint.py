@@ -14,7 +14,7 @@ from quark_eval.backends.evalscope import EvalScopeBackend
 from quark_eval.backends.lmeval import LmEvalBackend
 from quark_eval.backends.nemo import NemoBackend
 from quark_eval.config import EvalRequest
-from quark_eval.endpoint import InProcessEndpoint, ServedEndpoint, ServerNotUp
+from quark_eval.endpoint import InProcessEndpoint, LiteLLM, ServedEndpoint, ServerNotUp
 from quark_eval.orchestrator import RunOrchestrator
 from quark_eval.planning import Plan
 
@@ -36,14 +36,14 @@ def _cache(monkeypatch, tmp_path):
 
 def _request(service, backend="echo", tasks=("t",), args=None):
     services = {} if service is None else {"m": service}
-    workload = {"backend": backend, "tasks": list(tasks), "args": args or {}}
+    workload = {"runtime": {"kind": "subprocess"}, "backend": backend, "tasks": list(tasks), "args": args or {}}
     return EvalRequest.model_validate({"services": services, "workloads": [workload]})
 
 
 def test_an_api_service_is_reached_at_its_configured_url():
     request = _request(API)
     endpoint = request.endpoint_for(request.workloads[0])
-    assert endpoint == ServedEndpoint(url="http://api:8000/v1", model="M", api_key="sk-secret")
+    assert endpoint == ServedEndpoint(url="http://api:8000/v1", model="M", api_key="sk-secret", engine="api")
     assert "sk-secret" not in repr(endpoint)
 
 
@@ -153,3 +153,42 @@ def test_the_plan_shows_where_each_model_is():
     assert Plan.where(launched, launched.workloads[0]) == "a vllm server quark-eval launches"
     live = launched.with_endpoints({"m": LIVE})
     assert Plan.where(live, live.workloads[0]) == "http://127.0.0.1:41234/v1"
+
+
+@pytest.mark.parametrize(
+    ("url", "base"),
+    [
+        ("http://h:8000/v1", "http://h:8000/v1"),
+        ("http://h:8000/v1/", "http://h:8000/v1"),
+        ("http://h:8000/v1/chat/completions", "http://h:8000/v1"),
+        ("http://h:8000/v1/completions/", "http://h:8000/v1"),
+        ("http://h:8000/v1/responses", "http://h:8000/v1"),
+    ],
+)
+def test_the_base_is_the_url_without_its_route(url, base):
+    assert ServedEndpoint(url=url).base == base
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "model", "key_env"),
+    [
+        # An api service: a server of unknown kind, so the plain OpenAI-compatible client.
+        (ServedEndpoint(url="http://h/v1", model="m", engine="api"), "openai/m", "OPENAI_API_KEY"),
+        # A vLLM server quark-eval launches: litellm's vLLM provider.
+        (ServedEndpoint(url="http://h/v1", model="m", engine="vllm"), "hosted_vllm/m", "HOSTED_VLLM_API_KEY"),
+        (ServedEndpoint(url="http://h/v1", model="m", engine="sglang"), "openai/m", "OPENAI_API_KEY"),
+        # engine.source wins, whatever serves the model.
+        (ServedEndpoint(url="http://h/v1", model="m", source="hosted_vllm", engine="api"), "hosted_vllm/m", None),
+        (ServedEndpoint(url="http://h/v1", model="m", source="openai", engine="vllm"), "openai/m", None),
+        (ServedEndpoint(url="http://h/v1", model="m", source="nvidia-nim"), "nvidia-nim/m", "NVIDIA_NIM_API_KEY"),
+    ],
+)
+def test_litellm_names_the_model_by_one_rule(endpoint, model, key_env):
+    litellm = LiteLLM(endpoint)
+    assert litellm.model == model and litellm.api_base == "http://h/v1"
+    assert key_env is None or litellm.key_env == key_env
+
+
+def test_an_api_services_endpoint_says_it_is_one():
+    # A launched server's endpoint carries its engine.type too (the docker and SGLang runtime tests).
+    assert _request(API).endpoint_for(_request(API).workloads[0]).engine == "api"

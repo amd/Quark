@@ -461,7 +461,7 @@ class TimmCalibrationDataReader(CalibrationDataReader):
         self.count += 1
         return {self.input_name: array}
 
-    def reset_iter(self) -> None:
+    def rewind(self) -> None:
         """Reset the reader to iterate again from the beginning."""
         self.count = 0
         self._image_index = 0

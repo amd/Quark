@@ -233,7 +233,6 @@ class TorchLLM_PTQ_CLI(base_cli.BaseQuarkCLICommand):
         model, model_dtype = get_model(
             args.model_dir, "auto", device, True, args.multi_device, trust_remote_code=trust_remote_code
         )
-        preprocess_for_quantization(model)
 
         model_type = model.config.model_type if hasattr(model.config, "model_type") else model.config.architectures[0]
 
@@ -283,6 +282,7 @@ class TorchLLM_PTQ_CLI(base_cli.BaseQuarkCLICommand):
             layer_config=layer_config,
             exclude_layers=args.exclude_layers,
         )
+        preprocess_for_quantization(model, quant_config=quant_config)
 
         # 4-3. In-place replacement of model modules with quantized versions.
         quantizer = ModelQuantizer(quant_config, args.multi_device)

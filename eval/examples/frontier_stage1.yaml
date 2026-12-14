@@ -1,0 +1,210 @@
+# The Stage 1 frontier metrics in one run: GPQA Diamond, AIME26, MMLU-Pro, SciCode-Verified, IFBench, AA-LCR and
+# MMMU-Pro (standard and vision) through EvalScope, against one vLLM server quark-eval starts and stops itself. One
+# result file, <output_dir>/quark_eval_result.yaml, with one run per benchmark. See
+# docs/source/evalscope.md#stage-1-frontier-preset.
+#
+#   quark-eval run --config examples/frontier_stage1.yaml --dry-run   # the server and the eight evalscope commands
+#   quark-eval run --config examples/frontier_stage1.yaml
+#
+# Change the lines marked CHANGE: the model, the name it is served under, and the parallelism (with the GPUs
+# it uses). The workloads are the per-benchmark examples' (examples/evalscope_<task>.yaml), the eval team's
+# protocol; a test keeps them equal. Each benchmark is its own workload, since EvalScope takes its repeats,
+# sampling and dataset hub per run, not per benchmark.
+# MMLU-Pro is Stage 1's metric for a text-only model, MMMU-Pro for a vision model: drop the workloads that do not
+# apply to the served model (MMMU-Pro needs image input, so serve without --language-model-only).
+# Needs: Docker (the server's container, and SciCode-Verified's grading sandboxes on the same daemon), network
+# access to ModelScope, Hugging Face, Docker Hub and PyPI, and for AA-LCR's judge (gpt-5.6-luna on the AMD LLM
+# gateway) a local forwarder on 127.0.0.1:18300, started before the run (docs/source/evalscope.md#aa-lcr).
+api_version: quark-eval/v1
+
+services:
+  model:
+    engine:
+      type: vllm
+      model: amd/MiniMax-M3.1-Flash-Quark-MXFP4   # CHANGE: an HF id (from the shared HF cache) or a local directory
+      served_model_name: MiniMax-M3.1-Flash       # CHANGE: the name the workloads send, sent as evalscope --model
+      startup_timeout: 3600                       # seconds to load the weights and answer
+      args:
+        - --tensor-parallel-size
+        - "8"                                     # CHANGE: parallelism, as many GPUs as runtime.env lists
+        # No --max-model-len, as in the eval team's runs: the model's own context (1,048,576 tokens for
+        # MiniMax-M3.1-Flash) holds AA-LCR's longest prompts plus the 200,000-token budget.
+        # EvalScope reads the answer from the reply text: serve the model with ITS reasoning parser (the model
+        # card's or the vLLM recipe's), or a draft answer in the trace can be scored. Add the recipe's other flags.
+        - --reasoning-parser
+        - minimax_m3
+    runtime:
+      kind: docker
+      # The image provides vLLM. For a reproducible run, name it by digest: rocm/vllm@sha256:<digest>
+      image: rocm/vllm:rocm10.1.0_ubuntu24.04_py3.14-pytorch_2.13.0_vllm-0.29.0
+      gpus: [0, 1, 2, 3, 4, 5, 6, 7]   # CHANGE with the parallelism, on ROCm and NVIDIA alike
+      shm_size: 16g
+
+output_dir: ./results/frontier_stage1
+
+workloads:
+  # examples/evalscope_gpqa_diamond.yaml
+  - backend: evalscope
+    runtime: { kind: subprocess }
+    id: gpqa_diamond
+    service: model
+    tasks: [gpqa_diamond]
+    args:
+      repeats: 8             # mean@8
+      eval-batch-size: 32    # lower it if the server queues or preempts requests
+      generation-config:     # the model card's sampling: replace temperature / top_p with the served model's
+        temperature: 1.0
+        top_p: 0.95
+        max_tokens: 200000
+        timeout: 7200        # seconds per request
+        stream: true
+
+  # examples/evalscope_aime26.yaml
+  - backend: evalscope
+    runtime: { kind: subprocess }
+    id: aime26
+    service: model
+    tasks: [aime26]
+    args:
+      repeats: 16            # mean@16
+      eval-batch-size: 32
+      generation-config:
+        temperature: 1.0
+        top_p: 0.95
+        max_tokens: 200000
+        timeout: 7200
+        stream: true
+
+  # examples/evalscope_mmlu_pro.yaml: Stage 1's metric for a text-only model, in place of MMMU Pro
+  - backend: evalscope
+    runtime: { kind: subprocess }
+    id: mmlu_pro
+    service: model
+    tasks: [mmlu_pro]
+    args:
+      repeats: 1
+      eval-batch-size: 128
+      generation-config:
+        temperature: 1.0
+        top_p: 0.95
+        max_tokens: 200000
+        timeout: 7200
+        stream: true
+
+  # examples/evalscope_scicode_verified.yaml: graded by unit tests in Docker sandboxes (the grading image is built
+  # on the first run, 5 to 10 minutes); scicode_verified is in the pinned EvalScope commit, not in a release
+  - backend: evalscope
+    runtime: { kind: subprocess }
+    id: scicode_verified
+    service: model
+    tasks: [scicode_verified]
+    args:
+      dataset-hub: huggingface   # the only hub with the dataset; EvalScope forces it, this makes the result's pin say so
+      repeats: 8             # mean@8
+      eval-batch-size: 128   # problems in flight; each step is graded in a sandbox, see pool_size below
+      dataset-args:          # benchmark options go under extra_params; a key outside it is silently ignored
+        scicode_verified:
+          extra_params:
+            provide_background: true
+            prompt_mode: official
+            grading_envs: "or"   # pass if the step passes in the 2024 or the 2025 environment
+      generation-config:     # temperature 0.0: the eval team's SciCode runs are greedy
+        temperature: 0.0
+        top_p: 0.95
+        max_tokens: 200000
+        timeout: 7200
+        stream: true
+      sandbox:               # EvalScope's --sandbox: each step is graded in a Docker container, network off
+        enabled: true
+        engine: docker
+        pool_size: 128
+        default_config:
+          network_enabled: false
+
+  # examples/evalscope_ifbench.yaml: not leaderboard-comparable (the port can read up to ~0.3 points below the
+  # official checker)
+  - backend: evalscope
+    runtime: { kind: subprocess }
+    id: ifbench
+    service: model
+    tasks: [ifbench]
+    args:
+      dataset-hub: huggingface
+      dataset-args:
+        ifbench: { primary_metric: prompt_level_loose }   # EvalScope's own headline is prompt_level_strict
+      repeats: 5             # mean@5
+      eval-batch-size: 32
+      generation-config:
+        temperature: 1.0
+        top_p: 0.95
+        max_tokens: 200000
+        timeout: 7200
+        stream: true
+
+  # examples/evalscope_aa_lcr.yaml: judged by gpt-5.6-luna through the local forwarder on 127.0.0.1:18300
+  - backend: evalscope
+    runtime: { kind: subprocess }
+    id: aa_lcr
+    service: model
+    tasks: [aa_lcr]
+    args:
+      dataset-hub: huggingface
+      dataset-args:
+        aa_lcr: { hf_dataset_revision: 9a77ef56b717057ade24ceab4d273712a0b4f19e }   # AA-LCR v1.1
+      repeats: 16            # mean@16
+      eval-batch-size: 64    # long prompts: lower it if the server's KV cache preempts requests
+      generation-config:
+        temperature: 1.0
+        top_p: 0.95
+        max_tokens: 200000
+        timeout: 43200
+        stream: true
+      judge:                 # EvalScope's --judge; the forwarder adds the gateway's key, so no api_key_env here
+        strategy: llm        # every answer goes to the judge
+        models:
+          - model_id: gpt-5.6-luna
+            api_url: http://127.0.0.1:18300/v1
+            generation_config: { reasoning_effort: medium, max_completion_tokens: 4096, timeout: 7200 }
+
+  # examples/evalscope_mmmu_pro_standard.yaml: Stage 1's metric for a vision model, the questions' images given
+  # beside their text
+  - backend: evalscope
+    runtime: { kind: subprocess }
+    id: mmmu_pro_standard
+    service: model
+    tasks: [mmmu_pro]
+    args:
+      dataset-hub: huggingface
+      dataset-args:
+        mmmu_pro:
+          extra_params:
+            dataset_format: standard (10 options)
+      repeats: 1
+      eval-batch-size: 64
+      generation-config:
+        temperature: 1.0
+        top_p: 0.95
+        max_tokens: 200000
+        timeout: 7200
+        stream: true
+
+  # examples/evalscope_mmmu_pro_vision.yaml: the same questions, each rendered into one image with its options
+  - backend: evalscope
+    runtime: { kind: subprocess }
+    id: mmmu_pro_vision
+    service: model
+    tasks: [mmmu_pro]
+    args:
+      dataset-hub: huggingface
+      dataset-args:
+        mmmu_pro:
+          extra_params:
+            dataset_format: vision
+      repeats: 1
+      eval-batch-size: 64
+      generation-config:
+        temperature: 1.0
+        top_p: 0.95
+        max_tokens: 200000
+        timeout: 7200
+        stream: true

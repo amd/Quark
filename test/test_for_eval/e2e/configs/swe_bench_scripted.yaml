@@ -1,0 +1,24 @@
+# mini-swe-agent against a scripted OpenAI-compatible server (tests/e2e/scripted_openai_server.py,
+# CPU only, no weights), which answers its first call with the instance's reference patch as a
+# bash tool call that applies it and submits. The official harness then grades that patch, so the
+# whole chain (the agent's endpoint, key and tool calls, its patch, the grade) is checked with a
+# known answer: the instance is resolved. The test starts the server and fills in URL; each URL
+# form the backend accepts runs in turn.
+api_version: quark-eval/v1
+services:
+  main:
+    engine: { type: api, url: "${URL}", id: scripted }
+output_dir: ${OUT}
+workloads:
+  - backend: swe-bench
+    runtime: { kind: subprocess }
+    service: main
+    tasks: [lite]
+    args:
+      instance: [pytest-dev__pytest-5227]
+      workers: 1
+      config:
+        - swebench.yaml
+        - agent.step_limit=3                # one call submits; the rest is room for a retry
+        - model.model_kwargs.temperature=0.0
+      eval: { workers: 1 }

@@ -32,16 +32,16 @@ If the Dataset format is a list of dictionaries or a list of tensors:
 Dataloader with Dict[str, torch.Tensor]
 ---------------------------------------
 
-If the Dataset format is a dictionary, you should define the function `collate_fn`, for example:
+If each sample of the Dataset is a dictionary of lists, as in a tokenized Hugging Face dataset, you should define the function ``collate_fn`` to build each batch as a dictionary of tensors, for example:
 
 .. code-block:: python
 
-   def my_collate_fn(blocks: List[Dict[str, List[List[str]]]]) -> Dict[str, torch.Tensor]:
+   device = "cuda" if torch.cuda.is_available() else "cpu"
+
+   def my_collate_fn(blocks: list[dict[str, list[int]]]) -> dict[str, torch.Tensor]:
        data_batch = {}
-       data_batch["input_ids"] = torch.Tensor([block["input_ids"] for block in blocks])
-       if device:
-           data_batch["input_ids"] = data_batch["input_ids"].to(device)
+       data_batch["input_ids"] = torch.tensor([block["input_ids"] for block in blocks]).to(device)
        return data_batch
 
-   input_dict = {'input_ids': torch.rand(128, 128)}
-   calib_dataloader = DataLoader(input_dict, batch_size=4, collate_fn=my_collate_fn)
+   input_samples = [{'input_ids': torch.randint(0, 1000, (128,)).tolist()} for _ in range(128)]
+   calib_dataloader = DataLoader(input_samples, batch_size=4, collate_fn=my_collate_fn)

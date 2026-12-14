@@ -1,0 +1,29 @@
+{
+    "schema_version": 1,
+    "created_at": "2026-11-04T12:00:00Z",
+    "pier": {
+        "version": "0.3.1",
+        "git_commit_hash": "b26211ed2bbee6d145f6b8c5b80e39f18b296f08",
+        "is_editable": false
+    },
+    "n_concurrent_trials": 32,
+    "retry": {"max_retries": 2},
+    "trials": [
+        {
+            "task": {
+                "name": "datacurve/abs-module-cache-flags",
+                "type": "local",
+                "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                "path": "/data/deep-swe/tasks/abs-module-cache-flags"
+            }
+        },
+        {
+            "task": {
+                "name": "datacurve/abs-stepped-slices",
+                "type": "local",
+                "digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+                "path": "/data/deep-swe/tasks/abs-stepped-slices"
+            }
+        }
+    ]
+}

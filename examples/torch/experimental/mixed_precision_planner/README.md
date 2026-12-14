@@ -16,7 +16,7 @@ Supported:
   - Other MoE models and Qwen3-Next are not supported yet.
 - Schemes: `native`, `fp8`, `ptpc_fp8`, `mxfp4_fp8`, `mxfp4`, `mxfp8_e4m3`.
 - Sensitivity: output-Fisher (default in the examples), Weight-MSE and logit-KL.
-- Search: fixed-budget `PuLP`/CBC Top-K.
+- Search: fixed-budget Top-K with the HiGHS solver in SciPy (`scipy.optimize.milp`).
 - Plan selection: gated by PPL, KL and GSM8K.
 
 ## Directory layout
@@ -66,13 +66,13 @@ be recorded:
 
 ```bash
 cd /path/to/workspace/Quark
-pip install --user --no-build-isolation -e . "pulp>=3.3,<4" accelerate --config-settings editable_mode=compat
+pip install --user --no-build-isolation -e . accelerate --config-settings editable_mode=compat
 ```
 
 - `--user` installs into `HOME`, because the image's `site-packages` is not writable. `editable_mode=compat` puts the
   checkout ahead of the Quark that the image ships; the default editable mode would still import the image's copy.
   The warning that vLLM requires a different `amd-quark` version is expected.
-- The planner only needs `pulp` and `accelerate` on top of Quark's base dependencies. Do not install the `[cli]` extra
+- The planner only needs `accelerate` on top of Quark's base dependencies. Do not install the `[cli]` extra
   into a vLLM image: it pulls in `opencv-python`, which overwrites the image's `opencv-python-headless` and makes vLLM
   fail to start (`libGL.so.1: cannot open shared object file`).
 

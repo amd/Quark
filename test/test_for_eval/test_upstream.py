@@ -43,7 +43,7 @@ from quark_eval.upstream import (
 from quark_eval.upstream_probe import PROBES
 
 CHECK = os.environ.get("QUARK_EVAL_CHECK_UPSTREAM") == "1"
-BACKENDS = ["lm-eval", "bfcl", "nemo"]
+BACKENDS = ["lm-eval", "bfcl", "nemo", "harbor", "pier", "swe-bench"]
 
 
 # ---- compare ---------------------------------------------------------------------------
@@ -115,6 +115,21 @@ def test_schemas_walks_every_nested_section_once():
     assert names == ["NemoArgs", "NemoServices", "NemoModelService", "NemoGeneration", "NemoBenchmark", "NemoOutput"]
 
 
+class _Section(NativeSchema):
+    """A schema the parent's validator applies to values that are not fields of their own."""
+
+    step_limit: int | None = None
+
+
+class _WithSections(NativeSchema):
+    entries: list[str] | None = None
+    sections: ClassVar[tuple[type[NativeSchema], ...]] = (_Section, _Section)
+
+
+def test_schemas_walks_the_sections_a_schema_lists():
+    assert [s.__name__ for s in schemas(_WithSections)] == ["_WithSections", "_Section"]
+
+
 def test_every_builtin_backend_with_args_declares_its_upstream():
     for name in [*BACKENDS, "echo"]:
         schema = BackendRegistry().resolve(name).args_model
@@ -133,7 +148,7 @@ class _Undeclared(BackendAdapter):
     args_model = _Args
 
     def capabilities(self) -> Capabilities:
-        return Capabilities()
+        return Capabilities(creates_containers=False)
 
     def build_invocation(self, request, wl, workdir):  # pragma: no cover
         raise AssertionError

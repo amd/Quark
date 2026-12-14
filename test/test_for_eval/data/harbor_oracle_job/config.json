@@ -1,0 +1,23 @@
+{
+    "job_name": "harbor",
+    "n_concurrent_trials": 1,
+    "agents": [
+        {
+            "name": "oracle",
+            "model_name": "hosted_vllm/tiny",
+            "env": {
+                "OPENAI_BASE_URL": "http://unused/v1",
+                "OPENAI_API_BASE": "http://unused/v1",
+                "HOSTED_VLLM_API_BASE": "http://unused/v1",
+                "HOSTED_VLLM_API_KEY": "****",
+                "OPENAI_API_KEY": "****",
+                "MSWEA_API_KEY": "****"
+            }
+        }
+    ],
+    "datasets": [
+        {
+            "path": "/repo/tests/e2e/harbor_dataset"
+        }
+    ]
+}

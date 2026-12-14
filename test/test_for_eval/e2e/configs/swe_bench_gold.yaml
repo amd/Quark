@@ -1,0 +1,12 @@
+# SWE-bench without a model: the harness grades the reference patch of one Lite instance
+# (eval.gold), so the case can assert the score: the reference patch resolves its instance.
+# eval.gold leaves the agent out, so there is no service.
+api_version: quark-eval/v1
+output_dir: ${OUT}
+workloads:
+  - backend: swe-bench
+    runtime: { kind: subprocess }
+    tasks: [lite]
+    args:
+      instance: [pytest-dev__pytest-5227]
+      eval: { gold: true, workers: 1 }

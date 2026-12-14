@@ -95,12 +95,13 @@ def direct_api_call(
     try:
         client = _get_client()
         sent = True
-        resp = client.messages.create(
+        with client.messages.stream(
             model=model or config.decision_model(),
             max_tokens=max_tokens,
             system=[{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
             messages=[{"role": "user", "content": user}],
-        )
+        ) as stream:
+            resp = stream.get_final_message()
         if usage:
             try:
                 record = anthropic_usage(
@@ -115,7 +116,7 @@ def direct_api_call(
             except Exception as error:  # noqa: BLE001 - accounting must preserve the decision result
                 logger.warning("[%s] Cannot normalize LLM usage: %s", tag, error)
         _throttle.record(tag, round_id)
-        return resp.content[0].text if resp.content else default
+        return "".join(getattr(block, "text", "") for block in resp.content) or default
     except Exception as e:
         logger.warning("[%s] LLM call failed: %s", tag, e)
         return default

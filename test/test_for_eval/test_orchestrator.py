@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
 import subprocess
 import sys
 import warnings
@@ -15,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from quark_eval.backend import BackendAdapter, Capabilities, EnvSpec, Invocation, Phase
-from quark_eval.config import EvalRequest, engines
+from quark_eval.config import ContainersConfig, EvalRequest, engines
 from quark_eval.docker_runtime import DockerRuntime
 from quark_eval.envs import override_var
 from quark_eval.errors import (
@@ -66,7 +67,7 @@ class _FakeBackend(BackendAdapter):
         return EnvSpec(python=Path(sys.executable))
 
     def capabilities(self):
-        return Capabilities(needs_url=self._needs_url)
+        return Capabilities(creates_containers=False, needs_url=self._needs_url)
 
     def build_invocation(self, request, wl, workdir):
         argv = [sys.executable, "-c", self._snippet]
@@ -89,7 +90,7 @@ def _request(backend_name, service, tmp_path):
         {
             "services": {"m": {"engine": {"type": "api", **service}}},
             "output_dir": str(tmp_path / "out"),
-            "workloads": [{"backend": backend_name, "service": "m", "tasks": ["t"]}],
+            "workloads": [{"runtime": {"kind": "subprocess"}, "backend": backend_name, "service": "m", "tasks": ["t"]}],
         }
     )
 
@@ -98,7 +99,10 @@ def test_needs_url_gate_fails_before_running(tmp_path):
     # Tier 1: broker pre-validates the one universal requirement, no subprocess spawned.
     be = _FakeBackend("needy", needs_url=True, snippet="raise SystemExit('should not run')")
     r = EvalRequest.model_validate(  # no service, hence no url
-        {"output_dir": str(tmp_path / "out"), "workloads": [{"backend": "needy", "tasks": ["t"]}]}
+        {
+            "output_dir": str(tmp_path / "out"),
+            "workloads": [{"runtime": {"kind": "subprocess"}, "backend": "needy", "tasks": ["t"]}],
+        }
     )
     with pytest.raises(ValueError, match="served endpoint"):
         _run(_registry(be), r)
@@ -109,7 +113,7 @@ def _in_process_request(backend_name, tmp_path):
         {
             "services": {"m": {"engine": {"type": "pytorch", "model": "/m"}}},
             "output_dir": str(tmp_path / "out"),
-            "workloads": [{"backend": backend_name, "service": "m", "tasks": ["t"]}],
+            "workloads": [{"runtime": {"kind": "subprocess"}, "backend": backend_name, "service": "m", "tasks": ["t"]}],
         }
     )
 
@@ -131,6 +135,27 @@ def test_needs_url_gate_passes_when_url_present(tmp_path):
     r = _request("needy", {"url": "http://h/v1"}, tmp_path)
     res = _run(_registry(be), r)
     assert res.runs[0].status == "completed"
+
+
+class _ContainerBackend(_FakeBackend):
+    """A backend that starts containers of its own (a sandbox, say), with or without the labels."""
+
+    def __init__(self, name, *, honors):
+        super().__init__(name, snippet="raise SystemExit('should not run')")
+        self._honors = honors
+
+    def capabilities(self):
+        return Capabilities(creates_containers=True, honors_container_labels=self._honors)
+
+
+def test_a_backend_whose_containers_would_miss_the_runs_labels_is_refused_on_a_dry_run(tmp_path):
+    r = _request("boxed", {"url": "http://h/v1"}, tmp_path)
+    r.containers = ContainersConfig(labels={"spur_job_id": "42"})
+    with pytest.raises(ConfigError, match="backend 'boxed' starts containers of its own without containers.labels"):
+        _plan(_registry(_ContainerBackend("boxed", honors=False)), r)
+    assert _plan(_registry(_ContainerBackend("boxed", honors=True)), r)
+    r.containers = None  # no labels: nothing for its containers to miss
+    assert _plan(_registry(_ContainerBackend("boxed", honors=False)), r)
 
 
 def test_backend_failure_relayed_verbatim_from_stderr_tail(tmp_path):
@@ -239,8 +264,8 @@ def test_a_backend_whose_env_cannot_be_built_fails_alone(tmp_path, make_venv):
             "services": {"m": {"engine": {"type": "api", "url": "http://h/v1"}}},
             "output_dir": str(tmp_path / "out"),
             "workloads": [
-                {"backend": "broken", "service": "m", "tasks": ["t"]},
-                {"backend": "fine", "service": "m", "tasks": ["t"]},
+                {"runtime": {"kind": "subprocess"}, "backend": "broken", "service": "m", "tasks": ["t"]},
+                {"runtime": {"kind": "subprocess"}, "backend": "fine", "service": "m", "tasks": ["t"]},
             ],
         }
     )
@@ -267,8 +292,8 @@ def test_an_os_error_while_preparing_a_backend_fails_it_alone(tmp_path):
             "services": {"m": {"engine": {"type": "api", "url": "http://h/v1"}}},
             "output_dir": str(tmp_path / "out"),
             "workloads": [
-                {"backend": "broken", "service": "m", "tasks": ["t"]},
-                {"backend": "fine", "service": "m", "tasks": ["t"]},
+                {"runtime": {"kind": "subprocess"}, "backend": "broken", "service": "m", "tasks": ["t"]},
+                {"runtime": {"kind": "subprocess"}, "backend": "fine", "service": "m", "tasks": ["t"]},
             ],
         }
     )
@@ -307,7 +332,7 @@ def test_sglang_on_a_subprocess_is_rejected_before_any_work_and_points_at_docker
     r = EvalRequest.model_validate(
         {
             "services": {"m": {"engine": {"type": "sglang", "model": "/m"}, "runtime": {"kind": "subprocess"}}},
-            "workloads": [{"backend": "needy", "service": "m", "tasks": ["t"]}],
+            "workloads": [{"runtime": {"kind": "subprocess"}, "backend": "needy", "service": "m", "tasks": ["t"]}],
             "output_dir": str(tmp_path),
         }
     )
@@ -330,7 +355,7 @@ def test_sglang_on_docker_is_planned_without_starting_anything(tmp_path):
                     "runtime": {"kind": "docker", "image": "lmsysorg/sglang"},
                 }
             },
-            "workloads": [{"backend": "needy", "service": "m", "tasks": ["t"]}],
+            "workloads": [{"runtime": {"kind": "subprocess"}, "backend": "needy", "service": "m", "tasks": ["t"]}],
             "output_dir": str(tmp_path),
         }
     )
@@ -352,7 +377,7 @@ def test_sglang_with_an_api_key_is_rejected_when_planning_not_when_starting(tmp_
                     "runtime": {"kind": "docker", "image": "lmsysorg/sglang"},
                 }
             },
-            "workloads": [{"backend": "needy", "service": "m", "tasks": ["t"]}],
+            "workloads": [{"runtime": {"kind": "subprocess"}, "backend": "needy", "service": "m", "tasks": ["t"]}],
             "output_dir": str(tmp_path),
         }
     )
@@ -363,7 +388,7 @@ def test_sglang_with_an_api_key_is_rejected_when_planning_not_when_starting(tmp_
 
 
 def _with_env(request, env):
-    request.workloads[0].env = env
+    request.workloads[0].runtime.env = env
     return request
 
 
@@ -386,8 +411,7 @@ def test_another_pythons_path_does_not_reach_the_backend_unless_the_workload_set
     chosen = "import os, sys; sys.exit(0 if os.environ['PYTHONPATH'] == '/mine' else 'lost')"
     be = _FakeBackend("chosen", snippet=chosen)
     r = _with_env(_request("chosen", {"url": "http://h/v1"}, tmp_path), {"PYTHONPATH": "/mine"})
-    with pytest.warns(OutputDirInUseWarning):  # the first run's files
-        assert _run(_registry(be), r).runs[0].status == "completed"
+    assert _run(_registry(be), r).runs[0].status == "completed"  # next to the first, replacing nothing
 
 
 def test_dry_run_shows_workload_env_with_secrets_masked(tmp_path):
@@ -395,7 +419,7 @@ def test_dry_run_shows_workload_env_with_secrets_masked(tmp_path):
     r = _with_env(_request("dry", {"url": "http://h/v1"}, tmp_path), {"HF_ALLOW_CODE_EVAL": "1", "HF_TOKEN": "s3cret"})
     plan = _plan(_registry(be), r)
     out = plan.commands()
-    assert plan.workload("dry").workload.env["HF_TOKEN"] == "s3cret"  # the plan holds the exact values
+    assert plan.workload("dry").workload.runtime.env["HF_TOKEN"] == "s3cret"  # the plan holds the exact values
     assert "env: HF_ALLOW_CODE_EVAL=1 HF_TOKEN=***" in out and "s3cret" not in out
 
 
@@ -404,7 +428,7 @@ def _echo_request(tmp_path):
         {
             "services": {"m": {"engine": {"type": "api", "url": "http://h/v1"}}},
             "output_dir": str(tmp_path / "out"),
-            "workloads": [{"backend": "echo", "service": "m", "tasks": ["t"]}],
+            "workloads": [{"runtime": {"kind": "subprocess"}, "backend": "echo", "service": "m", "tasks": ["t"]}],
         }
     )
 
@@ -545,6 +569,7 @@ class _Configured(_MainCommand):
 def _hash(tmp_path, backend, extra_args=()):
     r = _request(backend.name, {"url": "http://h/v1"}, tmp_path)
     r.workloads[0].extra_args = list(extra_args)
+    shutil.rmtree(Path(r.output_dir) / EvalRequest.WORKLOADS_DIR, ignore_errors=True)  # run it, don't reuse it
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", OutputDirInUseWarning)  # each call reuses the same output_dir
         [run] = _run(_registry(backend), r).runs
@@ -582,7 +607,12 @@ class _ReportingBackend(_FakeBackend):
 
 def _workloads(tmp_path, *workloads):
     """A request of fake workloads, each a backend name or a ``(backend, id)`` pair; tasks number them."""
-    wls = [{"backend": w} if isinstance(w, str) else {"backend": w[0], "id": w[1]} for w in workloads]
+    wls = [
+        {"runtime": {"kind": "subprocess"}, "backend": w}
+        if isinstance(w, str)
+        else {"runtime": {"kind": "subprocess"}, "backend": w[0], "id": w[1]}
+        for w in workloads
+    ]
     for n, wl in enumerate(wls):
         wl["tasks"] = [f"t{n}"]
     return EvalRequest.model_validate({"output_dir": str(tmp_path / "out"), "workloads": wls})
@@ -776,8 +806,8 @@ def test_a_workload_that_fails_in_the_backend_fails_alone_and_the_result_is_writ
             "services": {"m": {"engine": {"type": "api", "url": "http://h/v1"}}},
             "output_dir": str(tmp_path / "out"),
             "workloads": [
-                {"backend": "broken", "service": "m", "tasks": ["t"]},
-                {"backend": "fine", "service": "m", "tasks": ["t"]},
+                {"runtime": {"kind": "subprocess"}, "backend": "broken", "service": "m", "tasks": ["t"]},
+                {"runtime": {"kind": "subprocess"}, "backend": "fine", "service": "m", "tasks": ["t"]},
             ],
         }
     )
@@ -785,3 +815,45 @@ def test_a_workload_that_fails_in_the_backend_fails_alone_and_the_result_is_writ
     assert [run.status for run in result.runs] == ["failed", "completed"]
     assert result.runs[0].error.startswith(error)
     assert (tmp_path / "out" / "quark_eval_result.yaml").is_file()
+
+
+def _runtime_request(tmp_path, runtime):
+    return EvalRequest.model_validate(
+        {
+            "services": {"m": {"engine": {"type": "api", "url": "http://h/v1"}}},
+            "output_dir": str(tmp_path / "out"),
+            "workloads": [{"backend": "fake", "id": "w", "service": "m", "tasks": ["t"], "runtime": runtime}],
+        }
+    )
+
+
+def test_a_subprocess_runtime_runs_the_backend_in_its_managed_venv_and_the_plan_says_so(tmp_path):
+    request = _runtime_request(tmp_path, {"kind": "subprocess"})
+    registry = _registry(_FakeBackend("fake"))
+    assert "  runtime: subprocess" in _plan(registry, request).commands()
+    assert [run.status for run in _run(registry, request).runs] == ["completed"]
+
+
+def test_a_runtime_env_reaches_the_backend_and_is_shown_and_recorded(tmp_path):
+    snippet = "import os, sys; sys.exit(0 if (os.environ['A'], os.environ['B']) == ('runtime', 'runtime') else 3)"
+    request = EvalRequest.model_validate(
+        {
+            "services": {"m": {"engine": {"type": "api", "url": "http://h/v1"}}},
+            "output_dir": str(tmp_path / "out"),
+            "workloads": [
+                {
+                    "backend": "fake",
+                    "service": "m",
+                    "tasks": ["t"],
+                    "runtime": {"kind": "subprocess", "env": {"A": "runtime", "B": "runtime", "SOME_TOKEN": "s3cret"}},
+                }
+            ],
+        }
+    )
+    registry = _registry(_FakeBackend("fake", snippet=snippet))
+    shown = _plan(registry, request).commands()
+    assert "A=runtime B=runtime SOME_TOKEN=***" in shown and "s3cret" not in shown
+    result = _run(registry, request)
+    assert [run.status for run in result.runs] == ["completed"]
+    environ = Path(result.runs[0].provenance["environment"]["environ"]).read_text()
+    assert "A=runtime" in environ.splitlines() and "B=runtime" in environ.splitlines()

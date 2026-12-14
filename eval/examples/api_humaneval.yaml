@@ -19,10 +19,12 @@ output_dir: ./results/api_humaneval
 
 workloads:
   - backend: lm-eval
+    runtime:
+      kind: subprocess
+      env:
+        HF_ALLOW_CODE_EVAL: "1"                 # humaneval's code_eval metric refuses to run without it
     service: model
     tasks: [humaneval]
-    env:
-      HF_ALLOW_CODE_EVAL: "1"                 # humaneval's code_eval metric refuses to run without it
     args:                                     # each key is the `lm_eval run` flag of the same name
       batch_size: 1
       log_samples: true

@@ -34,7 +34,13 @@ def auto_mixprecision(
     use_external_data_format: bool,
     data_reader: Any,
     tensors_range: TensorsData,
-    extra_options: dict[str, Any],
+    config: AutoMixprecisionConfig,
+    *,
+    weight_symmetric: bool | None = None,
+    activation_symmetric: bool | None = None,
+    enable_dual_quant_node_pairs: bool = False,
+    tensor_quant_overrides: dict[str, Any] | None = None,
+    nodes_with_mixed_precision: list[str] | None = None,
 ) -> onnx.ModelProto:
     """Full AMP pipeline: sensitivity analysis followed by greedy precision promotion.
 
@@ -48,7 +54,14 @@ def auto_mixprecision(
         during sensitivity analysis and the promotion loop.
     :param tensors_range: Data range for all quantizing tensors,
         which is used for re-compute the quantization parameters.
-    :param extra_options: Extra options for the algorithm.
+    :param config: The arguments of the algorithm.
+    :param weight_symmetric: The symmetry the quantizer forced on every weight, if it forced one.
+        ``None`` leaves it to each tensor's spec.
+    :param activation_symmetric: The same, for activations.
+    :param enable_dual_quant_node_pairs: Whether the quantizer already inserted quant nodes at
+        the precision boundaries, in which case ``config.dual_quant_nodes`` does not insert them again.
+    :param tensor_quant_overrides: The tensor overrides the quantizer ran with.
+    :param nodes_with_mixed_precision: The nodes the quantizer already mixed the precision of.
     :returns: The modified quantized model with promoted candidates.
     """
     float_proto = float_model if isinstance(float_model, onnx.ModelProto) else onnx.load(float_model)
@@ -58,7 +71,6 @@ def auto_mixprecision(
         logger.warning("No data reader provided. Returning original quantized model.")
         return quant_proto
 
-    config = AutoMixprecisionConfig._from_extra_options(extra_options)
     if config.target_layer_config is None:
         logger.warning("No target_layer_config in the config. Returning original quantized model.")
         return quant_proto
@@ -96,7 +108,10 @@ def auto_mixprecision(
 
     # Sensitivity analysis path
     strategy = MixingStrategy(
-        config.target_layer_config, shared_param_mode=config.shared_param_mode, extra_options=extra_options
+        config.target_layer_config,
+        shared_param_mode=config.shared_param_mode,
+        weight_symmetric=weight_symmetric,
+        activation_symmetric=activation_symmetric,
     )
 
     ranked: list[Any] | None = None
@@ -125,4 +140,10 @@ def auto_mixprecision(
     # Mixing precision path
     executor = MixingExecutor(config, metric_fn, float_out, strategy)
     result_proto = executor.execute(quant_proto, data_reader, tensors_range, ranked)
-    return executor.insert_dual_quant_nodes(result_proto, tensors_range, extra_options)
+    return executor.insert_dual_quant_nodes(
+        result_proto,
+        tensors_range,
+        enable_dual_quant_node_pairs=enable_dual_quant_node_pairs,
+        tensor_quant_overrides=tensor_quant_overrides,
+        nodes_with_mixed_precision=nodes_with_mixed_precision,
+    )

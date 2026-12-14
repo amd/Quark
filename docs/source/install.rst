@@ -78,7 +78,8 @@ The rest of this guide gives more specific installation instructions for:
 Install Python
 ^^^^^^^^^^^^^^
 
-Python 3.11, 3.12 or 3.13 is required. *Python 3.14 is not currently supported* by Quark's dependencies.
+Python 3.11, 3.12, 3.13 or 3.14 is required. On Python 3.14, the optional ``onnxruntime-extensions``
+package of the ``cli`` extra is not installed, because it does not publish a Python 3.14 build yet.
 
 On all platforms we recommend installing Python with an environment such as `Miniforge <https://github.com/conda-forge/miniforge>`_,
 which will simplify installation of dependencies.
@@ -113,7 +114,7 @@ Supported Platforms
 
 AMD Quark runs on Linux and Windows, on the CPU, NVIDIA GPUs (CUDA) and AMD GPUs (ROCm). The
 pre-built wheels on the AMD package index (see *Quick Install Selector* below) are published for
-these combinations, each for Python 3.11, 3.12 and 3.13. Install the PyTorch build of your
+these combinations, each for Python 3.11, 3.12, 3.13 and 3.14. Install the PyTorch build of your
 combination first (see *Install PyTorch with GPU Support* below):
 
 .. list-table::
@@ -338,7 +339,7 @@ flavors, hosted on **different package indexes**:
   above: CPU on Linux and Windows, CUDA 13.2 on Linux, CUDA 12.6 on Windows, ROCm 7.14 on Linux, and
   ROCm 10.2 on Linux and Windows (with PyTorch from AMD's index, see *Install PyTorch with GPU
   Support* above),
-  each for Python 3.11–3.13.
+  each for Python 3.11–3.14.
 
 Because the two flavors live on different indexes, the one you get depends on which index you install
 from. A plain ``pip install amd-quark`` pulls the universal wheel from PyPI. To get a pre-built wheel,
@@ -379,7 +380,7 @@ ROCm SDK (see *AMD GPUs Supported by the Pre-built ROCm Wheels* below).
       * - Pre-built, ROCm 10.2 (PyTorch from AMD's package index, Linux and Windows)
         - ``pip install amd-quark --extra-index-url https://pypi.amd.com/quark/rocm102/simple``
 
-   Pre-built wheels require PyTorch 2.10+ and Python 3.11–3.13; otherwise use the universal
+   Pre-built wheels require PyTorch 2.10+ and Python 3.11–3.14; otherwise use the universal
    wheel.
 
 .. raw:: html

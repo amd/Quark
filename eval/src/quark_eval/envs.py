@@ -28,12 +28,14 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from collections import deque
 from collections.abc import Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import IO, Any, ClassVar
 from urllib.parse import urlsplit
@@ -42,11 +44,6 @@ from uv import find_uv_bin
 
 from .errors import EnvironmentBuildError, InterpreterOverrideError
 from .host import Host
-
-if sys.version_info >= (3, 11):
-    import tomllib
-else:  # pragma: no cover - Python 3.10
-    import tomli as tomllib
 
 ACCELERATOR_VAR = "QUARK_EVAL_ACCELERATOR"
 CACHE_VAR = "QUARK_EVAL_CACHE"
@@ -278,6 +275,27 @@ def override_var(name: str) -> str:
     """The variable that points a backend, or an engine quark-eval starts a server for, at an
     interpreter the user prepared: ``QUARK_EVAL_<NAME>_PYTHON``, ``name`` uppercased and ``-`` as ``_``."""
     return f"QUARK_EVAL_{name.upper().replace('-', '_')}_PYTHON"
+
+
+class QuarkEvalEnv:
+    """quark-eval's own environment variables, declared once: what it reads from this machine's
+    environment (:py:attr:`READ`) and what it only sets in a backend's environment, for that
+    backend to read (:py:attr:`SET`). A result records the ones read that are set
+    (``provenance.quark_eval_env``), so a variable another tool shares the prefix with (a test
+    harness's ``QUARK_EVAL_E2E_*``) is not recorded; the one that changes results, the
+    accelerator, is also compared on a re-run (``ComparedEnv.CORE``). A test keeps both lists
+    whole: every ``QUARK_EVAL_*`` name the source spells must be in one of them."""
+
+    READ: ClassVar[tuple[str, ...]] = (ACCELERATOR_VAR, CACHE_VAR, override_var("*"))
+    """The accelerator, the cache, and an interpreter override per backend or engine
+    (``QUARK_EVAL_<NAME>_PYTHON``), as ``fnmatch`` patterns."""
+    SET: ClassVar[tuple[str, ...]] = ("QUARK_EVAL_NEMO_API_KEY",)
+    """The key of a served model, which NeMo's config names by variable (``${QUARK_EVAL_NEMO_API_KEY}``)."""
+
+    @classmethod
+    def read(cls, environ: Mapping[str, str]) -> dict[str, str]:
+        """The variables of ``environ`` quark-eval reads, sorted by name."""
+        return {key: value for key, value in sorted(environ.items()) if any(fnmatchcase(key, p) for p in cls.READ)}
 
 
 @dataclass(frozen=True)

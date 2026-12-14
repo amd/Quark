@@ -215,9 +215,11 @@ class SubprocessRuntime(ServerRuntime):
         <venv>/bin/vllm serve <model> --host 127.0.0.1 --port <port> <engine.args…>
 
     - **Environment**: quark-eval's own without the settings that point at another Python, with
-      the managed venv's own ROCm libraries first (``ProcessEnvironment``), then the engine's own
-      (its key, in ``VLLM_API_KEY``, so no value appears on the command line), then ``runtime.env``
-      (``ServerRuntime.layered_env``, the same order for every runtime).
+      the managed venv's own ROCm libraries first (``ProcessEnvironment``), then the variables that
+      select ``runtime.gpus`` (``HIP_VISIBLE_DEVICES`` and ``CUDA_VISIBLE_DEVICES`` on ROCm,
+      ``CUDA_VISIBLE_DEVICES`` on NVIDIA), counted among the GPUs the inherited ones leave, then
+      the engine's own (its key, in ``VLLM_API_KEY``, so no value appears on the command line),
+      then ``runtime.env`` (``ServerRuntime.layered_env``, the same order for every runtime).
     - **The venv**: built on the first run from the lock (about 20 GB for vLLM) and reused, so a
       first run takes a while before the server starts; its output is in the server log.
       ``quark-eval envs build`` builds it ahead of a run. A machine the lock has no build for (no

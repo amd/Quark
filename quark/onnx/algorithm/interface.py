@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import onnx
 from onnxruntime.quantization.calibrate import CalibrationDataReader
@@ -21,6 +21,8 @@ from onnxruntime.quantization.calibrate import CalibrationDataReader
 from quark.common.algorithm import ALGORITHM_REGISTRY, AlgorithmStage, Backend
 from quark.common.config import BaseAlgoConfig
 from quark.common.utils.log import ScreenLogger, log_errors
+from quark.onnx.quantization.config.algorithm import AdaRoundConfig, FastFinetuneConfig
+from quark.onnx.quantization.config.legacy_arguments import config_from_legacy_options
 from quark.onnx.quantization.pipeline_model import OnnxPipelineModel
 
 from .finetuning.fast_finetune import fast_finetune
@@ -54,6 +56,7 @@ def apply_FastFinetune(
     data_reader: CalibrationDataReader,
     use_external_data_format: bool = False,
     extra_options: dict[str, Any] = {},
+    config: FastFinetuneConfig | None = None,
 ) -> onnx.ModelProto:
     """
     This function applies two widely used PTQ algorithms, AdaRound and AdaQuant.
@@ -72,10 +75,23 @@ def apply_FastFinetune(
     :param str | Path | onnx.ModelProto quant_model: The quantized model to be optimized.
     :param CalibrationDataReader data_reader: Data reader for the algorithm.
     :param bool use_external_data_format: Option used for large size (>2GB) model.
-    :param Dict[str, Any] extra_options: Options for the algorithm.
+    :param Dict[str, Any] extra_options: Deprecated as the way to configure the algorithm: its
+        ``"FastFinetune"`` section is converted to a config, or overrides the fields of ``config``
+        when both are given. ``"QuantizeBias"`` and ``"SaveAndRestore"`` say how the model was quantized.
+    :param AdaRoundConfig | AdaQuantConfig config: The algorithm to run and its arguments.
 
     :return: The quantized model that has been optimized.
     """
+    config = cast(FastFinetuneConfig, config_from_legacy_options(AdaRoundConfig, extra_options, base=config))
     # The float model is passed on as given: fast finetuning loads it only when
-    # ``FastFinetune.RefModelPath`` does not name the reference model instead.
-    return fast_finetune(float_model, quant_model, use_external_data_format, data_reader, extra_options)
+    # ``ref_model_path`` does not name the reference model instead.
+    finetuned: onnx.ModelProto = fast_finetune(
+        float_model,
+        quant_model,
+        use_external_data_format,
+        data_reader,
+        config,
+        quantize_bias=extra_options.get("QuantizeBias", True),
+        save_and_restore=extra_options.get("SaveAndRestore"),
+    )
+    return finetuned

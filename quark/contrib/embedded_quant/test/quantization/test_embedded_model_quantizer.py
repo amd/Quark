@@ -34,7 +34,7 @@ def _make_reader(arrays: list[np.ndarray], input_name: str = "input") -> MagicMo
     reader.input_name = input_name
     it = iter([{input_name: a} for a in arrays] + [None])
     reader.get_next.side_effect = lambda: next(it)
-    reader.reset_iter.return_value = None
+    reader.rewind.return_value = None
     return reader
 
 

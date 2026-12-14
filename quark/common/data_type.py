@@ -60,6 +60,14 @@ class BaseGgufBlock(BaseDataType):
     type_size: int
 
 
+class BaseGguf_Q2_0(BaseGgufBlock):
+    """GGML Q2_0 block data type."""
+
+    bitwidth = 2
+    block_size = 64
+    type_size = 18
+
+
 class BaseGguf_Q4_0(BaseGgufBlock):
     """GGML Q4_0 block data type."""
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from types import TracebackType
 from typing import Any, final
 
@@ -23,6 +24,7 @@ from quark.torch.algorithm.utils.prepare import (
 )
 from quark.torch.algorithm.utils.utils import clear_memory
 from quark.torch.quantization.config.type import QSchemeType
+from quark.torch.quantization.nn.modules.quantize_fused_experts import skip_fused_experts_compute
 from quark.torch.quantization.observer.observer import PerChannelMinMaxObserver
 from quark.torch.quantization.tensor_quantize import FakeQuantizeBase, ScaledFakeQuantize, gguf_weight_quantizer
 from quark.torch.utils import QUARK_DISABLE_CUDA_GRAPH
@@ -155,6 +157,103 @@ def get_column_quantizer(
     col_scale = torch.gather(scales.view(E, rows, n_groups), dim=-1, index=g_idx).reshape(-1)
     col_zero = torch.gather(zero_points.view(E, rows, n_groups), dim=-1, index=g_idx).reshape(-1)
     return quantizer, col_scale, col_zero, now_idx
+
+
+def is_batched_moe_expert_ids(inp: torch.Tensor, expert_idx: torch.Tensor | None) -> bool:
+    return bool(
+        expert_idx is not None
+        and torch.is_tensor(expert_idx)
+        and expert_idx.ndim == 1
+        and inp.ndim == 2
+        and expert_idx.numel() == inp.shape[0]
+    )
+
+
+def iter_expert_token_groups(
+    inp: torch.Tensor,
+    out: torch.Tensor | None,
+    expert_idx: torch.Tensor | None,
+) -> list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]]:
+    """Split a batched MoE hook ``(x [N, K], expert_ids [N])`` into per-expert groups.
+
+    GPTQ consumes the batched pair in one ``bmm``. GPTAQ/Qronos still update per expert;
+    ``unique.tolist()`` is one host sync instead of one sync per expert.
+    """
+    if expert_idx is None or not torch.is_tensor(expert_idx) or expert_idx.ndim == 0:
+        return [(inp, out, expert_idx)]
+    ids = expert_idx.reshape(-1)
+    unique = torch.unique(ids, sorted=True)
+    groups: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]] = []
+    for e in unique.detach().cpu().tolist():
+        mask = ids == int(e)
+        groups.append((inp[mask], None if out is None else out[mask], ids.new_tensor(int(e))))
+    return groups
+
+
+def is_expert_module(name: str) -> bool:
+    return "experts" in name
+
+
+def hessian_collect_forward_context(layer: Any, grouped_inner_layers: dict[str, Any]) -> AbstractContextManager[None]:
+    """Skip fused MoE GEMMs unless this collect is for expert modules."""
+    if any(is_expert_module(name) for name in grouped_inner_layers):
+        return nullcontext()
+    return skip_fused_experts_compute(layer)
+
+
+def _is_input_quantizer_name(name: str) -> bool:
+    """``..._input_quantizer`` of a linear layer, or ``..._input_quantizers.<e>`` of a batched MoE experts module."""
+    parts = name.split(".")
+    return parts[-1] == "_input_quantizer" or (len(parts) > 1 and parts[-2] == "_input_quantizers")
+
+
+@contextmanager
+def dynamic_input_fake_quant(layer: nn.Module) -> Iterator[None]:
+    """Temporarily enable the fake quantization of the dynamic input quantizers of ``layer``.
+
+    Quark disables every fake quantizer while an algorithm runs. The quantized-model path of a Hessian-based algorithm has to
+    see the activation quantization that the weights see at inference, so its forward runs inside this context.
+    """
+    quantizers = [
+        m for name, m in layer.named_modules() if _is_input_quantizer_name(name) and getattr(m, "is_dynamic", False)
+    ]
+    previous = [m.fake_quant_enabled for m in quantizers]
+    for m in quantizers:
+        m.enable_fake_quant()
+    try:
+        yield
+    finally:
+        for m, was_enabled in zip(quantizers, previous, strict=True):
+            if was_enabled:
+                m.enable_fake_quant()
+            else:
+                m.disable_fake_quant()
+
+
+def quantize_statistics_input(
+    module: nn.Module, x: torch.Tensor, expert_idx: torch.Tensor | None = None
+) -> torch.Tensor:
+    """Quantize ``x`` with the dynamic input quantizer of ``module``, if it has one.
+
+    A batched MoE experts module has one input quantizer per expert; ``expert_idx`` selects it (a scalar index, or one
+    index per row of ``x``).
+
+    A forward hook receives the input of a module before the module's own input quantizer, so the statistics hooks
+    of the quantized-model path call this to collect what the weight sees at inference.
+    """
+    input_quantizers = getattr(module, "_input_quantizers", None)
+    if input_quantizers is not None and expert_idx is not None:
+        if not getattr(input_quantizers[0], "is_dynamic", False):
+            return x
+        with torch.no_grad():
+            if is_batched_moe_expert_ids(x, expert_idx):
+                return module._apply_input_quantizers(x, expert_idx)  # type: ignore[no-any-return, operator]
+            return input_quantizers[int(expert_idx)](x)  # type: ignore[no-any-return]
+    input_quantizer = getattr(module, "_input_quantizer", None)
+    if getattr(input_quantizer, "is_dynamic", False):
+        with torch.no_grad():
+            return input_quantizer(x)  # type: ignore[no-any-return, misc]
+    return x
 
 
 class BaseHessianAlgorithm:
@@ -521,15 +620,18 @@ class BaseHessianProcessor(BaseAlgoProcessor):
                     )
                     algo_instances[name].free()
 
-            layer_outputs = block_forward(
-                layer,
-                self.module_kwargs,
-                num_batches,
-                current_layer_device,
-                layer_inputs,
-                layer_outputs,
-                cache_examples_on_gpu=cache_examples_on_gpu,
-            )
+            # The outputs of the quantized path are the inputs of the next layer: with a full-precision path to compare
+            # with (GPTAQ, Qronos), they carry the activation quantization error of this layer, as at inference.
+            with dynamic_input_fake_quant(layer) if self._use_original_weight else nullcontext():
+                layer_outputs = block_forward(
+                    layer,
+                    self.module_kwargs,
+                    num_batches,
+                    current_layer_device,
+                    layer_inputs,
+                    layer_outputs,
+                    cache_examples_on_gpu=cache_examples_on_gpu,
+                )
 
             if self._use_original_weight:
                 with RestoreOriginalWeights(layer):

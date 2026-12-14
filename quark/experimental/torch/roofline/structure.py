@@ -28,7 +28,7 @@ _POINTWISE = re.compile(
     r"^(?:void )?at::native::(?:\(anonymous namespace\)::)?(?:indexSelectSmallIndex|indexSelectLargeIndex|CatArrayBatchedCopy(?:_contig)?)<|"
     r"^(?:void )?at::native::reduce_kernel<.*at::native::MeanOps<|"
     r"^(?:void )?at::native::vectorized_gather_kernel<|"
-    r"^ncclDevKernel_|^__amd_rocclr_copyBuffer$",
+    r"^ncclDevKernel_|^__amd_rocclr_(?:copyBuffer|fillBufferAligned)$",
     re.IGNORECASE,
 )
 # AITER/CK families verified against the deployed kernel sources. vLLM fuses
@@ -36,8 +36,10 @@ _POINTWISE = re.compile(
 # boundaries. These kernels stay in the fixed residual, whether fused or not.
 _NON_MATRIX_RUNTIME = re.compile(
     r"^_ZN5aiter(?:33reduce_scatter_cross_device_store|25local_device_load_rmsnorm|31local_device_load_rmsnorm_naive|"
-    r"26cross_device_reduce_2stage|35fused_qk_rmsnorm_group_quant_kernel|23fused_qk_rmsnorm_kernel|"
+    r"26cross_device_reduce_[12]stage|30allreduce_fusion_kernel_1stage|"
+    r"35fused_qk_rmsnorm_group_quant_kernel|23fused_qk_rmsnorm_kernel|"
     r"37dynamic_per_token_scaled_quant_kernel|37dynamic_per_group_scaled_quant_kernel|24add_rmsnorm_quant_kernel)I|"
+    r"^_fused_add_rmsnorm_pad$|"
     r"^_act_mul_and_dynamic_fp8_group_quant_kernel$|"
     r"^_ZN7ck_tile6kentryILi\d+ENS_12Rmsnorm2dFwdI"
 )
@@ -142,6 +144,7 @@ def _complete_preparation_launches(trace: dict[str, Any], step: int, prefix: lis
     nonproducing = {
         "hipEventQuery",
         "hipDevicePrimaryCtxGetState",
+        "hipCtxGetCurrent",
         "hipStreamIsCapturing",
         "hipEventRecordWithFlags",
         "hipPointerGetAttribute",

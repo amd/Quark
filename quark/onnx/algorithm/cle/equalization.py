@@ -2,77 +2,105 @@
 # Copyright (C) 2023 - 2026 Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
 #
-import copy
+"""Cross-layer equalization (CLE) of ONNX models.
+
+This re-implements the weight equalization of "Markus Nagel et al., Data-Free Quantization through Weight Equalization
+and Bias Correction", arXiv:1906.04721, 2019, on equalization groups found in the graph: the Conv/Gemm layers whose
+output channels ("heads") reach other Conv/Gemm layers ("tails") through operators that act on each channel on its own
+and are positively homogeneous (f(s * x) = s * f(x) for s > 0). Scaling output channel i of the heads by s_i and the
+matching input channel of every tail by 1 / s_i keeps the float model exact. A head may reach several tails (fan-out),
+and several heads may reach a tail through a Concat along the channels (fan-in).
+"""
+
 from collections import deque
-from enum import Enum
-from typing import Any
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from typing import Any, NamedTuple
 
 import numpy as np
 import onnx
 from numpy.typing import NDArray
-from onnx import ModelProto, NodeProto, TensorProto, numpy_helper
+from onnx import ModelProto, NodeProto, numpy_helper
 
-from quark.common.utils.log import ScreenLogger, log_errors
+from quark.common.utils.log import ScreenLogger
 from quark.onnx.optimizations import Optimizer
 from quark.onnx.quantization.quant_utils import (
-    get_model_node_output_node_name_dict,
     get_model_weight_name_dict,
-    get_output_nodes_of_node,
     get_tensor_to_consumer,
     get_weight_from_weight_name,
-    get_weights_node_of_node,
+    infer_shape,
     remove_initializers,
     remove_nodes,
 )
 
 logger = ScreenLogger(__name__)
 
+# The adaptive mode (``cle_steps=-1``) stops after this many steps if the weights still change.
+_MAX_ADAPTIVE_STEPS = 100
+# ... and, as in earlier versions, once a step changes the weights by the same amount this many steps in a row.
+_ADAPTIVE_REPEATS = 20
+# The ops between the two layers of the pairs that the pattern matcher of earlier versions equalized.
+_PAIR_PATH_OPS = {"Relu", "LeakyRelu", "Pad", "ReduceMean"}
 
-def check_conv_layers_group(
-    cle_conv: NodeProto, model_node_name_dict: dict[str, str], model_weight_name_dict: dict[str, TensorProto]
-) -> tuple[bool, int]:
-    if cle_conv.op_type in ["Conv"]:
-        for attr in cle_conv.attribute:
-            if attr.name == "group":
-                if attr.i == 1:
-                    return True, 1
-                else:
-                    w_b = get_weights_node_of_node(cle_conv, model_node_name_dict, model_weight_name_dict)
-                    if w_b[0].dims[1] == 1 and attr.i == w_b[0].dims[0]:
-                        return True, attr.i
-                    else:
-                        return False, attr.i
-    elif cle_conv.op_type in ["Gemm"]:
-        return True, 1
-    logger.info(f"the node:{cle_conv} group does not support CLE.")
-    return False, 0
+# Ops that act on each channel on its own and are positively homogeneous, so a per-channel scale of their first input
+# reaches their first output unchanged. Ops with conditions (Pad, Clip, the reductions, Resize, Flatten, Concat) are
+# checked in `_scale_path`.
+_CHANNELWISE_HOMOGENEOUS_OPS = {
+    "Relu",
+    "LeakyRelu",
+    "PRelu",
+    "MaxPool",
+    "AveragePool",
+    "LpPool",
+    "GlobalAveragePool",
+    "GlobalMaxPool",
+    "GlobalLpPool",
+    "Identity",
+    "Dropout",
+}
+# Of those, the ops that also apply after a Flatten, where a channel is spread over several features.
+_ELEMENTWISE_HOMOGENEOUS_OPS = {"Relu", "LeakyRelu", "Identity", "Dropout"}
+_REDUCE_OPS = {"ReduceMean", "ReduceMax", "ReduceMin", "ReduceSum"}
+# An input of a node that is given but is not a constant (see `_input_or_attribute`).
+_DYNAMIC = object()
 
 
 def _get_trans_b(node: NodeProto) -> int:
     """Look up a Gemm node's transB by name (ONNX does not fix attribute order); defaults to 0."""
-    return next((a.i for a in node.attribute if a.name == "transB"), 0)
+    return int(_attribute(node, "transB", 0))
+
+
+def _attribute(node: NodeProto, name: str, default: Any = None) -> Any:
+    for attr in node.attribute:
+        if attr.name == name:
+            return onnx.helper.get_attribute_value(attr)
+    return default
+
+
+def _abs_max(array: NDArray[Any], axis: int | tuple[int, ...] | None, keepdims: bool = False) -> NDArray[Any]:
+    """``np.max(np.abs(array), axis)`` without a temporary of the size of ``array``."""
+    largest = np.maximum(array.max(axis=axis, keepdims=True), -array.min(axis=axis, keepdims=True))
+    return largest if keepdims else np.squeeze(largest, axis=axis)
 
 
 def _calc_scale(
-    head_weights: NDArray[np.float32],
-    tail_weights: NDArray[np.float32],
-    balance_method: str = "max",
+    head_range: NDArray[np.float64],
+    tail_range: NDArray[np.float64],
     weight_threshold: float = 0.5,
     calc_scale_use_threshold: bool = True,
-) -> NDArray[np.float32]:
-    range_0 = np.max(np.fabs(head_weights), axis=1)
-    range_1 = np.max(np.fabs(tail_weights), axis=1)
-    sqrt_of_ranges = np.sqrt(range_0 * range_1)
-    scale = np.ones_like(range_1)
-    scale = np.where(sqrt_of_ranges != 0, range_1 / sqrt_of_ranges, scale)
+) -> NDArray[np.float64]:
+    """Per-channel scale of the heads (the tails take its inverse) that gives both the range sqrt(head * tail)."""
+    sqrt_of_ranges = np.sqrt(head_range * tail_range)
+    scale = np.ones_like(tail_range)
+    np.divide(tail_range, sqrt_of_ranges, out=scale, where=sqrt_of_ranges != 0)
     if calc_scale_use_threshold:
-        i_max = np.max(np.fabs(head_weights), axis=1)
-        o_max = np.max(np.fabs(tail_weights), axis=1)
-        scale = np.where((i_max + o_max) < weight_threshold, 1, scale)
+        scale = np.where((head_range + tail_range) < weight_threshold, 1.0, scale)
     return scale
 
 
 def _combine_weight_and_bias(weights_ihw: NDArray[np.float32], bias: NDArray[np.float32] | None) -> Any:
+    """The head weights (one row per output channel) with the bias appended as a column, shrunk so that it takes part
+    in the range of a channel without dominating it."""
     if bias is not None:
         bias_clamp = bias.copy().reshape(-1, 1)
         if np.count_nonzero(weights_ihw) != weights_ihw.size:
@@ -113,199 +141,604 @@ def _combine_weight_and_bias(weights_ihw: NDArray[np.float32], bias: NDArray[np.
     return weight_bias
 
 
-def _cross_layer_equalize(
-    head_conv: NodeProto,
-    tail_conv: NodeProto,
-    model_output_name_dict: dict[str, str],
-    model_weights_node_dict: dict[str, TensorProto],
-    model: ModelProto,
-    balance_method: str = "max",
-    weight_threshold: float = 0.5,
-    calc_scale_append_bias: bool = True,
-    calc_scale_use_threshold: bool = True,
-) -> None:
-    """Cross Layer Equalization.
-    This function re-implements the weight equalization technique proposed in the following paper.
-    "Markus Nagel et al., Data-Free Quantization through Weight Equalization and Bias Correction", arXiv:1906.04721, 2019."
+@dataclass
+class _Flat:
+    """The channel ids of a tensor flattened at axis 1: each channel covers ``features / len(ids)`` consecutive
+    features."""
+
+    ids: NDArray[np.int64]
+
+
+# The group channel of each channel of a tensor, or of each channel before a Flatten.
+_Ids = NDArray[np.int64] | _Flat
+
+
+@dataclass
+class _Tail:
+    node: NodeProto
+    # Group channel of each input channel (or of each input feature group after a Flatten); -1: not scaled.
+    ids: _Ids
+
+
+@dataclass
+class _Group:
+    heads: list[tuple[NodeProto, NDArray[np.int64]]] = field(default_factory=list)
+    tails: list[_Tail] = field(default_factory=list)
+    channels: int = 0
+    # The op types between the heads and the tails.
+    ops: set[str] = field(default_factory=set)
+
+
+class _GraphIndex:
+    """Producers, consumers and graph outputs of a model, and its static channel counts."""
+
+    def __init__(self, model: ModelProto, equalization: "Equalization", shapes: ModelProto | None = None) -> None:
+        graph = model.graph
+        self.equalization = equalization
+        self.weights = get_model_weight_name_dict(graph)
+        self.producer: dict[str, NodeProto] = {}
+        self.consumers: dict[str, list[NodeProto]] = {}
+        for node in graph.node:
+            for out in node.output:
+                self.producer[out] = node
+            for inp in node.input:
+                if inp:
+                    self.consumers.setdefault(inp, []).append(node)
+        # A tensor read inside an If/Loop/Scan body leaves the graph like an output does.
+        self.graph_outputs = {o.name for o in graph.output} | _subgraph_inputs(graph)
+        self.channels: dict[str, int] = {}
+        self.ranks: dict[str, int] = {}
+        shape_graph = (shapes or model).graph
+        for vi in list(shape_graph.value_info) + list(shape_graph.input) + list(shape_graph.output):
+            if vi.type.HasField("tensor_type") and vi.type.tensor_type.HasField("shape"):
+                self._add_shape(vi.name, [d.dim_value for d in vi.type.tensor_type.shape.dim])
+        for name, init in self.weights.items():
+            self._add_shape(name, list(init.dims))
+
+    def _add_shape(self, name: str, dims: list[int]) -> None:
+        self.ranks[name] = len(dims)
+        if len(dims) >= 2 and dims[1] > 0:
+            self.channels[name] = int(dims[1])
+
+    def constant(self, name: str) -> NDArray[Any] | None:
+        """The value of an initializer or of a Constant node output (the PyTorch exporter writes Clip and Pad inputs
+        as Constant nodes)."""
+        init = self.weights.get(name)
+        if init is not None:
+            return numpy_helper.to_array(init)
+        node = self.producer.get(name)
+        if node is None or node.op_type != "Constant":
+            return None
+        for attr in node.attribute:
+            if attr.name == "value":
+                return numpy_helper.to_array(attr.t)
+            if attr.name in ("value_float", "value_floats", "value_int", "value_ints"):
+                return np.array(onnx.helper.get_attribute_value(attr))
+        return None
+
+    def unused(self, name: str) -> bool:
+        return not name or (name not in self.consumers and name not in self.graph_outputs)
+
+    def own_initializer(self, name: str) -> bool:
+        """An initializer that only this one input uses, so that scaling it changes nothing else."""
+        return name in self.weights and len(self.consumers.get(name, ())) == 1 and name not in self.graph_outputs
+
+    def head_channels(self, node: NodeProto) -> int:
+        """Output channels of an eligible head (see `eligible`)."""
+        shape = self.weights[node.input[1]].dims
+        return int(shape[0] if node.op_type == "Conv" or _attribute(node, "transB", 0) else shape[1])
+
+    def eligible(self, node: NodeProto, as_tail: bool = False) -> bool:
+        """A Conv/Gemm whose weight (and, as a head, bias) are its own initializers, so that CLE can scale them."""
+        if node.op_type not in ("Conv", "Gemm") or not self.equalization.should_quantize_node(node):
+            return False
+        if len(node.input) < 2 or not self.own_initializer(node.input[1]):
+            return False
+        if node.op_type == "Gemm" and (_attribute(node, "transA", 0) or len(self.weights[node.input[1]].dims) != 2):
+            return False
+        if not as_tail and len(node.input) > 2 and node.input[2]:
+            bias = self.weights.get(node.input[2])
+            if not self.own_initializer(node.input[2]) or bias is None:
+                return False
+            if int(np.prod(bias.dims)) != self.head_channels(node):
+                return False
+        return True
+
+
+def _always(index: _GraphIndex, node: NodeProto, tensor: str, ids: _Ids) -> bool:
+    return True
+
+
+def _concat_on_channels(index: _GraphIndex, node: NodeProto, tensor: str, ids: _Ids) -> bool:
+    return bool(_attribute(node, "axis") == 1)
+
+
+def _flatten_at_channels(index: _GraphIndex, node: NodeProto, tensor: str, ids: _Ids) -> bool:
+    return bool(_attribute(node, "axis", 1) == 1)
+
+
+def _clip_keeps_scale(index: _GraphIndex, node: NodeProto, tensor: str, ids: _Ids) -> bool:
+    """A Clip that is a ReLU (min 0) or the identity, without an upper bound."""
+    if _input_or_attribute(index, node, 2, "max") is not None:
+        return False
+    low = _input_or_attribute(index, node, 1, "min")
+    return low is None or (low is not _DYNAMIC and float(low) == 0.0)
+
+
+def _pad_keeps_scale(index: _GraphIndex, node: NodeProto, tensor: str, ids: _Ids) -> bool:
+    """A Pad that does not pad the channels and fills with zeros, or copies values (edge, reflect, wrap)."""
+    mode = _attribute(node, "mode", b"constant")
+    mode = mode.decode() if isinstance(mode, bytes) else mode
+    pads = _input_or_attribute(index, node, 1, "pads")
+    if len(node.input) > 3 and node.input[3]:
+        return False  # explicit axes (opset 18): not needed by the exporters, not supported here
+    if pads is None or pads is _DYNAMIC:
+        return False
+    pads = np.ravel(pads).tolist()
+    if len(pads) < 4 or pads[1] != 0 or pads[len(pads) // 2 + 1] != 0:
+        return False
+    if mode != "constant":
+        return True
+    value = _input_or_attribute(index, node, 2, "value", 0.0)
+    return value is not _DYNAMIC and not np.any(np.asarray(value))
+
+
+def _reduce_keeps_scale(index: _GraphIndex, node: NodeProto, tensor: str, ids: _Ids) -> bool:
+    """A reduction over given axes that are neither the batch nor the channels."""
+    axes = _input_or_attribute(index, node, 1, "axes")
+    if axes is None or axes is _DYNAMIC or not np.size(axes):
+        return False
+    axes = np.ravel(axes).tolist()
+    if any(a < 0 for a in axes):
+        rank = index.ranks.get(tensor)
+        if rank is None:
+            return False
+        axes = [a + rank if a < 0 else a for a in axes]
+    return 0 not in axes and 1 not in axes
+
+
+def _resize_keeps_scale(index: _GraphIndex, node: NodeProto, tensor: str, ids: _Ids) -> bool:
+    """A Resize or Upsample that keeps the batch and the channels and does not crop."""
+    if _attribute(node, "coordinate_transformation_mode", b"") == b"tf_crop_and_resize":
+        return False
+    # Resize-10 and Upsample take the scales as input 1, later Resize as input 2 (after roi) and sizes as input 3.
+    op = node.op_type
+    scales = _input_or_attribute(index, node, 2 if op == "Resize" and len(node.input) > 2 else 1, "scales")
+    if scales is not None and scales is not _DYNAMIC and len(scales) >= 2:
+        return float(scales[0]) == 1.0 and float(scales[1]) == 1.0
+    sizes = _input_or_attribute(index, node, 3, "") if op == "Resize" else None
+    if sizes is not None and sizes is not _DYNAMIC and len(sizes) >= 2:
+        return int(sizes[1]) == len(ids)
+    return False
+
+
+class _ScaleRule(NamedTuple):
+    """How an op passes a per-channel scale of its input to its first output, and when it keeps the model exact."""
+
+    # "same": the output channels carry the scale unchanged; "flatten": flattened at the channels, each channel
+    # spread over consecutive features; "concat": the channels of all inputs, in order.
+    path: str
+    keeps_scale: Callable[[_GraphIndex, NodeProto, str, _Ids], bool]
+
+
+# The ops a per-channel scale passes through. Ops that act on each channel on its own and are positively homogeneous
+# (f(s * x) = s * f(x) for s > 0) always do; the others under conditions. Any other op ends an equalization group.
+_SCALE_RULES: dict[str, _ScaleRule] = {
+    **{op: _ScaleRule("same", _always) for op in _CHANNELWISE_HOMOGENEOUS_OPS},
+    **{op: _ScaleRule("same", _reduce_keeps_scale) for op in _REDUCE_OPS},
+    "Clip": _ScaleRule("same", _clip_keeps_scale),
+    "Pad": _ScaleRule("same", _pad_keeps_scale),
+    "Resize": _ScaleRule("same", _resize_keeps_scale),
+    "Upsample": _ScaleRule("same", _resize_keeps_scale),
+    "Flatten": _ScaleRule("flatten", _flatten_at_channels),
+    "Concat": _ScaleRule("concat", _concat_on_channels),
+}
+
+
+def _scale_path(index: _GraphIndex, node: NodeProto, tensor: str, ids: _Ids) -> str | None:
+    """How ``node`` passes a per-channel scale of its input ``tensor`` (whose channels have ``ids``) to its first output
+    (`_ScaleRule.path`), or None if it does not keep the model exact."""
+    rule = _SCALE_RULES.get(node.op_type)
+    if rule is None:
+        return None
+    if rule.path != "concat":
+        if node.input[0] != tensor or any(inp == tensor for inp in node.input[1:]):
+            return None
+        # Extra outputs (MaxPool indices, Dropout mask) would see the scale.
+        if any(not index.unused(out) for out in node.output[1:]):
+            return None
+    # After a Flatten, a channel is spread over several features: only elementwise ops keep it.
+    if isinstance(ids, _Flat) and node.op_type not in _ELEMENTWISE_HOMOGENEOUS_OPS:
+        return None
+    return rule.path if rule.keeps_scale(index, node, tensor, ids) else None
+
+
+def _input_or_attribute(index: _GraphIndex, node: NodeProto, position: int, attribute: str, default: Any = None) -> Any:
+    """Input ``position`` of ``node`` if it is given (its value, or `_DYNAMIC` if it is not a constant), else the
+    attribute ``attribute`` (which older opsets use instead), else ``default``."""
+    if len(node.input) > position and node.input[position]:
+        value = index.constant(node.input[position])
+        return _DYNAMIC if value is None else value
+    return _attribute(node, attribute, default)
+
+
+def _find_group(index: _GraphIndex, start: NodeProto) -> _Group | None:
+    """The equalization group of the head ``start``, or None if one of its channels reaches something that a
+    per-channel scale would change (another op, a graph output, a layer that cannot be scaled)."""
+    group = _Group()
+    known: dict[str, _Ids] = {}
+    queue: deque[str] = deque()
+
+    def add_head(node: NodeProto) -> None:
+        channels = index.head_channels(node)
+        ids = np.arange(group.channels, group.channels + channels, dtype=np.int64)
+        group.channels += channels
+        group.heads.append((node, ids))
+        known[node.output[0]] = ids
+        queue.append(node.output[0])
+
+    def resolve(tensor: str) -> bool:
+        """Bring a Concat input that the walk has not reached into the group: walk back through the ops that pass a
+        scale to a head (or to a channel Concat, whose inputs are resolved in turn) and add it; a source that cannot be
+        scaled keeps its channels unscaled (id -1). If the walk reaches such a tensor later with scaled channels, the
+        group is refused (see `assign`)."""
+        name, seen = tensor, set()
+        while name in index.producer and name not in seen:
+            seen.add(name)
+            producer = index.producer[name]
+            if index.eligible(producer) and producer.output[0] == name:
+                if any(producer is head for head, _ in group.heads):
+                    return True
+                add_head(producer)
+                return True
+            if producer.op_type == "Concat" and _attribute(producer, "axis") == 1:
+                if id(producer) not in pending:
+                    pending[id(producer)] = producer
+                    group.ops.add("Concat")
+                    return all(inp in known or resolve(inp) for inp in producer.input)
+                return True
+            # Crossed without its conditions: the walk forward from the head that is found checks them.
+            rule = _SCALE_RULES.get(producer.op_type)
+            if rule is not None and rule.path == "same":
+                group.ops.add(producer.op_type)
+                name = producer.input[0]
+                continue
+            break
+        channels = index.channels.get(tensor)
+        if channels is None:
+            return False
+        known[tensor] = np.full(channels, -1, dtype=np.int64)
+        return True
+
+    def assign(tensor: str, ids: _Ids) -> bool:
+        """Record the channel ids of ``tensor``; False if it already has others (a Concat input that `resolve` took as
+        unscaled turns out to carry scaled channels)."""
+        if tensor in known:
+            return _same_ids(known[tensor], ids)
+        known[tensor] = ids
+        queue.append(tensor)
+        return True
+
+    # The channel Concats waiting for the ids of all their inputs, by id(node).
+    pending: dict[int, NodeProto] = {}
+    add_head(start)
+    while queue or pending:
+        if not queue:
+            progressed = False
+            for key, concat in list(pending.items()):
+                if all(inp in known for inp in concat.input):
+                    del pending[key]
+                    if any(isinstance(known[inp], _Flat) for inp in concat.input):
+                        return None
+                    out_ids = np.concatenate([known[inp] for inp in concat.input])  # type: ignore[list-item]
+                    if not assign(concat.output[0], out_ids):
+                        return None
+                    progressed = True
+            if not progressed:
+                return None
+            continue
+        tensor = queue.popleft()
+        ids = known[tensor]
+        if tensor in index.graph_outputs:
+            return None
+        for node in index.consumers.get(tensor, []):
+            if node.op_type in ("Conv", "Gemm") and node.input[0] == tensor and tensor not in node.input[1:]:
+                if not index.eligible(node, as_tail=True) or not _tail_fits(
+                    node, index.weights[node.input[1]].dims, ids
+                ):
+                    return None
+                group.tails.append(_Tail(node, ids))
+                continue
+            path = _scale_path(index, node, tensor, ids)
+            if path is None:
+                return None
+            if path == "concat":
+                if id(node) in pending:
+                    continue
+                pending[id(node)] = node
+                group.ops.add("Concat")
+                if not all(inp in known or resolve(inp) for inp in node.input):
+                    return None
+                continue
+            group.ops.add(node.op_type)
+            if not assign(node.output[0], _Flat(ids) if path == "flatten" else ids):  # type: ignore[arg-type]
+                return None
+    return group if group.tails else None
+
+
+def _same_ids(a: _Ids, b: _Ids) -> bool:
+    if isinstance(a, _Flat) or isinstance(b, _Flat):
+        return isinstance(a, _Flat) and isinstance(b, _Flat) and np.array_equal(a.ids, b.ids)
+    return np.array_equal(a, b)
+
+
+def _subgraph_inputs(graph: onnx.GraphProto) -> set[str]:
+    """The names that the nodes of the subgraphs of ``graph`` (If, Loop, Scan bodies, nested) read."""
+    names: set[str] = set()
+    for node in graph.node:
+        for attr in node.attribute:
+            for sub in [attr.g] if attr.type == onnx.AttributeProto.GRAPH else list(attr.graphs):
+                names.update(inp for n in sub.node for inp in n.input)
+                names |= _subgraph_inputs(sub)
+    return names
+
+
+def _find_groups(model: ModelProto, equalization: "Equalization") -> list[_Group]:
+    try:
+        # Only for the channel counts and ranks of the tensors; the nodes are the model's own.
+        shapes = infer_shape(model)
+    except Exception:  # pragma: no cover - without shapes, only the inputs of unknown channel count are refused
+        shapes = model
+    index = _GraphIndex(model, equalization, shapes)
+    groups: list[_Group] = []
+    tried: set[int] = set()
+    for node in model.graph.node:
+        if id(node) in tried or not index.eligible(node):
+            continue
+        group = _find_group(index, node)
+        heads = [head for head, _ in group.heads] if group is not None else [node]
+        if group is None:
+            logger.debug(f"CrossLayerEqualization: no group from {node.name}")
+        elif any(id(head) in tried for head in heads):
+            # A head is scaled by one group only.
+            logger.debug(f"CrossLayerEqualization: skipped the group of {node.name}, a head is in another group")
+        else:
+            groups.append(group)
+        tried.update(id(head) for head in heads)
+    return groups
+
+
+class _Weights:
+    """The working copies of the initializers that CLE changes, written back once at the end. They keep the type of
+    the initializer, and every scaling rounds to it, as when earlier versions wrote each one back."""
+
+    def __init__(self, model: ModelProto) -> None:
+        self.graph = model.graph
+        self.index = {init.name: i for i, init in enumerate(self.graph.initializer)}
+        self.arrays: dict[str, NDArray[Any]] = {}
+
+    def __getitem__(self, name: str) -> NDArray[Any]:
+        if name not in self.arrays:
+            self.arrays[name] = numpy_helper.to_array(self.graph.initializer[self.index[name]]).copy()
+        return self.arrays[name]
+
+    def write_back(self) -> None:
+        for name, array in self.arrays.items():
+            self.graph.initializer[self.index[name]].CopyFrom(numpy_helper.from_array(array, name))
+
+
+def _head_rows(node: NodeProto, weight: NDArray[np.float64]) -> NDArray[np.float64]:
+    """The head weight with one row per output channel."""
+    if node.op_type == "Conv":
+        return weight.reshape(weight.shape[0], -1)
+    return weight if _attribute(node, "transB", 0) else weight.T
+
+
+def _tail_fits(node: NodeProto, shape: Sequence[int], ids: _Ids) -> bool:
+    """Whether a tail with weight ``shape`` takes the channels its input carries (false in an inconsistent model)."""
+    if node.op_type == "Conv":
+        groups = int(_attribute(node, "group", 1))
+        return not isinstance(ids, _Flat) and shape[1] * groups == len(ids) and shape[0] % groups == 0
+    inputs = shape[1] if _attribute(node, "transB", 0) else shape[0]
+    return inputs % len(ids.ids) == 0 if isinstance(ids, _Flat) else inputs == len(ids)
+
+
+def _tail_channel_view(
+    node: NodeProto, weight: NDArray[np.float64], ids: _Ids
+) -> tuple[NDArray[np.float64], NDArray[np.int64]]:
+    """The tail weight as a view ``(..., inputs, ...)`` reshaped so that axis 1 is its input (channel or feature) and
+    the group channel id of each input; the tail must fit its input (`_tail_fits`)."""
+    if node.op_type == "Conv":
+        groups = int(_attribute(node, "group", 1))
+        out_channels, in_per_group = weight.shape[0], weight.shape[1]
+        # (groups, out per group, in per group, kernel) -> input channel j = g * in_per_group + i
+        return weight.reshape(groups, out_channels // groups, in_per_group, -1), ids  # type: ignore[return-value]
+    matrix = weight.T if _attribute(node, "transB", 0) else weight  # (inputs, outputs)
+    if isinstance(ids, _Flat):
+        return matrix, np.repeat(ids.ids, matrix.shape[0] // len(ids.ids))
+    return matrix, ids
+
+
+@dataclass
+class _TailView:
+    """A tail weight as a view whose axis 1 is the tail input (`_tail_channel_view`), the group channel of each input,
+    and the shape that a per-input factor takes to broadcast over the view."""
+
+    array: NDArray[np.float64]
+    ids: NDArray[np.int64]
+    factor_shape: tuple[int, ...]
+
+
+def _group_ranges(
+    group: _Group, weights: _Weights, append_bias: bool
+) -> tuple[NDArray[np.float64], NDArray[np.float64], list[_TailView]]:
+    """The range of each group channel in the heads (with the bias if ``append_bias``) and in the tails, and the
+    tail views. The ranges have the type of the head weights, so that the scales do too."""
+    head_range = np.zeros(group.channels, dtype=weights[group.heads[0][0].input[1]].dtype)
+    for node, ids in group.heads:
+        rows = _head_rows(node, weights[node.input[1]])
+        if append_bias:
+            bias = weights[node.input[2]].reshape(-1) if len(node.input) > 2 and node.input[2] else None
+            rows = _combine_weight_and_bias(rows.astype(np.float32), None if bias is None else bias.astype(np.float32))
+        head_range[ids] = _abs_max(rows, axis=1)
+    tail_range = np.zeros(group.channels, dtype=head_range.dtype)
+    views = []
+    for tail in group.tails:
+        array, ids = _tail_channel_view(tail.node, weights[tail.node.input[1]], tail.ids)
+        per_input = _abs_max(array, axis=(1, 3) if tail.node.op_type == "Conv" else 1, keepdims=True)
+        live = ids >= 0
+        np.maximum.at(tail_range, ids[live], per_input.reshape(-1)[live])
+        views.append(_TailView(array, ids, per_input.shape))
+    return head_range, tail_range, views
+
+
+def _imbalance(groups: list[_Group], weights: _Weights) -> float:
+    """Mean over the equalized channels of |log(head range / tail range)| (weights only): 0 when CLE gave every channel
+    the same range in its heads and in its tails."""
+    logs = []
+    for group in groups:
+        head_range, tail_range, _ = _group_ranges(group, weights, append_bias=False)
+        live = (head_range > 0) & (tail_range > 0)
+        logs.append(np.abs(np.log(head_range[live] / tail_range[live])))
+    values = np.concatenate(logs) if logs else np.zeros(0)
+    return float(values.mean()) if values.size else 0.0
+
+
+def _per_tensor_int8_sqnr(groups: list[_Group], weights: _Weights) -> float:
+    """Mean over the layers CLE changes of the SQNR (dB) of their weights quantized to symmetric per-tensor int8: the
+    quantization that equalization is for."""
+    names = {node.input[1] for group in groups for node, _ in group.heads}
+    names |= {tail.node.input[1] for group in groups for tail in group.tails}
+    sqnr = []
+    for name in sorted(names):
+        weight = weights[name]
+        step = float(_abs_max(weight, axis=None)) / 127
+        if step == 0:
+            continue
+        noise = weight / step
+        np.round(noise, out=noise)
+        np.clip(noise, -127, 127, out=noise)
+        noise *= step
+        noise -= weight
+        sqnr.append(10 * np.log10(float(np.vdot(weight, weight)) / max(float(np.vdot(noise, noise)), 1e-30)))
+    return float(np.mean(sqnr)) if sqnr else 0.0
+
+
+def _equalize_group(
+    group: _Group,
+    weights: _Weights,
+    weight_threshold: float,
+    append_bias: bool,
+    use_threshold: bool,
+) -> float:
+    """One equalization of ``group``; returns the mean absolute change of its weights, summed over its layers."""
+    head_range, tail_range, views = _group_ranges(group, weights, append_bias)
+    return _scale_group(group, weights, views, _calc_scale(head_range, tail_range, weight_threshold, use_threshold))
+
+
+def _scale_group(
+    group: _Group,
+    weights: _Weights,
+    views: list[_TailView],
+    scale: NDArray[Any],
+    inverse: NDArray[Any] | None = None,
+) -> float:
+    """Scale group channel c of the heads by ``scale[c]`` and the tail inputs by its inverse (``inverse[c]`` if given,
+    to round as earlier versions did); returns the mean absolute change of the weights, summed over the layers."""
+    if inverse is None:
+        inverse = 1.0 / scale
+    diff = 0.0
+    for node, ids in group.heads:
+        rows = _head_rows(node, weights[node.input[1]])
+        factor = scale[ids].reshape(-1, 1)
+        diff += float(np.mean(np.abs(rows) * np.abs(factor - 1)))
+        rows *= factor
+        if len(node.input) > 2 and node.input[2]:
+            bias = weights[node.input[2]]
+            bias *= scale[ids].reshape(bias.shape)
+    for view in views:
+        factor = np.ones(len(view.ids), dtype=inverse.dtype)
+        live = view.ids >= 0
+        factor[live] = inverse[view.ids[live]]
+        factor = factor.reshape(view.factor_shape)
+        diff += float(np.mean(np.abs(view.array) * np.abs(factor - 1)))
+        view.array *= factor
+    return diff
+
+
+def _conv_group(node: NodeProto) -> int:
+    return int(_attribute(node, "group", 1)) if node.op_type == "Conv" else 1
+
+
+def _is_depthwise(node: NodeProto, weights: _Weights) -> bool:
+    """A Conv whose every output channel reads one input channel of its own."""
+    shape = weights[node.input[1]].shape
+    return node.op_type == "Conv" and shape[1] == 1 and _conv_group(node) == shape[0]
+
+
+def _plan(model: ModelProto, groups: list[_Group], weights: _Weights) -> list[tuple[_Group, ...]]:
+    """What a step equalizes without calibration data: what the pattern matcher of earlier versions matched, so that
+    the results on the models it handled correctly do not change.
+
+    - Each group of one head and one tail linked through `_PAIR_PATH_OPS` only, pairwise (`_equalize_group`).
+    - Each Conv -> depthwise Conv -> Conv chain of two such groups linked through Relu only, all three layers to the
+      geometric mean of their ranges (`_equalize_depthwise_chain`), in addition to its two pairs.
+
+    In the order of earlier versions: by first layer in the graph (a pair before the chain that starts with it), and
+    the first one again at the end, which the accuracy needs (see below).
     """
-    head_weights, tail_weights = None, None
-    supported_conv, _ = check_conv_layers_group(head_conv, model_output_name_dict, model_weights_node_dict)
-    if not supported_conv:
-        return
-    # Get head conv weights and bias
-    head_w_b = get_weights_node_of_node(head_conv, model_output_name_dict, model_weights_node_dict)
-    oc = head_w_b[0].dims[0]  # oc * ic * k * k for Conv
-    head_w_data = numpy_helper.to_array(head_w_b[0])
-    head_w_data_reshaped = head_w_data.reshape(oc, -1)
-
-    if head_conv.op_type == "Gemm":
-        if _get_trans_b(head_conv) == 0:
-            head_w_data_reshaped = head_w_data_reshaped.T
-
-    head_weights = head_w_data_reshaped
-    head_b_data = None
-    if len(head_w_b) > 1:
-        head_b_data = numpy_helper.to_array(head_w_b[1])
-    if calc_scale_append_bias:
-        head_weights = _combine_weight_and_bias(head_weights, head_b_data)
-
-    # Get tail conv weights and bias
-    tail_w_b = get_weights_node_of_node(tail_conv, model_output_name_dict, model_weights_node_dict)
-    tail_w_data = numpy_helper.to_array(tail_w_b[0])
-    ic = tail_w_b[0].dims[0]  # oc* ic* k * k  for Conv
-    tail_w_trans_data = tail_w_data
-    if tail_conv.op_type == "Conv":
-        supported_conv, tail_conv_group = check_conv_layers_group(
-            tail_conv, model_output_name_dict, model_weights_node_dict
-        )
-        if not supported_conv:
-            return
-        if tail_conv_group == 1:
-            ndim = tail_w_data.ndim
-            if ndim == 4:
-                tail_w_trans_data = tail_w_data.transpose(1, 0, 2, 3)
-            elif ndim == 5:
-                # Conv3d weight [oc, ic, kD, kH, kW]
-                tail_w_trans_data = tail_w_data.transpose(1, 0, 2, 3, 4)
-            else:
-                return
-            ic = tail_w_b[0].dims[1]
-        tail_weights = tail_w_trans_data.reshape(ic, -1)
-    elif tail_conv.op_type == "Gemm":
-        if _get_trans_b(tail_conv) == 0:
-            tail_weights = tail_w_data
-        else:
-            tail_weights = tail_w_data.T
-
-    # Calculate scale
-    scale = _calc_scale(head_weights, tail_weights, balance_method, weight_threshold, calc_scale_use_threshold)
-    # Scale head conv weights and bias
-    if head_conv.op_type == "Conv":
-        # scale shape (oc,) -> (oc, 1, 1, ...) to match weight [oc, ic, k...]
-        scale_shape = (scale.size,) + (1,) * (head_w_data.ndim - 1)
-        head_w_data = head_w_data * scale.reshape(scale_shape)
-    elif head_conv.op_type == "Gemm":
-        if _get_trans_b(head_conv) == 0:
-            head_w_data = head_w_data * scale.reshape(1, -1)
-        else:
-            head_w_data = head_w_data * scale.reshape(-1, 1)
-
-    if len(head_w_b) > 1:
-        if head_b_data is not None:
-            head_b_data = head_b_data * scale
-        else:
-            # Handle the case where head_b_data is None
-            # You might want to set a default value or skip the operation
-            logger.warning("head_b_data is None, skipping scaling operation")
-        if head_b_data is not None:
-            head_b_initializer = numpy_helper.from_array(head_b_data, head_w_b[1].name)
-        model.initializer.remove(head_w_b[1])
-        model.initializer.append(head_b_initializer)
-        model_weights_node_dict[head_w_b[1].name] = head_b_initializer
-    head_w_initializer = numpy_helper.from_array(head_w_data, head_w_b[0].name)
-    model.initializer.remove(head_w_b[0])
-    model.initializer.append(head_w_initializer)
-    model_weights_node_dict[head_w_b[0].name] = head_w_initializer
-    # Scale tail conv weights and bias (scale along oc, dim 0)
-    if tail_conv.op_type == "Conv":
-        if tail_conv_group == 1:
-            ndim_tail = tail_w_data.ndim
-            if ndim_tail == 4:
-                tail_w_data = tail_w_data * (1 / scale.reshape(1, -1, 1, 1))
-            elif ndim_tail == 5:
-                tail_w_data = tail_w_data * (1 / scale.reshape(1, -1, 1, 1, 1))
-            else:
-                return
-        else:
-            tail_w_data = tail_w_data * (1 / scale.reshape(-1, 1, 1, 1))
-    elif tail_conv.op_type == "Gemm":
-        if _get_trans_b(tail_conv) == 0:
-            tail_w_data = tail_w_data * (1 / scale.reshape(-1, 1))
-        else:
-            tail_w_data = tail_w_data * (1 / scale.reshape(1, -1))
-    tail_w_initializer = numpy_helper.from_array(tail_w_data, tail_w_b[0].name)
-    model.initializer.remove(tail_w_b[0])
-    model.initializer.append(tail_w_initializer)
-    model_weights_node_dict[tail_w_b[0].name] = tail_w_initializer
+    position = {id(node): i for i, node in enumerate(model.graph.node)}
+    pairs = sorted(
+        (g for g in groups if len(g.heads) == 1 and len(g.tails) == 1 and g.ops <= _PAIR_PATH_OPS),
+        key=lambda g: position[id(g.heads[0][0])],
+    )
+    by_head = {id(g.heads[0][0]): g for g in pairs}
+    chains = []
+    for first in pairs:
+        head, middle = first.heads[0][0], first.tails[0].node
+        second = by_head.get(id(middle))
+        if (
+            second is not None
+            and first.ops <= {"Relu"}
+            and second.ops <= {"Relu"}
+            and head.op_type == "Conv"
+            and _conv_group(head) == 1
+            and second.tails[0].node.op_type == "Conv"
+            and _conv_group(second.tails[0].node) == 1
+            and _is_depthwise(middle, weights)
+        ):
+            chains.append((first, second))
+    items: list[tuple[_Group, ...]] = [(g,) for g in pairs]
+    by_first: dict[int, list[tuple[_Group, ...]]] = {}
+    for item in items + chains:
+        by_first.setdefault(id(item[0].heads[0][0]), []).append(item)
+    ordered = [item for node in model.graph.node for item in by_first.get(id(node), [])]
+    # The first one again, because the accuracy needs it: the chain rule does not count the biases, so it can scale up
+    # a channel whose weights are near zero and whose bias is not, and when the first item is a chain's first pair,
+    # this extra pair step, which does count the bias, pulls that channel back. Without it, torchvision mnasnet1_0
+    # loses 29 points of A8W8 top-1, one stem channel's bias growing from 1.1 to 328. Earlier versions did it by
+    # accident, sorting the patterns with an `if` where an `elif` was meant, which is also why the equalized weights
+    # match theirs bit for bit.
+    return ordered + ordered[:1]
 
 
-def _cle_set_with_depthwise_layers(
-    conv: NodeProto,
-    conv_dw: NodeProto,
-    conv_pw: NodeProto,
-    model_node_output_node_name_dict: dict[str, str],
-    model_weight_name_dict: dict[str, TensorProto],
-    model: ModelProto,
-) -> None:
-    conv_w_b = get_weights_node_of_node(conv, model_node_output_node_name_dict, model_weight_name_dict)
-    conv_dw_w_b = get_weights_node_of_node(conv_dw, model_node_output_node_name_dict, model_weight_name_dict)
-    conv_pw_w_b = get_weights_node_of_node(conv_pw, model_node_output_node_name_dict, model_weight_name_dict)
-
-    conv_w_np = numpy_helper.to_array(conv_w_b[0])
-    conv_dw_w_np = numpy_helper.to_array(conv_dw_w_b[0])
-    conv_pw_w_np = numpy_helper.to_array(conv_pw_w_b[0])
-
-    conv_b_np = None if len(conv_w_b) != 2 else numpy_helper.to_array(conv_w_b[1])
-    conv_dw_b_np = None if len(conv_dw_w_b) != 2 else numpy_helper.to_array(conv_dw_w_b[1])
-
-    max_0 = np.max(np.fabs(conv_w_np), axis=(1, 2, 3))
-    max_1 = np.max(np.fabs(conv_dw_w_np), axis=(1, 2, 3))
-    max_2 = np.max(np.fabs(conv_pw_w_np), axis=(0, 2, 3))
-    scale_12 = max_0 / np.power(max_0 * max_1 * max_2, 1.0 / 3)
-    scale_23 = np.power(max_0 * max_1 * max_2, 1.0 / 3) / max_2
-
-    scale_12 = np.nan_to_num(scale_12, nan=1.0, posinf=1.0)
-    scale_23 = np.nan_to_num(scale_23, nan=1.0, posinf=1.0)
-    scale_12[scale_12 == 0.0] = 1.0
-    scale_23[scale_23 == 0.0] = 1.0
-
-    conv_w_np = conv_w_np * (1.0 / scale_12.reshape(-1, 1, 1, 1))
-    conv_dw_w_np = conv_dw_w_np * scale_12.reshape(-1, 1, 1, 1) * (1.0 / scale_23.reshape(-1, 1, 1, 1))
-    conv_pw_w_np = conv_pw_w_np * scale_23.reshape(1, -1, 1, 1)
-
-    conv_w_initializer = numpy_helper.from_array(conv_w_np, conv_w_b[0].name)
-    conv_dw_w_initializer = numpy_helper.from_array(conv_dw_w_np, conv_dw_w_b[0].name)
-    conv_pw_w_initializer = numpy_helper.from_array(conv_pw_w_np, conv_pw_w_b[0].name)
-
-    model_weight_name_dict[conv_w_b[0].name] = conv_w_initializer
-    model_weight_name_dict[conv_dw_w_b[0].name] = conv_dw_w_initializer
-    model_weight_name_dict[conv_pw_w_b[0].name] = conv_pw_w_initializer
-
-    model.initializer.remove(conv_w_b[0])
-    model.initializer.append(conv_w_initializer)
-
-    model.initializer.remove(conv_dw_w_b[0])
-    model.initializer.append(conv_dw_w_initializer)
-
-    model.initializer.remove(conv_pw_w_b[0])
-    model.initializer.append(conv_pw_w_initializer)
-
-    if conv_b_np is not None:
-        conv_b_np = conv_b_np * (1.0 / scale_12)
-        conv_b_initializer = numpy_helper.from_array(conv_b_np, conv_w_b[1].name)
-        model_weight_name_dict[conv_w_b[1].name] = conv_b_initializer
-        model.initializer.remove(conv_w_b[1])
-        model.initializer.append(conv_b_initializer)
-
-    if conv_dw_b_np is not None:
-        conv_dw_b_np = conv_dw_b_np * (1.0 / scale_23)
-        conv_dw_b_initializer = numpy_helper.from_array(conv_dw_b_np, conv_dw_w_b[1].name)
-        model_weight_name_dict[conv_dw_w_b[1].name] = conv_dw_b_initializer
-        model.initializer.remove(conv_dw_w_b[1])
-        model.initializer.append(conv_dw_b_initializer)
-
-
-class CLE_PAIR_TYPE(Enum):
-    CONVCONV = 1
-    CONVRELUCONV = 2
-    CONVCLIPCONV = 3
-    CONVPADRELUCONV = 4
-    CONVRELUMEANMEANCONV = 5
-    OTHER = 6
+def _equalize_depthwise_chain(first: _Group, second: _Group, weights: _Weights) -> None:
+    """Scale a Conv -> depthwise Conv -> Conv chain so that the range of each channel in the three layers is the
+    geometric mean of the three (without the biases)."""
+    head_range, _, first_views = _group_ranges(first, weights, append_bias=False)
+    middle_range, tail_range, second_views = _group_ranges(second, weights, append_bias=False)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        mean = np.power(head_range * middle_range * tail_range, 1.0 / 3)
+        down = np.nan_to_num(head_range / mean, nan=1.0, posinf=1.0)
+        up = np.nan_to_num(mean / tail_range, nan=1.0, posinf=1.0)
+    down[down == 0.0] = 1.0
+    up[up == 0.0] = 1.0
+    _scale_group(first, weights, first_views, 1.0 / down, inverse=down)
+    _scale_group(second, weights, second_views, 1.0 / up, inverse=up)
 
 
 class Equalization(Optimizer):
-    """A class for layers equalization
+    """Selects the nodes that CLE may change (``should_quantize_node``) and replaces Clip(0, 6) by Relu.
 
     Args:
 
@@ -316,143 +749,9 @@ class Equalization(Optimizer):
 
     """
 
-    def check_conv_layers_support(
-        self,
-        node_list: list[NodeProto],
-        model_node_name_dict: dict[str, str],
-        model_weight_name_dict: dict[str, TensorProto],
-    ) -> bool:
-        conv_support = True
-        for cle_conv in node_list:
-            if cle_conv.op_type in ["Conv"]:
-                for attr in cle_conv.attribute:
-                    if attr.name == "group":
-                        if attr.i == 1:
-                            conv_support = True
-                        else:
-                            w_b = get_weights_node_of_node(cle_conv, model_node_name_dict, model_weight_name_dict)
-                            if w_b[0].dims[1] == 1 and attr.i == w_b[0].dims[0]:
-                                conv_support = True
-                            else:
-                                conv_support = False
-                                break
-            elif cle_conv.op_type in ["Gemm"]:
-                conv_support = True
-            else:
-                conv_support = False
-                break
-        return conv_support
-
-    @log_errors
-    def get_head_tail_conv(self, pattern: tuple[Any, ...]) -> tuple[Any | None, Any | None]:
-        if pattern[0] == CLE_PAIR_TYPE.CONVCONV:
-            head_conv = pattern[1]
-            tail_conv = pattern[2]
-        elif pattern[0] == CLE_PAIR_TYPE.CONVRELUCONV:
-            head_conv = pattern[1]
-            tail_conv = pattern[3]
-        elif pattern[0] == CLE_PAIR_TYPE.CONVPADRELUCONV:
-            head_conv = pattern[1]
-            tail_conv = pattern[4]
-        elif pattern[0] == CLE_PAIR_TYPE.CONVRELUMEANMEANCONV:
-            head_conv = pattern[1]
-            tail_conv = pattern[5]
-        else:
-            raise ValueError(f"This type {pattern[0]} CLE_Transforms is not supported")
-        return head_conv, tail_conv
-
-    def process_cle_transforms(
-        self,
-        cle_pattern_list: list[tuple[list[str], NodeProto, NodeProto]],
-        cle_steps: int,
-        cle_balance_method: str,
-        cle_weight_threshold: float,
-        cle_scale_append_bias: bool,
-        cle_scale_use_threshold: bool,
-        converge_thres: float = 1.9e-7,
-    ) -> None:
-        diff = 10.0
-        count = 0
-        converge_count = 20
-        target_type = ["Conv", "Gemm"]
-        cle_step_count = 0
-        while diff > converge_thres and count < converge_count:
-            # cle_steps == -1 default value use adaptive cle
-            # cle_steps >=0  execute the ture step
-            if cle_steps >= 0:
-                if cle_step_count >= cle_steps:
-                    break
-            model_weight_name_dict = get_model_weight_name_dict(self.model.graph)
-            prev_model_weight_name_dict = copy.deepcopy(model_weight_name_dict)
-            model_node_output_node_name_dict = get_model_node_output_node_name_dict(self.model.graph)
-            for pattern in cle_pattern_list:
-                if len(pattern) == 3:
-                    head_conv, tail_conv = pattern[1], pattern[2]
-                    _cross_layer_equalize(
-                        head_conv,
-                        tail_conv,
-                        model_node_output_node_name_dict,
-                        model_weight_name_dict,
-                        self.model.graph,
-                        cle_balance_method,
-                        cle_weight_threshold,
-                        cle_scale_append_bias,
-                        cle_scale_use_threshold,
-                    )
-                if len(pattern) == 4:
-                    conv, conv_dw, conv_pw = pattern[1], pattern[2], pattern[3]
-                    _cle_set_with_depthwise_layers(
-                        conv,
-                        conv_dw,
-                        conv_pw,
-                        model_node_output_node_name_dict,
-                        model_weight_name_dict,
-                        self.model.graph,
-                    )
-
-            diff_tmp = 0.0
-            for node in self.model.graph.node:
-                if node.op_type in target_type:
-                    prev_node_weight = get_weights_node_of_node(
-                        node, model_node_output_node_name_dict, prev_model_weight_name_dict
-                    )
-                    new_node_weight = get_weights_node_of_node(
-                        node, model_node_output_node_name_dict, model_weight_name_dict
-                    )
-                    if not prev_node_weight or not new_node_weight:
-                        continue
-                    prev_node_data = numpy_helper.to_array(prev_node_weight[0])
-                    new_node_data = numpy_helper.to_array(new_node_weight[0])
-                    diff_tmp += float(np.mean(np.abs(np.float64(prev_node_data - new_node_data))))
-
-            prev_model_weight_name_dict = copy.deepcopy(model_weight_name_dict)
-            if abs(diff - diff_tmp) > 1e-9:
-                count = 0
-                diff = diff_tmp
-            else:
-                count += 1
-            cle_step_count += 1
-        logger.info(f"Total CrossLayerEqualization steps: {cle_step_count}")
-
-    def replace_clip_relu_with_pattern(self, cle_pattern_list: list[tuple[Any, ...]]) -> list[tuple[Any, ...]]:
-        nodes_to_remove = []
-        model_weight_name_dict = get_model_weight_name_dict(self.model.graph)
-        for index, pattern in enumerate(cle_pattern_list):
-            if pattern[0] == CLE_PAIR_TYPE.CONVCLIPCONV:
-                clip_node = pattern[2]
-                clip_min = get_weight_from_weight_name(clip_node.input[1], model_weight_name_dict)
-                clip_max = get_weight_from_weight_name(clip_node.input[2], model_weight_name_dict)
-                zero_compare = np.allclose(onnx.numpy_helper.to_array(clip_min), 0.0)
-                six_compare = np.allclose(onnx.numpy_helper.to_array(clip_max), 6.0)
-                if zero_compare and six_compare:
-                    relu_node = onnx.helper.make_node(
-                        "Relu", inputs=[clip_node.input[0]], outputs=clip_node.output, name=clip_node.name
-                    )
-                    nodes_to_remove.append(clip_node)
-                    self.model.graph.node.append(relu_node)
-                    cle_pattern_list[index] = (CLE_PAIR_TYPE.CONVRELUCONV, pattern[1], relu_node, pattern[3])
-        self.model = remove_nodes(self.model, nodes_to_remove)
-        return cle_pattern_list
+    def find_groups(self) -> list[_Group]:
+        """The equalization groups of the model: each Conv/Gemm head with the layers its output channels reach."""
+        return _find_groups(self.model, self)
 
     def replace_one_clip_relu(self, clip_node: NodeProto) -> list[str]:
         initializers_to_remove = []
@@ -513,114 +812,6 @@ class Equalization(Optimizer):
         self.model = remove_nodes(self.model, nodes_to_remove)
         self.model = remove_initializers(self.model, init_to_remove)
 
-    def get_cle_pattern_pair(self) -> list[tuple[list[str], NodeProto, NodeProto]]:
-        model_weight_name_dict = get_model_weight_name_dict(self.model.graph)
-        model_node_output_node_name_dict = get_model_node_output_node_name_dict(self.model.graph)
-        cle_pattern_pair_list = []
-        Linear_node = ["Relu", "ReduceMean", "Pad", "LeakyRelu"]
-
-        target_node = ["Conv", "Gemm"]
-        for node in self.model.graph.node:
-            one_cle_pattern = []
-            if node.op_type in target_node and self.should_quantize_node(node):
-                one_cle_pattern.append(node.output[0])
-                node_output_nodes1 = get_output_nodes_of_node(node, self.model.graph)
-                while node_output_nodes1 and len(node_output_nodes1) == 1:
-                    if node_output_nodes1[0].op_type in Linear_node:
-                        one_cle_pattern.append(node_output_nodes1[0].output[0])
-                        inter_node = node_output_nodes1[0]
-                        node_output_nodes1 = get_output_nodes_of_node(inter_node, self.model.graph)
-                    elif node_output_nodes1[0].op_type in target_node:
-                        if not self.should_quantize_node(node_output_nodes1[0]):
-                            break
-                        if self.check_conv_layers_support(
-                            [node, node_output_nodes1[0]], model_node_output_node_name_dict, model_weight_name_dict
-                        ):
-                            one_cle_pattern.append(node_output_nodes1[0].output[0])
-                            one_cle_tuple: tuple[list[str], NodeProto, NodeProto] = (
-                                one_cle_pattern,
-                                node,
-                                node_output_nodes1[0],
-                            )
-                            cle_pattern_pair_list.append(one_cle_tuple)
-                            logger.debug(f"Display the cle pattern: {one_cle_pattern}")
-                            break
-                        else:
-                            break
-                    else:
-                        break
-
-        Linear_node = ["Relu"]
-        target_node = ["Conv"]
-        model_node_name_dict = get_model_node_output_node_name_dict(self.model.graph)
-        model_weight_name_dict = get_model_weight_name_dict(self.model.graph)
-
-        for node in self.model.graph.node:
-            one_cle_conv_convdw_convpw_pattern = []
-            node_lists = []
-            if node.op_type in target_node and self.should_quantize_node(node):
-                one_cle_conv_convdw_convpw_pattern.append(node.output[0])
-                node_lists.append(node)
-            if node.op_type in target_node and self.should_quantize_node(node):
-                node_output_nodes1 = get_output_nodes_of_node(node, self.model.graph)
-
-                while node_output_nodes1 and len(node_output_nodes1) == 1:
-                    if node_output_nodes1[0].op_type in Linear_node:
-                        one_cle_conv_convdw_convpw_pattern.append(node_output_nodes1[0].output[0])
-                        inter_node = node_output_nodes1[0]
-                        node_output_nodes1 = get_output_nodes_of_node(inter_node, self.model.graph)
-                    elif node_output_nodes1[0].op_type in target_node:
-                        if not self.should_quantize_node(node_output_nodes1[0]):
-                            break
-                        one_cle_conv_convdw_convpw_pattern.append(node_output_nodes1[0].output[0])
-                        node_lists.append(node_output_nodes1[0])
-                        node_output_nodes1 = get_output_nodes_of_node(node_output_nodes1[0], self.model.graph)
-                        if len(node_lists) == 3:
-                            flag = [False, False, False]
-                            conv0, conv1, conv2 = node_lists
-                            for attr in conv0.attribute:
-                                if attr.name == "group":
-                                    if attr.i == 1:
-                                        flag[0] = True
-
-                            for attr in conv1.attribute:
-                                if attr.name == "group":
-                                    w_b = get_weights_node_of_node(conv1, model_node_name_dict, model_weight_name_dict)
-                                    if attr.i > 1 and w_b[0].dims[0] == w_b[0].dims[1] * attr.i:
-                                        flag[1] = True
-
-                            for attr in conv2.attribute:
-                                if attr.name == "group":
-                                    if attr.i == 1:
-                                        flag[2] = True
-
-                            if flag == [True, True, True]:
-                                one_cle_conv_convdw_convpw_tuple: tuple[list[str], NodeProto, NodeProto, NodeProto] = (
-                                    one_cle_conv_convdw_convpw_pattern,
-                                    conv0,
-                                    conv1,
-                                    conv2,
-                                )
-                                cle_pattern_pair_list.append(one_cle_conv_convdw_convpw_tuple)
-                                logger.debug(f"Display the cle pattern: {one_cle_conv_convdw_convpw_pattern}")
-                                break
-                            else:
-                                break
-                    else:
-                        break
-
-        sorted_cle_pattern_pair_list: list[tuple[list[str], NodeProto, ...]] = []
-        for node in self.model.graph.node:
-            for cle_pattern_pair in cle_pattern_pair_list:
-                if node == cle_pattern_pair[1]:
-                    if len(sorted_cle_pattern_pair_list) == 0:
-                        sorted_cle_pattern_pair_list.append(cle_pattern_pair)
-                    if len(sorted_cle_pattern_pair_list[-1]) > len(cle_pattern_pair):
-                        sorted_cle_pattern_pair_list.append(cle_pattern_pair)
-                    else:
-                        sorted_cle_pattern_pair_list.insert(-1, cle_pattern_pair)
-        return sorted_cle_pattern_pair_list
-
 
 def replace_all_clip6_to_relu(
     model: ModelProto,
@@ -651,27 +842,61 @@ def cle_transforms(
     cle_scale_use_threshold: bool = True,
     cle_total_layer_diff_threshold: float = 1.9e-7,
 ) -> Any:
-    """Equanlization transform models."""
+    """Cross-layer equalization of ``model``, in place.
 
-    equalization = Equalization(
-        model,
-        op_types_to_quantize,
-        nodes_to_quantize,
-        nodes_to_exclude,
+    :param cle_steps: Equalization steps (see `_plan` for what a step equalizes), as an upper bound: as in earlier
+        versions, a fixed count also stops early once a step changes the weights by at most
+        ``cle_total_layer_diff_threshold`` (the mean absolute change of each layer, summed) or by the same amount 20
+        steps in a row. -1 runs until one of those two stops it, and at most 100 steps.
+    :param cle_balance_method: The range of a channel; only "max" (its largest absolute weight) is implemented, and
+        another value falls back to it with a warning.
+    :param cle_weight_threshold: With ``cle_scale_use_threshold``, a channel whose head and tail ranges sum to less is
+        left unscaled.
+    :param cle_scale_append_bias: Whether the head bias takes part in the range of its channel.
+    """
+    if cle_balance_method != "max":
+        logger.warning(f"CLEBalanceMethod {cle_balance_method!r} is not implemented; using 'max'.")
+    equalization = Equalization(model, op_types_to_quantize, nodes_to_quantize, nodes_to_exclude)
+    groups = equalization.find_groups()
+    weights = _Weights(equalization.model)
+    plan = _plan(equalization.model, groups, weights)
+    equalized = list({id(g): g for item in plan for g in item}.values())
+    chains = sum(1 for item in plan if len(item) == 2)
+    logger.info(
+        f"CrossLayerEqualization groups: {len(groups)}; equalized: {len(equalized)} pairs of layers linked through "
+        f"{', '.join(sorted(_PAIR_PATH_OPS))}, {chains} of them in Conv -> depthwise Conv -> Conv chains"
     )
-    cle_pattern_list = []
-
-    cle_pattern_list = equalization.get_cle_pattern_pair()
-    logger.info(f"CrossLayerEqualization pattern num: {len(cle_pattern_list)}")
-    equalization.process_cle_transforms(
-        cle_pattern_list,
-        cle_steps,
-        cle_balance_method,
-        cle_weight_threshold,
-        cle_scale_append_bias,
-        cle_scale_use_threshold,
-        cle_total_layer_diff_threshold,
+    imbalance_before, sqnr_before = _imbalance(equalized, weights), _per_tensor_int8_sqnr(equalized, weights)
+    layers = sorted(
+        {n.input[1] for g in equalized for n, _ in g.heads} | {t.node.input[1] for g in equalized for t in g.tails}
     )
+    steps, repeats, change = 0, 0, float("inf")
+    while plan and change > cle_total_layer_diff_threshold and repeats < _ADAPTIVE_REPEATS:
+        if 0 <= cle_steps <= steps:
+            break
+        if cle_steps < 0 and steps >= _MAX_ADAPTIVE_STEPS:
+            logger.warning(f"CrossLayerEqualization stopped after {steps} steps; the last step changed {change:.3g}.")
+            break
+        # The change of the weights decides when the adaptive mode stops; the last step of a fixed count needs none.
+        before = {name: weights[name].copy() for name in layers} if cle_steps < 0 or steps + 1 < cle_steps else None
+        for item in plan:
+            if len(item) == 1:
+                _equalize_group(item[0], weights, cle_weight_threshold, cle_scale_append_bias, cle_scale_use_threshold)
+            else:
+                _equalize_depthwise_chain(item[0], item[1], weights)
+        steps += 1
+        if before is not None:
+            step_change = sum(float(np.mean(np.abs(weights[name] - before[name]))) for name in layers)
+            repeats = repeats + 1 if abs(change - step_change) <= 1e-9 else 0
+            change = step_change
+    if plan:
+        logger.info(
+            f"CrossLayerEqualization: {steps} steps; channel imbalance |log(head/tail range)| "
+            f"{imbalance_before:.3f} -> {_imbalance(equalized, weights):.3f} (lower is better); per-tensor int8 "
+            f"weight SQNR of the equalized layers {sqnr_before:.2f} -> {_per_tensor_int8_sqnr(equalized, weights):.2f} "
+            f"dB (higher is better)"
+        )
+    weights.write_back()
     return equalization.model
 
 

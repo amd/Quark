@@ -17,7 +17,7 @@ from quark.common.utils.import_utils import (
     is_safetensors_available,
     is_transformers_available,
 )
-from quark.common.utils.testing_utils import torch_device
+from quark.common.utils.testing_utils import skip_if_no_gpu, torch_device
 from quark.torch import ModelQuantizer, export_gguf, save_params
 from quark.torch.export.gguf_export.gguf_model_writer import LlamaModelWriter
 
@@ -37,6 +37,7 @@ from quark.torch.export.json_export.builder.native_model_info_builder import Nat
 from quark.torch.export.nn.modules import realquantizer
 from quark.torch.quantization import GgufSpec, QConfig, QLayerConfig
 from quark.torch.quantization.config.type import Dtype
+from quark.torch.quantization.constants import GGUF_DTYPES
 
 
 def test_native_model_info_builder_buffer_export():
@@ -215,6 +216,52 @@ def test_gguf_stacked_expert_weights_with_importance_per_module_are_encoded_in_o
     assert len(blocks) == len(expected_blocks)
     for module_blocks, expected in zip(blocks, expected_blocks, strict=True):
         assert torch.equal(module_blocks, expected)
+
+
+@skip_if_no_gpu
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize("dtype", GGUF_DTYPES, ids=lambda dtype: dtype.value)
+def test_gguf_weight_on_the_cpu_is_encoded_on_the_gpu_with_unchanged_blocks(dtype: Dtype, chunked: bool) -> None:
+    """
+    Verify that a GGUF weight on the CPU is encoded on the GPU, one chunk at a time on the chunked path, and that the
+    blocks come back on the CPU and are byte-identical to those of encoding on the CPU.
+
+    :param Dtype dtype: GGUF format of the weight.
+    :param bool chunked: Whether the weight is larger than ``GGUF_ENCODING_ELEMENTS_PER_CALL`` elements.
+    """
+    generator = torch.Generator().manual_seed(4)
+    weight = torch.randn((8, 512), generator=generator)
+    real_quantizer = realquantizer.get_real_quantizer(
+        qspec=GgufSpec(dtype=dtype).to_quantization_spec(),
+        quantizer=None,
+        reorder=False,
+        real_quantized=True,
+        float_dtype=weight.dtype,
+        device=weight.device,
+    )
+    real_quantizer.importance = torch.rand(512, generator=generator) + 0.1
+    budget = 3 * 512 if chunked else weight.numel()
+    with (
+        patch.object(realquantizer, "GGUF_ENCODING_ELEMENTS_PER_CALL", budget),
+        patch.dict("os.environ", {"QUARK_GGUF_DISABLE_GPU_ENCODING": "1"}),
+    ):
+        cpu_blocks = real_quantizer.to_real_quantize_params(weight)
+
+    with (
+        patch.object(realquantizer, "GGUF_ENCODING_ELEMENTS_PER_CALL", budget),
+        patch.object(
+            quark.torch.kernel, "non_scaled_real_quantize", wraps=quark.torch.kernel.non_scaled_real_quantize
+        ) as encoder,
+    ):
+        gpu_blocks = real_quantizer.to_real_quantize_params(weight)
+
+    assert encoder.call_count == (3 if chunked else 1)  # ceil(8 / 3) chunks of 3 rows, or one call.
+    for call in encoder.call_args_list:
+        assert call.args[0].device.type == "cuda"
+        assert call.args[0].numel() <= budget
+        assert call.args[5].device.type == "cuda"
+    assert gpu_blocks.device.type == "cpu"
+    assert torch.equal(gpu_blocks, cpu_blocks)
 
 
 @pytest.mark.parametrize("with_importance", [False, True])

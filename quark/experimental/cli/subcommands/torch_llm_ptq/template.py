@@ -105,6 +105,8 @@ TemplateScheme = Literal[
     "fp4_block16_scale_e4m3",
     "amdfp4_global16",
     "amdfp4_global32",
+    "gguf_q2_0",
+    "gguf_q2_0_imatrix",
     "gguf_q4_0",
     "gguf_q4_1",
     "gguf_q5_0",
@@ -247,7 +249,9 @@ def run(template: str, params: TemplateParams, ctx: RunContext) -> RecipeResult:
 
     device = resolve_device(params.device)
     ctx.progress("loading model", model_dir=params.model_dir, device=device)
-    llm = load_llm(params.model_dir, device, params.trust_remote_code, params.seq_len, params.multi_device)
+    llm = load_llm(
+        params.model_dir, device, params.trust_remote_code, params.seq_len, params.multi_device, quant_config=config
+    )
     calibration = None
     if needs_calibration_data(config):  # weight-only and dynamic schemes need no dataset
         ctx.progress("calibrating", dataset=params.dataset, samples=params.num_calib_data)

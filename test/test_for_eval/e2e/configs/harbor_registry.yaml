@@ -1,0 +1,20 @@
+# Harbor's registry path without a model: harbor download fetches Terminal-Bench 2.1 at registry
+# revision 6 (immutable), task_names keeps one task, and the oracle applies its reference solution
+# in the task's pre-built image. The task's CPU and memory limits are not applied: the runners' rootless
+# Docker has no CPU controller ("NanoCPUs can not be set"). The test fills in URL and OUT.
+api_version: quark-eval/v1
+services:
+  main:
+    engine: { type: api, url: "${URL}", id: tiny }   # the oracle never calls it
+output_dir: ${OUT}
+workloads:
+  - backend: harbor
+    runtime: { kind: subprocess }
+    service: main
+    tasks: [terminal-bench/terminal-bench-2-1@6]
+    args:
+      n_attempts: 1
+      n_concurrent_trials: 1
+      task_names: [fix-git]
+      agents: [{ name: oracle }]
+      environment: { cpu_enforcement_policy: ignore, memory_enforcement_policy: ignore }

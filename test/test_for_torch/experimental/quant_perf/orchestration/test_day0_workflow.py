@@ -316,6 +316,8 @@ def test_execution_changes_invalidate_only_affected_evidence(tmp_path, fixed, ch
         prior = dict(ckpt.state["day0"]["bindings"])
         ckpt.state.update(retained, baseline_tps=5.0, quant_tps=10.0, performance_measurements=[{"throughput": 10.0}])
         ckpt.state["mix_precision_search"]["preparation"] = preparation
+        spec.runtime.performance_target = {"gain": 1.8, "source": "roofline_auto"}
+        ckpt.save_runtime(spec)
         if change == "runtime":
             spec.runtime.runtime_python = "/new/python"
         elif change == "input":
@@ -332,6 +334,8 @@ def test_execution_changes_invalidate_only_affected_evidence(tmp_path, fixed, ch
     assert {key for key in prior if prior[key] != day0["bindings"][key]} == changed_bindings
     assert ckpt.state["baseline_tps"] == ckpt.state["quant_tps"] == 0.0
     assert ckpt.state["performance_measurements"] == []
+    assert spec.runtime.performance_target is None
+    assert "performance_target" not in ckpt.state["runtime_context"]
     assert len(day0["history"]) == 1
     history = day0["history"][0]
     assert history["quant_tps"] == 10.0
@@ -379,3 +383,36 @@ def test_invalidating_evidence_never_moves_original_or_external_checkpoint(tmp_p
     ckpt.invalidate_evidence("input changed", search=True)
     assert (source / "config.json").read_text() == "original"
     assert ckpt.state["day0"]["history"][-1]["quant_ckpt_dir"] == str(source)
+
+
+def test_profiler_retry_preserves_search_checkpoint_and_accuracy(tmp_path, mock_vllm_parser):
+    source, artifact = tmp_path / "source", tmp_path / "quant_ckpt"
+    for path in (source, artifact):
+        path.mkdir()
+        (path / "config.json").write_text('{"model_type":"llama"}')
+    (artifact / "marker").write_text("exported")
+    profiler_args = ["--profiler-config", '{"max_iterations":4,"torch_profiler_with_stack":false}']
+    mock_vllm_parser((profiler_args, {"profiler_config": {"max_iterations": 4}}))
+    spec = request(tmp_path, model_dir=str(source), base_model=str(source), max_search_candidates=20)
+    ckpt, runner = Checkpoint.fresh(spec), Orchestrator()
+    retained = {
+        "quant_ckpt_dir": str(artifact),
+        "mix_precision_search": {"status": "completed", "result": {"total_configs_evaluated": 20}},
+        "accuracy_validation": {"passed": True, "baseline": 0.95, "quantized": 0.95},
+        "performance_measurements": [{"role": "quant_only", "gain": 1.2}],
+    }
+    with (
+        patch("quark.experimental.torch.quant_perf.runtime.compatibility.probe_runtime", return_value={"packages": {}}),
+        patch(
+            "quark.experimental.torch.quant_perf.orchestration.orchestrator.build_runtime_fingerprint",
+            side_effect=lambda current, **kwargs: str(current.inference_vllm_args),
+        ),
+    ):
+        runner._bind_execution_evidence(spec, ckpt)
+        ckpt.state.update(retained)
+        prior = dict(ckpt.state["day0"]["bindings"])
+        runner._bind_execution_evidence(replace(spec, retry_perfopt=True, vllm_extra_args=profiler_args), ckpt)
+    assert ckpt.state["day0"]["bindings"] == prior
+    assert ckpt.state["day0"]["history"] == []
+    assert {key: ckpt.state[key] for key in retained} == retained
+    assert (artifact / "marker").read_text() == "exported"

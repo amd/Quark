@@ -14,13 +14,13 @@ services:
       args: ["--max-model-len", "8192", "--seed", "0"]
     runtime:
       kind: subprocess
-      env:
-        HIP_VISIBLE_DEVICES: "0"              # CUDA_VISIBLE_DEVICES on NVIDIA
+      gpus: [0]                               # indices among the GPUs quark-eval sees
 
 output_dir: ./results/vllm_subprocess
 
 workloads:
   - backend: lm-eval
+    runtime: { kind: subprocess }
     service: model
     tasks: [gsm8k]
     args: { limit: 50 }

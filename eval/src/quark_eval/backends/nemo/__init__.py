@@ -35,7 +35,7 @@ from ...backend import (
     Phase,
     RepeatFlag,
 )
-from ...config import EvalRequest, Workload
+from ...config import DockerRuntimeSpec, EvalRequest, ServiceConfig, Workload
 from ...endpoint import ServedEndpoint
 from ...extensions import ExtensionManifest
 from ...pins import Layer, Pin
@@ -274,6 +274,7 @@ class NemoArgs(BackendArgs):
 
 class NemoBackend(BackendAdapter):
     name = "nemo"
+    result_env = ("NEMO_*",)  # NeMo Evaluator's own settings go by its name
     layers = frozenset({Layer.BENCHMARK})
     lock = Path(__file__).parent
     args_model = NemoArgs
@@ -306,7 +307,58 @@ class NemoBackend(BackendAdapter):
         return {Layer.BENCHMARK: Pin.unpinned("benchmark datasets are loaded without a revision when the run starts")}
 
     def capabilities(self) -> Capabilities:
-        return Capabilities(needs_url=True)
+        # TODO(QUARK-1930): a NeMo config with a `type: docker` sandbox starts containers, without
+        # labels (NeMo's DockerSandbox takes none); declared per workload once the Invocation says it.
+        return Capabilities(creates_containers=False, needs_url=True)
+
+    def check(self, wl: Workload, svc: ServiceConfig | None) -> None:
+        """Also refuse a sandbox for a backend that runs in a container: NeMo starts a sandbox's
+        containers on the host's Docker daemon, which the backend's own container does not reach."""
+        super().check(wl, svc)
+        self._check_in_container(wl)
+        if getattr(wl.runtime, "kind", None) == "docker" and (where := self._sandbox(NemoArgs.parse(wl))):
+            raise ValueError(
+                f"nemo: {where} selects a sandbox, whose containers NeMo starts on the host's Docker daemon, which a "
+                "backend's own container does not reach. Use runtime: {kind: subprocess} to run NeMo with its managed "
+                "venv."
+            )
+
+    @staticmethod
+    def _check_in_container(wl: Workload) -> None:
+        """For a backend in a container: ``args.config_file`` and the ``conf/`` beside it, which its
+        fragments come from, must be in the container where this machine has them
+        (``DockerRuntimeSpec.missing_volume``), or the run is refused naming the volume to add."""
+        runtime, config_file = wl.runtime, NemoArgs.parse(wl).config_file
+        if not isinstance(runtime, DockerRuntimeSpec) or config_file is None or not Path(config_file).is_file():
+            return
+        directory = Path(config_file).resolve().parent
+        for path in (Path(config_file).resolve(), directory / "conf"):
+            if path.exists() and runtime.missing_volume(path):
+                raise ValueError(
+                    f"workload '{wl.id}': args.config_file {config_file} is not in the backend's container "
+                    f'({path} is not mounted); add "{directory}:{directory}:ro" to runtime.volumes.'
+                )
+
+    @staticmethod
+    def _sandbox(args: NemoArgs) -> str | None:
+        """Where ``args`` select a sandbox, if they do: their own sandboxes, a benchmark's, an
+        override that sets one, or the user's config file."""
+        if args.sandboxes:
+            return "args.sandboxes"
+        for benchmark in args.benchmarks or []:
+            if benchmark.sandbox:
+                return f"args.benchmarks[{benchmark.name}].sandbox"
+        for item in args.override or []:
+            if "sandbox" in item.split("=", 1)[0]:
+                return f"args.override {item.split('=', 1)[0]!r}"
+        if args.config_file is not None and Path(args.config_file).is_file():
+            config = yaml.safe_load(Path(args.config_file).read_text(encoding="utf-8"))
+            config = config if isinstance(config, dict) else {}
+            benchmarks = config.get("benchmarks")
+            listed = benchmarks if isinstance(benchmarks, list) else []
+            if config.get("sandboxes") or any(isinstance(b, dict) and b.get("sandbox") for b in listed):
+                return f"config_file {args.config_file}"
+        return None
 
     def build_invocation(self, request: EvalRequest, wl: Workload, workdir: Path) -> Invocation:
         args = NemoArgs.parse(wl)

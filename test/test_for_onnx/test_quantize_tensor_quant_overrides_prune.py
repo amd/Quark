@@ -13,7 +13,7 @@ from onnxruntime.quantization import CalibrationDataReader
 from onnxruntime.quantization.quant_utils import QuantType
 
 from quark.common.utils.testing_utils import use_temporary_directory
-from quark.onnx import Config, ModelQuantizer
+from quark.onnx import Config, ModelQuantizer, PowerOfTwoMethod, QuantFormat, QuantizationConfig
 from quark.onnx.quantization.config.custom_config import A16W8_CONFIG
 from quark.onnx.quantization.quant_utils import ExtendedQuantFormat
 from quark.onnx.quantization.quantize import (
@@ -290,6 +290,54 @@ class TestApplyAlignEltwiseQuantType(unittest.TestCase):
         self.assertEqual(overrides["conv1_out"], [{"quant_type": QuantType.QInt16}])
         # The other eltwise input is *inserted* with a fresh entry.
         self.assertEqual(overrides["conv2_out"], [{"quant_type": QuantType.QInt16}])
+
+
+class TestTensorQuantOverridesWithNpuCnn(unittest.TestCase):
+    """Regression for the removed guard that blocked TensorQuantOverrides + enable_npu_cnn.
+
+    Before the fix, passing TensorQuantOverrides with quant_format=QuantFormat.QDQ would
+    silently force the format to ExtendedQuantFormat.QDQ and emit a warning that
+    enable_npu_cnn was unavailable.  After the fix both options coexist.
+    """
+
+    INPUT_TENSOR = np.random.RandomState(0).rand(1, 3, 4, 4).astype(np.float32)
+
+    def _data_reader(self) -> _SingleBatchDataReader:
+        return _SingleBatchDataReader(self.INPUT_TENSOR)
+
+    @use_temporary_directory
+    def test_tensor_quant_overrides_with_enable_npu_cnn(self, tmpdir: str) -> None:
+        """TensorQuantOverrides and enable_npu_cnn=True must coexist without error."""
+        float_path, quantized_path = _prepare_conv_model(tmpdir)
+
+        inner = QuantizationConfig(
+            calibrate_method=PowerOfTwoMethod.NonOverflow,
+            quant_format=QuantFormat.QDQ,
+            activation_type=QuantType.QUInt8,
+            weight_type=QuantType.QInt8,
+            enable_npu_cnn=True,
+            # Override "input" to INT8, distinct from the global QUInt8, so the
+            # assertion below can tell apart "override applied" from "default applied".
+            extra_options={"TensorQuantOverrides": {"input": [{"quant_type": QuantType.QInt8}]}},
+        )
+        config = Config(global_quant_config=inner)
+
+        ModelQuantizer(config).quantize_model(float_path, quantized_path, self._data_reader())
+        self.assertTrue(Path(quantized_path).is_file())
+
+        # Verify the TensorQuantOverrides actually took effect: the QuantizeLinear
+        # node consuming "input" must use an INT8 zero-point, not the global UINT8.
+        qm = onnx.load(quantized_path)
+        zp_names = {
+            node.input[2]
+            for node in qm.graph.node
+            if node.op_type == "QuantizeLinear" and node.input[0] == "input" and len(node.input) > 2
+        }
+        self.assertEqual(len(zp_names), 1, "Expected exactly one QuantizeLinear on 'input'")
+        zp_name = next(iter(zp_names))
+        zp_init = next((i for i in qm.graph.initializer if i.name == zp_name), None)
+        self.assertIsNotNone(zp_init, f"Zero-point initializer '{zp_name}' not found")
+        self.assertEqual(zp_init.data_type, TensorProto.INT8)
 
 
 if __name__ == "__main__":

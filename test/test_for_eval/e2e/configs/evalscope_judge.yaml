@@ -1,0 +1,29 @@
+# EvalScope's LLM judge (args.judge) against the served endpoint: two gsm8k samples, each answer judged by the
+# served model itself (strategy llm), which requires the server's key. The key reaches the judge only through
+# the variable api_key_env names: without it every judge request is refused and the workload fails.
+api_version: quark-eval/v1
+services:
+  main:
+    engine: { type: api, url: "${URL}", id: "${MODEL}" }
+output_dir: ${OUT}
+workloads:
+  - backend: evalscope
+    runtime: { kind: subprocess }
+    service: main
+    tasks: [gsm8k]
+    args:
+      dataset-hub: huggingface
+      dataset-args:
+        gsm8k: { dataset_id: openai/gsm8k }
+      limit: 2
+      eval-batch-size: 1
+      generation-config:
+        max_tokens: 16
+        temperature: 0.0          # greedy, so reruns match
+      judge:
+        strategy: llm             # every answer goes to the judge
+        models:
+          - model_id: "${MODEL}"
+            api_url: "${URL}"
+            api_key_env: QUARK_EVAL_E2E_API_KEY
+            generation_config: { max_tokens: 16, temperature: 0.0 }

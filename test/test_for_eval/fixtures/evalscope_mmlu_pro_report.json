@@ -1,0 +1,405 @@
+{
+    "schema_version": 2,
+    "name": "pythia-14m@mmlu_pro",
+    "dataset_name": "mmlu_pro",
+    "dataset_pretty_name": "MMLU-Pro",
+    "dataset_description": "\n## Overview\n\nMMLU-Pro is an enhanced version of MMLU with increased difficulty and reasoning requirements. It features 10 answer choices instead of 4 and includes more challenging questions requiring deeper reasoning across 14 diverse domains.\n\n## Task Description\n\n- **Task Type**: Multiple-Choice Question Answering (10 options)\n- **Input**: Question with up to 10 answer choices\n- **Output**: Single correct answer letter (A-J)\n- **Domains**: 14 subjects including science, law, engineering, psychology\n\n## Key Features\n\n- 10 answer choices per question (vs 4 in original MMLU)\n- More challenging questions requiring reasoning\n- Includes Chain-of-Thought (CoT) explanations\n- 14 diverse subjects covered\n- Reduced impact of random guessing (10% vs 25%)\n\n## Evaluation Notes\n\n- Default configuration uses **5-shot** examples\n- Answers should follow \"ANSWER: [LETTER]\" format\n- Uses subject-specific few-shot examples\n- Step-by-step reasoning encouraged\n- Evaluates on test split with validation for few-shot\n",
+    "model_name": "pythia-14m",
+    "metrics": [
+        {
+            "identity": {
+                "name": "accuracy",
+                "aggregation": "mean",
+                "dimensions": {}
+            },
+            "legacy_name": null,
+            "num": 28,
+            "num_correct": 2,
+            "score": 0.0714,
+            "macro_score": 0.0714,
+            "categories": [
+                {
+                    "name": [
+                        "default"
+                    ],
+                    "num": 28,
+                    "num_correct": 2,
+                    "score": 0.0714,
+                    "macro_score": 0.0714,
+                    "subsets": [
+                        {
+                            "name": "computer science",
+                            "score": 0.5,
+                            "num": 2,
+                            "num_correct": 1,
+                            "metadata": null,
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "math",
+                            "score": 0.0,
+                            "num": 2,
+                            "num_correct": 0,
+                            "metadata": null,
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "chemistry",
+                            "score": 0.0,
+                            "num": 2,
+                            "num_correct": 0,
+                            "metadata": null,
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "engineering",
+                            "score": 0.0,
+                            "num": 2,
+                            "num_correct": 0,
+                            "metadata": null,
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "law",
+                            "score": 0.0,
+                            "num": 2,
+                            "num_correct": 0,
+                            "metadata": null,
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "biology",
+                            "score": 0.0,
+                            "num": 2,
+                            "num_correct": 0,
+                            "metadata": null,
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "health",
+                            "score": 0.0,
+                            "num": 2,
+                            "num_correct": 0,
+                            "metadata": null,
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "physics",
+                            "score": 0.5,
+                            "num": 2,
+                            "num_correct": 1,
+                            "metadata": null,
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "business",
+                            "score": 0.0,
+                            "num": 2,
+                            "num_correct": 0,
+                            "metadata": null,
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "philosophy",
+                            "score": 0.0,
+                            "num": 2,
+                            "num_correct": 0,
+                            "metadata": null,
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "economics",
+                            "score": 0.0,
+                            "num": 2,
+                            "num_correct": 0,
+                            "metadata": null,
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "other",
+                            "score": 0.0,
+                            "num": 2,
+                            "num_correct": 0,
+                            "metadata": null,
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "psychology",
+                            "score": 0.0,
+                            "num": 2,
+                            "num_correct": 0,
+                            "metadata": null,
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "history",
+                            "score": 0.0,
+                            "num": 2,
+                            "num_correct": 0,
+                            "metadata": null,
+                            "is_aggregate": false
+                        }
+                    ]
+                }
+            ],
+            "semantics": {
+                "semantic_id": "quality.accuracy.ratio",
+                "metric_name": "Accuracy",
+                "display_name": null,
+                "kind": "quality",
+                "direction": "higher_is_better",
+                "raw_unit": null,
+                "value_range": {
+                    "min": 0.0,
+                    "max": 1.0
+                },
+                "display_kind": "percent",
+                "display_multiplier": 100.0,
+                "display_unit": "%",
+                "display_precision": 1
+            }
+        }
+    ],
+    "analysis": "N/A",
+    "perf_metrics": {
+        "summary": {
+            "n_samples": 28,
+            "latency": {
+                "mean": 1.012946,
+                "std": 0.296705,
+                "min": 0.674144,
+                "25%": 0.736981,
+                "50%": 0.991526,
+                "75%": 1.335594,
+                "90%": 1.399847,
+                "99%": 1.535545,
+                "max": 1.558197
+            },
+            "throughput": {
+                "avg_output_tps": 0.0,
+                "avg_req_ps": 0.9872
+            },
+            "usage": {
+                "input_tokens": {
+                    "mean": 0.0,
+                    "std": 0.0,
+                    "min": 0.0,
+                    "25%": 0.0,
+                    "50%": 0.0,
+                    "75%": 0.0,
+                    "90%": 0.0,
+                    "99%": 0.0,
+                    "max": 0.0
+                },
+                "output_tokens": {
+                    "mean": 0.0,
+                    "std": 0.0,
+                    "min": 0.0,
+                    "25%": 0.0,
+                    "50%": 0.0,
+                    "75%": 0.0,
+                    "90%": 0.0,
+                    "99%": 0.0,
+                    "max": 0.0
+                },
+                "total_tokens": {
+                    "mean": 0.0,
+                    "std": 0.0,
+                    "min": 0.0,
+                    "25%": 0.0,
+                    "50%": 0.0,
+                    "75%": 0.0,
+                    "90%": 0.0,
+                    "99%": 0.0,
+                    "max": 0.0
+                },
+                "total_input_tokens": 0,
+                "total_output_tokens": 0,
+                "total_tokens_count": 0
+            }
+        },
+        "coverage": {
+            "requests_with_metrics": 28,
+            "total_requests": 28
+        },
+        "metric_semantics": {
+            "n_samples": {
+                "semantic_id": "diagnostic.count.items",
+                "metric_name": "Samples",
+                "display_name": null,
+                "kind": "diagnostic",
+                "direction": "none",
+                "raw_unit": null,
+                "value_range": null,
+                "display_kind": "number",
+                "display_multiplier": null,
+                "display_unit": null,
+                "display_precision": 0
+            },
+            "latency": {
+                "semantic_id": "perf.latency.seconds",
+                "metric_name": "Latency",
+                "display_name": null,
+                "kind": "quality",
+                "direction": "lower_is_better",
+                "raw_unit": "s",
+                "value_range": null,
+                "display_kind": "number",
+                "display_multiplier": null,
+                "display_unit": "s",
+                "display_precision": 3
+            },
+            "throughput.avg_output_tps": {
+                "semantic_id": "perf.throughput.tokens_per_second",
+                "metric_name": "Output Throughput",
+                "display_name": null,
+                "kind": "quality",
+                "direction": "higher_is_better",
+                "raw_unit": "tok/s",
+                "value_range": null,
+                "display_kind": "number",
+                "display_multiplier": null,
+                "display_unit": "tok/s",
+                "display_precision": 2
+            },
+            "throughput.avg_req_ps": {
+                "semantic_id": "perf.throughput.requests_per_second",
+                "metric_name": "Request Throughput",
+                "display_name": null,
+                "kind": "quality",
+                "direction": "higher_is_better",
+                "raw_unit": "req/s",
+                "value_range": null,
+                "display_kind": "number",
+                "display_multiplier": null,
+                "display_unit": "req/s",
+                "display_precision": 2
+            },
+            "usage.input_tokens": {
+                "semantic_id": "diagnostic.count.items",
+                "metric_name": "Input Tokens",
+                "display_name": null,
+                "kind": "diagnostic",
+                "direction": "none",
+                "raw_unit": null,
+                "value_range": null,
+                "display_kind": "number",
+                "display_multiplier": null,
+                "display_unit": null,
+                "display_precision": 0
+            },
+            "usage.output_tokens": {
+                "semantic_id": "diagnostic.count.items",
+                "metric_name": "Output Tokens",
+                "display_name": null,
+                "kind": "diagnostic",
+                "direction": "none",
+                "raw_unit": null,
+                "value_range": null,
+                "display_kind": "number",
+                "display_multiplier": null,
+                "display_unit": null,
+                "display_precision": 0
+            },
+            "usage.total_tokens": {
+                "semantic_id": "diagnostic.count.items",
+                "metric_name": "Total Tokens",
+                "display_name": null,
+                "kind": "diagnostic",
+                "direction": "none",
+                "raw_unit": null,
+                "value_range": null,
+                "display_kind": "number",
+                "display_multiplier": null,
+                "display_unit": null,
+                "display_precision": 0
+            }
+        }
+    },
+    "primary_metric_identity": {
+        "name": "accuracy",
+        "aggregation": "mean",
+        "dimensions": {}
+    },
+    "primary_metric_unavailable_reason": null,
+    "judge_summary": null,
+    "execution_summary": {
+        "requested": 28,
+        "succeeded": 28,
+        "errored": 0,
+        "incomplete": false,
+        "subsets": {
+            "computer science": {
+                "requested": 2,
+                "succeeded": 2,
+                "errored": 0
+            },
+            "math": {
+                "requested": 2,
+                "succeeded": 2,
+                "errored": 0
+            },
+            "chemistry": {
+                "requested": 2,
+                "succeeded": 2,
+                "errored": 0
+            },
+            "engineering": {
+                "requested": 2,
+                "succeeded": 2,
+                "errored": 0
+            },
+            "law": {
+                "requested": 2,
+                "succeeded": 2,
+                "errored": 0
+            },
+            "biology": {
+                "requested": 2,
+                "succeeded": 2,
+                "errored": 0
+            },
+            "health": {
+                "requested": 2,
+                "succeeded": 2,
+                "errored": 0
+            },
+            "physics": {
+                "requested": 2,
+                "succeeded": 2,
+                "errored": 0
+            },
+            "business": {
+                "requested": 2,
+                "succeeded": 2,
+                "errored": 0
+            },
+            "philosophy": {
+                "requested": 2,
+                "succeeded": 2,
+                "errored": 0
+            },
+            "economics": {
+                "requested": 2,
+                "succeeded": 2,
+                "errored": 0
+            },
+            "other": {
+                "requested": 2,
+                "succeeded": 2,
+                "errored": 0
+            },
+            "psychology": {
+                "requested": 2,
+                "succeeded": 2,
+                "errored": 0
+            },
+            "history": {
+                "requested": 2,
+                "succeeded": 2,
+                "errored": 0
+            }
+        }
+    },
+    "num": 28
+}

@@ -29,11 +29,11 @@ numpy>=2.1.3
 # olive-ai @ git+https://github.com/microsoft/Olive@567ff0c7ca1e603bc80e259d137536f68993be11
 onnx>=1.21.0,<=1.22.0
 onnxoptimizer
-onnxruntime_extensions>=0.4.2
+# No cp314 wheel (or sdist) as of 0.15.2; test_quantize_user_custom_op.py skips without it.
+onnxruntime_extensions>=0.4.2; python_version < "3.14"
 opencv-python-headless
 optuna
 plotly
-pulp>=3.3,<4
 python-dotenv>=1,<2
 PyYAML>=6.0.3,<7
 pytest>=9.0

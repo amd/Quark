@@ -987,7 +987,9 @@ def adapt_layer_patterns_for_vllm(
             if base not in expanded:
                 expanded.append(base)
             if source_binding:
-                expert = re.sub(r"\.experts\.\d+\.(?:gate_proj|up_proj|down_proj|w[123])$", ".experts", base)
+                expert = re.sub(
+                    r"\.experts\.\d+\.(?:gate_proj|up_proj|gate_up_proj|down_proj|w[123])$", ".experts", base
+                )
                 if expert != base:
                     expanded.append(expert)
                 if base.endswith(".mlp.gate") or base.endswith(".block_sparse_moe.gate"):

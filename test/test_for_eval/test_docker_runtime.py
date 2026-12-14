@@ -28,15 +28,23 @@ from types import SimpleNamespace
 import pytest
 
 from quark_eval import envs
-from quark_eval.config import ServiceConfig
+from quark_eval.config import ContainersConfig, EvalRequest, ServiceConfig
 from quark_eval.docker_runtime import OWNER_LABEL, DockerRuntime
 from quark_eval.endpoint import Endpoint, ServedEndpoint
 from quark_eval.engines.vllm import VllmServer
-from quark_eval.errors import ServerWarning
+from quark_eval.errors import OverrideReplacedWarning, ServerWarning
+from quark_eval.gpus import RocmGpus
 from quark_eval.host import Host, HostSupport, ProcessStatus
 from quark_eval.process_owner import Process, ProcessOwner
 from quark_eval.runtime import ServiceRuntime
-from quark_eval.servers import EngineServer, ModelsRejected, ModelsUnavailable, ServerRuntime
+from quark_eval.server_monitor import ServerMonitor
+from quark_eval.servers import (
+    EngineServer,
+    LaunchedServers,
+    ModelsRejected,
+    ModelsUnavailable,
+    ServerRuntime,
+)
 
 # The docker runtime does not run on Windows (it is POSIX-only for now; see its unsupported_hosts): quark-eval
 # refuses it there before any work (tests/test_runtime.py checks that on such a host), and the
@@ -48,11 +56,14 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.fixture(autouse=True)
-def _rocm_machine(monkeypatch):
-    """A ROCm machine with no Hugging Face settings of its own, whatever runs the tests."""
+def _rocm_machine(monkeypatch, tmp_path):
+    """A ROCm machine with no Hugging Face settings or GPU selection of its own, and no device
+    nodes (an empty fake ``/dev``), whatever runs the tests."""
     monkeypatch.setenv(envs.ACCELERATOR_VAR, "rocm")
-    for key in [k for k in os.environ if k.startswith(("HF_", "HUGGING_FACE_"))]:
+    for key in [k for k in os.environ if k.startswith(("HF_", "HUGGING_FACE_")) or k.endswith("_VISIBLE_DEVICES")]:
         monkeypatch.delenv(key)
+    (tmp_path / "dev").mkdir()
+    monkeypatch.setattr(RocmGpus, "dev", tmp_path / "dev")
 
 
 def _alive(pid: int) -> bool:
@@ -84,12 +95,13 @@ def _docker_cfg(engine=None, **runtime) -> ServiceConfig:
     )
 
 
-def _container(tmp_path, engine=None, **runtime) -> DockerRuntime:
+def _container(tmp_path, engine=None, containers=None, **runtime) -> DockerRuntime:
     return DockerRuntime(
         "m",
         _docker_cfg({"startup_timeout": 20, **(engine or {})}, **runtime),
         tmp_path / "logs",
         server=_FastVllm(),
+        containers=ContainersConfig(labels=containers) if containers is not None else None,
         term_timeout=3,
         kill_timeout=3,
     )
@@ -156,7 +168,7 @@ def test_engine_args_keep_flags_that_only_start_with_a_reserved_name(tmp_path):
 def test_the_endpoint_is_the_served_name_at_the_published_port(tmp_path):
     server = _container(tmp_path, {"served_model_name": "qwen", "source": "local-chat-completions"})
     assert server.endpoint(8123) == ServedEndpoint(
-        url="http://127.0.0.1:8123/v1", model="qwen", source="local-chat-completions"
+        url="http://127.0.0.1:8123/v1", model="qwen", source="local-chat-completions", engine="vllm"
     )
     assert server.placeholder().url == "http://127.0.0.1:<auto>/v1"
     assert _container(tmp_path, port=18300).placeholder().url == "http://127.0.0.1:18300/v1"
@@ -179,26 +191,21 @@ def test_runtime_env_may_set_the_key_variable_when_the_engine_sets_no_key(tmp_pa
     assert _container(tmp_path, env={"VLLM_API_KEY": "mine"}).container_env["VLLM_API_KEY"] == "mine"
 
 
-def test_docker_runs_the_engine_from_the_image_on_a_port_published_on_loopback(tmp_path, monkeypatch):
-    monkeypatch.setenv("HF_HOME", str(tmp_path / "no-hf"))
-    server = _container(tmp_path, {"args": ["--tensor-parallel-size", "2"]}, args=["--shm-size", "16g"])
+def test_docker_runs_the_engine_from_the_image_on_a_port_published_on_loopback(tmp_path):
+    server = _container(tmp_path, {"args": ["--tensor-parallel-size", "2"]}, args=["--cap-add", "SYS_PTRACE"])
     argv = server.command(8123)
     assert argv[:5] == ["docker", "run", "--rm", "--name", server.container]
     assert _option(argv, "--publish") == ["127.0.0.1:8123:8123"]  # reachable from this machine only
     assert _option(argv, "--ipc") == ["host"]
     # The user's docker options, then the image with the engine's command as its entrypoint,
     # listening on every interface of the container.
-    assert argv[argv.index("--shm-size") :] == [
-        "--shm-size", "16g",
+    assert argv[argv.index("--cap-add") :] == [
+        "--cap-add", "SYS_PTRACE",
         "--entrypoint", "vllm", "example/engine:1.0",
         "serve", "/m", "--host", "0.0.0.0", "--port", "8123", "--tensor-parallel-size", "2",
     ]  # fmt: skip
     assert server.base(8123) == "http://127.0.0.1:8123"
-    assert server.describe() == {
-        "image": "example/engine:1.0",
-        "container": server.container,
-        "container env": "HF_HOME (on the CLI's stdin)",
-    }
+    assert server.describe() == {"image": "example/engine:1.0", "container": server.container}
 
 
 def test_no_python_venv_is_involved_for_a_container(tmp_path, monkeypatch):
@@ -213,11 +220,10 @@ def test_a_container_name_is_unique_and_safe_for_docker(tmp_path):
     assert a.container.startswith("quark-eval-my-model-1-") and a.container != b.container
 
 
-def test_the_container_gets_runtime_env_on_the_clis_stdin_never_on_the_command_line(tmp_path, monkeypatch, docker):
-    monkeypatch.setenv("HF_HOME", str(tmp_path / "no-hf"))
+def test_the_container_gets_runtime_env_on_the_clis_stdin_never_on_the_command_line(tmp_path, docker):
     server = _container(tmp_path, env={"HIP_VISIBLE_DEVICES": "1", "API_TOKEN": "s3cret"})
     assert not any("s3cret" in arg for arg in server.command(1))
-    assert server.describe()["container env"] == "HF_HOME HIP_VISIBLE_DEVICES API_TOKEN (on the CLI's stdin)"
+    assert server.describe()["container env"] == "HIP_VISIBLE_DEVICES API_TOKEN (on the CLI's stdin)"
     with server:
         [run] = docker.runs()
         assert not any("s3cret" in arg for arg in run) and _option(run, "--env-file") == ["/dev/stdin"]
@@ -243,82 +249,84 @@ def test_a_value_with_a_line_break_cannot_reach_the_container(tmp_path, docker):
     assert not docker.runs()
 
 
-def test_the_container_shares_the_hosts_hugging_face_cache_and_settings(tmp_path, monkeypatch):
+def test_the_container_gets_nothing_of_the_hosts_environment_nor_its_cache(tmp_path, monkeypatch):
     hf = tmp_path / "hf"
     hf.mkdir()
     monkeypatch.setenv("HF_HOME", str(hf))
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     monkeypatch.setenv("HF_TOKEN", "hf_x")
-    monkeypatch.setenv("UNRELATED_SETTING", "1")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    (tmp_path / "huggingface").mkdir()  # the default home exists too
     server = _container(tmp_path, env={"HF_HUB_OFFLINE": "0"})
-    argv = server.command(1)
-    assert f"{hf}:{hf}:rw" in _option(argv, "--volume")  # at the same path, so paths hold inside
-    assert server.container_env == {"HF_HOME": str(hf), "HF_HUB_OFFLINE": "0", "HF_TOKEN": "hf_x"}  # runtime.env wins
-    assert "UNRELATED_SETTING" not in _option(argv, "--env")
+    assert server.container_env == {"HF_HUB_OFFLINE": "0"}  # runtime.env only
+    assert server.volumes() == [] and "--volume" not in server.command(1)
+    HostSupport.check_all([server])  # the host's cache is not the container's: nothing to mount
 
 
-def test_the_default_hugging_face_home_is_shared_when_it_exists(tmp_path, monkeypatch):
-    monkeypatch.delenv("HF_HOME", raising=False)
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
-    assert DockerRuntime.hf_home() == tmp_path / "xdg" / "huggingface"
-    assert _container(tmp_path).volumes() == []  # not created behind the user's back
-    (tmp_path / "xdg" / "huggingface").mkdir(parents=True)
-    hf = tmp_path / "xdg" / "huggingface"
-    assert _container(tmp_path).volumes() == [f"{hf}:{hf}:rw"]
-
-
-def test_the_caches_runtime_env_points_the_container_at_are_shared(tmp_path, monkeypatch):
-    for name in ("host-hf", "shared-hf", "shared-hub"):
-        (tmp_path / name).mkdir()
-    monkeypatch.setenv("HF_HOME", str(tmp_path / "host-hf"))
-    monkeypatch.delenv("HF_HUB_CACHE", raising=False)
-    env = {"HF_HOME": str(tmp_path / "shared-hf"), "HF_HUB_CACHE": str(tmp_path / "shared-hub")}
-    assert _container(tmp_path, env=env).volumes() == [
-        f"{tmp_path / 'shared-hf'}:{tmp_path / 'shared-hf'}:rw",
-        f"{tmp_path / 'shared-hub'}:{tmp_path / 'shared-hub'}:rw",
-    ]
-    # A path only the image has, one this user cannot read, or a relative one, is not the host's
-    # to mount; and asking must not fail (pathlib raises on EACCES before Python 3.14).
-    assert _container(tmp_path, env={"HF_HOME": "/root/.cache/hf-in-image"}).volumes() == []
-    assert _container(tmp_path, env={"HF_HOME": "relative/hf"}).volumes() == []
+def test_a_cache_runtime_env_names_must_be_mounted_and_writable(tmp_path):
+    shared = tmp_path / "shared-hf"
+    shared.mkdir()
+    server = _container(tmp_path, env={"HF_HOME": str(shared)})
+    refused = (
+        f"server 'm': the Hugging Face cache HF_HOME names, {shared}, is not in its container; add "
+        f"'{shared}:{shared}:rw' to runtime.volumes."
+    )
+    with pytest.raises(ValueError, match=re.escape(refused)):
+        HostSupport.check_all([server])
+    with pytest.raises(ValueError, match="is not in its container"):  # read-only does not do for a cache
+        HostSupport.check_all([_container(tmp_path, env={"HF_HOME": str(shared)}, volumes=[f"{shared}:{shared}:ro"])])
+    mounted = _container(tmp_path, env={"HF_HOME": str(shared)}, volumes=[f"{tmp_path}:{tmp_path}:rw"])
+    HostSupport.check_all([mounted])  # under a mount at the same path: fine
+    assert mounted.volumes() == [f"{tmp_path}:{tmp_path}:rw"]
+    # A path only the image has, one this user cannot read, or a relative one, is not this
+    # machine's to mount; and asking must not fail (pathlib raises on EACCES before Python 3.14).
+    HostSupport.check_all([_container(tmp_path, env={"HF_HOME": "/root/.cache/hf-in-image"})])
+    HostSupport.check_all([_container(tmp_path, env={"HF_HOME": "relative/hf"})])
     if os.geteuid() != 0:  # root reads it anyway
         locked = tmp_path / "locked"
         (locked / "hf").mkdir(parents=True)
         locked.chmod(0)
         try:
-            assert _container(tmp_path, env={"HF_HOME": str(locked / "hf")}).volumes() == []
+            HostSupport.check_all([_container(tmp_path, env={"HF_HOME": str(locked / "hf")})])
         finally:
             locked.chmod(0o755)
 
 
-def test_a_separate_hub_cache_is_shared_too(tmp_path, monkeypatch):
-    (tmp_path / "hf").mkdir()
+def test_a_separate_hub_cache_must_be_mounted_too(tmp_path):
+    (tmp_path / "hf" / "hub").mkdir(parents=True)
     (tmp_path / "hub").mkdir()
-    (tmp_path / "hf" / "hub").mkdir()
-    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
-    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
-    assert _container(tmp_path).volumes() == [
-        f"{tmp_path / 'hf'}:{tmp_path / 'hf'}:rw",
-        f"{tmp_path / 'hub'}:{tmp_path / 'hub'}:rw",
-    ]
-    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hf" / "hub"))  # inside HF_HOME: mounted already
-    assert _container(tmp_path).volumes() == [f"{tmp_path / 'hf'}:{tmp_path / 'hf'}:rw"]
+    hf, hub = tmp_path / "hf", tmp_path / "hub"
+    volumes = [f"{hf}:{hf}:rw"]
+    with pytest.raises(ValueError, match=re.escape(f"HF_HUB_CACHE names, {hub}, is not in its container; add")):
+        HostSupport.check_all(
+            [_container(tmp_path, env={"HF_HOME": str(hf), "HF_HUB_CACHE": str(hub)}, volumes=volumes)]
+        )
+    inside = {"HF_HOME": str(hf), "HF_HUB_CACHE": str(hf / "hub")}
+    HostSupport.check_all([_container(tmp_path, env=inside, volumes=volumes)])  # inside HF_HOME: mounted already
 
 
-def test_a_local_model_is_mounted_read_only_at_its_path(tmp_path, monkeypatch):
-    monkeypatch.setenv("HF_HOME", str(tmp_path / "no-hf"))
+def test_a_local_model_must_be_mounted_at_its_path(tmp_path):
     model = tmp_path / "weights"
     model.mkdir()
-    argv = _container(tmp_path, {"model": str(model)}).command(1)
+    refused = f"server 'm': its model, engine.model, {model}, is not in its container; add '{model}:{model}:ro' to"
+    with pytest.raises(ValueError, match=re.escape(refused)):
+        HostSupport.check_all([_container(tmp_path, {"model": str(model)})])
+    server = _container(tmp_path, {"model": str(model)}, volumes=[f"{model}:{model}:ro"])
+    HostSupport.check_all([server])
+    argv = server.command(1)
     assert _option(argv, "--volume") == [f"{model}:{model}:ro"] and "--workdir" not in argv
 
 
 def test_a_relative_model_path_resolves_as_on_the_host(tmp_path, monkeypatch):
-    monkeypatch.setenv("HF_HOME", str(tmp_path / "no-hf"))
     monkeypatch.chdir(tmp_path)
     (tmp_path / "weights").mkdir()
-    argv = _container(tmp_path, {"model": "weights"}).command(1)
-    assert _option(argv, "--volume") == [f"{tmp_path / 'weights'}:{tmp_path / 'weights'}:ro"]
+    with pytest.raises(ValueError, match=re.escape(f"add '{tmp_path / 'weights'}:{tmp_path / 'weights'}:ro'")):
+        HostSupport.check_all([_container(tmp_path, {"model": "weights"})])
+    weights = tmp_path / "weights"
+    server = _container(tmp_path, {"model": "weights"}, volumes=[f"{weights}:{weights}:ro"])
+    HostSupport.check_all([server])
+    argv = server.command(1)
+    assert _option(argv, "--volume") == [f"{weights}:{weights}:ro"]
     assert _option(argv, "--workdir") == [str(tmp_path)] and "weights" in argv  # served under its name as written
 
 
@@ -328,9 +336,10 @@ def test_a_hub_model_id_is_not_mounted(tmp_path, monkeypatch):
     assert _option(argv, "--volume") == [] and "--workdir" not in argv
 
 
-def test_rocm_gets_its_device_nodes_and_no_seccomp_profile(tmp_path):
+def test_rocm_gets_its_device_nodes_one_by_one_and_no_seccomp_profile(tmp_path, rocm_nodes):
     argv = _container(tmp_path).command(1)
-    assert _option(argv, "--device") == ["/dev/kfd", "/dev/dri"]
+    assert _option(argv, "--device") == list(map(str, rocm_nodes))
+    assert str(tmp_path / "dev" / "dri") not in argv
     assert _option(argv, "--security-opt") == ["seccomp=unconfined"] and "--gpus" not in argv
 
 
@@ -666,12 +675,14 @@ def test_the_repository_of_an_image(image, repository):
 
 
 @pytest.fixture
-def rocm_nodes(monkeypatch, tmp_path):
-    """Two device nodes owned by this user's group, standing in for /dev/kfd and a render node."""
-    nodes = [tmp_path / "kfd", tmp_path / "renderD128"]
+def rocm_nodes(tmp_path):
+    """The device nodes of one GPU in the fake ``/dev`` (``RocmGpus.dev``), owned by this user's
+    group: ``kfd``, a card and its render node."""
+    dev = tmp_path / "dev"
+    (dev / "dri").mkdir()
+    nodes = [dev / "kfd", dev / "dri" / "card8", dev / "dri" / "renderD136"]
     for node in nodes:
         node.touch()
-    monkeypatch.setattr(DockerRuntime, "rocm_device_nodes", staticmethod(lambda: nodes))
     return nodes
 
 
@@ -708,7 +719,8 @@ def test_no_device_group_probe_off_rocm(tmp_path, docker, rocm_nodes, monkeypatc
     assert not [call for call in docker.calls() if "stat" in call]
 
 
-def test_the_docker_runtime_keeps_the_runtime_contract(tmp_path, docker):
+def test_the_docker_runtime_keeps_the_runtime_contract(tmp_path, monkeypatch, docker):
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "no-hf"))  # no cache to mount, so none in the provenance
     _container(tmp_path).stop()  # before any start
     server = _container(tmp_path)
     assert isinstance(server.start(), Endpoint)
@@ -890,21 +902,113 @@ def test_the_docker_runtime_declares_it_does_not_run_on_windows(tmp_path):
         HostSupport.check_all([server])  # this machine: fine
 
 
-@pytest.mark.parametrize("gpus", [["--gpus", "device=1"], ["--gpus=device=1,2"], ['--gpus="device=0"']])
-def test_cuda_pinning_with_gpus_in_runtime_args_replaces_every_gpu(tmp_path, monkeypatch, gpus):
-    # The docker CLI adds repeated --gpus up, so "all" next to the user's would expose every GPU.
-    monkeypatch.setenv(envs.ACCELERATOR_VAR, "cuda")
-    monkeypatch.setenv("HF_HOME", str(tmp_path / "no-hf"))
-    argv = _container(tmp_path, args=gpus).command(1)
-    assert [arg for arg in argv if arg.startswith("--gpus")] == [gpus[0]] and "all" not in argv
+@pytest.fixture
+def two_gpus(tmp_path):
+    """The device nodes of two GPUs in the fake ``/dev`` (``RocmGpus.dev``)."""
+    dev = tmp_path / "dev"
+    (dev / "dri").mkdir()
+    nodes = [dev / "kfd", *(dev / "dri" / name for name in ("card8", "card9", "renderD136", "renderD137"))]
+    for node in nodes:
+        node.touch()
+    return nodes
 
 
-@pytest.mark.parametrize("args", [["--label", "--gpus"], ["-l", "--gpus"], ["--label=a", "--shm-size", "--gpus"]])
-def test_a_gpus_that_is_another_options_value_does_not_replace_every_gpu(tmp_path, monkeypatch, args):
-    # `--label --gpus` labels the container "--gpus": it pins no device, so quark-eval still gives all.
+def test_runtime_gpus_selects_rocm_gpus_in_the_container_env_and_passes_the_same_nodes(tmp_path, two_gpus):
+    # A HIP index applies among the GPUs the container gets: every node the process can open.
+    server = _container(tmp_path, gpus=[1, 0])
+    assert _option(server.command(1), "--device") == list(map(str, two_gpus))
+    both = {"HIP_VISIBLE_DEVICES": "1,0", "CUDA_VISIBLE_DEVICES": "1,0"}  # vLLM refuses the two differing
+    assert {key: server.container_env[key] for key in both} == both
+    assert server.provenance()["gpus"] == [1, 0]
+    assert server.provenance()["gpu_env"] == both
+
+
+def test_runtime_gpus_selects_nvidia_gpus_with_gpus_and_no_env(tmp_path, monkeypatch):
     monkeypatch.setenv(envs.ACCELERATOR_VAR, "cuda")
-    monkeypatch.setenv("HF_HOME", str(tmp_path / "no-hf"))
-    assert "all" in _option(_container(tmp_path, args=args).command(1), "--gpus")
+    server = _container(tmp_path, gpus=[0, 2])
+    assert _option(server.command(1), "--gpus") == ['"device=0,2"']
+    assert "CUDA_VISIBLE_DEVICES" not in server.container_env  # the container numbers them from 0
+    assert "gpu_env" not in server.provenance()  # --gpus did it: no variable set
+
+
+def test_no_gpus_set_records_no_gpu_selection(tmp_path):
+    assert not {"gpus", "gpu_env"} & set(_container(tmp_path).provenance())
+
+
+@pytest.mark.parametrize("accelerator", ["rocm", "cuda"])
+def test_runtime_gpus_and_a_selecting_variable_in_runtime_env_is_an_error(tmp_path, monkeypatch, accelerator):
+    monkeypatch.setenv(envs.ACCELERATOR_VAR, accelerator)
+    # On ROCm either variable conflicts: HIP reads both, and vLLM refuses them differing.
+    variables = ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES") if accelerator == "rocm" else ("CUDA_VISIBLE_DEVICES",)
+    for variable in variables:
+        with pytest.raises(ValueError, match=f"runtime.env must not set {variable} when runtime.gpus is set"):
+            _container(tmp_path, gpus=[0], env={variable: "1"})
+        _container(tmp_path, env={variable: "1"})  # runtime.env alone is fine
+
+
+def test_runtime_gpus_on_a_machine_without_gpus_is_an_error(tmp_path, monkeypatch):
+    monkeypatch.setenv(envs.ACCELERATOR_VAR, "cpu")
+    server = _container(tmp_path, gpus=[0])
+    with pytest.raises(ValueError, match=r"runtime.gpus is \[0\], but this machine is detected as cpu"):
+        HostSupport.check_all([server])
+    # A host the runtime does not run on at all is the first thing said: removing gpus would not help.
+    with pytest.raises(ValueError, match="runtime 'docker' does not run on Windows"):
+        HostSupport.check_all([server], _Windows())  # type: ignore[arg-type]
+
+
+def test_the_hosts_selection_reaches_the_container_as_positions_among_its_nodes(tmp_path, monkeypatch, two_gpus):
+    # HIP_VISIBLE_DEVICES numbers the host's GPUs; the container gets both nodes, and is told which.
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "1")
+    server = _container(tmp_path)
+    assert server.container_env["HIP_VISIBLE_DEVICES"] == server.container_env["CUDA_VISIBLE_DEVICES"] == "1"
+    assert server.check_static() == []  # nothing dropped, nothing to warn about
+    # runtime.gpus counts among what the process sees: its first GPU is the host's GPU 1.
+    assert _container(tmp_path, gpus=[0]).container_env["HIP_VISIBLE_DEVICES"] == "1"
+    with pytest.raises(ValueError, match=r"runtime.gpus \[1\] asks for GPU 1, past the 1 GPU"):
+        HostSupport.check_all([_container(tmp_path, gpus=[1])])  # before any work, a dry run included
+
+
+def test_in_a_spur_job_the_container_gets_the_jobs_gpu_and_no_variable(tmp_path, monkeypatch, rocm_nodes):
+    # ROCR_VISIBLE_DEVICES holds the job's GPU's id on the machine; /dev/dri, that GPU's nodes alone.
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "6")
+    server = _container(tmp_path)
+    assert not {"ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"} & set(server.container_env)
+    assert server.check_static() == []
+    assert "HIP_VISIBLE_DEVICES" not in _container(tmp_path, gpus=[0]).container_env  # the one GPU it has
+
+
+def test_on_nvidia_the_host_selection_becomes_the_devices_passed(tmp_path, monkeypatch):
+    monkeypatch.setenv(envs.ACCELERATOR_VAR, "cuda")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,3")
+    assert _option(_container(tmp_path).command(1), "--gpus") == ['"device=2,3"']
+    assert _option(_container(tmp_path, gpus=[1]).command(1), "--gpus") == ['"device=3"']
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2")
+    with pytest.raises(ValueError, match="past the 1 GPU"):
+        HostSupport.check_all([_container(tmp_path, gpus=[1])])
+
+
+def test_privileged_is_reserved_since_it_passes_every_device(tmp_path):
+    with pytest.raises(ValueError, match="runtime.args must not set --privileged"):
+        _container(tmp_path, args=["--privileged"])
+
+
+def test_a_dry_run_shows_the_gpus_a_server_gets_and_what_selects_them(tmp_path, monkeypatch, two_gpus):
+    out = LaunchedServers({"m": _container(tmp_path, gpus=[1])}).commands()
+    assert "  gpus: [1] (HIP_VISIBLE_DEVICES=1 CUDA_VISIBLE_DEVICES=1)" in out
+    assert "gpus:" not in LaunchedServers({"m": _container(tmp_path)}).commands()  # every node: nothing to say
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "1")
+    out = LaunchedServers({"m": _container(tmp_path)}).commands()
+    assert "  gpus: every GPU this process sees (HIP_VISIBLE_DEVICES=1 CUDA_VISIBLE_DEVICES=1)" in out
+    monkeypatch.delenv("HIP_VISIBLE_DEVICES")
+    monkeypatch.setenv(envs.ACCELERATOR_VAR, "cuda")
+    out = LaunchedServers({"m": _container(tmp_path, gpus=[0, 2])}).commands()
+    assert "  gpus: [0, 2]\n" in out and '--gpus "device=0,2"' in out  # the container gets no variable
+
+
+def test_a_cpu_machine_does_not_warn_about_visible_devices(tmp_path, monkeypatch):
+    monkeypatch.setenv(envs.ACCELERATOR_VAR, "cpu")
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "-1")  # a CPU-only Spur job
+    assert _container(tmp_path).check_static() == []
 
 
 def test_the_device_group_probe_is_named_labelled_and_within_the_startup_budget(tmp_path, docker, rocm_nodes):
@@ -1338,3 +1442,283 @@ def test_a_health_path_behind_the_key_is_polled_with_it():
         assert VllmServer().is_ready(base, keyed) and not VllmServer().is_ready(base, keyless)
     finally:
         httpd.shutdown()
+
+
+# ---- labels: containers.labels and runtime.labels ------------------------------------------
+
+
+def test_the_container_carries_the_runs_labels_and_its_own(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "no-hf"))
+    server = _container(tmp_path, containers={"spur_job_id": "42", "team": "quark"}, labels={"role": "judge"})
+    labels = _labels(server.command(1))
+    assert labels == {
+        "quark-eval.service": "m",
+        OWNER_LABEL: str(ProcessOwner.current()),
+        "spur_job_id": "42",
+        "team": "quark",
+        "role": "judge",
+    }
+    assert server.check_static() == []
+
+
+def test_runtime_labels_win_over_containers_labels_with_a_warning_and_a_record(tmp_path, docker):
+    server = _container(tmp_path, containers={"team": "quark", "job": "1"}, labels={"team": "eval", "job": "1"})
+    assert _labels(server.command(1))["team"] == "eval"
+    [warning] = server.check_static()
+    assert isinstance(warning, OverrideReplacedWarning)
+    assert str(warning) == (
+        "server 'm': runtime.labels.team='eval' replaces containers.labels.team='quark' on its containers."
+    )
+    with server:
+        pass
+    found = server.provenance()
+    assert found["labels"] == {"team": "eval", "job": "1"}
+    assert found["labels_replaced"] == [{"key": "team", "containers": "quark", "runtime": "eval"}]
+
+
+def test_a_container_without_labels_records_none(tmp_path):
+    assert "labels" not in _container(tmp_path).provenance()
+
+
+def test_the_device_group_probe_carries_the_same_labels(tmp_path, docker, rocm_nodes):
+    server = _container(tmp_path, containers={"spur_job_id": "42"})
+    with server:
+        pass
+    [probe] = [call for call in docker.calls() if "stat" in call]
+    run = next(call for call in docker.calls() if call[0] == "run" and "serve" in call)
+    assert _labels(probe)["spur_job_id"] == "42" and _labels(run)["spur_job_id"] == "42"
+
+
+def test_the_run_gives_each_server_its_containers_labels(tmp_path):
+    request = EvalRequest.model_validate(
+        {
+            "services": {"m": _docker_cfg().model_dump(exclude_none=True)},
+            "containers": {"labels": {"spur_job_id": "42"}},
+            "workloads": [{"runtime": {"kind": "subprocess"}, "backend": "echo", "service": "m", "tasks": ["t"]}],
+        }
+    )
+    [server] = LaunchedServers.for_request(request, tmp_path).servers.values()
+    assert isinstance(server, DockerRuntime) and server.labels == {"spur_job_id": "42"}
+
+
+def test_a_runtime_that_creates_containers_without_the_labels_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr(DockerRuntime, "honors_container_labels", False)
+    request = EvalRequest.model_validate(
+        {
+            "services": {"m": _docker_cfg().model_dump(exclude_none=True)},
+            "containers": {"labels": {"spur_job_id": "42"}},
+            "workloads": [{"runtime": {"kind": "subprocess"}, "backend": "echo", "service": "m", "tasks": ["t"]}],
+        }
+    )
+    refused = "service 'm': runtime.kind 'docker' creates containers without containers.labels"
+    with pytest.raises(ValueError, match=refused):
+        LaunchedServers.for_request(request, tmp_path)
+    request.containers = None  # no labels to carry: nothing to refuse
+    assert LaunchedServers.for_request(request, tmp_path)
+
+
+# ---- the server's monitor (QUARK-1498) --------------------------------------------------------
+
+
+def test_an_engine_is_checked_every_30_seconds_and_lost_after_3_failed_checks_by_default():
+    engine = _docker_cfg().engine
+    assert engine.monitor_interval == 30.0 and engine.monitor_failures == 3
+    engine = _docker_cfg({"monitor_interval": 0.5, "monitor_failures": 1}).engine
+    assert engine.monitor_interval == 0.5 and engine.monitor_failures == 1
+
+
+@pytest.mark.parametrize(
+    "engine",
+    [
+        {"monitor_interval": 0},
+        {"monitor_interval": -1},
+        {"monitor_interval": float("inf")},  # no thread can wait that long: it would die on its first wait
+        {"monitor_interval": 1e10},
+        {"monitor_interval": float("nan")},
+        {"monitor_failures": 0},
+        {"monitor_failures": 1.5},
+    ],
+)
+def test_a_monitor_that_never_checks_or_never_gives_up_is_refused(engine):
+    with pytest.raises(ValueError, match="monitor_"):
+        _docker_cfg(engine)
+
+
+def test_a_server_is_lost_when_its_readiness_check_does_not_answer_in_the_time_a_check_gets(
+    tmp_path, docker, monkeypatch
+):
+    server = _container(tmp_path)
+    server.start()
+    try:
+        base = server._base
+        assert server.server.is_ready(base, server.engine) and server.lost() is None
+        # The check is the engine's readiness check, with the time the runtime gives a check.
+        asked = []
+        monkeypatch.setattr(
+            _FastVllm, "is_ready", lambda self, base, engine, timeout=5.0: asked.append((base, timeout)) or False
+        )
+        assert re.fullmatch(r"GET http://127\.0\.0\.1:\d+/health did not answer within 10s", server.lost() or "")
+        assert asked == [(base, ServerRuntime.lost_probe_timeout)]
+    finally:
+        server.stop()
+
+
+def test_a_monitor_finds_a_started_server_whose_container_is_gone(tmp_path, docker):
+    server = _container(tmp_path, engine={"monitor_interval": 0.05, "monitor_failures": 2})
+    server.start()
+    said: list[str] = []
+    try:
+        with ServerMonitor(server, said.append) as monitor:
+            time.sleep(0.4)  # several checks of a server that serves
+            assert said == [] and monitor.outages() == []
+            os.killpg(server._proc.pid, signal.SIGKILL)  # as an out-of-memory kill would
+            deadline = time.monotonic() + 20
+            while not said and time.monotonic() < deadline:
+                time.sleep(0.02)
+        # A container that ended is the loss at the first check that sees it, not the second.
+        assert len(said) == 1 and re.fullmatch(r"its container (exited with code -?\d+|no longer runs)", said[0]), said
+        [outage] = monitor.outages()
+        assert outage["finished"] is None and outage["reason"].startswith("its container ")
+    finally:
+        server.stop()
+
+
+def test_a_runs_record_of_a_server_has_the_outages_of_that_workload_alone(tmp_path, docker):
+    server = _container(tmp_path)
+    assert "outages" not in server.run_record() and server.run_record() == server.provenance()
+    outage = {
+        "started": "2026-11-19T10:00:00+00:00",
+        "finished": None,
+        "duration_seconds": 1.5,
+        "reason": "it did not answer",
+    }
+    assert server.run_record([outage])["outages"] == [outage]
+    assert "outages" not in server.provenance()  # the server's own record never has them: they are a run's
+
+
+# ---- files and shared memory: runtime.volumes and runtime.shm_size --------------------------
+
+
+def test_a_server_in_a_container_ignores_the_engines_interpreter_variable_and_says_why(tmp_path, monkeypatch):
+    server = _container(tmp_path)
+    monkeypatch.delenv("QUARK_EVAL_VLLM_PYTHON", raising=False)
+    assert server.ignored_override() is None  # unset: nothing ignored
+    monkeypatch.setenv("QUARK_EVAL_VLLM_PYTHON", "")  # set but empty sets nothing, as for the subprocess runtime
+    assert server.ignored_override() is None
+    monkeypatch.setenv("QUARK_EVAL_VLLM_PYTHON", "/opt/my-vllm/bin/python")
+    assert server.ignored_override() == (
+        "QUARK_EVAL_VLLM_PYTHON",
+        "the server runs from its image (example/engine:1.0), not from an interpreter of this machine",
+    )
+    HostSupport.check_all([server])  # the runtime alone refuses nothing: the run decides, knowing its servers
+
+
+def test_runtime_volumes_are_the_containers_only_mounts(tmp_path):
+    data, adapters = tmp_path / "data", tmp_path / "adapters"
+    for directory in (data, adapters):
+        directory.mkdir()
+    server = _container(tmp_path, volumes=[f"{data}:/data/eval:ro", f"{adapters}:/adapters"])
+    # The host path and the container path are two values, and the mode is always said.
+    assert _option(server.command(1), "--volume") == [f"{data}:/data/eval:ro", f"{adapters}:/adapters:rw"]
+    assert [(mount.host, mount.container, mount.source) for mount in server.mounts()] == [
+        (str(data), "/data/eval", "runtime.volumes"),
+        (str(adapters), "/adapters", "runtime.volumes"),
+    ]
+    HostSupport.check_all([server])  # every host path exists
+
+
+def test_a_runtime_volume_whose_host_path_does_not_exist_fails_the_plan(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "no-hf"))
+    missing = tmp_path / "missing"
+    server = _container(tmp_path, volumes=[f"{missing}:/data:ro"])
+    refused = (
+        f"server 'm': runtime.volumes mounts {missing} ('{missing}:/data:ro'), which does not exist on this "
+        "machine: Docker would create it as an empty directory and mount that."
+    )
+    with pytest.raises(ValueError, match=re.escape(refused)):
+        HostSupport.check_all([server])
+    assert not missing.exists()  # nor made behind the user's back
+    missing.touch()  # a file is mounted as a directory is
+    HostSupport.check_all([server])
+
+
+def test_a_host_the_runtime_does_not_run_on_is_said_before_its_mounts(tmp_path):
+    server = _container(tmp_path, volumes=[f"{tmp_path / 'missing'}:/data"])
+    with pytest.raises(ValueError, match="runtime 'docker' does not run on Windows"):
+        HostSupport.check_all([server], _Windows())  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("daemon", ["tcp://build-box:2375", "ssh://me@build-box"])
+def test_the_host_paths_of_a_daemon_on_another_machine_are_not_checked_and_that_is_said(tmp_path, monkeypatch, daemon):
+    server = _container(tmp_path, volumes=["/only/on/build-box:/data:ro"])
+    assert server.check_static() == []  # the daemon runs here: the plan checks the paths instead
+    monkeypatch.setenv("DOCKER_HOST", daemon)
+    HostSupport.check_all([server])  # that machine's paths, which this one cannot see
+    [warning] = server.check_static()
+    assert isinstance(warning, ServerWarning)
+    assert str(warning) == (
+        "server 'm': the docker daemon runs on another machine (DOCKER_HOST), so the host paths of "
+        "runtime.volumes are that machine's and were not checked."
+    )
+    assert _option(server.command(1), "--volume") == ["/only/on/build-box:/data:ro"]
+    assert _container(tmp_path).check_static() == []  # no volumes: nothing went unchecked
+    # Nor this machine's model or cache: a path here says nothing of that machine's.
+    (tmp_path / "weights").mkdir()
+    HostSupport.check_all([_container(tmp_path, {"model": str(tmp_path / "weights")}, env={"HF_HOME": str(tmp_path)})])
+
+
+def test_runtime_shm_size_takes_the_place_of_the_hosts_ipc_namespace(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "no-hf"))
+    default = _container(tmp_path).command(1)
+    assert _option(default, "--ipc") == ["host"] and "--shm-size" not in default
+    argv = _container(tmp_path, shm_size="16g").command(1)
+    # Never both: Docker ignores --shm-size for a container in the host's IPC namespace.
+    assert _option(argv, "--shm-size") == ["16g"] and "--ipc" not in argv
+    assert argv.index("--shm-size") == default.index("--ipc")  # in its place in the command
+
+
+def test_the_result_records_the_mounts_the_container_started_with_and_the_shared_memory(tmp_path, monkeypatch, docker):
+    hf, data = tmp_path / "hf", tmp_path / "data"
+    data.mkdir()
+    monkeypatch.setenv("HF_HOME", str(hf))
+    server = _container(tmp_path, volumes=[f"{data}:/data/eval:ro"], shm_size="512m")
+    assert "mounts" not in server.provenance()  # nothing started yet
+    with server:
+        [run] = docker.runs()
+        assert _option(run, "--volume") == [f"{data}:/data/eval:ro"]
+    hf.mkdir()  # a cache that appears after the start (a backend's first download) was not mounted
+    found = server.provenance()
+    assert found["mounts"] == [
+        {"host": str(data), "container": "/data/eval", "mode": "ro", "source": "runtime.volumes"}
+    ]
+    assert found["shm_size"] == "512m"
+    assert "shm_size" not in _container(tmp_path).provenance()
+
+
+def test_the_dry_run_lists_every_mount_and_the_shared_memory(tmp_path):
+    hf, model, data = tmp_path / "hf", tmp_path / "weights", tmp_path / "data"
+    for directory in (hf, model, data):
+        directory.mkdir()
+    volumes = [f"{hf}:{hf}:rw", f"{model}:{model}:ro", f"{data}:/data/eval:ro"]
+    server = _container(tmp_path, {"model": str(model)}, env={"HF_HOME": str(hf)}, volumes=volumes, shm_size="16g")
+    assert server.describe() == {
+        "image": "example/engine:1.0",
+        "container": server.container,
+        "container env": "HF_HOME (on the CLI's stdin)",
+        f"mount {hf}": f"from {hf}, rw (runtime.volumes)",
+        f"mount {model}": f"from {model}, ro (runtime.volumes)",
+        "mount /data/eval": f"from {data}, ro (runtime.volumes)",
+        "shm_size": "16g (its own /dev/shm, in place of --ipc host)",
+    }
+    request = EvalRequest.model_validate(
+        {
+            "services": {"m": server.service.model_dump(exclude_none=True)},
+            "workloads": [{"runtime": {"kind": "subprocess"}, "backend": "echo", "service": "m", "tasks": ["t"]}],
+        }
+    )
+    text = LaunchedServers.for_request(request, tmp_path).commands()
+    assert f"  mount {hf}: from {hf}, rw (runtime.volumes)\n" in text
+    assert f"  mount /data/eval: from {data}, ro (runtime.volumes)\n" in text
+    assert "  shm_size: 16g (its own /dev/shm, in place of --ipc host)\n" in text
+    [start] = [line for line in text.splitlines() if line.startswith("  start: ")]
+    assert f"--volume {data}:/data/eval:ro" in start and "--shm-size 16g" in start and "--ipc" not in start

@@ -68,9 +68,6 @@ class OnnxPipelineModel:
 
     :param onnx.ModelProto model: The model to start from.
     :param bool use_external_data_format: Whether the model is saved with external data (>2GB).
-    :param dict extra_options: The run's ``extra_options``, which the built-in algorithms read their
-        settings from. The pipeline keeps normalizing this same dict as it goes, so an algorithm
-        reads it as of the point it runs at.
     """
 
     float_model: _PipelineField[onnx.ModelProto] = _PipelineField("just before quantization starts")
@@ -79,16 +76,9 @@ class OnnxPipelineModel:
     #: The ``QuantizeConfig`` the quantizer ran with, as it was normalized on the way.
     applied: _PipelineField[Any] = _PipelineField("by the quantizer, once it has run")
 
-    def __init__(
-        self,
-        model: onnx.ModelProto,
-        *,
-        use_external_data_format: bool = False,
-        extra_options: dict[str, Any] | None = None,
-    ) -> None:
+    def __init__(self, model: onnx.ModelProto, *, use_external_data_format: bool = False) -> None:
         self.model = model
         self.use_external_data_format = use_external_data_format
-        self.extra_options: dict[str, Any] = {} if extra_options is None else extra_options
 
     @property
     def model(self) -> onnx.ModelProto:

@@ -10,7 +10,6 @@ import torch
 from transformers import AutoConfig, PreTrainedConfig
 
 from quark.common.utils.import_utils import is_transformers_version_higher_or_equal
-from quark.common.utils.testing_utils import PatchEverywhere
 from quark.torch.utils.llm import get_model
 from quark.torch.utils.llm import model_preparation as model_preparation_module
 
@@ -1036,12 +1035,11 @@ def test_quantization_oom_hint_context_does_not_touch_other_errors():
         raise ValueError("boom")
 
 
-@pytest.mark.parametrize("fused_moe_algo", [True, False], ids=["fused", "unfused"])
-def test_get_model_glm5_next_fp8_dequantizes_only_for_fused_moe(monkeypatch, fused_moe_algo):
-    """FP8 glm5_next must dequantize only under QUARK_FUSED_MOE_ALGO=1.
+def test_get_model_glm5_next_fp8_is_not_dequantized_at_load(monkeypatch):
+    """FP8 glm5_next keeps its FP8 experts at load; preprocess_for_quantization dequantizes the packed ones.
 
-    Fused QuantFusedExperts.from_float treats gate_up_proj/down_proj as plain weights and
-    never reads *_scale_inv; unfused QuarkFP8Experts keeps FP8 and must not inflate memory.
+    Dequantizing at load would also dequantize the attention and dense MLP weights, which are not
+    quantized and would be exported as bf16 instead of their original FP8.
     """
     ckpt_path = "zai-org/GLM-5.3-Flash"
     config = SimpleNamespace(
@@ -1062,15 +1060,6 @@ def test_get_model_glm5_next_fp8_dequantizes_only_for_fused_moe(monkeypatch, fus
             self.config = SimpleNamespace(_name_or_path="")
             self.weight = torch.nn.Parameter(torch.ones(1, dtype=torch.float32))
 
-    class DummyFineGrainedFP8Config:
-        def __init__(self, dequantize=False, weight_block_size=None):
-            self.dequantize = dequantize
-            self.weight_block_size = weight_block_size
-            calls["fine_grained"] = {
-                "dequantize": dequantize,
-                "weight_block_size": weight_block_size,
-            }
-
     class DummyImageTextLoader:
         @staticmethod
         def from_pretrained(path, **kwargs):
@@ -1079,92 +1068,20 @@ def test_get_model_glm5_next_fp8_dequantizes_only_for_fused_moe(monkeypatch, fus
 
     monkeypatch.setattr(model_preparation_module, "AutoConfig", DummyAutoConfig)
     monkeypatch.setattr(model_preparation_module, "AutoModelForImageTextToText", DummyImageTextLoader)
-    monkeypatch.setattr(model_preparation_module, "FineGrainedFP8Config", DummyFineGrainedFP8Config)
     monkeypatch.setattr(model_preparation_module, "_is_compressed_tensors_model", lambda _: False)
     monkeypatch.setattr(model_preparation_module, "_set_hf_loader_workers", lambda _: None)
     monkeypatch.setattr(model_preparation_module, "_restore_hf_loader_workers", lambda saved: None)
 
-    with PatchEverywhere("QUARK_FUSED_MOE_ALGO", fused_moe_algo, module_name_prefix="quark"):
-        get_model(
-            ckpt_path=ckpt_path,
-            data_type="bfloat16",
-            device="cpu",
-            multi_gpu=False,
-            multi_device=False,
-            attn_implementation="eager",
-            trust_remote_code=True,
-        )
+    get_model(
+        ckpt_path=ckpt_path,
+        data_type="bfloat16",
+        device="cpu",
+        multi_gpu=False,
+        multi_device=False,
+        attn_implementation="eager",
+        trust_remote_code=True,
+    )
 
     loader_kwargs = calls["image_text_loader"]
     assert loader_kwargs["experts_implementation"] == "eager"
-    if fused_moe_algo:
-        assert calls["fine_grained"] == {
-            "dequantize": True,
-            "weight_block_size": (128, 128),
-        }
-        quant_cfg = loader_kwargs["quantization_config"]
-        assert isinstance(quant_cfg, DummyFineGrainedFP8Config)
-        assert quant_cfg.dequantize is True
-    else:
-        assert "fine_grained" not in calls
-        assert "quantization_config" not in loader_kwargs
-
-
-def test_get_model_glm5_next_fp8_accepts_non_dict_quantization_config(monkeypatch):
-    """HF may expose quantization_config as an object with to_dict(); cover that branch."""
-    ckpt_path = "zai-org/GLM-5.3-Flash"
-    quant_config_obj = SimpleNamespace(
-        to_dict=lambda: {"quant_method": "fp8", "weight_block_size": [128, 128]},
-    )
-    config = SimpleNamespace(model_type="glm5_next", quantization_config=quant_config_obj)
-    calls: dict = {}
-
-    class DummyAutoConfig:
-        @staticmethod
-        def from_pretrained(path, **kwargs):
-            return config
-
-    class DummyModel(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.config = SimpleNamespace(_name_or_path="")
-            self.weight = torch.nn.Parameter(torch.ones(1, dtype=torch.float32))
-
-    class DummyFineGrainedFP8Config:
-        def __init__(self, dequantize=False, weight_block_size=None):
-            self.dequantize = dequantize
-            self.weight_block_size = weight_block_size
-            calls["fine_grained"] = {
-                "dequantize": dequantize,
-                "weight_block_size": weight_block_size,
-            }
-
-    class DummyImageTextLoader:
-        @staticmethod
-        def from_pretrained(path, **kwargs):
-            calls["image_text_loader"] = {"path": path, **kwargs}
-            return DummyModel()
-
-    monkeypatch.setattr(model_preparation_module, "AutoConfig", DummyAutoConfig)
-    monkeypatch.setattr(model_preparation_module, "AutoModelForImageTextToText", DummyImageTextLoader)
-    monkeypatch.setattr(model_preparation_module, "FineGrainedFP8Config", DummyFineGrainedFP8Config)
-    monkeypatch.setattr(model_preparation_module, "_is_compressed_tensors_model", lambda _: False)
-    monkeypatch.setattr(model_preparation_module, "_set_hf_loader_workers", lambda _: None)
-    monkeypatch.setattr(model_preparation_module, "_restore_hf_loader_workers", lambda saved: None)
-
-    with PatchEverywhere("QUARK_FUSED_MOE_ALGO", True, module_name_prefix="quark"):
-        get_model(
-            ckpt_path=ckpt_path,
-            data_type="bfloat16",
-            device="cpu",
-            multi_gpu=False,
-            multi_device=False,
-            attn_implementation="eager",
-            trust_remote_code=True,
-        )
-
-    assert calls["fine_grained"] == {
-        "dequantize": True,
-        "weight_block_size": (128, 128),
-    }
-    assert isinstance(calls["image_text_loader"]["quantization_config"], DummyFineGrainedFP8Config)
+    assert "quantization_config" not in loader_kwargs
