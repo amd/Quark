@@ -1,0 +1,31 @@
+api_version: quark-eval/v1
+# One backend in several workloads: lm-eval on two models. Each workload runs in its own
+# <output_dir>/workloads/<id>/, and its run in quark_eval_result.yaml carries the same `id`.
+services:
+  llama:
+    engine:
+      type: api
+      id: meta-llama/Llama-3.1-8B
+      url: http://localhost:8000/v1
+      source: local-completions
+  qwen:
+    engine:
+      type: api
+      id: Qwen/Qwen3-8B
+      url: http://localhost:8001/v1
+      source: local-completions
+output_dir: ./out/repeated_backend
+workloads:
+  - backend: lm-eval
+    id: llama-8b               # ./out/repeated_backend/workloads/llama-8b/  (unnamed: lm-eval-1/)
+    service: llama
+    tasks: [gsm8k]
+    args: { num_fewshot: 5, limit: 100 }
+  - backend: lm-eval
+    id: qwen-8b                # ./out/repeated_backend/workloads/qwen-8b/   (unnamed: lm-eval-2/)
+    service: qwen
+    tasks: [gsm8k]
+    args: { num_fewshot: 5, limit: 100 }
+  - backend: echo              # no id, the only echo workload: ./out/repeated_backend/workloads/echo/
+    service: llama
+    tasks: [hellaswag]

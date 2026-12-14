@@ -10,6 +10,8 @@ import hashlib
 import json
 import os
 import re
+import subprocess
+import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -20,7 +22,7 @@ from quark.experimental.torch.quant_perf.repair.evidence import (
     is_missing_flydsl_backend_failure,
 )
 from quark.experimental.torch.quant_perf.repair.types import FailureEvidence
-from quark.experimental.torch.quant_perf.runtime.backends import configure_aiter_mxfp4_moe_ksplit
+from quark.experimental.torch.quant_perf.runtime.inference import get_backend
 from quark.experimental.torch.quant_perf.session.spec import Spec
 
 
@@ -50,7 +52,7 @@ def _repairable_failure(
         "hard",
         code,
         repair_eligible=True,
-        target_role=target_role,
+        target_role=target_role or (failure_class if failure_class in {"framework", "kernel"} else ""),
         reason=reason,
         evidence_signature=evidence_signature,
     )
@@ -123,6 +125,8 @@ def _classify_failure(
     text = evidence.full_error
     lower = text.lower()
     timed_out = bool(getattr(error, "timed_out", False))
+    if "without evidence of a runtime fault" in lower:
+        return FailureDiagnosis("quality_reference", "none", "baseline_reference_unusable")
 
     if getattr(error, "code", "") == "address_in_use" or "address already in use" in lower:
         return FailureDiagnosis(
@@ -130,7 +134,11 @@ def _classify_failure(
             "soft",
             "address_in_use",
         )
-    if "modulenotfounderror" in lower or "importerror:" in lower:
+    if (
+        "modulenotfounderror" in lower
+        or "importerror:" in lower
+        or re.search(r"operator \w+::.*does not exist|undefined symbol|cannot open shared object", lower)
+    ):
         managed_context = _managed_source_context(
             evidence,
             framework_repo=framework_repo,
@@ -278,6 +286,7 @@ def _classify_failure(
 
 
 _RUNTIME_ENV_KEYS = (
+    "QUARK_QUANT_PERF_CHECKPOINT_ADAPTER_HASH",
     "QUARK_QUANT_PERF_MXFP4_MOE_BACKEND",
     "QUARK_QUANT_PERF_MXFP4_GEMM_BACKEND",
     "QUARK_QUANT_PERF_W4A8_GEMM_BACKEND",
@@ -286,6 +295,9 @@ _RUNTIME_ENV_KEYS = (
     "AITER_KSPLIT",
     "VLLM_ROCM_MOE_PADDING",
     "VLLM_ROCM_USE_AITER",
+    "VLLM_ROCM_USE_AITER_CUSTOM_AR",
+    "VLLM_ROCM_USE_AITER_LINEAR",
+    "VLLM_ROCM_USE_AITER_FP8BMM",
     "VLLM_ROCM_USE_AITER_MOE",
     "VLLM_ROCM_USE_AITER_FLYDSL_MOE",
     "VLLM_ROCM_USE_AITER_TRITON_FUSED_MOE",
@@ -297,7 +309,9 @@ _RUNTIME_ENV_KEYS = (
 
 def _runtime_env_fingerprint(env: dict[str, str]) -> dict[str, str]:
     return {
-        key: str(env[key]) for key in sorted(env) if key in _RUNTIME_ENV_KEYS or key.startswith("AITER_CONFIG_GEMM_")
+        key: str(env[key])
+        for key in sorted(env)
+        if env[key] and (key in _RUNTIME_ENV_KEYS or key.startswith("AITER_CONFIG_GEMM_"))
     }
 
 
@@ -312,6 +326,22 @@ def _file_hash(model_ref: str, filename: str) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _runtime_source_facts(spec: Spec) -> dict[str, Any]:
+    from quark.experimental.torch.quant_perf.workspace.git import get_head_sha
+
+    return {
+        "packages": {
+            name: get_head_sha(path) if Path(path).is_dir() else "unavailable"
+            for name, path in spec.runtime.package_worktrees.items()
+        },
+        "checkpoint_adapter": _file_hash(
+            str(Path(spec.runtime.checkpoint_adapter_path).parent), Path(spec.runtime.checkpoint_adapter_path).name
+        )
+        if spec.runtime.checkpoint_adapter_path
+        else "",
+    }
+
+
 def build_accuracy_fingerprint(
     spec: Spec,
     quant_ckpt_dir: str,
@@ -321,13 +351,10 @@ def build_accuracy_fingerprint(
     runtime_env: dict[str, str] | None = None,
 ) -> str:
     env = dict(runtime_env if runtime_env is not None else os.environ)
-    configure_aiter_mxfp4_moe_ksplit(
-        env,
-        quant_ckpt_dir,
-        spec.vllm_moe_backend or spec.mxfp4_moe_backend,
-    )
+    engine_fingerprint = get_backend(spec.framework).fingerprint(spec, quant_ckpt_dir, env)
     payload = {
         "quant_ckpt_dir": str(Path(quant_ckpt_dir).resolve()),
+        "runtime_sources": _runtime_source_facts(spec),
         "quant_config_hash": _file_hash(quant_ckpt_dir, "config.json"),
         "quant_index_hash": _file_hash(
             quant_ckpt_dir,
@@ -340,13 +367,13 @@ def build_accuracy_fingerprint(
         "gpu_arch": spec.gpu_arch,
         "tp": spec.tp,
         "gsm8k_num_samples": spec.gsm8k_num_samples,
-        "vllm_args": spec.inference_vllm_args,
+        "inference": engine_fingerprint,
         "eval_profile_hash": (spec.eval_profile.profile_hash if spec.eval_profile is not None else ""),
         "evaluation_runtime_version": EVALUATION_RUNTIME_VERSION,
+        "evaluation_vllm_version": _evaluation_vllm_version(spec, env),
+        "hf_trust_remote_code": spec.hf_trust_remote_code,
         "runtime_env": _runtime_env_fingerprint(env),
     }
-    if (kv_cache_dtype := spec.vllm_kv_cache_dtype) != "auto":
-        payload["kv_cache_dtype"] = kv_cache_dtype
     return _payload_fingerprint(payload)
 
 
@@ -358,9 +385,11 @@ def build_runtime_fingerprint(
     stage: str,
     effective_gpu_memory_utilization: float | None = None,
 ) -> str:
-    env = runtime_env if runtime_env is not None else os.environ
+    env = dict(runtime_env if runtime_env is not None else os.environ)
+    engine_fingerprint = get_backend(spec.framework).fingerprint(spec, spec.base_model, env)
     payload = {
         "model_ref": str(Path(spec.base_model).resolve()),
+        "runtime_sources": _runtime_source_facts(spec),
         "model_config_hash": _file_hash(spec.base_model, "config.json"),
         "model_index_hash": _file_hash(
             spec.base_model,
@@ -372,13 +401,86 @@ def build_runtime_fingerprint(
         "gpu_arch": spec.gpu_arch,
         "tp": spec.tp,
         "gsm8k_num_samples": spec.gsm8k_num_samples,
-        "vllm_args": spec.inference_vllm_args,
+        "inference": engine_fingerprint,
         "effective_gpu_memory_utilization": (effective_gpu_memory_utilization),
         "eval_profile_hash": (spec.eval_profile.profile_hash if spec.eval_profile is not None else ""),
         "evaluation_runtime_version": EVALUATION_RUNTIME_VERSION,
+        "evaluation_vllm_version": _evaluation_vllm_version(spec, env),
+        "hf_trust_remote_code": spec.hf_trust_remote_code,
         "runtime_env": _runtime_env_fingerprint(env),
         "stage": stage,
     }
-    if (kv_cache_dtype := spec.vllm_kv_cache_dtype) != "auto":
-        payload["kv_cache_dtype"] = kv_cache_dtype
+    if spec.skip_quantization:
+        # The served input checkpoint never changes, so its anchor depends on the kernel tree.
+        payload["kernel_commit"] = spec.kernel_version
+    if stage == "throughput" and spec.framework == "vllm":
+        from quark.experimental.torch.quant_perf.evaluation.throughput import throughput_warmup_protocol
+
+        # Samples taken under another warmup protocol are not interchangeable.
+        payload["throughput_warmup"] = throughput_warmup_protocol()
     return _payload_fingerprint(payload)
+
+
+def _evaluation_vllm_version(spec: Spec, env: dict[str, str]) -> str:
+    """Read installed metadata in the evaluation Python, including its PYTHONPATH."""
+    result = subprocess.run(
+        [
+            spec.runtime_python or sys.executable,
+            "-c",
+            "from importlib.metadata import version, PackageNotFoundError\n"
+            "try: print(version('vllm'))\n"
+            "except PackageNotFoundError: print('not-installed')",
+        ],
+        env={**os.environ, **env},
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    return result.stdout.strip()
+
+
+def release_recovery_failure(
+    spec: Spec, reason: object, consumer: str
+) -> tuple[FailureDiagnosis, bool, set[str]] | None:
+    """Classify once and limit release exploration to owned compatibility failures."""
+    from quark.experimental.torch.mix_precision.vllm_args import RUNTIME_API_ERROR_TYPES
+
+    failure = classify_failure(reason, framework_repo=spec.active_framework_repo, kernel_repo=spec.active_kernel_repo)
+    if getattr(reason, "code", "").startswith(("invalid_", "insufficient_")) or failure.failure_class in {
+        "resource_capacity",
+        "resource_contention",
+        "timeout",
+        "kernel",
+        "transient",
+    }:
+        return None
+    evidence = failure.evidence
+    text = evidence.full_error.lower() if evidence else str(reason).lower()
+    if any(
+        marker in text
+        for marker in (
+            "undefined symbol",
+            "cannot open shared object",
+            "no such file",
+            "invalid config",
+            "evaluation context conflict",
+            "health floor",
+            "baseline below",
+            "sdk",
+            ".so:",
+        )
+    ):
+        return None
+    missing = _missing_module_root(evidence) if evidence else ""
+    roots = {missing} - {""}
+    if roots - {consumer, "transformers"}:
+        return None
+    owned = bool(
+        evidence
+        and evidence.exception_type in RUNTIME_API_ERROR_TYPES
+        and f"/{consumer}/" in evidence.root_file.replace("\\", "/")
+    )
+    if failure.failure_class == "dependency" and not (owned or roots & {consumer, "transformers"}):
+        return None
+    return failure, owned, roots

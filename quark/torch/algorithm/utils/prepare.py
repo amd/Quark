@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import fnmatch
 import inspect
+from collections.abc import Callable, Iterable
 from typing import Any, cast
 
 import torch
@@ -16,7 +17,13 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from quark.common.utils.log import ScreenLogger
-from quark.torch.algorithm.utils.module import get_device, get_layer_idx, get_nested_attr_from_module
+from quark.torch.algorithm.utils.coverage import SelectionPlan
+from quark.torch.algorithm.utils.module import (
+    get_device,
+    get_layer_idx,
+    get_nested_attr_from_module,
+    resolve_per_layer_kwargs,
+)
 from quark.torch.algorithm.utils.utils import clear_memory
 
 logger = ScreenLogger(__name__)
@@ -201,7 +208,7 @@ def get_layers_for_scaling(
                 else:
                     layer_dict["module2inspect"] = get_nested_attr_from_module(module, layer["module2inspect"])
             if has_kwargs:
-                layer_dict["kwargs"] = module_kwargs
+                layer_dict["kwargs"] = resolve_per_layer_kwargs(module, module_kwargs)
                 has_kwargs = False
 
             layers.append(layer_dict)
@@ -260,6 +267,38 @@ def get_layers_for_scaling(
 def get_model_layers(model: nn.Module, layers_name: str) -> nn.ModuleList:
     model_layer = get_nested_attr_from_module(model, layers_name)
     return cast(nn.ModuleList, model_layer)
+
+
+def build_scaling_selection_plan(
+    algorithm: str,
+    model: nn.Module,
+    model_decoder_layers: str,
+    scaling_layers: list[dict[str, Any]],
+    input_hook_targets: Callable[[nn.Module], Iterable[str]],
+) -> SelectionPlan:
+    """Run ``get_layers_for_scaling`` on every decoder layer, one scaling group at a time, before calibration.
+
+    ``input_hook_targets`` returns the module names the processor hooks, which are the keys of the
+    ``input_feat`` it passes to ``get_layers_for_scaling``. Every hooked module is assumed to receive
+    inputs, so a group dropped here is dropped in every run, and a group dropped only because a hooked
+    module saw no tokens (an unrouted expert) is not reported. A group counts as matched when it
+    produces at least one entry.
+    """
+    groups: dict[str, dict[str, tuple[str, ...]]] = {}
+    blocks = {str(group): group["layers"][0].rpartition(".")[0] for group in scaling_layers}
+    for i, layer in enumerate(get_model_layers(model, model_decoder_layers)):
+        input_feat = dict.fromkeys(input_hook_targets(layer))
+        matches: dict[str, tuple[str, ...]] = {}
+        for group in scaling_layers:
+            # get_layers_for_scaling logs its own skip warning; the plan reports the drop once instead.
+            was_disabled, logger.logger.disabled = logger.logger.disabled, True
+            try:
+                scaled = get_layers_for_scaling(layer, input_feat, {}, [group])
+            finally:
+                logger.logger.disabled = was_disabled
+            matches[str(group)] = tuple(group["layers"]) if scaled else ()
+        groups[f"{model_decoder_layers}.{i}"] = matches
+    return SelectionPlan(algorithm=algorithm, kind="scaling_layers", groups=groups, blocks=blocks)
 
 
 def init_device_map(model: nn.Module) -> dict[str, torch.device]:

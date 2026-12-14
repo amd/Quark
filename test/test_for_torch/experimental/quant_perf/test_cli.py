@@ -8,6 +8,7 @@ subprocess whose cwd is config.quark_root(), not Quark Quant-Perf's cwd -- a rel
 session_dir would silently resolve under the wrong repo (confirmed by a real
 E2E run whose quant_ckpt landed under Quark/ instead of Quark Quant-Perf/)."""
 
+import gzip
 import json
 import os
 import sys
@@ -18,8 +19,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from test_for_torch.experimental.quant_perf.testing import mock_vllm_parser as _mock_vllm_parser  # noqa: F401
+
 import quark.experimental.torch.quant_perf.cli as cli
-from quark.experimental.torch.quant_perf import config
 from quark.experimental.torch.quant_perf.cli import _prepend_pythonpath, build_parser, build_spec, main
 from quark.experimental.torch.quant_perf.evaluation.cli import (
     build_eval_parser,
@@ -27,6 +29,7 @@ from quark.experimental.torch.quant_perf.evaluation.cli import (
     run_eval_command,
     runtime_drift_errors,
 )
+from quark.experimental.torch.quant_perf.runtime.backends import OVERLAY_PYTHONPATH_ENV
 from quark.experimental.torch.quant_perf.session.spec import (
     Checkpoint,
     DeployPackage,
@@ -47,6 +50,83 @@ def test_default_framework_is_vllm():
     assert spec.framework == "vllm"
 
 
+@pytest.mark.parametrize(
+    "extra,enabled", [(None, False), ([], False), (["--kernel-fusion"], True), (["--no-kernel-fusion"], False)]
+)
+def test_kernel_fusion_is_opt_in_and_survives_spec_roundtrip(extra, enabled):
+    from quark.experimental.torch.quant_perf.session.spec import Spec
+
+    args = build_parser().parse_args(["--model", "some/model", *(extra or [])])
+    if extra is None:
+        del args.kernel_fusion
+    spec = build_spec(args)
+    assert spec.kernel_fusion is enabled
+    assert Spec.from_dict(spec.to_dict()).kernel_fusion is enabled
+    missing_policy = spec.to_dict()
+    missing_policy.pop("kernel_fusion")
+    assert Spec.from_dict(missing_policy).kernel_fusion is False
+
+
+@pytest.mark.parametrize("saved_enabled", [False, True])
+@pytest.mark.parametrize("extra", [[], ["--kernel-fusion"], ["--no-kernel-fusion"]])
+def test_resume_preserves_saved_fusion_policy_unless_explicitly_overridden(tmp_path, saved_enabled, extra):
+    parser = build_parser()
+    argv = ["--model", "some/model", "--session-dir", str(tmp_path)]
+    saved_args = [*argv, *(["--kernel-fusion"] if saved_enabled else [])]
+    Checkpoint.fresh(build_spec(parser.parse_args(saved_args))).save()
+    current_argv = [*argv, *extra]
+    spec = cli._restore_compatibility_request(parser, current_argv, build_spec(parser.parse_args(current_argv)))
+    assert spec.kernel_fusion is (saved_enabled if not extra else extra == ["--kernel-fusion"])
+
+
+@pytest.mark.parametrize("retries", [None, 0, 4])
+def test_fusion_delivery_budget_survives_worker_spec_roundtrip(retries):
+    from quark.experimental.torch.quant_perf.session.spec import Spec
+
+    extra = [] if retries is None else ["--fusion-max-delivery-retries", str(retries)]
+    spec = build_spec(build_parser().parse_args(["--model", "some/model", *extra]))
+    assert Spec.from_dict(spec.to_dict()).fusion_max_delivery_retries == (2 if retries is None else retries)
+    legacy = spec.to_dict()
+    legacy.pop("fusion_max_delivery_retries")
+    assert Spec.from_dict(legacy).fusion_max_delivery_retries == 2
+
+
+def test_fusion_delivery_budget_rejects_negative_value():
+    args = build_parser().parse_args(["--model", "some/model", "--fusion-max-delivery-retries", "-1"])
+    with pytest.raises(ValueError, match="fusion_max_delivery_retries must be nonnegative"):
+        build_spec(args)
+
+
+def test_quantize_only_cli_preserves_scope_without_runtime(monkeypatch):
+    forbidden = MagicMock(side_effect=AssertionError("inference is not requested"))
+    monkeypatch.setattr(cli, "_configure_runtime_env", forbidden)
+    monkeypatch.setattr(cli, "_prepend_pythonpath", forbidden)
+    run = MagicMock(return_value=DeployPackage(status="success"))
+    monkeypatch.setattr("quark.experimental.torch.quant_perf.orchestration.orchestrator.Orchestrator.run", run)
+    assert main(["--model", "some/model", "--quant-strategy", "fp8", "--quantize-only"]) == 0
+    assert run.call_args.args[0].quantize_only
+    forbidden.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--max-search-candidates", "1"],
+        ["--gsm8k-num-samples", "64"],
+        ["--accuracy-gap", "0.03"],
+        ["--vllm-extra-arg=--tensor-parallel-size=2"],
+    ],
+)
+def test_quantize_only_rejects_explicit_unrequested_stages(monkeypatch, extra):
+    monkeypatch.setattr(
+        "quark.experimental.torch.quant_perf.orchestration.orchestrator.Orchestrator.run",
+        lambda *a: DeployPackage(status="success"),
+    )
+    with pytest.raises(SystemExit) as caught:
+        main(["--model", "some/model", "--quant-strategy", "fp8", "--quantize-only", *extra])
+    assert caught.value.code == 2
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_file2file_export_option_survives_worker_spec_roundtrip(enabled):
     from quark.experimental.torch.quant_perf.session.spec import Spec
@@ -65,7 +145,11 @@ def test_file2file_export_option_survives_worker_spec_roundtrip(enabled):
         (["--vllm-extra-arg=--gpu-memory-utilization=0.8", "--search-gpu-memory-utilization", "0.6"], 0.6, 0.8),
     ],
 )
-def test_search_memory_precedence_and_inference_isolation(extra, search_memory, inference_memory):
+def test_search_memory_precedence_and_inference_isolation(extra, search_memory, inference_memory, mock_vllm_parser):
+    mock_vllm_parser(
+        (["--gpu-memory-utilization", "0.8"], {"gpu_memory_utilization": 0.8}),
+        (["--gpu-memory-utilization=0.8"], {"gpu_memory_utilization": 0.8}),
+    )
     from quark.experimental.torch.quant_perf.quantize.search import _search_runtime_args
     from quark.experimental.torch.quant_perf.session.spec import Spec
 
@@ -170,6 +254,62 @@ def test_geak_direction_budget_is_the_canonical_cli_name():
     assert spec.geak_direction_budget == 5
 
 
+@pytest.mark.parametrize(
+    ("args", "env_model", "expected"),
+    [
+        ([], None, ("geak", "claude-opus-5-5")),
+        (["--kernel-optimizer", "claude"], None, ("claude", "claude-opus-5-5")),
+        (["--kernel-optimizer", "claude"], "claude-sonnet-5-5", ("claude", "claude-sonnet-5-5")),
+        (
+            ["--kernel-optimizer", "claude", "--kernel-optimizer-model", "claude-opus-4-8"],
+            "claude-sonnet-5-5",
+            ("claude", "claude-opus-4-8"),
+        ),
+    ],
+)
+def test_kernel_optimizer_and_its_model_are_selectable(monkeypatch, args, env_model, expected):
+    from quark.experimental.torch.quant_perf.orchestration.spec_factory import resolved_config_summary
+
+    if env_model:
+        monkeypatch.setenv("QUARK_QUANT_PERF_KERNEL_OPTIMIZER_MODEL", env_model)
+    else:
+        monkeypatch.delenv("QUARK_QUANT_PERF_KERNEL_OPTIMIZER_MODEL", raising=False)
+
+    spec = build_spec(build_parser().parse_args(["--model", "some/model", *args]))
+
+    assert (spec.kernel_optimizer, spec.kernel_optimizer_model) == expected
+    summary = resolved_config_summary(spec)["optimization"]
+    assert summary["kernel_optimizer"] == expected[0]
+    assert summary["kernel_optimizer_model"] == (expected[1] if expected[0] == "claude" else spec.geak_model)
+
+
+@pytest.mark.parametrize(
+    ("settings", "error"),
+    [
+        ({"kernel_optimizer": "gpt"}, "unsupported kernel_optimizer"),
+        ({"kernel_optimizer": "claude", "geak_mode": "e2e"}, "requires geak_mode='kernel'"),
+    ],
+    ids=["unknown-optimizer", "claude-with-e2e-mode"],
+)
+def test_invalid_kernel_optimizer_settings_are_rejected(settings, error):
+    from quark.experimental.torch.quant_perf.session.spec import Spec
+
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["--model", "some/model", "--kernel-optimizer", "gpt"])
+    with pytest.raises(ValueError, match=error):
+        Spec(
+            model_dir="m",
+            base_model="m",
+            framework="vllm",
+            gpu_type="mi300x",
+            gpu_arch="MI300X",
+            isl=1,
+            osl=1,
+            quant_strategy="fp8",
+            **settings,
+        )
+
+
 def test_resolved_config_summary_uses_canonical_search_names():
     spec = build_spec(
         build_parser().parse_args(
@@ -193,7 +333,9 @@ def test_resolved_config_summary_uses_canonical_search_names():
         )
     )
 
-    summary = cli._resolved_config_summary(spec)
+    from quark.experimental.torch.quant_perf.orchestration.spec_factory import resolved_config_summary
+
+    summary = resolved_config_summary(spec)
 
     assert summary["gpu"]["type"] == "mi355x"
     assert summary["quantization"]["layer_precision_candidates"] == ["native", "mxfp4"]
@@ -243,6 +385,104 @@ def test_target_gain_enables_performance_optimization():
 
     assert spec.performance_mode == "optimize"
     assert spec.target_gain == 1.4
+
+
+def test_skip_quantization_configures_atom_perfopt_only():
+    spec = build_spec(
+        build_parser().parse_args(
+            [
+                "--model",
+                "/models/Kimi-K3",
+                "--framework",
+                "atom",
+                "--skip-quantization",
+                "--server-extra-arg=-tp 8",
+                "--server-extra-arg=--gpu-memory-utilization 0.93",
+                '--server-extra-arg=--online_quant_config \'{"global_quant_config":"ptpc_fp8"}\'',
+                "--top-kernels",
+                "20",
+            ]
+        )
+    )
+
+    assert spec.skip_quantization is True
+    assert spec.performance_mode == "optimize"
+    assert spec.target_gain == 1.01
+    assert spec.tp == 8
+    assert spec.top_kernels == 20
+    assert spec.inference_gpu_memory_utilization == 0.93
+    assert "--online_quant_config" in spec.expanded_server_args
+    assert spec.online_quant_config == {
+        "global_quant_config": "ptpc_fp8",
+    }
+    assert spec.quantization_intent == "online_ptpc_fp8"
+    from quark.experimental.torch.quant_perf.orchestration.spec_factory import resolved_config_summary
+
+    summary = resolved_config_summary(spec)
+    assert summary["quantization"]["path"] == "input_checkpoint"
+    assert summary["evaluation"]["engines"]["accuracy"] == "atom"
+    assert "--online_quant_config" in summary["evaluation"]["server_args"]
+
+
+def test_skip_quantization_configures_vllm_perfopt_only(mock_vllm_parser):
+    mock_vllm_parser(
+        (
+            ["--tensor-parallel-size", "8", "--gpu-memory-utilization", "0.9"],
+            {"tensor_parallel_size": 8, "gpu_memory_utilization": 0.9},
+        ),
+    )
+    spec = build_spec(
+        build_parser().parse_args(
+            [
+                "--model",
+                "/models/Kimi-K3",
+                "--skip-quantization",
+                "--vllm-extra-arg=--tensor-parallel-size 8",
+                "--vllm-extra-arg=--gpu-memory-utilization 0.9",
+            ]
+        )
+    )
+
+    assert spec.framework == "vllm"
+    assert spec.skip_quantization is True
+    assert spec.performance_mode == "optimize"
+    assert spec.target_gain == 1.01
+    assert spec.tp == 8
+    assert spec.inference_gpu_memory_utilization == 0.9
+    from quark.experimental.torch.quant_perf.orchestration.spec_factory import resolved_config_summary
+
+    summary = resolved_config_summary(spec)
+    assert summary["quantization"]["path"] == "input_checkpoint"
+    assert summary["evaluation"]["engines"]["accuracy"] == "vllm"
+    assert summary["evaluation"]["engines"]["throughput"] == "vllm"
+
+
+def test_geak_e2e_mode_reaches_the_spec():
+    spec = build_spec(
+        build_parser().parse_args(
+            ["--model", "/models/Kimi-K3", "--skip-quantization", "--geak-mode", "e2e", "--geak-e2e-timeout", "18000"]
+        )
+    )
+
+    assert (spec.geak_mode, spec.geak_e2e_timeout_s) == ("e2e", 18000.0)
+    from quark.experimental.torch.quant_perf.orchestration.spec_factory import resolved_config_summary
+
+    assert resolved_config_summary(spec)["optimization"]["geak_mode"] == "e2e"
+    assert build_spec(build_parser().parse_args(["--model", "/models/Kimi-K3"])).geak_mode == "kernel"
+
+
+def test_skip_quantization_with_vllm_rejects_atom_server_args():
+    args = build_parser().parse_args(
+        [
+            "--model",
+            "/models/Kimi-K3",
+            "--skip-quantization",
+            "--server-extra-arg=-tp 8",
+        ]
+    )
+
+    with pytest.raises(ValueError, match="server_extra_args are supported only with framework='atom'"):
+        build_spec(args)
 
 
 def test_measure_performance_does_not_require_a_target():
@@ -296,7 +536,13 @@ def test_removed_noop_cli_flags_are_rejected(removed_args):
         build_parser().parse_args(["--model", "some/model", *removed_args])
 
 
-def test_vllm_extra_args_split_tp_from_server_passthrough():
+def test_vllm_extra_args_preserve_tp_in_server_passthrough(mock_vllm_parser):
+    mock_vllm_parser(
+        (
+            ["--tensor-parallel-size", "2", "--no-trust-remote-code"],
+            {"tensor_parallel_size": 2, "trust_remote_code": False},
+        )
+    )
     spec = build_spec(
         build_parser().parse_args(
             [
@@ -304,12 +550,12 @@ def test_vllm_extra_args_split_tp_from_server_passthrough():
                 "some/model",
                 "--vllm-extra-arg",
                 "--tensor-parallel-size 2",
-                "--vllm-extra-arg=--disable-log-requests",
+                "--vllm-extra-arg=--no-trust-remote-code",
             ]
         )
     )
     assert spec.tp == 2
-    assert spec.vllm_passthrough_args == ["--disable-log-requests"]
+    assert spec.vllm_passthrough_args == ["--tensor-parallel-size", "2", "--no-trust-remote-code"]
 
 
 @pytest.mark.parametrize(
@@ -522,7 +768,7 @@ def test_bottlenecks_subcommand_reads_existing_trace_without_writing_state(
     ckpt.save()
     trace = session / "trace" / "dp0_pp0_tp0_dcp0_ep0_rank0.1.pt.trace.json.gz"
     trace.parent.mkdir()
-    trace.touch()
+    trace.write_bytes(gzip.compress(b'{"traceEvents": []}'))
     before = (session / "state.json").read_text()
 
     result = main(
@@ -735,9 +981,11 @@ def test_eval_subcommand_from_session_uses_existing_checkpoint(tmp_path):
         ),
         eval_num_fewshot=0,
     )
+    overlay = tmp_path / "geak_overlay"
     ckpt = Checkpoint.fresh(spec)
     ckpt.state["run_spec"] = spec.to_dict()
     ckpt.state["quant_ckpt_dir"] = str(quant)
+    ckpt.state["retained_runtime_env"] = {OVERLAY_PYTHONPATH_ENV: str(overlay), "VLLM_ROCM_USE_AITER_MOE": "0"}
     ckpt.save()
 
     with (
@@ -749,7 +997,10 @@ def test_eval_subcommand_from_session_uses_existing_checkpoint(tmp_path):
             "quark.experimental.torch.quant_perf.evaluation.service.EvaluationService.run",
             return_value={"status": "success"},
         ) as mock_run,
-        patch.object(cli, "_preflight_framework_imports") as preflight,
+        patch("quark.experimental.torch.quant_perf.landing.vllm_adapter.VllmBackend.prepare") as prepare,
+        patch.object(
+            cli, "_preflight_framework_imports", side_effect=lambda _: prepare.assert_not_called()
+        ) as preflight,
     ):
         result = run_eval_command(
             [
@@ -763,6 +1014,7 @@ def test_eval_subcommand_from_session_uses_existing_checkpoint(tmp_path):
 
     assert result == 0
     eval_spec, quant_model = mock_run.call_args.args
+    prepare.assert_called_once_with(eval_spec)
     assert quant_model == str(quant)
     assert eval_spec.base_model == "/models/base"
     assert eval_spec.model_dir == str(quant)
@@ -775,6 +1027,8 @@ def test_eval_subcommand_from_session_uses_existing_checkpoint(tmp_path):
     assert eval_spec.active_framework_repo == str(framework)
     assert eval_spec.active_kernel_repo == str(kernel)
     assert eval_spec.runtime_env["AITER_ROOT_DIR"] == str(kernel)
+    assert eval_spec.runtime_env["VLLM_ROCM_USE_AITER_MOE"] == "0"
+    assert eval_spec.runtime_env["PYTHONPATH"].split(os.pathsep)[:3] == [str(overlay), str(framework), str(kernel)]
 
 
 def test_prepend_pythonpath_adds_kernel_repo_once(monkeypatch):
@@ -786,57 +1040,18 @@ def test_prepend_pythonpath_adds_kernel_repo_once(monkeypatch):
     assert sys.path[0] == str(Path("/aiter").resolve())
 
 
-def test_atom_preflight_fails_before_work_when_root_is_missing(
-    monkeypatch,
-    tmp_path,
-):
-    preflight = getattr(
-        cli,
-        "_preflight_atom",
-        lambda: pytest.fail("_preflight_atom is not implemented"),
-    )
-    missing = tmp_path / "missing-atom"
-    monkeypatch.setattr(config, "atom_root", lambda: str(missing))
+def test_main_defers_runtime_checks_to_managed_orchestrator(tmp_path):
+    from quark.experimental.torch.quant_perf.session.spec import DeployPackage
 
-    with pytest.raises(SystemExit):
-        preflight()
-
-
-def test_atom_preflight_probes_configured_root(monkeypatch, tmp_path):
-    preflight = getattr(
-        cli,
-        "_preflight_atom",
-        lambda: pytest.fail("_preflight_atom is not implemented"),
-    )
-    root = tmp_path / "atom"
-    root.mkdir()
-    monkeypatch.setattr(config, "atom_root", lambda: str(root))
-    result = MagicMock(returncode=0, stdout="", stderr="")
-
-    with patch.object(cli, "subprocess", create=True) as mock_subprocess:
-        mock_subprocess.run.return_value = result
-        preflight()
-
-    mock_run = mock_subprocess.run
-    assert mock_run.call_args.kwargs["cwd"] == str(root.resolve())
-    env = mock_run.call_args.kwargs["env"]
-    assert env["PYTHONPATH"].split(os.pathsep)[0] == str(root.resolve())
-
-
-def test_main_runs_atom_preflight_before_model_intake():
     with (
-        patch.object(
-            cli,
-            "_preflight_atom",
-            side_effect=SystemExit(1),
-        ) as mock_preflight,
-        patch("quark.experimental.torch.quant_perf.orchestration.intake.build_spec") as mock_build,
+        patch("quark.experimental.torch.quant_perf.knowledge.store.ExperienceStore"),
+        patch(
+            "quark.experimental.torch.quant_perf.orchestration.orchestrator.Orchestrator.run",
+            return_value=DeployPackage(status="execution_failed"),
+        ) as run,
     ):
-        with pytest.raises(SystemExit):
-            main(["--model", "m", "--framework", "atom"])
-
-    mock_preflight.assert_called_once()
-    mock_build.assert_not_called()
+        assert main(["--model", "m", "--framework", "atom", "--session-dir", str(tmp_path)]) == 1
+    assert run.call_args.args[0].model_dir == "m"
 
 
 def test_gc_subcommand_reports_owned_workspace_scan(tmp_path, capsys):
@@ -1071,6 +1286,9 @@ def test_report_subcommand_regenerates_terminal_artifacts(
     capsys,
     monkeypatch,
 ):
+    from quark.experimental.torch.quant_perf.llm import usage
+    from quark.experimental.torch.quant_perf.llm.usage_adapters import anthropic_usage
+
     monkeypatch.setenv(
         "QUARK_QUANT_PERF_EXPERIENCE_STORE_PATH",
         str(tmp_path / "experience.sqlite"),
@@ -1094,6 +1312,28 @@ def test_report_subcommand_regenerates_terminal_artifacts(
     )
     ckpt.save()
 
+    call = usage.Invocation(tmp_path, stage="profile", call_type="classification", source="api")
+    call.observe(
+        anthropic_usage(
+            {"input_tokens": 100, "output_tokens": 20, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+            "claude-haiku-4-5",
+            "message-1",
+        )
+    )
+    call.finish("returned", complete=True)
+    ledger = (tmp_path / "llm_usage.jsonl").read_bytes()
+    prices = (tmp_path / "llm_pricing.json").read_bytes()
+
+    def forbid_execution(*args, **kwargs):
+        pytest.fail("Managed reporting must not execute LLM or GPU work")
+
+    monkeypatch.setattr(usage.Invocation, "__init__", forbid_execution)
+    monkeypatch.setattr(usage, "initialize_usage", forbid_execution)
+    monkeypatch.setattr(usage, "collect_native_usage", forbid_execution)
+    monkeypatch.setattr("torch.cuda.init", forbid_execution)
+    monkeypatch.setattr(
+        "quark.experimental.torch.quant_perf.orchestration.orchestrator.Orchestrator.run", forbid_execution
+    )
     rc = main(["report", "--session", str(tmp_path)])
 
     output = json.loads(capsys.readouterr().out)
@@ -1101,6 +1341,7 @@ def test_report_subcommand_regenerates_terminal_artifacts(
     assert output["status"] == "complete"
     assert Path(output["paths"]["final_json"]).is_file()
     assert Path(output["paths"]["final_md"]).is_file()
+    assert Path(output["paths"]["llm_usage_md"]).is_file()
     assert Path(output["paths"]["session_breakdown_json"]).is_file()
     assert Path(output["paths"]["session_report_md"]).is_file()
     state = Checkpoint.load(tmp_path).state
@@ -1114,6 +1355,14 @@ def test_report_subcommand_regenerates_terminal_artifacts(
     progress = json.loads((tmp_path / "progress.json").read_text())
     assert progress["report_status"] == "complete"
     assert progress["reports"] == output["paths"]
+    first = json.loads(Path(output["paths"]["llm_usage_json"]).read_text())
+    assert first["total"]["request_count"] == 1
+    assert main(["report", "--session", str(tmp_path)]) == 0
+    replay = json.loads(capsys.readouterr().out)
+    assert json.loads(Path(replay["paths"]["llm_usage_json"]).read_text()) == first
+    assert (tmp_path / "llm_usage.jsonl").read_bytes() == ledger
+    assert (tmp_path / "llm_pricing.json").read_bytes() == prices
+    assert Checkpoint.load(tmp_path).state["stage"] == "perf_failed"
 
 
 @patch("quark.experimental.torch.quant_perf.reporting.service.write_final_artifacts")

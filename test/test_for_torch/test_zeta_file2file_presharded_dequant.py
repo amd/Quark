@@ -160,6 +160,7 @@ def _import_with_fake_triton(monkeypatch: pytest.MonkeyPatch) -> Any:
     fake_tl = types.ModuleType("triton.language")
     fake_triton.__path__ = []
     fake_triton.cdiv = lambda dividend, divisor: (dividend + divisor - 1) // divisor
+    fake_triton.next_power_of_2 = lambda value: 1 << (value - 1).bit_length()
     fake_triton.jit = lambda function: function
     fake_triton.language = fake_tl
     fake_tl.constexpr = object()
@@ -173,15 +174,16 @@ def _import_with_fake_triton(monkeypatch: pytest.MonkeyPatch) -> Any:
                 m_dim: int,
                 n_dim: int,
                 *,
-                BLOCK_SIZE: int,
+                BLOCK_M: int,
+                BLOCK_N: int,
+                TILE_M: int,
+                TILE_N: int,
             ) -> None:
                 # Reproduce the triton kernel's broadcast in pure PyTorch so the
                 # tests are GPU-free. ``s_full`` is built at the same granularity
                 # as the kernel's broadcast (``s_ptr + pid_m * n + pid_n``).
                 s_full = (
-                    s.float()
-                    .repeat_interleave(BLOCK_SIZE, dim=0)[:m_dim]
-                    .repeat_interleave(BLOCK_SIZE, dim=1)[:, :n_dim]
+                    s.float().repeat_interleave(BLOCK_M, dim=0)[:m_dim].repeat_interleave(BLOCK_N, dim=1)[:, :n_dim]
                 )
                 y.copy_((x.float() * s_full).to(y.dtype))
 
@@ -224,8 +226,8 @@ def test_weight_dequant_fp8_chunk_rows_corrects_presharded_layout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """``chunk_rows=N`` must dequantize each chunk with its own scale slice,
-    matching the per-chunk reference (and DIFFERING from the buggy
-    full-tensor broadcast at chunk boundaries)."""
+    matching the per-chunk reference. Missing chunk metadata must be rejected
+    when the scale shape cannot describe full-tensor blocks."""
     file2file_quantization = _import_with_fake_triton(monkeypatch)
     try:
         block_size = 2
@@ -233,17 +235,13 @@ def test_weight_dequant_fp8_chunk_rows_corrects_presharded_layout(
         n_chunks = 2
         fp8, scale, correct = _make_pure_python_dequant(block_size, chunk_rows, n_chunks)
 
-        # Buggy (no chunk_rows) — must NOT match the per-chunk reference,
-        # so we can be sure our fix actually changes behavior on this input.
-        buggy = file2file_quantization._weight_dequant_fp8(
-            fp8.contiguous(),
-            scale.contiguous(),
-            block_size=block_size,
-        )
-        assert not torch.equal(buggy, correct), (
-            "Pre-fix path silently equals the per-chunk reference on this "
-            "fixture; the test fixture is no longer exercising the bug."
-        )
+        # Without the chunk hint, the scale shape is incompatible with full-tensor blocks.
+        with pytest.raises(AssertionError, match="Scale rows"):
+            file2file_quantization._weight_dequant_fp8(
+                fp8.contiguous(),
+                scale.contiguous(),
+                block_size=block_size,
+            )
 
         # Fixed (with chunk_rows) — must match the per-chunk reference.
         fixed = file2file_quantization._weight_dequant_fp8(

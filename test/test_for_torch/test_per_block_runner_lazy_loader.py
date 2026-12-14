@@ -4,16 +4,32 @@
 #
 """Unit tests for per_block_runner.lazy_loader."""
 
+import copy
 import json
+import weakref
 
 import pytest
 import torch
 import torch.nn as nn
 from safetensors.torch import save_file
 
+from quark.torch.quantization import (
+    FP4PerGroupSpec,
+    Int8PerChannelSpec,
+    Int8PerTensorSpec,
+    OCP_MXFP4DiffsSpec,
+    OCP_MXFP8E4M3Spec,
+)
+from quark.torch.quantization.config.config import QLayerConfig
+from quark.torch.quantization.nn.modules.quantize_linear import QuantLinear
+from quark.torch.quantization.observer.observer import PerBlockMXObserver, PerTensorHistogramObserver
+from quark.torch.quantization.tensor_quantize import StaticScaledFakeQuantize
 from quark.torch.utils.per_block_runner.lazy_loader import (
+    _cache_block_buffers,
     _offload_block_params_to_meta,
+    _swap_in_buffers,
     _swap_in_params,
+    _swap_out_buffers,
     _swap_out_params_to_meta,
     finalize,
     prepare,
@@ -121,6 +137,24 @@ def test_swap_in_skips_buffers():
 
     assert "my_buf" not in loaded
     assert torch.all(block.my_buf == 0.0)  # unchanged
+
+
+def test_swap_in_casts_to_the_slot_dtype():
+    """Disk streaming re-reads the checkpoint, whose dtype need not match the model's.
+
+    Loading an fp32 checkpoint with ``--data_type bfloat16`` leaves the model in bf16 while
+    the checkpoint on disk stays fp32; swapping the raw tensor in would fail the next matmul
+    with "expected mat1 and mat2 to have the same dtype". The offloaded slot is a meta
+    placeholder built with ``empty_like``, so it still carries the model's dtype.
+    """
+    block = TinyBlock()
+    block.fc.weight.data = block.fc.weight.data.to(torch.bfloat16)
+    _offload_block_params_to_meta(block)
+
+    _swap_in_params(block, {"fc.weight": torch.ones(8, 8, dtype=torch.float32)})
+
+    assert block.fc.weight.dtype == torch.bfloat16
+    assert torch.all(block.fc.weight == 1.0)
 
 
 def test_swap_out_returns_to_meta():
@@ -586,38 +620,284 @@ def test_ram_offload_state_dict_transform(tmp_path):
     finalize(model)
 
 
-def test_prepare_moves_live_buffers_to_target(tmp_path):
-    """prepare() should move live buffers to the target device with the runnable model."""
+class BlockWithBuffer(nn.Module):
+    """Decoder block whose forward actually reads its buffer."""
 
-    class BlockWithBuffer(nn.Module):
-        def __init__(self, dim: int = 8):
-            super().__init__()
-            self.fc = nn.Linear(dim, dim, bias=False)
-            self.register_buffer("inv_freq", torch.ones(dim))
+    def __init__(self, dim: int = 8):
+        super().__init__()
+        self.fc = nn.Linear(dim, dim, bias=False)
+        self.register_buffer("inv_freq", torch.ones(dim))
 
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
-            return self.fc(x)
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc(x) * self.inv_freq
 
-    class ModelWithBuffer(nn.Module):
-        def __init__(self, vocab: int = 32, dim: int = 8, n_layers: int = 2):
-            super().__init__()
-            self.embed = nn.Embedding(vocab, dim)
-            self.layers = nn.ModuleList([BlockWithBuffer(dim) for _ in range(n_layers)])
-            self.norm = nn.LayerNorm(dim)
 
-        def forward(self, ids: torch.Tensor) -> torch.Tensor:
-            x = self.embed(ids)
-            for layer in self.layers:
-                x = layer(x)
-            return self.norm(x)
+class ModelWithBuffer(nn.Module):
+    """Test model with non-decoder buffers and buffered decoder blocks."""
 
+    def __init__(self, vocab: int = 32, dim: int = 8, n_layers: int = 2):
+        super().__init__()
+        self.embed = nn.Embedding(vocab, dim)
+        self.register_buffer("embed_scale", torch.ones(dim))
+        self.layers = nn.ModuleList([BlockWithBuffer(dim) for _ in range(n_layers)])
+        self.norm = nn.LayerNorm(dim)
+
+    def forward(self, ids: torch.Tensor) -> torch.Tensor:
+        x = self.embed(ids) * self.embed_scale
+        for layer in self.layers:
+            x = layer(x)
+        return self.norm(x)
+
+
+def test_prepare_moves_non_decoder_buffers_but_not_block_buffers(tmp_path):
+    """Non-decoder buffers are pinned on the target; a block's buffers ride with the block.
+
+    Pinning every buffer was what made per_block unusable for block-scaled schemes: after
+    weight calibration each quantizer owns a scale/zero_point buffer, so the decoder stack's
+    buffers add up to roughly half the weight bytes -- far more than one card holds, and
+    pointless while 59 of 60 blocks are offloaded.
+    """
     model = ModelWithBuffer()
     model_dir = _save_fake_checkpoint(model, tmp_path)
 
     prepare(model, model_dir, target_device="meta")
 
+    assert model.embed_scale.is_meta, "non-decoder buffers must still be moved to the target"
     for block in model.layers:
-        assert block.inv_freq.is_meta
+        assert not block.inv_freq.is_meta, "decoder-block buffers must not be pinned on the target"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("mx_diffs", [False, True])
+@pytest.mark.parametrize("backend", ["ram", "disk"])
+@pytest.mark.parametrize("final_device", ["cpu", "cuda"])
+def test_gpu_loaded_blocks_release_buffers_and_static_observer_state(
+    tmp_path, monkeypatch, mx_diffs, backend, final_device
+):
+    """Streaming releases GPU state; finalization restores it for observer reuse."""
+    model = ModelWithBuffer(dim=32).to("cuda").eval()
+    weight_spec = (
+        OCP_MXFP4DiffsSpec(ch_axis=-1) if mx_diffs else FP4PerGroupSpec(ch_axis=-1, group_size=16, is_dynamic=False)
+    ).to_quantization_spec()
+    old_gpu_state: list[weakref.ReferenceType[torch.Tensor]] = []
+    expected_amax: list[torch.Tensor] = []
+    expected_scales: list[torch.Tensor] = []
+    for block in model.layers:
+        block.fc = QuantLinear.from_float(block.fc, QLayerConfig(weight=weight_spec))
+        quantizer = block.fc._weight_quantizer
+        assert isinstance(quantizer, StaticScaledFakeQuantize)
+        quantizer.disable_fake_quant()
+        with torch.no_grad():
+            block.fc.get_quant_weight(block.fc.weight)
+        quantizer.disable_observer()
+        quantizer.enable_fake_quant()
+        assert isinstance(quantizer.observer, PerBlockMXObserver)
+        assert quantizer.observer.amax.device.type == "cuda"
+        expected_amax.append(quantizer.observer.amax.cpu())
+        expected_scales.append(quantizer.scale.cpu())
+        old_gpu_state.extend(weakref.ref(buffer) for buffer in block.buffers())
+        old_gpu_state.extend(
+            weakref.ref(value)
+            for value in vars(quantizer.observer).values()
+            if isinstance(value, torch.Tensor) and value.device.type == "cuda"
+        )
+
+    ids = torch.tensor([[1, 2, 3, 4]], device="cuda")
+    with torch.no_grad():
+        expected = model(ids)
+    model_dir = _save_fake_checkpoint(model, tmp_path)
+    if backend == "disk":
+        _force_disk_mode(monkeypatch)
+    loader = prepare(model, model_dir, target_device="cuda")
+    assert loader.use_cpu_ram == (backend == "ram")
+
+    assert model.embed_scale.device.type == "cuda"
+    for idx, (block, amax) in enumerate(zip(model.layers, expected_amax, strict=True)):
+        assert all(parameter.is_meta for parameter in block.parameters())
+        assert all(buffer.device.type == "cpu" for buffer in block.buffers())
+        torch.testing.assert_close(block.fc._weight_quantizer.observer.amax, amax, rtol=0, atol=0)
+        if mx_diffs and backend == "ram":
+            cpu_cache = loader.cpu_caches[idx]
+            assert cpu_cache is not None
+            assert (
+                block.fc._weight_quantizer.observer.last_x.untyped_storage().data_ptr()
+                == cpu_cache["fc.weight"].untyped_storage().data_ptr()
+            ), "MX diffs must reuse the cached CPU weight instead of duplicating it"
+    assert all(reference() is None for reference in old_gpu_state), "offloaded caches must release GPU tensors"
+
+    with torch.no_grad():
+        for _ in range(2):
+            torch.testing.assert_close(model(ids), expected, rtol=0, atol=0)
+            assert all(buffer.device.type == "cpu" for block in model.layers for buffer in block.buffers())
+            assert all(block.fc._weight_quantizer.observer.amax.device.type == "cpu" for block in model.layers)
+        # Restoration must not depend on observers still being disabled at finalization.
+        for block in model.layers:
+            block.fc._weight_quantizer.enable_observer()
+        loader.finalize(final_device)
+        model.to(final_device)
+        for block, amax, scale in zip(model.layers, expected_amax, expected_scales, strict=True):
+            observer = block.fc._weight_quantizer.observer
+            assert observer.amax.device == block.fc.weight.device
+            torch.testing.assert_close(observer.amax.cpu(), amax, rtol=0, atol=0)
+            for value in vars(observer).values():
+                if isinstance(value, torch.Tensor):
+                    assert value.device == block.fc.weight.device
+            if mx_diffs:
+                torch.testing.assert_close(observer.last_x, block.fc.weight, rtol=0, atol=0)
+                if backend == "ram":
+                    assert observer.last_x.untyped_storage().data_ptr() == block.fc.weight.untyped_storage().data_ptr()
+            # Check saved state before forward() can overwrite last_x and hide a missing restore.
+            restored_scale, _ = observer._calculate_qparams()
+            torch.testing.assert_close(restored_scale.cpu(), scale, rtol=1e-6, atol=0)
+        torch.testing.assert_close(model(ids.to(final_device)), expected.to(final_device), rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("mx_diffs", [False, True])
+def test_finalize_moves_cpu_calibrated_observer_state_to_gpu(tmp_path, mx_diffs):
+    """CPU-origin plain observer tensors must also follow a GPU finalization target."""
+    model = ModelWithBuffer(dim=32).eval()
+    weight_spec = (
+        OCP_MXFP4DiffsSpec(ch_axis=-1) if mx_diffs else FP4PerGroupSpec(ch_axis=-1, group_size=16, is_dynamic=False)
+    ).to_quantization_spec()
+    expected_amax: list[torch.Tensor] = []
+    for block in model.layers:
+        block.fc = QuantLinear.from_float(block.fc, QLayerConfig(weight=weight_spec))
+        quantizer = block.fc._weight_quantizer
+        quantizer.disable_fake_quant()
+        with torch.no_grad():
+            block.fc.get_quant_weight(block.fc.weight)
+        quantizer.disable_observer()
+        quantizer.enable_fake_quant()
+        expected_amax.append(quantizer.observer.amax.clone())
+    model_dir = _save_fake_checkpoint(model, tmp_path)
+    loader = prepare(model, model_dir, target_device="cuda")
+    loader.finalize()
+    for block, amax in zip(model.layers, expected_amax, strict=True):
+        quantizer = block.fc._weight_quantizer
+        observer = quantizer.observer
+        assert observer.amax.device == block.fc.weight.device
+        torch.testing.assert_close(observer.amax.cpu(), amax, rtol=0, atol=0)
+        if mx_diffs:
+            assert observer.last_x.device == block.fc.weight.device
+            assert observer.last_x.untyped_storage().data_ptr() == block.fc.weight.untyped_storage().data_ptr()
+        observer._calculate_qparams()
+        quantizer.enable_observer()
+    with torch.no_grad():
+        model(torch.tensor([[1, 2, 3, 4]], device="cuda"))
+
+
+def test_finalize_does_not_retain_replaced_observers(tmp_path):
+    """Post-calibration module replacement must release the old observer state."""
+    model = ModelWithBuffer(dim=32)
+    weight_spec = FP4PerGroupSpec(ch_axis=-1, group_size=16, is_dynamic=False).to_quantization_spec()
+    model.layers[0].fc = QuantLinear.from_float(model.layers[0].fc, QLayerConfig(weight=weight_spec))
+    quantizer = model.layers[0].fc._weight_quantizer
+    quantizer.disable_fake_quant()
+    with torch.no_grad():
+        model.layers[0].fc.get_quant_weight(model.layers[0].fc.weight)
+    quantizer.disable_observer()
+    old_observer = weakref.ref(quantizer.observer)
+    del quantizer
+    model_dir = _save_fake_checkpoint(model, tmp_path)
+    loader = prepare(model, model_dir, target_device="cpu")
+    model.layers[0].fc = nn.Identity()
+    assert old_observer() is None
+    loader.finalize()
+    assert not hasattr(model, "_pbr_lazy_state")
+
+
+def test_block_buffers_are_available_to_forward(tmp_path):
+    """A block that reads its buffer must still compute correctly once streamed."""
+    model = ModelWithBuffer()
+    for block in model.layers:
+        block.inv_freq.fill_(2.0)
+    model_dir = _save_fake_checkpoint(model, tmp_path)
+
+    ids = torch.randint(0, 32, (1, 4))
+    with torch.no_grad():
+        expected = model(ids)
+
+    prepare(model, model_dir, target_device="cpu")
+    with torch.no_grad():
+        got = model(ids)
+    finalize(model)
+
+    # Wrong buffer handling shows up here as a device error or a silently dropped
+    # multiplication, not as a small numeric drift.
+    assert torch.allclose(got, expected, atol=1e-6)
+
+
+def test_swap_out_buffers_keeps_values_written_on_device():
+    """Observer writes into a swapped-in buffer must survive the block being offloaded.
+
+    Parameters are read-only during calibration, so the loader discards them. Buffers are
+    not: the activation observers update scale/zero_point in place on every forward.
+    """
+    block = BlockWithBuffer()
+    cache = _cache_block_buffers(block)
+
+    _swap_in_buffers(block, cache, torch.device("cpu"))
+    # Stand in for an observer updating the buffer while the block is resident.
+    block.inv_freq.fill_(7.0)
+    _swap_out_buffers(block, cache)
+
+    assert block.inv_freq is cache["inv_freq"], "the cached tensor must be restored into the slot"
+    assert torch.allclose(block.inv_freq, torch.full((8,), 7.0))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_swap_out_buffers_drops_reshaped_dynamic_scales():
+    """Dynamic quantizer scales are recomputed and must not become persistent CPU state."""
+    spec = Int8PerChannelSpec(ch_axis=1, is_dynamic=True).to_quantization_spec()
+    block = StaticScaledFakeQuantize(spec, sequential=True)
+    cache = _cache_block_buffers(block)
+
+    _swap_in_buffers(block, cache, torch.device("cuda"))
+    block(torch.arange(12, dtype=torch.float32, device="cuda").reshape(4, 3))
+    assert block.scale.shape == (3,)
+    _swap_out_buffers(block, cache)
+
+    assert block.scale is cache["scale"]
+    assert block.scale.shape == ()
+    assert "scale" not in block.state_dict()
+
+
+def test_swap_out_buffers_copies_back_across_dtype_change():
+    """A same-shape write in another dtype is calibration state and must be copied back.
+
+    A min/max observer accumulating over bf16 activations writes bf16 into a buffer that was
+    allocated as float32. Treating the dtype change as transient would reset the observer on
+    every block boundary, leaving it reflecting only the final forward.
+    """
+    block = BlockWithBuffer()
+    block.inv_freq = torch.zeros((), dtype=torch.float32)
+    cache = _cache_block_buffers(block)
+
+    _swap_in_buffers(block, cache, torch.device("cpu"))
+    block.inv_freq = torch.tensor(5.0, dtype=torch.bfloat16)
+    _swap_out_buffers(block, cache)
+
+    # The new dtype is kept, not folded back into the cached tensor's: the standard flow
+    # leaves the observer in bf16, so converting here would change how the next round
+    # accumulates and the two flows would drift apart in the last bits.
+    assert block.inv_freq is cache["inv_freq"]
+    assert block.inv_freq.dtype == torch.bfloat16
+    assert block.inv_freq.item() == 5.0
+    assert block.inv_freq.device.type == "cpu"
+
+
+def test_swap_buffers_round_trip_through_meta():
+    """A meta target has no data to copy back; swapping out must still restore the cache."""
+    block = BlockWithBuffer()
+    cache = _cache_block_buffers(block)
+
+    _swap_in_buffers(block, cache, torch.device("meta"))
+    assert block.inv_freq.is_meta
+
+    _swap_out_buffers(block, cache)
+    assert not block.inv_freq.is_meta
+    assert torch.allclose(block.inv_freq, torch.ones(8))
 
 
 # ---------------------------------------------------------------------------
@@ -800,3 +1080,113 @@ def test_progress_label_counts_batches_off_first_hooked_block(tmp_path):
     assert loader._progress_label(1, 2) == "2/2 (batch 1/2)"
     assert loader._progress_label(1, 2) == "2/2 (batch 2/2)"
     finalize(model)
+
+
+@pytest.mark.parametrize(
+    "device",
+    ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"))],
+)
+def test_dynamic_mx_observer_state_is_released_on_block_swap(device):
+    """Per-token observer state must be discarded with its offloaded block."""
+    spec = OCP_MXFP8E4M3Spec(ch_axis=-1, is_dynamic=True).to_quantization_spec()
+    observer = PerBlockMXObserver(qspec=spec)
+    block = nn.Sequential(observer)
+    cached_amax = observer.amax
+    cache = _cache_block_buffers(block)
+
+    batches = [
+        (torch.arange(192, dtype=torch.float32).reshape(3, 64), torch.tensor([[31, 63], [95, 127], [159, 191]])),
+        (torch.full((2, 64), -5.0), torch.full((2, 2), 5.0)),
+    ]
+    for inputs, expected in batches:
+        _swap_in_buffers(block, cache, torch.device(device))
+        observer(inputs.to(device))
+        torch.testing.assert_close(observer.amax, expected.to(device=device, dtype=torch.float32))
+        working_amax = weakref.ref(observer.amax)
+        assert "0.amax" not in block.state_dict(), "temporary observer state must not enter checkpoints"
+
+        _swap_out_buffers(block, cache)
+
+        assert observer.amax is cached_amax
+        assert observer.amax.device.type == "cpu"
+        assert working_amax() is None, "offloaded blocks must release the per-token working tensor"
+
+
+@pytest.mark.parametrize(
+    "device",
+    ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"))],
+)
+@pytest.mark.parametrize("per_channel", [False, True])
+def test_static_quantization_accumulates_across_block_swaps(device, per_channel):
+    """Static calibration must keep statistics and scales after their shape or dtype changes."""
+    spec = (
+        Int8PerChannelSpec(ch_axis=1, is_dynamic=False) if per_channel else Int8PerTensorSpec(is_dynamic=False)
+    ).to_quantization_spec()
+    streamed = StaticScaledFakeQuantize(spec)
+    reference = copy.deepcopy(streamed).to(device)
+    cache = _cache_block_buffers(streamed)
+    batches = [
+        torch.tensor([[-8.0, -2.0], [4.0, 10.0]], dtype=torch.bfloat16, device=device),
+        torch.tensor([[-1.0, -1.0], [1.0, 1.0]], dtype=torch.bfloat16, device=device),
+    ]
+    for inputs in batches:
+        _swap_in_buffers(streamed, cache, torch.device(device))
+        torch.testing.assert_close(streamed(inputs), reference(inputs), rtol=0, atol=0)
+        _swap_out_buffers(streamed, cache)
+        expected = dict(reference.named_buffers())
+        for name, value in streamed.named_buffers():
+            assert value.device.type == "cpu"
+            torch.testing.assert_close(value, expected[name].cpu(), rtol=0, atol=0)
+
+    # Frozen inference must use statistics from both batches, including the first one's extrema.
+    streamed.disable_observer()
+    reference.disable_observer()
+    _swap_in_buffers(streamed, cache, torch.device(device))
+    inputs = batches[0] / 2
+    torch.testing.assert_close(streamed(inputs), reference(inputs), rtol=0, atol=0)
+    _swap_out_buffers(streamed, cache)
+
+
+@pytest.mark.parametrize(
+    "device",
+    ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"))],
+)
+def test_static_histogram_survives_block_swaps(device):
+    """Non-persistent histogram buffers still carry calibration history across forwards."""
+    spec = Int8PerTensorSpec(is_dynamic=False).to_quantization_spec()
+    streamed = PerTensorHistogramObserver(spec)
+    reference = copy.deepcopy(streamed).to(device)
+    cache = _cache_block_buffers(streamed)
+    for amplitude in (1.0, 2.0):
+        inputs = torch.linspace(-amplitude, amplitude, 128, device=device)
+        _swap_in_buffers(streamed, cache, torch.device(device))
+        streamed(inputs)
+        reference(inputs)
+        _swap_out_buffers(streamed, cache)
+        torch.testing.assert_close(streamed.calib_hist, reference.calib_hist.cpu(), rtol=0, atol=0)
+        torch.testing.assert_close(streamed.calib_bin_edges, reference.calib_bin_edges.cpu(), rtol=0, atol=0)
+    assert streamed.calib_hist.sum().item() == 256
+
+
+@pytest.mark.parametrize(
+    "device",
+    ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"))],
+)
+def test_disk_streaming_preserves_loaded_dtype_in_forward_and_finalize(tmp_path, monkeypatch, device):
+    """An FP32 checkpoint must run and finalize in the model's selected BF16 dtype."""
+    from quark.torch.utils.per_block_runner import lazy_loader
+
+    model = TinyModel()
+    model_dir = _save_fake_checkpoint(model, tmp_path)
+    model = model.to(torch.bfloat16).eval()
+    reference = copy.deepcopy(model).to(device)
+    monkeypatch.setattr(lazy_loader.PerBlockLazyLoader, "_choose_backend", lambda *args, **kwargs: False)
+    prepare(model, model_dir, target_device=device)
+    ids = torch.tensor([[1, 2, 3, 4]], device=device)
+    with torch.no_grad():
+        expected = reference(ids)
+        for _ in range(2):
+            torch.testing.assert_close(model(ids), expected, rtol=0, atol=0)
+        finalize(model)
+        torch.testing.assert_close(model(ids), expected, rtol=0, atol=0)
+    assert all(p.dtype == torch.bfloat16 for p in model.parameters())

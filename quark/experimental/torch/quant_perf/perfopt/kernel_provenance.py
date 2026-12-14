@@ -31,6 +31,10 @@ _DIRECT_LOC_RE = re.compile(r'loc\("(?P<path>[^"]+\.py)":(?P<line>\d+):(?P<colum
 _LOC_REF_RE = re.compile(r"loc\((?P<id>#[A-Za-z0-9_.]+)\)")
 _CACHE_DIR_RE = re.compile(r"^(?P<builder>.+)_(?P<manager>[0-9a-f]{32})$")
 _NUMBERED_KERNEL_RE = re.compile(r"^(?P<symbol>.+)_\d+$")
+_PYTHON_GPU_KERNEL_RE = re.compile(
+    r"@(?:flyc\.kernel|triton\.jit|[^ \n]*kernel)[^\n]*\n"
+    r"(?:\s*@[^\n]*\n)*\s*def\s+(?P<symbol>[A-Za-z_]\w*)\b"
+)
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -150,6 +154,22 @@ def _kernel_rows(
             role, root, relative = owned
         numbered = _NUMBERED_KERNEL_RE.match(runtime_name)
         source_symbol = numbered.group("symbol") if numbered else runtime_name
+        source = root / relative
+        if source.suffix == ".py":
+            try:
+                python_symbols = {
+                    match.group("symbol")
+                    for match in _PYTHON_GPU_KERNEL_RE.finditer(source.read_text(encoding="utf-8", errors="replace"))
+                }
+            except OSError:
+                python_symbols = set()
+            # FlyDSL commonly assigns the runtime symbol through
+            # @flyc.kernel(name=...), while the Python definition keeps a
+            # stable name such as gemm2_kernel.  A unique decorated
+            # definition is stronger source evidence than guessing the
+            # Python symbol from the generated MLIR name.
+            if len(python_symbols) == 1:
+                source_symbol = next(iter(python_symbols))
         rows.append(
             (
                 runtime_name,
@@ -214,7 +234,6 @@ def collect_flydsl_cache_provenance(
                 "source_symbol": source_symbol,
                 "source_line": int(source_line or 0),
                 "builder_symbol": builder,
-                "launcher_source_file": str(source),
                 "cache_key_hash": artifact.stem,
                 "artifact_sha256": _sha256_bytes(data),
                 "source_sha256": _sha256_file(source),

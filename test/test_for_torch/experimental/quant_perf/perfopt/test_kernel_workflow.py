@@ -19,15 +19,21 @@ import pytest
 
 from quark.experimental.torch.quant_perf.perfopt import kernel_workflow
 from quark.experimental.torch.quant_perf.perfopt.kernel_workflow import (
+    _decode_calls_per_pass,
     _rebase_diff,
     _scan_emit,
     _short_kernel_token,
     apply_kernel_patch,
+    apply_prepared_kernel_patch,
     cleanup_kernel_workflow_eval_dir,
     gen_workload_spec,
     persist_kernel_workflow_artifacts,
+    prepare_kernel_patch,
 )
-from quark.experimental.torch.quant_perf.perfopt.workload_contract import WorkloadContract
+from quark.experimental.torch.quant_perf.perfopt.workload_contract import ServingWorkload, WorkloadContract
+
+from ..testing import init_git_repo
+from ..testing import run_git as _git
 
 
 def _tracked_kernel_repo(tmp_path: Path) -> tuple[Path, Path]:
@@ -106,6 +112,43 @@ def test_short_kernel_token_strips_signature():
 
 def test_short_kernel_token_plain_name():
     assert _short_kernel_token("_fwd_kernel.kd") == "_fwd_kernel.kd"
+
+
+@pytest.mark.parametrize(
+    ("changed_path", "requires_rebuild"),
+    [
+        ("vllm/runtime.py", False),
+        ("vllm/runtime.pyi", False),
+        *[(f"native/kernel{suffix}", True) for suffix in (".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hip", ".hpp")],
+        ("csrc/generate.py", True),
+        ("cmake/hipify.py", True),
+        ("rust/Cargo.toml", True),
+        ("native/CMakeLists.txt", True),
+        ("native/setup.py", True),
+        ("native/pyproject.toml", True),
+        ("native/rust-toolchain.toml", True),
+        ("tools/build_deepgemm_C.py", True),
+        ("vllm/envs.py", True),
+        ("tools/runtime.py", False),
+        ("vllm/cmake/runtime.py", False),
+    ],
+)
+def test_prepare_kernel_patch_marks_build_inputs_for_rebuild(tmp_path, changed_path, requires_rebuild):
+    repo = init_git_repo(tmp_path / "repo", {"kernel.py": "def kernel():\n    return 1\n", changed_path: "original\n"})
+    kernel = repo / "kernel.py"
+    changed = repo / changed_path
+    changed.write_text("modified\n")
+    kernel.write_text("def kernel():\n    return 2\n")
+    patch = tmp_path / "kernel.diff"
+    patch.write_text(_git(repo, "diff") + "\n")
+
+    prepared = kernel_workflow.prepare_kernel_patch(
+        str(patch), str(kernel), str(repo), explicitly_allowed_files=(changed_path,)
+    )
+
+    assert prepared.accepted, prepared.reason
+    assert changed_path in prepared.changed_files
+    assert prepared.requires_rebuild is requires_rebuild
 
 
 def test_scan_emit_none_when_empty(tmp_path):
@@ -865,6 +908,7 @@ def test_gen_workload_spec_accepts_benchmarkable_case(tmp_path, monkeypatch):
                                 {
                                     "dims": [[128, 4096]],
                                     "dtypes": ["bf16"],
+                                    "baseline_latency_ms": 0.25,
                                 }
                             ]
                         }
@@ -886,6 +930,192 @@ def test_gen_workload_spec_accepts_benchmarkable_case(tmp_path, monkeypatch):
     )
 
     assert result == str(out_path)
+    case = json.loads(out_path.read_text())["kernels"][0]["cases"][0]
+    assert case["service_trace_latency_ms"] == 0.25
+    assert "baseline_latency_ms" not in case
+
+
+def test_gen_workload_spec_scales_cases_to_the_serving_wave(tmp_path, monkeypatch):
+    trace_dir = tmp_path / "trace"
+    trace_dir.mkdir()
+    (trace_dir / "trace.json").write_text("{}")
+    parser = tmp_path / "geak" / "e2e_workflow" / "scripts"
+    parser.mkdir(parents=True)
+    (parser / "parse_profile.py").write_text("# test parser\n")
+    monkeypatch.setattr(kernel_workflow.config, "geak_root", lambda: str(tmp_path / "geak"))
+    commands = []
+
+    def fake_run(args, **_kwargs):
+        commands.append(args)
+        cases = [
+            {"dims": [[16384, 4096]], "count": 3, "baseline_latency_ms": 1.7},
+            {"dims": [[64, 4096]], "count": 15, "baseline_latency_ms": 0.2},
+        ]
+        Path(args[args.index("--workload-out") + 1]).write_text(
+            json.dumps({"schema": "workload-v1", "kernels": [{"name": "attn.kd", "cases": cases}]})
+        )
+        Path(args[args.index("--out") + 1] + ".json").write_text(
+            json.dumps({"top_kernels": [{"name": "attn.kd", "calls_per_step": {"decode": 1.0}}]})
+        )
+
+    monkeypatch.setattr(kernel_workflow.subprocess, "run", fake_run)
+    out_path = tmp_path / "workload.json"
+    serving = ServingWorkload(isl=1024, osl=1024, concurrency=64, num_prompts=320)
+
+    assert gen_workload_spec(str(trace_dir), "attn.kd", str(out_path), serving=serving) == str(out_path)
+
+    assert commands[0][commands[0].index("--osl") + 1] == "1024"
+    prefill, decode = json.loads(out_path.read_text())["kernels"][0]["cases"]
+    assert (prefill["count"], decode["count"]) == (4, 1024)
+    assert decode["weight"] == pytest.approx(1024 * 0.2 * 1000)
+
+
+def test_gen_workload_spec_scales_decode_by_the_captured_launches_per_step(tmp_path, monkeypatch):
+    trace_dir = tmp_path / "trace_shape_evidence"
+    capture = trace_dir / "launch_capture"
+    (capture / "attn").mkdir(parents=True)
+    (trace_dir / "trace.pt.trace.json.gz").write_bytes(b"trace")
+    (capture / "attn" / "7-abc.json").write_text(
+        json.dumps({"signature": "abc", "count": 60, "phase_counts": {"decode": 60}, "args": {}, "values_file": ""})
+    )
+    (capture / "7.summary.json").write_text(json.dumps({"steps": {"decode": 2, "prefill": 1}}))
+    parser = tmp_path / "geak" / "e2e_workflow" / "scripts"
+    parser.mkdir(parents=True)
+    (parser / "parse_profile.py").write_text("# test parser\n")
+    monkeypatch.setattr(kernel_workflow.config, "geak_root", lambda: str(tmp_path / "geak"))
+
+    def fake_run(args, **_kwargs):
+        cases = [{"dims": [[64, 4096]], "count": 15, "baseline_latency_ms": 0.2}]
+        Path(args[args.index("--workload-out") + 1]).write_text(
+            json.dumps({"schema": "workload-v1", "kernels": [{"name": "attn.kd", "cases": cases}]})
+        )
+        Path(args[args.index("--out") + 1] + ".json").write_text(
+            json.dumps({"top_kernels": [{"name": "attn.kd", "calls_per_step": {"decode": 14.72}}]})
+        )
+
+    monkeypatch.setattr(kernel_workflow.subprocess, "run", fake_run)
+    out_path = tmp_path / "workload.json"
+    serving = ServingWorkload(isl=1024, osl=1024, concurrency=64, num_prompts=320)
+
+    assert gen_workload_spec(str(trace_dir), "attn.kd", str(out_path), serving=serving) == str(out_path)
+
+    kernel = json.loads(out_path.read_text())["kernels"][0]
+    assert kernel["serving_wave"]["calls_per_pass"] == 30.0
+    assert kernel["serving_wave"]["calls_per_pass_source"] == "live_capture"
+    assert kernel["cases"][0]["count"] == 1024 * 30
+
+
+@pytest.mark.parametrize(
+    ("top_kernels", "expected"),
+    [
+        ([{"name": "attn.kd", "calls_per_step": {"decode": 30}}], 30.0),
+        ([{"name": "attn.kd", "calls_per_step": {"decode": True}}], None),
+        ([{"name": "reduce_segments.kd", "calls_per_step": {"decode": 30}}], None),
+        (None, None),
+    ],
+)
+def test_decode_calls_per_pass_needs_a_positive_parse_profile_count(tmp_path, top_kernels, expected):
+    summary = tmp_path / "summary.json"
+    if top_kernels is not None:
+        summary.write_text(json.dumps({"top_kernels": top_kernels}))
+
+    assert _decode_calls_per_pass(summary, "attn") == expected
+
+
+def test_gen_workload_spec_rejects_an_unreadable_workload(tmp_path, monkeypatch):
+    trace_dir = tmp_path / "trace"
+    trace_dir.mkdir()
+    (trace_dir / "trace.json").write_text("{}")
+    parser = tmp_path / "geak" / "e2e_workflow" / "scripts"
+    parser.mkdir(parents=True)
+    (parser / "parse_profile.py").write_text("# test parser\n")
+    monkeypatch.setattr(kernel_workflow.config, "geak_root", lambda: str(tmp_path / "geak"))
+    monkeypatch.setattr(
+        kernel_workflow.subprocess,
+        "run",
+        lambda args, **_kwargs: Path(args[args.index("--workload-out") + 1]).write_text("{"),
+    )
+
+    assert gen_workload_spec(str(trace_dir), "attn.kd", str(tmp_path / "workload.json")) is None
+
+
+def test_gen_workload_spec_attaches_recorded_live_launches(tmp_path, monkeypatch):
+    trace_dir = tmp_path / "trace_shape_evidence"
+    trace_dir.mkdir()
+    (trace_dir / "trace.json").write_text("{}")
+    record_dir = trace_dir / "launch_capture" / "attn"
+    record_dir.mkdir(parents=True)
+    for pid, count in ((7, 5), (8, 3)):
+        (record_dir / f"{pid}-abc.json").write_text(
+            json.dumps(
+                {
+                    "kernel": "attn",
+                    "signature": "abc",
+                    "pid": pid,
+                    "count": count,
+                    "args": {"q": {"kind": "tensor", "shape": [64, 8]}, "BLOCK": {"kind": "constexpr", "value": 16}},
+                    "options": {"num_warps": 4},
+                    "grid": [64, 1],
+                    "values_file": f"{pid}-abc.pt",
+                }
+            )
+        )
+    parser = tmp_path / "geak" / "e2e_workflow" / "scripts"
+    parser.mkdir(parents=True)
+    (parser / "parse_profile.py").write_text("# test parser\n")
+    monkeypatch.setattr(kernel_workflow.config, "geak_root", lambda: str(tmp_path / "geak"))
+    parsed = []
+
+    def fake_run(args, **_kwargs):
+        parsed.append(args[args.index("--torch-trace") + 1])
+        Path(args[args.index("--workload-out") + 1]).write_text(
+            json.dumps({"schema": "workload-v1", "kernels": [{"name": "attn.kd", "cases": [{"dims": [[64, 8]]}]}]})
+        )
+
+    monkeypatch.setattr(kernel_workflow.subprocess, "run", fake_run)
+    out_path = tmp_path / "workload.json"
+
+    assert gen_workload_spec(str(trace_dir), "attn.kd", str(out_path)) == str(out_path)
+
+    assert parsed == [str(trace_dir / "trace.json")]
+    launches = json.loads(out_path.read_text())["kernels"][0]["live_launches"]
+    assert (launches["total_signatures"], launches["total_launches"]) == (1, 8)
+    (signature,) = launches["signatures"]
+    assert signature["record_file"] == str(record_dir / "7-abc.json")
+    assert signature["values_file"] == str(record_dir / "7-abc.pt")
+    assert (signature["tensor_shapes"], signature["constexprs"]) == ({"q": [64, 8]}, {"BLOCK": 16})
+
+
+def test_gen_workload_spec_parses_the_profiler_trace_not_newer_metadata(tmp_path, monkeypatch):
+    rank_dir = tmp_path / "trace" / "rank_0"
+    (rank_dir / "steady_state").mkdir(parents=True)
+    profiler_trace = rank_dir / "Kimi-K3_ts_1.pt.trace.json.gz"
+    profiler_trace.write_bytes(b"trace")
+    metadata = rank_dir / "steady_state" / "execution_details.json"
+    metadata.write_text("{}")
+    os.utime(profiler_trace, (1, 1))
+    parser = tmp_path / "geak" / "e2e_workflow" / "scripts"
+    parser.mkdir(parents=True)
+    (parser / "parse_profile.py").write_text("# test parser\n")
+    monkeypatch.setattr(
+        "quark.experimental.torch.quant_perf.perfopt.kernel_workflow.config.geak_root",
+        lambda: str(tmp_path / "geak"),
+    )
+    parsed_traces = []
+
+    def fake_run(args, **_kwargs):
+        parsed_traces.append(args[args.index("--torch-trace") + 1])
+        Path(args[args.index("--workload-out") + 1]).write_text(
+            json.dumps({"schema": "workload-v1", "kernels": [{"cases": [{"dims": [[64, 7168]], "dtypes": ["bf16"]}]}]})
+        )
+
+    monkeypatch.setattr(
+        "quark.experimental.torch.quant_perf.perfopt.kernel_workflow.subprocess.run",
+        fake_run,
+    )
+
+    assert gen_workload_spec(str(tmp_path / "trace"), "kernel.kd", str(tmp_path / "workload.json"))
+    assert parsed_traces == [str(profiler_trace)]
 
 
 # --- patch rebase / apply (early-emit patch -> framework_repo) ---------------
@@ -1019,6 +1249,103 @@ def test_apply_kernel_patch_rejects_unauthorized_operations(tmp_path):
     assert not (kdir / "renamed.py").exists()
 
 
+_ATTENTION_FILES = {
+    "vllm/v1/attention/ops/triton_unified_attention.py": "BLOCK = 16",
+    "vllm/v1/attention/backends/triton_attn.py": "THRESHOLD = 32",
+    "vllm/v1/attention/backends/flash_attn.py": "ENABLED = True",
+}
+_ATTENTION_LAUNCHER = "vllm/v1/attention/backends/triton_attn.py"
+
+
+@pytest.mark.parametrize(
+    ("workspace_path", "allowed", "expected"),
+    [
+        ("backends/triton_attn.py", (_ATTENTION_LAUNCHER,), _ATTENTION_LAUNCHER),
+        (
+            "ops/triton_unified_attention.py",
+            (_ATTENTION_LAUNCHER,),
+            "vllm/v1/attention/ops/triton_unified_attention.py",
+        ),
+        ("backends/triton_attn.py", (), "outside the authorized source scope"),
+        ("backends/flash_attn.py", (_ATTENTION_LAUNCHER,), "outside the authorized source scope"),
+    ],
+)
+def test_prepare_kernel_patch_rebases_a_widened_workspace_and_admits_the_launcher(
+    tmp_path, workspace_path, allowed, expected
+):
+    repo = tmp_path / "vllm"
+    for relative, text in _ATTENTION_FILES.items():
+        (repo / relative).parent.mkdir(parents=True, exist_ok=True)
+        (repo / relative).write_text(f"{text}\n")
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init"],
+        check=True,
+    )
+    old = _ATTENTION_FILES[f"vllm/v1/attention/{workspace_path}"]
+    patch = tmp_path / "current_best.diff"
+    patch.write_text(
+        f"diff --git a/home/geak/workspace/{workspace_path} b/./{workspace_path}\n"
+        f"--- a/home/geak/workspace/{workspace_path}\n"
+        f"+++ b/./{workspace_path}\n"
+        f"@@ -1 +1 @@\n-{old}\n+{old}  # tuned\n"
+    )
+
+    preparation = prepare_kernel_patch(
+        str(patch),
+        str(repo / "vllm/v1/attention/ops/triton_unified_attention.py"),
+        str(repo),
+        explicitly_allowed_files=allowed,
+        workspace_dir=str(repo / "vllm" / "v1" / "attention"),
+    )
+
+    if not expected.startswith("vllm/"):
+        assert not preparation.accepted
+        assert expected in preparation.reason
+        return
+    assert preparation.accepted, preparation.reason
+    assert preparation.changed_files == (expected,)
+    assert apply_prepared_kernel_patch(preparation.path, str(repo))[0]
+    assert (repo / expected).read_text() == f"{old}  # tuned\n"
+
+
+def test_prepare_kernel_patch_names_the_launcher_when_the_target_is_untouched(tmp_path):
+    repo, kernel = _tracked_kernel_repo(tmp_path)
+    support = kernel.with_name("support.py")
+    support.write_text("VALUE = 1\n")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "support"],
+        check=True,
+    )
+    patch = tmp_path / "support.diff"
+    patch.write_text(
+        "diff --git a/home/geak/workspace/support.py b/./support.py\n"
+        "--- a/home/geak/workspace/support.py\n+++ b/./support.py\n@@ -1 +1 @@\n-VALUE = 1\n+VALUE = 2\n"
+    )
+
+    preparation = prepare_kernel_patch(
+        str(patch), str(kernel), str(repo), explicitly_allowed_files=("aiter/ops/launch.py",)
+    )
+
+    assert not preparation.accepted
+    assert "or its launcher/config (aiter/ops/launch.py)" in preparation.reason
+
+
+def test_prepare_kernel_patch_rejects_sources_outside_the_repo(tmp_path):
+    repo, kernel = _tracked_kernel_repo(tmp_path)
+    patch = tmp_path / "current_best.diff"
+    patch.write_text("")
+    elsewhere = tmp_path / "elsewhere"
+
+    outside_kernel = prepare_kernel_patch(str(patch), str(elsewhere / "kernel.py"), str(repo))
+    outside_workspace = prepare_kernel_patch(str(patch), str(kernel), str(repo), workspace_dir=str(elsewhere))
+
+    assert "is outside source repo" in outside_kernel.reason
+    assert "GEAK workspace" in outside_workspace.reason
+
+
 def test_apply_kernel_patch_filters_profile_artifacts(tmp_path):
     repo = tmp_path / "aiter"
     kdir = repo / "aiter" / "ops" / "moe"
@@ -1072,8 +1399,11 @@ def test_apply_kernel_patch_filters_profile_artifacts(tmp_path):
 
 
 @pytest.mark.parametrize("with_workload", [False, True])
-def test_workflow_passes_measurement_contract_to_geak(monkeypatch, tmp_path, with_workload):
+@pytest.mark.parametrize("ending", ["completed", "error", "failed", "timed_out"])
+def test_workflow_passes_measurement_contract_to_geak(monkeypatch, tmp_path, with_workload, ending):
     from contextlib import asynccontextmanager
+
+    import anyio
 
     workflow_dir = tmp_path / "geak" / "kernel_workflow"
     workflow_dir.mkdir(parents=True)
@@ -1083,6 +1413,96 @@ def test_workflow_passes_measurement_contract_to_geak(monkeypatch, tmp_path, wit
 
     async def query(prompt):
         arguments.update(json.loads(prompt.split("args: ", 1)[1]))
+
+    async def receive_messages():
+        yield type("TaskStartedMessage", (), {"task_id": "background-task"})()
+        yield SimpleNamespace(
+            session_id="geak-native",
+            message_id="geak-response",
+            model="actual-model",
+            stop_reason="end_turn",
+            usage={
+                "input_tokens": 10,
+                "output_tokens": 2,
+                "cache_read_input_tokens": 0,
+                "cache_creation_input_tokens": 0,
+            },
+        )
+        if ending == "error":
+            raise RuntimeError("SDK disconnected")
+        if ending == "timed_out":
+            await anyio.sleep_forever()
+        yield type("ResultMessage", (), {"is_error": False})()
+        yield type("TaskNotificationMessage", (), {"task_id": "background-task", "status": ending})()
+
+    @asynccontextmanager
+    async def client(**kwargs):
+        yield SimpleNamespace(query=query, receive_messages=receive_messages)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "claude_agent_sdk",
+        SimpleNamespace(ClaudeAgentOptions=lambda **kwargs: kwargs, ClaudeSDKClient=client),
+    )
+    monkeypatch.setattr(kernel_workflow.config, "geak_root", lambda: str(workflow_dir.parent))
+    monkeypatch.setattr(kernel_workflow, "_build_kernel_workflow_sdk_env", lambda **kwargs: {})
+    monkeypatch.setattr(kernel_workflow, "_create_kernel_workflow_eval_dir", lambda _: str(tmp_path / "eval"))
+    monkeypatch.setattr(kernel_workflow, "_scan_final", lambda _: {"final": True})
+
+    from quark.experimental.torch.quant_perf.llm.usage import Invocation, summarize_usage
+    from quark.experimental.torch.quant_perf.llm.usage_adapters import GEAK_ADAPTER
+
+    usage = Invocation(
+        tmp_path / "session", stage="perfopt", call_type="kernel_optimization", source="geak", adapter=GEAK_ADAPTER
+    )
+    report = kernel_workflow.run_kernel_workflow(
+        kernel_path=str(tmp_path),
+        task="Optimize kernel.",
+        gpu_id=0,
+        run_dir=str(tmp_path / "run"),
+        workload_contract=contract,
+        usage=usage,
+        hard_timeout_s=0.05 if ending == "timed_out" else 2,
+    )
+
+    assert report["execution_status"] == ("error" if ending == "failed" else ending)
+    assert bool(report["error"]) is (ending in {"error", "failed"})
+    assert usage.metadata["source_ref"]["kind"] == "geak_session"
+    assert usage.metadata["source_ref"]["session_id"] == "geak-native"
+    assert usage.metadata["source_ref"]["task_id"] == "background-task"
+    assert "workflow_id" not in usage.metadata["source_ref"]
+    usage.finish("not_sent", complete=True)
+    summary = summarize_usage(tmp_path / "session")
+    assert summary["total"]["total_tokens"]["known_subtotal"] == 12
+    assert summary["invocations"][0]["status"] == report["execution_status"]
+    assert summary["status"] == "partial"
+    if contract is None:
+        assert "harness_addendum" not in arguments
+    else:
+        addendum = Path(arguments["harness_addendum"])
+        assert addendum.parent == tmp_path / "run"
+        text = addendum.read_text()
+        assert contract.prompt_suffix() in text
+        assert "GEAK_TIMING_RECEIPT" in text
+        assert "start.query()" in text
+
+
+def test_unaligned_workload_keeps_its_patch_as_evidence(monkeypatch, tmp_path):
+    from contextlib import asynccontextmanager
+
+    workflow_dir = tmp_path / "geak" / "kernel_workflow"
+    workflow_dir.mkdir(parents=True)
+    (workflow_dir / "kernel_workflow.js").write_text("// test workflow\n")
+    eval_dir = tmp_path / "eval"
+    eval_dir.mkdir()
+    final_patch = eval_dir / "final_patch.diff"
+    final_patch.write_text("--- a/kernel.py\n+++ b/kernel.py\n@@ -1 +1 @@\n-    return 1\n+    return 2\n")
+    (eval_dir / "director_validation.json").write_text(
+        json.dumps({"validation_status": "accepted", "correctness": "pass", "final_patch": str(final_patch)})
+    )
+
+    async def query(prompt):
+        pass
 
     async def receive_messages():
         yield type("ResultMessage", (), {"is_error": False})()
@@ -1098,26 +1518,123 @@ def test_workflow_passes_measurement_contract_to_geak(monkeypatch, tmp_path, wit
     )
     monkeypatch.setattr(kernel_workflow.config, "geak_root", lambda: str(workflow_dir.parent))
     monkeypatch.setattr(kernel_workflow, "_build_kernel_workflow_sdk_env", lambda **kwargs: {})
-    monkeypatch.setattr(kernel_workflow, "_create_kernel_workflow_eval_dir", lambda _: str(tmp_path / "eval"))
+    monkeypatch.setattr(kernel_workflow, "_create_kernel_workflow_eval_dir", lambda _: str(eval_dir))
 
     report = kernel_workflow.run_kernel_workflow(
         kernel_path=str(tmp_path),
         task="Optimize kernel.",
         gpu_id=0,
         run_dir=str(tmp_path / "run"),
-        workload_contract=contract,
+        workload_contract=_mixed_moe_workload_contract(tmp_path),
     )
 
-    assert not report["error"]
-    if contract is None:
-        assert "harness_addendum" not in arguments
-    else:
-        addendum = Path(arguments["harness_addendum"])
-        assert addendum.parent == tmp_path / "run"
-        text = addendum.read_text()
-        assert contract.prompt_suffix() in text
-        assert "GEAK_TIMING_RECEIPT" in text
-        assert "start.query()" in text
+    assert report["micro_speedup_source"] == "invalid_workload"
+    assert report["best_patch"] == ""
+    persisted = persist_kernel_workflow_artifacts(
+        report,
+        tmp_path / "run",
+        kernel_src=str(tmp_path / "kernel.py"),
+        source_repo=str(tmp_path),
+    )
+    artifacts = tmp_path / "run" / "artifacts"
+    assert persisted["rejected_patch"] == str(artifacts / "rejected_patch.diff")
+    assert (artifacts / "rejected_patch.diff").read_text() == final_patch.read_text()
+    assert persisted["best_patch"] == ""
+    assert not (artifacts / "final_patch.diff").exists()
+
+
+@pytest.mark.parametrize("winner,passes", [("return 2", True), ("return 3", False)])
+def test_salvaged_round_winner_runs_geak_correctness_on_its_exact_bytes(tmp_path, winner, passes):
+    workspace = tmp_path / "eval" / "workspace"
+    workspace.mkdir(parents=True)
+    git = ["git", "-C", str(workspace), "-c", "user.email=t@t", "-c", "user.name=t"]
+    (workspace / "kernel.py").write_text("def kernel():\n    return 1\n")
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "baseline"], check=True)
+    (workspace / "kernel.py").write_text(f"def kernel():\n    {winner}\n")
+    subprocess.run([*git, "commit", "-qam", "round 1 winner"], check=True)
+    patch = tmp_path / "eval" / "salvaged_patch.diff"
+    patch.write_text(
+        subprocess.run([*git, "diff", "HEAD~1", "HEAD"], check=True, capture_output=True, text=True).stdout
+    )
+    (tmp_path / "eval" / "COMMANDMENT.md").write_text(
+        "# COMMANDMENT\n\n## CORRECTNESS (always run BEFORE any benchmark)\n\n"
+        "cd <workspace> && grep -q 'return 2' kernel.py && echo GEAK_CORRECTNESS=PASS\n\n"
+        "## BENCHMARK\n\ncd <workspace> && echo GEAK_CORRECTNESS=PASS\n"
+    )
+
+    assert kernel_workflow._round_winner_passes_correctness(str(tmp_path / "eval"), str(patch), {}) is passes
+
+
+def _committed_round_winner(tmp_path: Path, winner: str) -> tuple[Path, Path]:
+    workspace = tmp_path / "eval" / "workspace"
+    workspace.mkdir(parents=True)
+    git = ["git", "-C", str(workspace), "-c", "user.email=t@t", "-c", "user.name=t"]
+    (workspace / "kernel.py").write_text("def kernel():\n    return 1\n")
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "baseline"], check=True)
+    (workspace / "kernel.py").write_text(f"def kernel():\n    {winner}\n")
+    subprocess.run([*git, "commit", "-qam", "round 1 winner"], check=True)
+    patch = tmp_path / "eval" / "salvaged_patch.diff"
+    patch.write_text(
+        subprocess.run([*git, "diff", "HEAD~1", "HEAD"], check=True, capture_output=True, text=True).stdout
+    )
+    return workspace, patch
+
+
+@pytest.mark.parametrize("named_by", ["path", "placeholder"])
+@pytest.mark.parametrize("winner,passes", [("return 2", True), ("return 3", False)])
+def test_salvaged_round_winner_correctness_runs_the_commandment_geak_writes(tmp_path, winner, passes, named_by):
+    workspace, patch = _committed_round_winner(tmp_path, winner)
+    target = workspace if named_by == "path" else "<your workspace>"
+    (workspace / "test_harness.py").write_text(
+        "import sys\n"
+        "ok = 'return 2' in open('kernel.py').read()\n"
+        "print('CORRECTNESS_OVERALL:', 'PASS' if ok else 'FAIL')\n"
+        "sys.exit(0 if ok else 1)\n"
+    )
+    # The canonical tree holds the opposite verdict, so only a fresh checkout of the patch is right.
+    (workspace / "kernel.py").write_text("def kernel():\n    return 3\n" if passes else "def kernel():\n    return 2\n")
+    (tmp_path / "eval" / "COMMANDMENT.md").write_text(
+        "# COMMANDMENT\n\n## CORRECTNESS\nExit code 0 = all pass.\n```\n"
+        f"cd {target} && \\\nGEAK_GPU_REQUIRE_IDLE=0 \\\n{sys.executable} test_harness.py --correctness\n```\n\n"
+        f"## BENCHMARK\n```\ncd {workspace} && {sys.executable} test_harness.py --benchmark\n```\n"
+    )
+
+    assert kernel_workflow._round_winner_passes_correctness(str(tmp_path / "eval"), str(patch), {}) is passes
+
+
+def test_salvaged_round_winner_correctness_rejects_a_reported_failure(tmp_path):
+    workspace, patch = _committed_round_winner(tmp_path, "return 2")
+    (workspace / "test_harness.py").write_text("print('CORRECTNESS_ALL=False')\n")
+    (tmp_path / "eval" / "COMMANDMENT.md").write_text(
+        f"## CORRECTNESS\n```\ncd {workspace} && {sys.executable} test_harness.py\n```\n"
+    )
+
+    assert not kernel_workflow._round_winner_passes_correctness(str(tmp_path / "eval"), str(patch), {})
+
+
+def test_salvaged_round_winner_correctness_keeps_files_the_patch_creates(tmp_path):
+    workspace, _ = _committed_round_winner(tmp_path, "return 2")
+    git = ["git", "-C", str(workspace)]
+    config = workspace / "configs" / "tuned.json"
+    config.parent.mkdir()
+    config.write_text('{"BLOCK_SIZE_M": 64}\n')
+    subprocess.run([*git, "add", "-N", "configs/tuned.json"], check=True)
+    patch = tmp_path / "eval" / "salvaged_patch.diff"
+    patch.write_text(subprocess.run([*git, "diff", "HEAD~1"], check=True, capture_output=True, text=True).stdout)
+    subprocess.run([*git, "reset", "-q", "configs/tuned.json"], check=True)
+    config.write_text('{"BLOCK_SIZE_M": 128}\n')
+    (workspace / "test_harness.py").write_text(
+        "import json, sys\nsys.exit(0 if json.load(open('configs/tuned.json')) == {'BLOCK_SIZE_M': 64} else 1)\n"
+    )
+    (tmp_path / "eval" / "COMMANDMENT.md").write_text(
+        f"## CORRECTNESS\n```\ncd {workspace} && {sys.executable} test_harness.py\n```\n"
+    )
+
+    assert kernel_workflow._round_winner_passes_correctness(str(tmp_path / "eval"), str(patch), {})
 
 
 def test_scan_final_none_when_not_finished(tmp_path):
@@ -1241,7 +1758,10 @@ def test_final_speedup_requires_device_measurements(tmp_path, overrides, speedup
         ("pass", "failed_direction"),
     ],
 )
-def test_workflow_preserves_director_correctness_for_retention(monkeypatch, tmp_path, correctness, ending):
+@pytest.mark.parametrize("round_winner", [False, True])
+def test_workflow_preserves_director_correctness_for_retention(
+    monkeypatch, tmp_path, correctness, ending, round_winner
+):
     import anyio
 
     from quark.experimental.torch.quant_perf.perfopt.service import OptimizationService
@@ -1297,6 +1817,8 @@ def test_workflow_preserves_director_correctness_for_retention(monkeypatch, tmp_
                 "--- a/kernel.py\n+++ b/kernel.py\n@@ -1,2 +1,2 @@\n"
                 " def kernel():\n-    return 1\n+    return 2\n"
             )
+            if round_winner:
+                (eval_dir / "current_best.diff").write_text(final_patch.read_text())
             messages.append("report")
             yield SimpleNamespace(content=[])
             if ending != "late" and not (ending == "timeout" and correctness is None):
@@ -1316,6 +1838,7 @@ def test_workflow_preserves_director_correctness_for_retention(monkeypatch, tmp_
     monkeypatch.setattr(kernel_workflow.config, "geak_root", lambda: str(geak_root))
     monkeypatch.setattr(kernel_workflow, "_create_kernel_workflow_eval_dir", lambda _: str(eval_dir))
     monkeypatch.setattr(kernel_workflow, "_build_kernel_workflow_sdk_env", lambda **kwargs: {})
+    monkeypatch.setattr(kernel_workflow, "_round_winner_passes_correctness", lambda *args: True)
     if ending == "late":
 
         async def finish_validation(_delay):
@@ -1350,10 +1873,17 @@ def test_workflow_preserves_director_correctness_for_retention(monkeypatch, tmp_
     assert persisted["execution_status"] == ({"timeout": "timed_out", "error": "error"}.get(ending, "completed"))
     assert persisted["timed_out"] is (ending == "timeout")
     assert persisted["round_evaluation"]["correctness"]["success"] is expected_correctness
-    assert OptimizationService._keep(persisted) is (expected_correctness is True)
-    assert OptimizationService._candidate_status(persisted) == (
-        "candidate" if expected_correctness is True else "rejected" if expected_correctness is False else "incomplete"
+    salvaged_winner = round_winner and ending == "timeout" and correctness is None
+    expected_status = (
+        "candidate"
+        if expected_correctness is True or salvaged_winner
+        else "rejected"
+        if expected_correctness is False
+        else "incomplete"
     )
+    assert OptimizationService._keep(persisted) is (expected_status == "candidate")
+    assert OptimizationService._candidate_status(persisted) == expected_status
+    assert (persisted.get("micro_speedup_source") == "round_winner_salvage") is salvaged_winner
     if ending == "error":
         assert "SDK disconnected" in persisted["error"]
     evidence = json.loads((tmp_path / "run" / "artifacts" / "correctness.json").read_text())

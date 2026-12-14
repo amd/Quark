@@ -63,6 +63,17 @@ QUARK_ENABLE_BUFFER_REUSE = os.environ.get("QUARK_ENABLE_BUFFER_REUSE", "0") == 
 if QUARK_ENABLE_BUFFER_REUSE:
     logger.info("Enabling tensor quantization buffer reuse in AMD Quark as QUARK_ENABLE_BUFFER_REUSE=1.")
 
+# Enables experimental eager quantization for raw parameters used by
+# torch.nn.functional calls. It also skips LLM preprocessing, which otherwise
+# rewrites the affected parameters into modules.
+QUARK_ENABLE_FUNCTIONAL_QUANTIZATION = os.environ.get("QUARK_ENABLE_FUNCTIONAL_QUANTIZATION", "0") == "1"
+
+if QUARK_ENABLE_FUNCTIONAL_QUANTIZATION:
+    logger.info(
+        "Enabling functional parameter quantization and skipping preprocessing in AMD Quark as "
+        "QUARK_ENABLE_FUNCTIONAL_QUANTIZATION=1."
+    )
+
 # Periodically log FakeQuantize buffer-pool stats (calls, reuses, total memory).
 # Off by default to avoid log spam during calibration. Usage: QUARK_LOG_BUFFER_STATS=1.
 QUARK_LOG_BUFFER_STATS = os.environ.get("QUARK_LOG_BUFFER_STATS", "0") == "1"
@@ -120,6 +131,33 @@ QUARK_ACTIVATION_SCALES_FILENAME = os.environ.get("QUARK_ACTIVATION_SCALES_FILEN
 # Store input/output tensors on GPTQ instance for manual debugging
 # Usage: QUARK_GPTQ_DEBUG=1  (renamed from generic "DEBUG")
 QUARK_GPTQ_DEBUG = os.environ.get("QUARK_GPTQ_DEBUG", "0") == "1"
+
+# Quantize MoE experts as the packed `experts.gate_up_proj` / `experts.down_proj` tensors
+# instead of unpacking them into per-expert `nn.Linear` modules. Only the GPTQ family
+# (gptq, gptaq, qronos) supports the packed layout.
+# Usage: QUARK_FUSED_MOE_ALGO=1
+QUARK_FUSED_MOE_ALGO = os.environ.get("QUARK_FUSED_MOE_ALGO", "0") == "1"
+
+# Algorithms that can run on packed fused-expert tensors. Config rewrite
+# (`QUARK_FUSED_MOE_ALGO=1`) and apply-time fused-module checks share this set.
+FUSED_MOE_ALGORITHMS = frozenset({"gptq", "gptaq", "qronos"})
+
+if QUARK_FUSED_MOE_ALGO:
+    logger.info("Keeping MoE experts packed for the GPTQ family as QUARK_FUSED_MOE_ALGO=1.")
+
+# Solve packed MoE experts in Qronos this many at a time instead of all at once.
+# Bounds the per-chunk solver workspace (Hinv, Cholesky, error-propagation matrices). It does NOT
+# release the full calibration H and G: both stay [num_experts, cols, cols] until the solve ends
+# (e.g. 288 x 4096 is still ~18 GiB per matrix). Chunking only shrinks the extra solver tensors;
+# if H/G themselves do not fit, this setting cannot avoid OOM.
+#
+# Only applied when group_size > 0 and static_groups=True (Qronos default). Otherwise the value is
+# ignored with a warning. 0 (default) solves all experts of a module in one batch.
+#
+# Tradeoff: same per-expert FLOPs, but the column sweep / kernel launches run once per chunk, so
+# wall time grows as the chunk shrinks. Prefer the largest chunk that fits after weights are loaded.
+# Usage: QUARK_QRONOS_EXPERT_CHUNK=32
+QUARK_QRONOS_EXPERT_CHUNK = int(os.environ.get("QUARK_QRONOS_EXPERT_CHUNK", "0"))
 
 # --- Validation ---
 

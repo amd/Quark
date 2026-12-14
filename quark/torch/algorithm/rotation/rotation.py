@@ -12,8 +12,8 @@ import torch
 import torch.nn as nn
 from tqdm import tqdm
 
+from quark.common.algorithm import Backend, QuarkAlgorithm
 from quark.common.utils.log import ScreenLogger
-from quark.torch.algorithm.processor import BaseAlgoProcessor
 from quark.torch.algorithm.rotation.hadamard import _get_hadamard_K, matmul_hadU
 from quark.torch.algorithm.rotation.rotation_utils import (
     InputRotationWrapperHadamard,
@@ -30,14 +30,15 @@ from quark.torch.algorithm.rotation.rotation_utils import (
 )
 from quark.torch.algorithm.utils.prepare import get_model_layers
 from quark.torch.algorithm.utils.utils import clear_memory, get_model_type_norm_constant
-from quark.torch.quantization.config.config import OnlineRotationConfig
+from quark.torch.quantization.config.algo_configs import ROTATION_MAP
+from quark.torch.quantization.config.config import OnlineRotationConfig, RotationConfig
 from quark.torch.quantization.nn.modules.quantize_linear import QuantLinear
 from quark.torch.quantization.tensor_quantize import FakeQuantizeBase
 from quark.torch.utils import getattr_recursive, resolve_star, setattr_recursive
 from quark.torch.utils.accelerate_helper import untie_parameters
 
 if TYPE_CHECKING:
-    from quark.torch.quantization.config.config import QConfig, RotationConfig
+    from quark.torch.quantization.config.config import QConfig
 
 
 __all__ = ["RotationProcessor"]
@@ -302,9 +303,25 @@ class RotationLinear(nn.Module):
         return x
 
 
-class RotationProcessor(BaseAlgoProcessor):
+class RotationProcessor(QuarkAlgorithm):
+    """QuaRot/SpinQuant rotation.
+
+    Registered rather than wired into core by hand: the class variables below replace
+    ``PROCESSOR_MAP["rotation"]``, ``ALGORITHM_CONFIG_MAPS["rotation"]`` and the
+    ``name == "rotation"`` branch of *both* config loaders. ``ALGORITHM_REGISTRY`` imports this
+    class and registers it; see ``quark/torch/algorithm/registry.py``.
+
+    Rotation's backward-compatibility rewrites live in ``RotationConfig.from_dict``, which both
+    config loaders call through ``config_class``.
+    """
+
+    name = "rotation"
+    config_class = RotationConfig
+    backend = Backend.TORCH
+    presets = ROTATION_MAP
+
     def __init__(self, model: nn.Module, rotation_config: RotationConfig, _data_loader: Any) -> None:
-        self.model = model
+        super().__init__(model, rotation_config, _data_loader)
         self.rotation_config = rotation_config
 
         self.layers = get_model_layers(self.model, rotation_config.model_decoder_layers)

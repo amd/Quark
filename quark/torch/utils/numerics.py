@@ -57,6 +57,33 @@ def safe_min(x: torch.Tensor, default: float = 0.0) -> float:
     return x.min().item()
 
 
+def is_e8m0_scale(scale: torch.Tensor) -> bool:
+    """Whether *scale* holds UE8M0 exponent bytes (``uint8`` or ``torch.float8_e8m0fnu``) rather than float values.
+
+    MXFP8 checkpoints (for example ``quant_method: mxfp8``) store their block scales this way; Transformers'
+    ``FP8Linear`` keeps them as ``weight_scale_inv``.
+    """
+    e8m0_dtype = getattr(torch, "float8_e8m0fnu", None)
+    return scale.dtype == torch.uint8 or (e8m0_dtype is not None and scale.dtype == e8m0_dtype)
+
+
+def e8m0_scale_bytes(scale: torch.Tensor) -> torch.Tensor:
+    """Return the biased UE8M0 bytes of an E8M0 scale as ``uint8`` (Quark's on-disk ``scale_format="e8m0"``)."""
+    if not is_e8m0_scale(scale):
+        raise ValueError(f"Expected a UE8M0 scale (uint8 or float8_e8m0fnu), got {scale.dtype}.")
+    return scale.view(torch.uint8)
+
+
+def e8m0_scale_to_float(scale: torch.Tensor, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """Decode UE8M0 scale bytes to their float values, ``2 ** (byte - 127)``.
+
+    Byte 255 is NaN in the OCP MX spec; ``2 ** 128`` would otherwise overflow float32 to ``inf``.
+    """
+    scale_bytes = e8m0_scale_bytes(scale)
+    decoded = torch.exp2(scale_bytes.to(torch.int16) - 127)
+    return decoded.masked_fill(scale_bytes == 255, float("nan")).to(dtype)
+
+
 def to_e8m0_uint8(scale: torch.Tensor) -> torch.Tensor:
     """Convert a positive float scale tensor to its UE8M0 (biased uint8) byte
     representation used by MXFP4 / e8m0 export paths.

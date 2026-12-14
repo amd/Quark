@@ -1,0 +1,35 @@
+# lm-eval against a vLLM server quark-eval starts itself, as a child process (runtime.kind:
+# subprocess), from the venv it builds from its own vLLM lock: the pinned vLLM serves the model from
+# the shared HF cache. The test sets engine.api_key, so the server refuses any request without it.
+api_version: quark-eval/v1
+services:
+  main:
+    engine:
+      type: vllm
+      model: "${MODEL}"
+      # An alias, so the check that /v1/models lists the name the workloads send runs against
+      # vLLM's real list of a name other than the model path (lmeval_docker lists the path).
+      served_model_name: tiny-qwen3
+      # The first run builds the venv first (about 20 GB), which this does not count; it is for the
+      # model to load and answer.
+      startup_timeout: 900
+      # A 21 MB model: a sliver of the GPU, no graph capture, seeded, as lmeval_served's server.
+      args: ["--max-model-len", "8192", "--seed", "0", "--gpu-memory-utilization", "0.05", "--enforce-eager"]
+    runtime:
+      kind: subprocess
+      env:
+        ${GPU_VAR}: "${GPUS}"   # HIP_ or CUDA_VISIBLE_DEVICES, the machine's
+output_dir: ${OUT}
+workloads:
+  - backend: lm-eval
+    service: main
+    tasks: [gsm8k]
+    args:
+      limit: 2
+      model_args:
+        num_concurrent: 1
+        tokenizer_backend: none   # send text, not token ids
+        tokenized_requests: false
+      gen_kwargs:
+        max_gen_toks: 16
+        temperature: 0.0          # greedy, so reruns match

@@ -6,14 +6,11 @@ import quark.torch.kernel  # noqa
 
 import pytest
 import torch
-from torch import ops
 from quark.torch.quantization.config.type import Dtype, ScaleType, RoundType, QSchemeType
 from quark.torch.quantization.config.config import QTensorConfig
 from quark.torch.quantization.observer.observer import PerTensorMinMaxObserver, PerChannelMinMaxObserver
 from quark.torch.quantization import tensor_quantize as tensor_quantize_module
 from quark.torch.quantization.tensor_quantize import BufferReusePool, FakeQuantizeBase, SequentialQuantize
-from quark.torch.kernel.hw_emulation import hw_emulation_interface
-from quark.torch.kernel import quant_fp8_e4m3, dequant_fp8_e4m3, quant_fp8_e5m2, dequant_fp8_e5m2
 from quark.common.utils.testing_utils import PatchEverywhere, torch_device
 from quark.torch.quantization.config.config import FP4PerGroupSpec, FP8E4M3PerTensorSpec, ScaleQuantSpec
 
@@ -92,21 +89,6 @@ def test_int_per_channel_quantize():
     process_int_per_channel_quantize(DEFAULT_INT8_PER_TENSOR_SYM_SPEC, torch_device, scale, zero_point)
 
 
-def test_fake_quantize_per_channel_affine_guard_fake_tensor():
-    from torch._subclasses.fake_tensor import FakeTensorMode  # type: ignore[reportMissingImports]
-
-    with FakeTensorMode():
-        fake_input = torch.empty(2, 3)
-        fake_scale = torch.ones(3)
-        fake_zero_point = torch.zeros(3, dtype=torch.int32)
-        output = torch.ops.torch_guard.fake_quantize_per_channel_affine_guard(
-            fake_input, fake_scale, fake_zero_point, 1, -128, 127
-        )
-
-    assert output.shape == fake_input.shape
-    assert output.device == fake_input.device
-
-
 def process_fp8_per_tensor_quantize(quantization_spec, device, scale, zero_point, torch_dtype, max_norm):
     fake_quantize = FakeQuantizeBase.get_fake_quantize(quantization_spec)
     fake_quantize.observer_enabled = torch.tensor([1], dtype=torch.uint8)
@@ -146,27 +128,6 @@ def test_fp8_per_tensor_quantize(dtype, max_norm, torch_dtype):
     process_fp8_per_tensor_quantize(
         DEFAULT_FP8_PER_TENSOR_SYM_SPEC, torch_device, scale, zero_point, torch_dtype, max_norm
     )
-
-
-@pytest.mark.parametrize(
-    "quant_func,dequant_func,qdq_op,scale",
-    [
-        (quant_fp8_e4m3, dequant_fp8_e4m3, ops.quark.quant_dequant_fp8_e4m3, None),
-        (quant_fp8_e4m3, dequant_fp8_e4m3, ops.quark.quant_dequant_fp8_e4m3, 1.0),
-        (quant_fp8_e5m2, dequant_fp8_e5m2, ops.quark.quant_dequant_fp8_e5m2, None),
-        (quant_fp8_e5m2, dequant_fp8_e5m2, ops.quark.quant_dequant_fp8_e5m2, 1.0),
-    ],
-)
-def test_fp8_qdq_functions(quant_func, dequant_func, qdq_op, scale):
-    w = torch.nn.Parameter(input_tensor, requires_grad=True)
-    wq = quant_func(w, scale)
-    wr = dequant_func(wq, scale)
-    loss = torch.nn.functional.l1_loss(wr, input_tensor.to(torch.float16))
-    assert loss < 0.05
-    loss.backward()
-    assert w.grad is not None
-    wd = qdq_op(input_tensor).to(torch.float16)
-    assert torch.all(torch.isclose(wd, wr))
 
 
 def process_fp4_per_group_fp8_per_tensor_scale_quantize(quantization_spec, device, scale1, scale2):
@@ -820,51 +781,6 @@ def test_dispatch_passes_parameters_on_as_plain_tensors(monkeypatch):
     assert forwarded[0].requires_grad, "`view_as` must keep the autograd graph, unlike `.data`"
 
 
-def test_raise_dynamo_recompilation_limits_lifts_pytorch_defaults():
-    """Every limit still sitting at its PyTorch default is raised to the target."""
-    defaults = hw_emulation_interface.TORCH_DEFAULT_LIMITS
-    assert defaults, "expected torch>=2.5 to expose Dynamo recompilation limits"
-
-    with torch._dynamo.config.patch(**defaults):
-        hw_emulation_interface.raise_dynamo_recompilation_limits(target_limit=4096)
-
-        for name in defaults:
-            assert getattr(torch._dynamo.config, name) == 4096
-
-
-def test_raise_dynamo_recompilation_limits_reports_but_keeps_a_too_small_user_limit(monkeypatch):
-    """A limit the user chose is never overridden, only reported when it is below what
-    `scaled_fake_quantize` needs."""
-    defaults = hw_emulation_interface.TORCH_DEFAULT_LIMITS
-    warnings = []
-    monkeypatch.setattr(hw_emulation_interface.logger, "warning", lambda message, *a, **kw: warnings.append(message))
-
-    with torch._dynamo.config.patch(**dict.fromkeys(defaults, 3)):
-        hw_emulation_interface.raise_dynamo_recompilation_limits(target_limit=4096)
-
-        for name in defaults:
-            assert getattr(torch._dynamo.config, name) == 3
-
-    assert len(warnings) == len(defaults)
-    for name in defaults:
-        assert any(f"{name}=3" in warning for warning in warnings)
-
-
-def test_raise_dynamo_recompilation_limits_leaves_a_generous_user_limit_alone(monkeypatch):
-    """A user limit already above the target is neither lowered nor warned about."""
-    defaults = hw_emulation_interface.TORCH_DEFAULT_LIMITS
-    warnings = []
-    monkeypatch.setattr(hw_emulation_interface.logger, "warning", lambda message, *a, **kw: warnings.append(message))
-
-    with torch._dynamo.config.patch(**dict.fromkeys(defaults, 9999)):
-        hw_emulation_interface.raise_dynamo_recompilation_limits(target_limit=4096)
-
-        for name in defaults:
-            assert getattr(torch._dynamo.config, name) == 9999
-
-    assert warnings == []
-
-
 def test_frozen_scaled_fake_quantize_forward_matches_its_source_module():
     """``to_frozen_module`` drops the observer but must keep quantizing identically."""
     spec = QTensorConfig(
@@ -890,3 +806,112 @@ def test_frozen_scaled_fake_quantize_forward_matches_its_source_module():
 
 if __name__ == "__main__":
     test_int3_per_tensor_quantize()
+
+
+@pytest.mark.parametrize(
+    "clipped_ste, expected_grad",
+    [(True, [1.0, 0.0]), (False, [1.0, 1.0])],
+    ids=["clipping_on", "clipping_off"],
+)
+def test_clipped_ste_is_driven_by_the_quantization_config(clipped_ste, expected_grad):
+    """`QTensorConfig.clipped_ste` has to reach the backward pass of the fake quantizer.
+
+    With scale=1 the second element quantizes to 1000, well past quant_max=127, so clipping
+    decides whether it keeps receiving a gradient.
+    """
+    quantization_spec = QTensorConfig(
+        dtype=Dtype.int8,
+        qscheme=QSchemeType.per_tensor,
+        observer_cls=PerTensorMinMaxObserver,
+        symmetric=True,
+        scale_type=ScaleType.float,
+        round_method=RoundType.half_even,
+        is_dynamic=False,
+        clipped_ste=clipped_ste,
+    )
+
+    fake_quantize = FakeQuantizeBase.get_fake_quantize(quantization_spec).to(torch_device)
+    fake_quantize.observer_enabled = torch.tensor([0], dtype=torch.uint8)
+    fake_quantize.scale = torch.tensor([1.0]).to(torch_device)
+    fake_quantize.zero_point = torch.tensor([0]).to(torch_device)
+
+    x = torch.tensor([0.0, 1000.0], dtype=torch.float32, device=torch_device, requires_grad=True)
+    fake_quantize(x).backward(torch.ones(2, device=torch_device))
+
+    assert x.grad.cpu().tolist() == expected_grad
+
+
+@pytest.mark.parametrize(
+    "clipped_ste, expected_grad",
+    [(True, [1.0, 0.0]), (False, [1.0, 1.0])],
+    ids=["clipping_on", "clipping_off"],
+)
+def test_clipped_ste_survives_freezing(clipped_ste, expected_grad):
+    """Freezing is supported before fine-tuning, so the estimator has to survive it.
+
+    ``ModelQuantizer.freeze`` with ``quantize=False`` leaves the weights in high precision and
+    quantizes them on the fly, which puts ``FrozenScaledFakeQuantize.forward`` on the autograd
+    path of a training loop.
+    """
+    quantization_spec = QTensorConfig(
+        dtype=Dtype.int8,
+        qscheme=QSchemeType.per_tensor,
+        observer_cls=PerTensorMinMaxObserver,
+        symmetric=True,
+        scale_type=ScaleType.float,
+        round_method=RoundType.half_even,
+        is_dynamic=False,
+        clipped_ste=clipped_ste,
+    )
+
+    fake_quantize = FakeQuantizeBase.get_fake_quantize(quantization_spec).to(torch_device)
+    fake_quantize.observer_enabled = torch.tensor([0], dtype=torch.uint8)
+    fake_quantize.scale = torch.tensor([1.0]).to(torch_device)
+    fake_quantize.zero_point = torch.tensor([0]).to(torch_device)
+
+    frozen = fake_quantize.to_frozen_module(frozen_params=False)
+    assert frozen.clipped_ste is clipped_ste
+
+    x = torch.tensor([0.0, 1000.0], dtype=torch.float32, device=torch_device, requires_grad=True)
+    frozen(x).backward(torch.ones(2, device=torch_device))
+
+    assert x.grad.cpu().tolist() == expected_grad
+
+
+def test_clipped_ste_survives_a_config_serialization_roundtrip():
+    """
+    Test that clipped_ste configuration is preserved during serialization and deserialization.
+    Verifies that the clipped_ste field in QTensorConfig remains intact when converting
+    to dictionary format and back to QTensorConfig object.
+    """
+    quantization_spec = QTensorConfig(
+        dtype=Dtype.int8,
+        qscheme=QSchemeType.per_tensor,
+        observer_cls=PerTensorMinMaxObserver,
+        symmetric=True,
+        scale_type=ScaleType.float,
+        round_method=RoundType.half_even,
+        is_dynamic=False,
+        clipped_ste=False,
+    )
+
+    assert quantization_spec.to_dict()["clipped_ste"] is False
+    assert QTensorConfig.from_dict(quantization_spec.to_dict()).clipped_ste is False
+
+
+def test_clipped_ste_is_opt_in():
+    """Unspecified in a fresh config, and absent from configs exported before it existed."""
+    quantization_spec = QTensorConfig(
+        dtype=Dtype.int8,
+        qscheme=QSchemeType.per_tensor,
+        observer_cls=PerTensorMinMaxObserver,
+        symmetric=True,
+        scale_type=ScaleType.float,
+        round_method=RoundType.half_even,
+        is_dynamic=False,
+    )
+    assert quantization_spec.clipped_ste is False
+
+    config_dict = quantization_spec.to_dict()
+    del config_dict["clipped_ste"]
+    assert QTensorConfig.from_dict(config_dict).clipped_ste is False

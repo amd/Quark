@@ -1,0 +1,23 @@
+# quark_ext manifest — the single source of truth for custom extensions and which
+# backends they target (design §7.5). Layout: shared/ + one subdir per backend.
+# Each entry names its kind, target backends, and how to reach the implementing code.
+extensions:
+  # A custom lm-eval metric (entry-point group lm_eval.metrics; --plugins dev path).
+  - name: quark_lastword
+    kind: metric
+    backends: [lm-eval]
+    module: quark_ext.lmeval.quark_lastword_metric
+    attr: quark_lastword
+
+  # A custom lm-eval task YAML, injected with --include_path <bundle>/lm-eval/tasks.
+  - name: quark_lastword_task
+    kind: task
+    backends: [lm-eval]
+    path: quark_ext/lmeval/tasks
+
+  # A custom NeMo scorer (entry-point group nemo_evaluator.scorers; fork PR #1).
+  - name: quark_contains
+    kind: scorer
+    backends: [nemo]
+    module: quark_ext.nemo.quark_scorer
+    attr: quark_contains

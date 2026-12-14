@@ -1,0 +1,173 @@
+# The vLLM server's own environment. quark-eval builds its venv with `uv sync --frozen`
+# from the uv.lock next to this file; update pins with `uv lock --project <this dir>`.
+#
+# vLLM is pinned exactly in both extras (`vllm==X`), and the ROCm index URL below names the same
+# release: they change together, and a test checks both extras locked the same vLLM version and
+# the URL names it. Every other requirement that defines the results is pinned the same way;
+# scripts/check_pins.py enforces it in CI, and its UNPINNED lists the ones left bare, each with
+# why. Dependabot ignores `vllm` here, so the pin is moved by hand: see "Changing the vLLM pin"
+# in docs/source/install.md.
+#
+# TODO(QUARK-1648): one ROCm build and one CUDA build per lock. Which vLLM versions, drivers and
+# containers quark-eval supports is discussed there.
+[project]
+name = "quark-eval-env-vllm"
+version = "0"
+# vLLM's ROCm wheels are cp312 only.
+requires-python = "==3.12.*"
+dependencies = []
+
+# One vLLM build per accelerator, all in the one uv.lock; quark-eval syncs exactly one
+# (`uv sync --extra <accelerator>`). ROCm: from vLLM's per-release ROCm index, whose wheels bring
+# the ROCm runtime with them.
+[project.optional-dependencies]
+# CUDA: vLLM and its torch from PyPI, and FlashInfer's prebuilt kernels for the locked FlashInfer
+# release (the one vLLM requires) and CUDA 13.0 (the one the locked torch is built for), so the
+# server needs no CUDA toolkit to compile them and every machine samples the same way. They change
+# with vLLM's FlashInfer pin and torch's CUDA version.
+cuda = [
+    "vllm==0.33.0",
+    "flashinfer-cubin==0.7.2.post1",
+    "flashinfer-jit-cache==0.7.2.post1+cu130",
+    # The kernels, one package per GPU architecture; flashinfer-jit-cache requires them at its
+    # exact version. They are listed because an explicit index only applies to direct dependencies.
+    "flashinfer-jit-cache-sm100a==0.7.2.post1+cu130",
+    "flashinfer-jit-cache-sm103a==0.7.2.post1+cu130",
+    "flashinfer-jit-cache-sm120f==0.7.2.post1+cu130",
+    "flashinfer-jit-cache-sm80==0.7.2.post1+cu130",
+    "flashinfer-jit-cache-sm89==0.7.2.post1+cu130",
+    "flashinfer-jit-cache-sm90a==0.7.2.post1+cu130",
+]
+rocm = [
+    "vllm==0.33.0",
+    "torch==2.13.0+rocm10.0.0",
+    "torchvision==0.28.0+rocm10.0.0",
+    "torchaudio==2.11.0+rocm10.0.0",
+    # Left bare: the pinned torch requires its exact version.
+    "triton",
+    "amd-aiter==0.1.26",
+    # Left bare: it queries the GPU and does not change a score.
+    "amdsmi",
+    "flash-attn==2.8.3",
+    "rocm[libraries]==10.0.0",
+    # Left bare: rocm requires their exact version.
+    "rocm-sdk-core",
+    "rocm-sdk-libraries",
+    # vLLM requires these device packages (torch, torchvision and rocm, one per GPU family).
+    # They are listed because an explicit index only applies to direct dependencies, and
+    # naming them here avoids `--index-strategy unsafe-best-match`. Follow vLLM's own list
+    # when the release changes (`uv lock` names any that is missing). Left bare: the packages
+    # that require them name their exact version.
+    "amd-torch-device-gfx1100",
+    "amd-torch-device-gfx1101",
+    "amd-torch-device-gfx110x",
+    "amd-torch-device-gfx1150",
+    "amd-torch-device-gfx1151",
+    "amd-torch-device-gfx115x",
+    "amd-torch-device-gfx12-0",
+    "amd-torch-device-gfx1200",
+    "amd-torch-device-gfx1201",
+    "amd-torch-device-gfx90a",
+    "amd-torch-device-gfx942",
+    "amd-torch-device-gfx950",
+    "amd-torchvision-device-gfx1100",
+    "amd-torchvision-device-gfx1101",
+    "amd-torchvision-device-gfx1150",
+    "amd-torchvision-device-gfx1151",
+    "amd-torchvision-device-gfx1200",
+    "amd-torchvision-device-gfx1201",
+    "amd-torchvision-device-gfx90a",
+    "amd-torchvision-device-gfx942",
+    "amd-torchvision-device-gfx950",
+    "rocm-sdk-device-gfx1100",
+    "rocm-sdk-device-gfx1101",
+    "rocm-sdk-device-gfx1150",
+    "rocm-sdk-device-gfx1151",
+    "rocm-sdk-device-gfx1200",
+    "rocm-sdk-device-gfx1201",
+    "rocm-sdk-device-gfx90a",
+    "rocm-sdk-device-gfx942",
+    "rocm-sdk-device-gfx950",
+]
+
+[tool.uv]
+package = false
+conflicts = [[{ extra = "cuda" }, { extra = "rocm" }]]
+# vLLM ships Linux x86_64 wheels only.
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+
+# uv reads flashinfer-jit-cache's requirements from its aarch64 wheel, which also names the Jetson
+# Thor and DGX Spark kernels (sm110a, sm121a) that have no x86_64 wheel; the x86_64 wheel does not
+# require them. Dropped here, as a requirement no machine this lock covers meets.
+override-dependencies = [
+    "flashinfer-jit-cache-sm110a==0.7.2.post1+cu130; sys_platform == 'never'",
+    "flashinfer-jit-cache-sm121a==0.7.2.post1+cu130; sys_platform == 'never'",
+]
+
+[tool.uv.sources]
+flashinfer-cubin = [{ index = "flashinfer-cubin", extra = "cuda" }]
+flashinfer-jit-cache = [{ index = "flashinfer-cu130", extra = "cuda" }]
+flashinfer-jit-cache-sm100a = [{ index = "flashinfer-cu130", extra = "cuda" }]
+flashinfer-jit-cache-sm103a = [{ index = "flashinfer-cu130", extra = "cuda" }]
+flashinfer-jit-cache-sm120f = [{ index = "flashinfer-cu130", extra = "cuda" }]
+flashinfer-jit-cache-sm80 = [{ index = "flashinfer-cu130", extra = "cuda" }]
+flashinfer-jit-cache-sm89 = [{ index = "flashinfer-cu130", extra = "cuda" }]
+flashinfer-jit-cache-sm90a = [{ index = "flashinfer-cu130", extra = "cuda" }]
+vllm = [{ index = "vllm-rocm", extra = "rocm" }]
+torch = [{ index = "vllm-rocm", extra = "rocm" }]
+torchvision = [{ index = "vllm-rocm", extra = "rocm" }]
+torchaudio = [{ index = "vllm-rocm", extra = "rocm" }]
+triton = [{ index = "vllm-rocm", extra = "rocm" }]
+amd-aiter = [{ index = "vllm-rocm", extra = "rocm" }]
+amdsmi = [{ index = "vllm-rocm", extra = "rocm" }]
+flash-attn = [{ index = "vllm-rocm", extra = "rocm" }]
+rocm = [{ index = "vllm-rocm", extra = "rocm" }]
+rocm-sdk-core = [{ index = "vllm-rocm", extra = "rocm" }]
+rocm-sdk-libraries = [{ index = "vllm-rocm", extra = "rocm" }]
+amd-torch-device-gfx1100 = [{ index = "vllm-rocm", extra = "rocm" }]
+amd-torch-device-gfx1101 = [{ index = "vllm-rocm", extra = "rocm" }]
+amd-torch-device-gfx110x = [{ index = "vllm-rocm", extra = "rocm" }]
+amd-torch-device-gfx1150 = [{ index = "vllm-rocm", extra = "rocm" }]
+amd-torch-device-gfx1151 = [{ index = "vllm-rocm", extra = "rocm" }]
+amd-torch-device-gfx115x = [{ index = "vllm-rocm", extra = "rocm" }]
+amd-torch-device-gfx12-0 = [{ index = "vllm-rocm", extra = "rocm" }]
+amd-torch-device-gfx1200 = [{ index = "vllm-rocm", extra = "rocm" }]
+amd-torch-device-gfx1201 = [{ index = "vllm-rocm", extra = "rocm" }]
+amd-torch-device-gfx90a = [{ index = "vllm-rocm", extra = "rocm" }]
+amd-torch-device-gfx942 = [{ index = "vllm-rocm", extra = "rocm" }]
+amd-torch-device-gfx950 = [{ index = "vllm-rocm", extra = "rocm" }]
+amd-torchvision-device-gfx1100 = [{ index = "vllm-rocm", extra = "rocm" }]
+amd-torchvision-device-gfx1101 = [{ index = "vllm-rocm", extra = "rocm" }]
+amd-torchvision-device-gfx1150 = [{ index = "vllm-rocm", extra = "rocm" }]
+amd-torchvision-device-gfx1151 = [{ index = "vllm-rocm", extra = "rocm" }]
+amd-torchvision-device-gfx1200 = [{ index = "vllm-rocm", extra = "rocm" }]
+amd-torchvision-device-gfx1201 = [{ index = "vllm-rocm", extra = "rocm" }]
+amd-torchvision-device-gfx90a = [{ index = "vllm-rocm", extra = "rocm" }]
+amd-torchvision-device-gfx942 = [{ index = "vllm-rocm", extra = "rocm" }]
+amd-torchvision-device-gfx950 = [{ index = "vllm-rocm", extra = "rocm" }]
+rocm-sdk-device-gfx1100 = [{ index = "vllm-rocm", extra = "rocm" }]
+rocm-sdk-device-gfx1101 = [{ index = "vllm-rocm", extra = "rocm" }]
+rocm-sdk-device-gfx1150 = [{ index = "vllm-rocm", extra = "rocm" }]
+rocm-sdk-device-gfx1151 = [{ index = "vllm-rocm", extra = "rocm" }]
+rocm-sdk-device-gfx1200 = [{ index = "vllm-rocm", extra = "rocm" }]
+rocm-sdk-device-gfx1201 = [{ index = "vllm-rocm", extra = "rocm" }]
+rocm-sdk-device-gfx90a = [{ index = "vllm-rocm", extra = "rocm" }]
+rocm-sdk-device-gfx942 = [{ index = "vllm-rocm", extra = "rocm" }]
+rocm-sdk-device-gfx950 = [{ index = "vllm-rocm", extra = "rocm" }]
+
+# The vLLM release (and with it its ROCm build) is this URL's: one per-release ROCm index.
+[[tool.uv.index]]
+name = "vllm-rocm"
+url = "https://wheels.vllm.ai/rocm/0.33.0/rocm100/"
+explicit = true
+
+[[tool.uv.index]]
+name = "flashinfer-cubin"
+url = "https://flashinfer.ai/whl/flashinfer-cubin/"
+format = "flat"
+explicit = true
+
+[[tool.uv.index]]
+name = "flashinfer-cu130"
+url = "https://flashinfer.ai/whl/cu130/"
+explicit = true

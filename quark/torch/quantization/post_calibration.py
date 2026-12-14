@@ -8,6 +8,7 @@ from tqdm import tqdm
 
 from quark.common.utils.log import ScreenLogger
 from quark.torch.quantization.config.type import Dtype
+from quark.torch.quantization.nn.functional import FunctionalParameterTarget
 from quark.torch.quantization.nn.modules.mixin import QuantMixin
 from quark.torch.quantization.tensor_quantize import SequentialQuantize
 
@@ -22,6 +23,10 @@ def realign_first_stage_block_scales_after_calibration(model: torch.nn.Module) -
     for export. This makes calibrated scales independent from subsequent freeze
     behavior while keeping the effective scale in float32.
     """
+    adapter = getattr(model, "_quark_hf_per_block", None)
+    if adapter is not None:
+        adapter.apply(realign_first_stage_block_scales_after_calibration, state_only=True)
+        return
     realigned_quantizer_count = 0
     quant_modules = [module for _module_name, module in model.named_modules() if isinstance(module, QuantMixin)]
 
@@ -39,9 +44,13 @@ def realign_first_stage_block_scales_after_calibration(model: torch.nn.Module) -
             desc="Realigning block scales",
             total=len(quant_modules),
         ):
-            weight_quantizer = module._weight_quantizer
-            if isinstance(weight_quantizer, SequentialQuantize):
-                if realign_single_sequential_quantizer(weight_quantizer):
+            weight_quantizers = [module._weight_quantizer]
+            if isinstance(module, FunctionalParameterTarget):
+                weight_quantizers.extend(module.selector_weight_quantizers.values())
+            for weight_quantizer in weight_quantizers:
+                if isinstance(weight_quantizer, SequentialQuantize) and realign_single_sequential_quantizer(
+                    weight_quantizer
+                ):
                     realigned_quantizer_count += 1
     finally:
         torch.set_num_threads(saved_num_threads)
@@ -80,8 +89,12 @@ def realign_single_sequential_quantizer(sequential_quantizer: SequentialQuantize
             continue
 
         element_format_max = next_quantizer.observer.quant_max_first_level
-        tensor_stage_amax = quantizer.observer.amax.detach().float().cpu()
         global_scale = next_quantizer.scale.cpu()
+        # The imatrix's fp4 observer gives its block scale searched at `global_scale` as an amax, not discarded here.
+        searched_amax = getattr(quantizer.observer, "searched_amax", None)
+        observed_amax = quantizer.observer.amax if searched_amax is None else searched_amax(global_scale)
+        # Clone: the in-place division below must not modify an observer amax that is already float32 on CPU.
+        tensor_stage_amax = observed_amax.detach().float().cpu().clone()
 
         # Match export-time combined-division semantics in float32:
         # per_block_scale = amax / (global_scale * element_format_max)

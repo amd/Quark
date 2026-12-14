@@ -39,7 +39,6 @@ from typing import Any
 
 import torch
 import torch.nn as nn
-from safetensors import safe_open
 
 from quark.common.utils.log import ScreenLogger
 
@@ -97,6 +96,8 @@ def get_module_weight_by_name(
         shard_path = os.path.join(model_dir, shard_file)
         if not os.path.exists(shard_path):
             raise FileNotFoundError(f"Safetensors shard not found: {shard_path}")
+        from safetensors import safe_open  # optional: only needed to read a checkpoint
+
         with safe_open(shard_path, framework="pt", device=str(device)) as f:  # type: ignore[no-untyped-call]
             for k in shard_keys:
                 loaded[k] = f.get_tensor(k)

@@ -13,7 +13,7 @@
 // sites to the upstream API once PyTorch exposes these ops directly in
 // torch/csrc/stable/ops.h (either via our contribution or upstream's).
 // Tracking issue:
-// https://gitenterprise.xilinx.com/AMDNeuralOpt/Quark/issues/5317
+// https://github.com/AMD-NeuralOpt/Quark/issues/5317
 //
 
 #pragma once

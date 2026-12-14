@@ -1,0 +1,19 @@
+# Environment of the "demo" fixture family: what a recipe family's pyproject.toml looks like.
+# A real family pins its packages exactly (torch==..., transformers==...) and its accelerator
+# extras point torch at the right index; the demo needs nothing beyond amd-quark itself,
+# which quark-cli installs from the host's own source.
+[project]
+name = "quark-cli-demo"
+version = "0"
+requires-python = ">=3.11,<3.14"
+dependencies = []
+
+[project.optional-dependencies]
+cpu = []
+cuda = []
+rocm = []
+fail-hard = []
+
+[tool.uv]
+package = false
+conflicts = [[{ extra = "cpu" }, { extra = "cuda" }, { extra = "rocm" }]]

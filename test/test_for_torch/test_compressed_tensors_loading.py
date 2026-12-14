@@ -9,7 +9,11 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from quark.common.utils.import_utils import is_compressed_tensors_available
 from quark.torch.integrations.compressed_tensors import loading as compressed_tensors_loading
+
+if is_compressed_tensors_available():
+    from compressed_tensors.offload import OffloadCache, from_accelerate
 
 
 def _patch_structural_loader(monkeypatch):
@@ -114,3 +118,59 @@ def test_load_from_compressed_tensors_non_meta_still_loads_checkpoint(monkeypatc
     assert loaded.proj.weight.device.type == "cpu"
     assert torch.equal(loaded.proj.weight, expected_weight)
     assert torch.equal(loaded.proj.bias, expected_bias)
+
+
+@pytest.mark.skipif(not is_compressed_tensors_available(), reason="requires compressed-tensors")
+def test_load_from_compressed_tensors_tolerates_modules_shared_after_loading(monkeypatch, tmp_path):
+    """
+    Modules shared between several names after loading (e.g. an observer shared by gate_proj and up_proj
+    with nvfp4 shared scales) must not break the compressed-tensors offload conversion that the
+    decompression hook triggers on the first forward pass, which would otherwise raise
+    "Attempted to offload a module twice".
+    """
+    model, config, _ = _patch_structural_loader(monkeypatch)
+    save_file(
+        {"proj.weight": torch.zeros(2, 2), "proj.bias": torch.zeros(2)},
+        tmp_path / "model.safetensors",
+    )
+
+    loaded = compressed_tensors_loading._load_from_compressed_tensors(
+        model_dir=tmp_path,
+        config=config,
+        device_map="cpu",
+        max_memory=None,
+        trust_remote_code=True,
+    )
+
+    shared_observer = torch.nn.Module()
+    shared_observer.register_buffer("max_val", torch.ones(1))
+    loaded.gate_observer = shared_observer
+    loaded.up_observer = shared_observer
+
+    from_accelerate(loaded)
+
+    assert loaded.gate_observer is loaded.up_observer
+
+
+@pytest.mark.skipif(not is_compressed_tensors_available(), reason="requires compressed-tensors")
+def test_load_from_compressed_tensors_keeps_hf_device_map_after_offload_conversion(monkeypatch, tmp_path):
+    """
+    A model dispatched with a device map is converted to compressed-tensors offloading on load, and keeps
+    ``hf_device_map``, which Quark reads to detect multi-device placement.
+    """
+    model, config, _ = _patch_structural_loader(monkeypatch)
+    save_file(
+        {"proj.weight": torch.zeros(2, 2), "proj.bias": torch.zeros(2)},
+        tmp_path / "model.safetensors",
+    )
+
+    loaded = compressed_tensors_loading._load_from_compressed_tensors(
+        model_dir=tmp_path,
+        config=config,
+        device_map={"proj": "cpu"},
+        max_memory=None,
+        trust_remote_code=True,
+    )
+
+    assert isinstance(loaded.proj._parameters, OffloadCache)
+    assert loaded.hf_device_map == {"proj": "cpu"}

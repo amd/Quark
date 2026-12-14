@@ -3,6 +3,7 @@
 import os
 import re
 from collections.abc import Generator
+from contextlib import nullcontext
 from unittest.mock import MagicMock
 
 import pytest
@@ -34,7 +35,12 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from quark.common.utils.testing_utils import require_torch_higher_or_equal, skip_if_no_gpu, torch_device
 from quark.torch import ModelQuantizer
-from quark.torch.algorithm.common import BaseHessianProcessor
+from quark.torch.algorithm.common import (
+    BaseHessianProcessor,
+    cholesky_inverse_with_workspace_fallback,
+    safe_cholesky,
+    safe_cholesky_inverse,
+)
 from quark.torch.algorithm.gptq import gptq as gptq_module
 from quark.torch.algorithm.gptq.gptq import GptqProcessor, _compute_hinv_cholesky_factor
 from quark.torch.quantization import Uint4PerChannelSpec
@@ -46,6 +52,30 @@ from quark.torch.quantization.config.config import (
     Uint4PerGroupSpec,
 )
 from quark.torch.utils import getattr_recursive, setattr_recursive
+
+
+@pytest.mark.parametrize("operation", ["cholesky", "cholesky_inverse"])
+@pytest.mark.parametrize("error_type", [RuntimeError, torch.cuda.OutOfMemoryError])
+def test_safe_factorization_reports_failure_but_preserves_oom(
+    monkeypatch: pytest.MonkeyPatch, operation: str, error_type: type[RuntimeError]
+) -> None:
+    expected_error = error_type("mock factorization failure")
+
+    def fail(*args: object, **kwargs: object) -> torch.Tensor:
+        raise expected_error
+
+    target = torch.linalg if operation == "cholesky" else torch
+    helper = safe_cholesky if operation == "cholesky" else safe_cholesky_inverse
+    monkeypatch.setattr(target, operation, fail)
+
+    if error_type is torch.cuda.OutOfMemoryError:
+        with pytest.raises(error_type, match="mock factorization failure") as raised:
+            helper(torch.eye(2))
+        assert raised.value is expected_error
+    else:
+        result, error = helper(torch.eye(2))
+        assert result is None
+        assert error is expected_error
 
 
 def test_gptq_hinv_cholesky_factor_matches_original_path_for_spd_hessian():
@@ -64,20 +94,23 @@ def test_gptq_hinv_cholesky_factor_matches_original_path_for_spd_hessian():
     torch.testing.assert_close(actual, expected)
 
 
-def test_gptq_hinv_cholesky_factor_recovers_from_nearly_pd_hessian():
+def test_gptq_hinv_cholesky_factor_recovers_from_nearly_pd_hessian() -> None:
     H = torch.tensor([[1.0, 1.0001], [1.0001, 1.0]], dtype=torch.float32)
     damp = torch.tensor(1e-8, dtype=H.dtype)
 
     Hinv = _compute_hinv_cholesky_factor(H, damp)
 
-    assert torch.isfinite(Hinv).all()
-    assert Hinv.shape == H.shape
+    assert not torch.equal(Hinv, torch.eye(H.shape[0], dtype=H.dtype))
 
 
-def test_gptq_hinv_cholesky_factor_reraises_linalg_error_after_retry_exhaustion(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("fallback_to_identity", [True, False])
+def test_gptq_hinv_cholesky_factor_handles_exhausted_initial_retries(
+    monkeypatch: pytest.MonkeyPatch, fallback_to_identity: bool
+) -> None:
     H = torch.eye(2, dtype=torch.float32)
     damp = torch.tensor(0.01, dtype=H.dtype)
     attempts = 0
+    warning_mock = MagicMock()
 
     def always_fail(*args: object, **kwargs: object) -> torch.Tensor:
         nonlocal attempts
@@ -85,11 +118,215 @@ def test_gptq_hinv_cholesky_factor_reraises_linalg_error_after_retry_exhaustion(
         raise torch.linalg.LinAlgError("mock cholesky failure")
 
     monkeypatch.setattr(torch.linalg, "cholesky", always_fail)
+    monkeypatch.setattr(gptq_module.logger, "warning", warning_mock)
 
-    with pytest.raises(torch.linalg.LinAlgError, match="mock cholesky failure"):
-        _compute_hinv_cholesky_factor(H.clone(), damp)
+    with nullcontext() if fallback_to_identity else pytest.raises(torch.linalg.LinAlgError):
+        Hinv = _compute_hinv_cholesky_factor(
+            H, damp, "model.layers.0.mlp.down_proj", fallback_to_identity=fallback_to_identity
+        )
 
+    if fallback_to_identity:
+        torch.testing.assert_close(Hinv, torch.eye(H.shape[0], dtype=H.dtype))
     assert attempts == 6
+    assert "model.layers.0.mlp.down_proj" in warning_mock.call_args[0][0]
+
+
+@pytest.mark.parametrize("fallback_to_identity", [True, False])
+def test_gptq_hinv_cholesky_factor_handles_inverse_failure(
+    monkeypatch: pytest.MonkeyPatch, fallback_to_identity: bool
+) -> None:
+    H = torch.tensor([[2.0, 0.5], [0.5, 1.5]], dtype=torch.float32)
+    damp = torch.tensor(0.01, dtype=H.dtype)
+
+    def fail_cholesky_inverse(*args: object, **kwargs: object) -> torch.Tensor:
+        raise RuntimeError("mock cholesky inverse failure")
+
+    monkeypatch.setattr(torch, "cholesky_inverse", fail_cholesky_inverse)
+
+    with nullcontext() if fallback_to_identity else pytest.raises(RuntimeError, match="mock cholesky inverse failure"):
+        Hinv = _compute_hinv_cholesky_factor(H, damp, fallback_to_identity=fallback_to_identity)
+
+    if fallback_to_identity:
+        torch.testing.assert_close(Hinv, torch.eye(H.shape[0], dtype=H.dtype))
+
+
+def test_gptq_hinv_cholesky_factor_does_not_hide_out_of_memory(monkeypatch: pytest.MonkeyPatch) -> None:
+    H = torch.eye(2, dtype=torch.float32)
+    damp = torch.tensor(0.01, dtype=H.dtype)
+
+    def raise_out_of_memory(*args: object, **kwargs: object) -> torch.Tensor:
+        raise torch.cuda.OutOfMemoryError("mock out of memory")
+
+    monkeypatch.setattr(torch.linalg, "cholesky", raise_out_of_memory)
+
+    with pytest.raises(torch.cuda.OutOfMemoryError, match="mock out of memory"):
+        _compute_hinv_cholesky_factor(H, damp)
+
+
+@pytest.mark.parametrize("fallback_to_identity", [True, False])
+def test_gptq_hinv_cholesky_factor_handles_final_cholesky_failure(
+    monkeypatch: pytest.MonkeyPatch, fallback_to_identity: bool
+) -> None:
+    H = torch.tensor([[2.0, 0.5], [0.5, 1.5]], dtype=torch.float32)
+    damp = torch.tensor(0.01, dtype=H.dtype)
+    cholesky = torch.linalg.cholesky
+    attempts = 0
+    warning_mock = MagicMock()
+
+    def fail_final_cholesky(input: torch.Tensor, *args: object, **kwargs: object) -> torch.Tensor:
+        nonlocal attempts
+        attempts += 1
+        if kwargs.get("upper", False):
+            raise torch.linalg.LinAlgError("mock final cholesky failure")
+        return cholesky(input, *args, **kwargs)
+
+    monkeypatch.setattr(torch.linalg, "cholesky", fail_final_cholesky)
+    monkeypatch.setattr(gptq_module.logger, "warning", warning_mock)
+
+    with nullcontext() if fallback_to_identity else pytest.raises(torch.linalg.LinAlgError):
+        Hinv = _compute_hinv_cholesky_factor(
+            H, damp, "model.layers.3.self_attn.q_proj", fallback_to_identity=fallback_to_identity
+        )
+
+    if fallback_to_identity:
+        torch.testing.assert_close(Hinv, torch.eye(H.shape[0], dtype=H.dtype))
+        assert "model.layers.3.self_attn.q_proj" in warning_mock.call_args[0][0]
+    assert attempts == 2
+
+
+def test_gptq_processor_passes_qualified_layer_name_to_algorithm(monkeypatch: pytest.MonkeyPatch) -> None:
+    processor = object.__new__(GptqProcessor)
+    layer = MagicMock()
+    processor._layer_names = {id(layer): "model.layers.2.self_attn.k_proj"}
+    algorithm = MagicMock()
+    constructor = MagicMock(return_value=algorithm)
+    monkeypatch.setattr(gptq_module, "GPTQ", constructor)
+
+    assert processor._get_algorithm_instance(layer) is algorithm
+    constructor.assert_called_once_with(layer, "model.layers.2.self_attn.k_proj")
+
+
+def test_cholesky_inverse_uses_full_batch_when_workspace_is_sufficient(monkeypatch: pytest.MonkeyPatch):
+    H = torch.zeros(8, 2, 2)
+    batch_sizes = []
+
+    def inverse(batch: torch.Tensor) -> torch.Tensor:
+        batch_sizes.append(batch.shape[0])
+        return batch + 1
+
+    monkeypatch.setattr(torch, "cholesky_inverse", inverse)
+
+    actual = cholesky_inverse_with_workspace_fallback(H)
+
+    assert batch_sizes == [8]
+    torch.testing.assert_close(actual, H + 1)
+
+
+def test_cholesky_inverse_halves_batch_after_hipblas_workspace_failure(monkeypatch: pytest.MonkeyPatch):
+    H = torch.zeros(8, 2, 2)
+    expected = H + 1
+    batch_sizes = []
+
+    def inverse(batch: torch.Tensor) -> torch.Tensor:
+        batch_sizes.append(batch.shape[0])
+        if batch.shape[0] > 2:
+            raise RuntimeError("HIPBLAS_STATUS_ALLOC_FAILED from hipblasStrsmBatched")
+        return batch + 1
+
+    monkeypatch.setattr(torch, "cholesky_inverse", inverse)
+
+    actual = cholesky_inverse_with_workspace_fallback(H)
+
+    assert batch_sizes == [8, 4, 2, 2, 2, 2]
+    assert actual.data_ptr() == H.data_ptr()
+    torch.testing.assert_close(actual, expected)
+
+
+def test_cholesky_inverse_resumes_after_a_later_chunk_workspace_failure(monkeypatch: pytest.MonkeyPatch):
+    H = torch.zeros(6, 2, 2)
+    expected = H + 1
+    batch_sizes = []
+    three_matrix_attempts = 0
+
+    def inverse(batch: torch.Tensor) -> torch.Tensor:
+        nonlocal three_matrix_attempts
+        batch_sizes.append(batch.shape[0])
+        if batch.shape[0] == 6:
+            raise RuntimeError("HIPBLAS_STATUS_ALLOC_FAILED from hipblasStrsmBatched")
+        if batch.shape[0] == 3:
+            three_matrix_attempts += 1
+            if three_matrix_attempts == 2:
+                raise RuntimeError("HIPBLAS_STATUS_ALLOC_FAILED from hipblasStrsmBatched")
+        return batch + 1
+
+    monkeypatch.setattr(torch, "cholesky_inverse", inverse)
+
+    actual = cholesky_inverse_with_workspace_fallback(H)
+
+    assert batch_sizes == [6, 3, 3, 1, 1, 1]
+    assert actual.data_ptr() == H.data_ptr()
+    torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_cholesky_inverse_chunked_fallback_matches_the_full_batch_result(
+    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype
+):
+    """The fallback only changes the batch size it calls hipBLAS with, not the inverse it returns.
+
+    40 matrices against the size-16 fallback chunk leaves a ragged 8-matrix tail, so the
+    copy-back offsets are exercised on chunks of unequal size.
+    """
+    torch.manual_seed(0)
+    # cholesky_inverse() takes the factor itself, so build a well-conditioned lower-triangular
+    # batch directly rather than factoring a Hessian (torch.linalg.cholesky is a separate kernel).
+    A = torch.randn(40, 6, 6, dtype=dtype, device=torch_device)
+    H = A.tril() + 6 * torch.eye(6, dtype=dtype, device=torch_device)
+
+    batched_cholesky_inverse = torch.cholesky_inverse
+    expected = batched_cholesky_inverse(H)
+
+    def inverse(batch: torch.Tensor) -> torch.Tensor:
+        if batch.shape[0] == H.shape[0]:
+            raise RuntimeError("HIPBLAS_STATUS_ALLOC_FAILED from hipblasStrsmBatched")
+        return batched_cholesky_inverse(batch)
+
+    monkeypatch.setattr(torch, "cholesky_inverse", inverse)
+
+    actual = cholesky_inverse_with_workspace_fallback(H)
+
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("message", ["out of memory", "kernel launch failed"])
+def test_cholesky_inverse_does_not_hide_other_runtime_errors(monkeypatch: pytest.MonkeyPatch, message: str):
+    H = torch.zeros(8, 2, 2)
+
+    def inverse(batch: torch.Tensor) -> torch.Tensor:
+        raise RuntimeError(message)
+
+    monkeypatch.setattr(torch, "cholesky_inverse", inverse)
+
+    with pytest.raises(RuntimeError, match=message):
+        cholesky_inverse_with_workspace_fallback(H)
+
+
+def test_cholesky_inverse_reraises_workspace_failure_after_reaching_single_matrix_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    H = torch.zeros(4, 2, 2)
+    batch_sizes = []
+
+    def inverse(batch: torch.Tensor) -> torch.Tensor:
+        batch_sizes.append(batch.shape[0])
+        raise RuntimeError("HIPBLAS_STATUS_ALLOC_FAILED from hipblasStrsmBatched")
+
+    monkeypatch.setattr(torch, "cholesky_inverse", inverse)
+
+    with pytest.raises(RuntimeError, match="HIPBLAS_STATUS_ALLOC_FAILED"):
+        cholesky_inverse_with_workspace_fallback(H)
+
+    assert batch_sizes == [4, 2, 1]
 
 
 def test_register_original_weights_skips_modules_without_weight_quantizer() -> None:

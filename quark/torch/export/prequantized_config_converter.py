@@ -16,10 +16,11 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING
 
+import torch
 import torch.nn as nn
 
 from quark.common.utils.log import ScreenLogger
-from quark.torch.quantization.config.config import QLayerConfig, QTensorConfig
+from quark.torch.quantization.config.config import OCP_MXSpec, QLayerConfig, QTensorConfig
 from quark.torch.quantization.config.type import TORCH_TO_DTYPE_MAP, Dtype, QSchemeType, RoundType, ScaleType
 from quark.torch.quantization.observer import (
     PerBlock2DMinMaxObserver,
@@ -27,11 +28,14 @@ from quark.torch.quantization.observer import (
     PerGroupMinMaxObserver,
     PerTensorMinMaxObserver,
 )
+from quark.torch.utils.numerics import is_e8m0_scale
 
 if TYPE_CHECKING:
     from compressed_tensors.quantization.quant_args import QuantizationArgs
 
 logger = ScreenLogger(__name__)
+
+_FP8_QUARK_DTYPES = {Dtype.fp8_e4m3, Dtype.fp8_e5m2}
 
 
 # ============================================================================
@@ -119,9 +123,9 @@ class PrequantizedConfigConverter(ABC):
 class CompressedTensorsConfigConverter(PrequantizedConfigConverter):
     """Converter for compressed-tensors modules.
 
-    compressed-tensors>=0.15 removed the ``CompressedLinear`` wrapper; compressed
-    modules are now plain ``nn.Linear`` carrying ``quantization_status == COMPRESSED``
-    plus a ``quantization_scheme`` attribute.
+    With compressed-tensors>=0.19, compressed modules are plain ``nn.Linear``
+    carrying ``quantization_status == COMPRESSED`` plus a ``quantization_scheme``
+    attribute.
 
     Produces only the Quark :class:`QLayerConfig` metadata; whether the actual
     weight tensors can be repacked into Quark's layout is decided downstream
@@ -225,9 +229,48 @@ class FP8LinearConfigConverter(PrequantizedConfigConverter):
             block_size_raw is not None and isinstance(block_size_raw, list | tuple) and len(block_size_raw) == 2
         )
 
+        weight_scale = getattr(module, "weight_scale_inv", None)
+        if isinstance(weight_scale, torch.Tensor) and is_e8m0_scale(weight_scale):
+            return self._build_ocp_mx_config(quark_dtype, block_size_raw, is_dynamic_activation)
+
         weight_config = self._build_weight_config(quark_dtype, is_per_block, block_size_raw)
         input_config = self._build_input_config(quark_dtype, is_dynamic_activation, is_per_block, block_size_raw)
         return QLayerConfig(weight=weight_config, input_tensors=input_config)
+
+    @staticmethod
+    def _build_ocp_mx_config(
+        quark_dtype: Dtype,
+        block_size_raw: list[int] | tuple[int, ...] | None,
+        is_dynamic_activation: bool,
+    ) -> QLayerConfig:
+        """Config for an FP8Linear with UE8M0 block scales: OCP MXFP8 (one E8M0 scale per 32 inputs).
+
+        MXFP8 checkpoints load as ``FP8Linear`` with ``block_size=[1, 32]`` and UE8M0 ``weight_scale_inv``. Quark
+        represents that as ``per_group`` with ``group_size=32`` and ``scale_format="e8m0"``, the same layout its own
+        MX export writes, so the scale bytes are kept as they are. Activations are MXFP8 as well.
+        """
+        if (
+            not isinstance(block_size_raw, list | tuple)
+            or len(block_size_raw) != 2
+            or block_size_raw[0] != 1
+            or block_size_raw[1] != OCP_MXSpec.OCP_MX_SPEC_KWARGS["group_size"]
+        ):
+            raise ValueError(
+                f"FP8Linear with UE8M0 scales must use block_size [1, 32] (OCP MXFP8); got {block_size_raw}."
+            )
+        if not is_dynamic_activation:
+            raise ValueError("FP8Linear with UE8M0 scales and static activations is not supported.")
+
+        def mx_spec(is_dynamic: bool) -> QTensorConfig:
+            return QTensorConfig(
+                dtype=quark_dtype,
+                ch_axis=-1,
+                is_dynamic=is_dynamic,
+                scale_calculation_mode="even",
+                **OCP_MXSpec.OCP_MX_SPEC_KWARGS,
+            )  # type: ignore[arg-type]
+
+        return QLayerConfig(weight=mx_spec(is_dynamic=False), input_tensors=mx_spec(is_dynamic=True))
 
     @staticmethod
     def _resolve_weight_dtype(module: nn.Module) -> Dtype | None:
@@ -237,8 +280,9 @@ class FP8LinearConfigConverter(PrequantizedConfigConverter):
             logger.warning("FP8Linear module has no weight attribute, cannot convert")
             return None
         quark_dtype = TORCH_TO_DTYPE_MAP.get(weight.dtype)
-        if quark_dtype is None:
-            logger.warning("Unsupported FP8Linear weight dtype: %s", weight.dtype)
+        if quark_dtype not in _FP8_QUARK_DTYPES:
+            logger.warning("Unsupported FP8Linear weight dtype for preserve: %s", weight.dtype)
+            return None
         return quark_dtype
 
     def _build_weight_config(
@@ -315,8 +359,8 @@ PREQUANTIZED_CONFIG_CONVERTERS: dict[str, PrequantizedConfigConverter] = {
 def convert_prequantized_module_to_quark_config(module: nn.Module) -> QLayerConfig | None:
     """Convert a pre-quantized module to Quark QLayerConfig.
 
-    Looks up the registered converter by module class name. compressed-tensors>=0.15
-    removed ``CompressedLinear`` — compressed modules are plain ``nn.Linear`` with
+    Looks up the registered converter by module class name. With compressed-tensors>=0.19,
+    compressed modules are plain ``nn.Linear`` with
     ``quantization_status == COMPRESSED`` plus a ``quantization_scheme`` attribute,
     so route those to the CompressedTensors converter as well. Returns None if no
     converter supports the module type or format.

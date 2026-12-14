@@ -8,13 +8,24 @@ CLI's options and defaults as authoritative.
 | User intent | CLI |
 |---|---|
 | model/checkpoint | `--model PATH_OR_ID` |
+| optimize an exported checkpoint without PTQ/search | `--skip-quantization --framework vllm` or `--skip-quantization --framework atom` (input is the 1.0x baseline) |
+| fusion absolute accuracy drop | `--fusion-max-absolute-accuracy-drop 0.005` (0.5 percentage points) |
+| baseline A/A repeatability | `--fusion-aa-max-absolute-difference 0.01` |
 | separate baseline | `--base-model PATH_OR_ID` |
+| in-place repair rounds per fusion attempt | `--fusion-max-repair-rounds N` |
+| resumed SDK deliveries per phase before consuming an outer repair | `--fusion-max-delivery-retries N` (default 2; 0 disables) |
+| override packaged fusion instructions | `--fusion-skill-dir PATH` or `QUARK_QUANT_PERF_FUSION_SKILL_DIR` |
+| enable optional fusion (default: disabled; omitted flags preserve the saved setting on resume) | `--kernel-fusion` |
+| explicitly disable optional fusion | `--no-kernel-fusion` |
+| unlimited fusion agent turns and background waits | `--fusion-max-turns 0` |
+| distinct fusion mechanisms (repairs stay inside their attempt; 0 = until none remain) | `--fusion-max-candidates N` |
 | framework | `--framework vllm` or experimental `atom` |
 | GPU target | `--gpu-type mi300x\|mi325x\|mi350x\|mi355x` |
 | input/output length | `--isl N --osl N` |
 | GPU index | `--gpu-id N` |
 | tensor parallelism | `--vllm-extra-arg "--tensor-parallel-size N"` |
-| allow model remote code | `--vllm-extra-arg=--trust-remote-code` |
+| allow model remote code in vLLM (default: false) | `--vllm-extra-arg=--trust-remote-code` |
+| allow model remote code in Quark/Transformers (default: true) | `--hf-trust-remote-code` / `--no-hf-trust-remote-code` |
 | vLLM scheduler sequence limit in baseline, search, accuracy, and throughput | `--vllm-extra-arg "--max-num-seqs 64"` |
 | maximum accuracy drop | `--accuracy-gap FRACTION` |
 | mixed-precision search sample budget | `--search-gsm8k-num-samples N` |
@@ -108,6 +119,21 @@ The direct route also requires a discoverable Quark checkout containing
 `quark-torch-ptq`; use `QUARK_ROOT` only for explicit checkout selection or
 when automatic discovery fails.
 
+Managed fixed-recipe export session, with output-only scope:
+
+```bash
+quark-quant-perf \
+  --model Qwen/Qwen3-0.6B --quant-strategy fp8 --quantize-only \
+  --gpu-id 0 --num-calib-data 128 --calib-seqlen 512 \
+  --no-hf-trust-remote-code --session-dir /absolute/session/path
+```
+
+The requested deliverables are the checkpoint and its managed session records.
+This exports `quant_ckpt` and generates the same FINAL reports without loading
+vLLM or running evaluation. The session also preserves the PTQ analysis, plan,
+manifest, exact command and execution result. Omit `--quantize-only` to request
+the normal accuracy gate; add `--performance-mode measure` for throughput.
+
 ## Source workspace and PerfOpt controls
 
 Source workspace controls apply to every run because they determine runtime
@@ -176,9 +202,14 @@ loaded implementation; reports identify these selections as `model_native`.
 Search reports record the selected implementations, rejected alternatives,
 and execution evidence. Scoped environment changes are restored on exit.
 
-Inference `auto` enables AITER for MXFP4 MoE checkpoints and architectures
-requiring AITER. `--inference-moe-backend aiter` explicitly requests it for
-other supported models. The default `--mxfp4-moe-backend aiter` selects AITER
+Inference `auto` enables AITER for MoE models, quantized or not, and for
+architectures requiring AITER, so the original and the exported model of a
+session run with the same kernels. An explicit inference backend keeps the
+previous AITER policy: `--inference-moe-backend aiter` requests the AITER MoE
+path, and `triton` a native Triton MoE path when the exported checkpoint
+supports it (for example FP8); MXFP4 checkpoints support only `emulation`,
+which is much slower, because vLLM's native `triton` MoE backend does not
+support MXFP4 activations. The default `--mxfp4-moe-backend aiter` selects AITER
 CK kernels; its `triton` choice means AITER Triton W4A4 kernels, not native
 vLLM Triton. Explicit inference backend choices take precedence over these
 inner kernel preferences.

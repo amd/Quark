@@ -211,6 +211,24 @@ def test_heterogeneous_source_floor_keeps_w4_for_higher_precision_activation():
     assert not selected._requires_weight_conversion("mxfp4")
 
 
+def test_nvfp4_emulation_adapter_preserves_activation_only_source_weights():
+    cls = type(
+        "Nvfp4QuantizationEmulationTritonExperts",
+        (),
+        {"__module__": "vllm.model_executor.layers.fused_moe.experts.nvfp4_emulation_moe"},
+    )
+    selected = selector(modes=("fp8", "mxfp4"))
+    assert selected._targets_for_source("nvfp4")[0].weight is None
+    assert find_search_moe_adapter("EMULATION", cls, "nvfp4").weight_conversion
+
+    def original(config):
+        assert config.moe_backend == "emulation"
+        return SimpleNamespace(name="EMULATION"), cls
+
+    selected.wrap(original, "nvfp4")(SimpleNamespace(moe_backend="auto"))
+    assert selected.records[0]["source"] == "nvfp4"
+
+
 def test_native_moe_requires_no_patch_and_keeps_original_selector():
     def original(config):
         return "opaque-native-runtime", None
@@ -410,18 +428,24 @@ def test_conflicting_overrides_are_rejected():
 
 
 @pytest.mark.parametrize("backend", ["auto", "aiter", "triton", "triton_unfused"])
-def test_environment_and_worker_policy_are_restored_after_failure(monkeypatch, backend):
+@pytest.mark.parametrize("explicit_env", [False, True])
+def test_environment_and_worker_policy_are_restored_after_failure(monkeypatch, backend, explicit_env):
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "0")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "0")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER_FLYDSL_MOE", "1")
     monkeypatch.setenv("QUARK_SEARCH_MOE_POLICY", "previous")
     previous = dict(os.environ)
+    env = dict(os.environ) if explicit_env else os.environ
     policy = {"requested": backend, "target_modes": ["mxfp4"]}
-    with pytest.raises(RuntimeError, match="startup"), search_moe_backend_environment(backend, policy):
-        assert os.environ["VLLM_ROCM_USE_AITER_MOE"] == ("1" if backend in ("auto", "aiter") else "0")
-        assert json.loads(os.environ["QUARK_SEARCH_MOE_POLICY"]) == policy
-        assert "VLLM_ROCM_USE_AITER_FLYDSL_MOE" not in os.environ
+    options = {"env": env} if explicit_env else {}
+    with pytest.raises(RuntimeError, match="startup"), search_moe_backend_environment(backend, policy, **options):
+        assert env["VLLM_ROCM_USE_AITER_MOE"] == ("1" if backend in ("auto", "aiter") else "0")
+        assert json.loads(env["QUARK_SEARCH_MOE_POLICY"]) == policy
+        assert "VLLM_ROCM_USE_AITER_FLYDSL_MOE" not in env
+        if explicit_env:
+            assert dict(os.environ) == previous
         raise RuntimeError("startup")
+    assert dict(env) == previous
     assert dict(os.environ) == previous
 
 

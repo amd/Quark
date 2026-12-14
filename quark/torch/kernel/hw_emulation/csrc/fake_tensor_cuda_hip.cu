@@ -34,6 +34,16 @@ __device__ __forceinline__ __half from_float(__half, float val) {
 }
 __device__ __forceinline__ float from_float(float, float val) { return val; }
 
+// float -> int64 is UB for NaN/Inf/huge values (QUARK-1598): saturate first.
+template <typename F>
+__host__ __device__ __forceinline__ int64_t saturating_to_int64(F v) {
+  constexpr F kLimit =
+    static_cast<F>(4611686018427387904.0);         // 2^62, exact in float
+  if (!(v > -kLimit)) return -(int64_t{1} << 62);  // NaN, -Inf
+  if (v > kLimit) return int64_t{1} << 62;
+  return static_cast<int64_t>(v);
+}
+
 // Quantize-then-dequantize, bit-exact against the legacy pybind11 kernel.
 // Two precision details matter for that bit-exactness:
 //   1. Mode 2 uses ``+ 0.5`` (double) + ``std::floor`` so the sum is
@@ -55,14 +65,14 @@ __device__ __forceinline__ T fake_quantize_apply(
     case 2:
       // ``0.5`` must remain a double literal; see file-level comment.
       qval =
-        static_cast<int64_t>(std::floor(input_val * inv_scale + 0.5) + zp_val);
+        saturating_to_int64(std::floor(input_val * inv_scale + 0.5) + zp_val);
       break;
     case 3:
-      qval = static_cast<int64_t>(std::round(input_val * inv_scale) + zp_val);
+      qval = saturating_to_int64(std::round(input_val * inv_scale) + zp_val);
       break;
     case 8:
       qval =
-        static_cast<int64_t>(std::nearbyint(input_val * inv_scale) + zp_val);
+        saturating_to_int64(std::nearbyint(input_val * inv_scale) + zp_val);
       break;
     default:
       // Unreachable: ``launch_fake_quantize_kernel`` rejects unknown modes.
@@ -98,6 +108,9 @@ void launch_fake_quantize_kernel(
 ) {
   if (round_mode != 2 && round_mode != 3 && round_mode != 8) {
     throw std::runtime_error("Unknown round_mode");
+  }
+  if (num_elements == 0) {
+    return;
   }
   const int block_size = 256;
   const int num_blocks = (num_elements + block_size - 1) / block_size;

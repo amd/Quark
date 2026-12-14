@@ -38,7 +38,7 @@ from quark.common.utils.testing_utils import require_torch_multi_gpu, skip_if_no
 from quark.torch import ModelQuantizer
 from quark.torch.algorithm.depth_pruning.layer_importance import LayerImportancePrunerProcessor
 from quark.torch.algorithm.utils.module import get_layer_idx, resolve_per_layer_kwargs
-from quark.torch.algorithm.utils.prepare import cache_model_inps
+from quark.torch.algorithm.utils.prepare import cache_model_inps, get_layers_for_scaling
 from quark.torch.pruning.config import LayerImportancePruneConfig
 from quark.torch.quantization.config.config import (
     AutoSmoothQuantConfig,
@@ -284,6 +284,42 @@ def test_get_layer_idx_raises_without_layer_idx() -> None:
 
     with pytest.raises(AttributeError, match="Could not find layer_idx"):
         get_layer_idx(NoIdx())
+
+
+def test_get_layers_for_scaling_hands_each_layer_its_own_kwargs() -> None:
+    """The scaling group must carry the inspected layer's kwargs, not layer 0's.
+
+    The group's ``kwargs`` are replayed against ``module2inspect`` -- ``self_attn`` for Gemma3's
+    q/k/v group -- so handing it the stack-wide dict searches the scale against layer 0's mask and
+    RoPE table even on a ``full_attention`` layer. Uniform models must still get the dict unchanged.
+    """
+
+    class Layer(torch.nn.Module):
+        def __init__(self, layer_idx: int) -> None:
+            super().__init__()
+            self.layer_idx = layer_idx
+            self.input_layernorm = torch.nn.LayerNorm(4)
+            self.self_attn = torch.nn.Module()
+            self.self_attn.q_proj = torch.nn.Linear(4, 4)
+
+    scaling_layers = [
+        {
+            "prev_op": "input_layernorm",
+            "layers": ["self_attn.q_proj"],
+            "inp": "self_attn.q_proj",
+            "module2inspect": "self_attn",
+        }
+    ]
+    input_feat = {"self_attn.q_proj": torch.randn(1, 4)}
+    per_layer = {0: {"attention_mask": "sliding"}, 1: {"attention_mask": "full"}}
+    mixed_kwargs = {"attention_mask": "sliding", "_per_layer_kwargs": per_layer}
+
+    groups = get_layers_for_scaling(Layer(layer_idx=1), input_feat, mixed_kwargs, scaling_layers)
+    assert groups[0]["kwargs"] == {"attention_mask": "full"}
+
+    uniform_kwargs = {"attention_mask": "full"}
+    groups = get_layers_for_scaling(Layer(layer_idx=1), input_feat, uniform_kwargs, scaling_layers)
+    assert groups[0]["kwargs"] is uniform_kwargs
 
 
 @skip_if_no_gpu

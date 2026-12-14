@@ -26,11 +26,11 @@ void to_bfp(
   );
 }
 
-void to_bfloat(Ort::Value& tensor) {
+void to_bfloat(Ort::Value& tensor, int rounding_mode) {
   float* input = tensor.GetTensorMutableData<float>();
   size_t element_count = tensor.GetTensorTypeAndShapeInfo().GetElementCount();
 
-  Float2BFloat(input, element_count);
+  Float2BFloat(input, element_count, rounding_mode);
 }
 
 void to_bfp_prime(

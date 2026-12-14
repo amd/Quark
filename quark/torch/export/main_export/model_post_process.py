@@ -88,6 +88,14 @@ class ModelPostProcessor:
         (e.g., in ignore list) will be dequantized to nn.Linear for export compatibility.
         """
         logger.info("Model post process start.")
+        adapter = getattr(self._model, "_quark_hf_per_block", None)
+        if adapter is not None:
+            adapter.apply(
+                lambda view: ModelPostProcessor(
+                    view, self._config, self.custom_mode, self.output_quant, self._quantization_config
+                ).get_processed_model()
+            )
+            return self._model
         logger.info("Simplifying quantized operators...")
 
         if getattr(self._quantization_config, "keep_prequantized_layers", False):
@@ -103,10 +111,17 @@ class ModelPostProcessor:
         def _release_module_tensors(module: QuantLinear) -> None:
             """Release heavyweight tensor references from an exported QuantLinear."""
             # Weight tensors
+            # `del` is used instead of assigning `None`: assignment goes through
+            # `nn.Module.__setattr__` -> `register_parameter`, which sets
+            # `self._parameters[name] = None`. When `_parameters` is offloaded by
+            # compressed-tensors (`OffloadCache`), that reaches `OffloadCache.__setitem__`,
+            # which calls `torch.is_same_size(offloaded, None)` and raises `TypeError`
+            # since `None` is not a tensor. `del` removes the entry directly and avoids
+            # that codepath.
             if hasattr(module, "weight") and module.weight is not None:
-                module.weight = None
+                del module.weight
             if hasattr(module, "bias") and module.bias is not None:
-                module.bias = None
+                del module.bias
             # Quantizers (hold scale, zero_point tensors)
             if hasattr(module, "_weight_quantizer_inv"):
                 module._weight_quantizer_inv = None

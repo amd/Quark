@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-# Copyright (C) 2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (C) 2025 - 2026, Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
 #
 import sys
@@ -9,6 +9,10 @@ from unittest.mock import MagicMock, patch
 from quark.common.utils.detect_pytorch_extension_dir import detect_pytorch_extension_dir, main
 
 _MODULE = "quark.common.utils.detect_pytorch_extension_dir"
+
+
+def _torch_2_11_to_2_14(package: str, version: str) -> bool:
+    return version == "2.14.99"
 
 
 class MockVersionInfo:
@@ -218,7 +222,7 @@ class TestDetectPytorchExtensionDirOldTorch:
 
 
 class TestDetectPytorchExtensionDirNewTorch:
-    """Tests for torch >= 2.11 behavior (HIP priority, rocm{version} naming)."""
+    """Tests for torch 2.11 - 2.14 behavior (HIP priority, rocm{hip_version} naming)."""
 
     def test_hip_produces_rocm_subdir(self, monkeypatch):
         monkeypatch.setattr(sys, "version_info", MockVersionInfo(major=3, minor=11))
@@ -229,7 +233,7 @@ class TestDetectPytorchExtensionDirNewTorch:
 
         with (
             patch(f"{_MODULE}.torch.version", mock_version),
-            patch(f"{_MODULE}.is_package_lower_or_equal", return_value=False),
+            patch(f"{_MODULE}.is_package_lower_or_equal", side_effect=_torch_2_11_to_2_14),
         ):
             result = detect_pytorch_extension_dir()
             assert result == "py311_rocm630"
@@ -244,7 +248,7 @@ class TestDetectPytorchExtensionDirNewTorch:
 
         with (
             patch(f"{_MODULE}.torch.version", mock_version),
-            patch(f"{_MODULE}.is_package_lower_or_equal", return_value=False),
+            patch(f"{_MODULE}.is_package_lower_or_equal", side_effect=_torch_2_11_to_2_14),
         ):
             result = detect_pytorch_extension_dir()
             assert result == "py311_rocm630"
@@ -258,7 +262,7 @@ class TestDetectPytorchExtensionDirNewTorch:
 
         with (
             patch(f"{_MODULE}.torch.version", mock_version),
-            patch(f"{_MODULE}.is_package_lower_or_equal", return_value=False),
+            patch(f"{_MODULE}.is_package_lower_or_equal", side_effect=_torch_2_11_to_2_14),
         ):
             result = detect_pytorch_extension_dir()
             assert result == "py311_cu121"
@@ -272,7 +276,7 @@ class TestDetectPytorchExtensionDirNewTorch:
 
         with (
             patch(f"{_MODULE}.torch.version", mock_version),
-            patch(f"{_MODULE}.is_package_lower_or_equal", return_value=False),
+            patch(f"{_MODULE}.is_package_lower_or_equal", side_effect=_torch_2_11_to_2_14),
         ):
             result = detect_pytorch_extension_dir()
             assert result == "py311_cpu"
@@ -286,7 +290,7 @@ class TestDetectPytorchExtensionDirNewTorch:
 
         with (
             patch(f"{_MODULE}.torch.version", mock_version),
-            patch(f"{_MODULE}.is_package_lower_or_equal", return_value=False),
+            patch(f"{_MODULE}.is_package_lower_or_equal", side_effect=_torch_2_11_to_2_14),
         ):
             result = detect_pytorch_extension_dir()
             assert result == "py311_rocm63"
@@ -301,7 +305,39 @@ class TestDetectPytorchExtensionDirNewTorch:
 
         with (
             patch(f"{_MODULE}.torch.version", mock_version),
-            patch(f"{_MODULE}.is_package_lower_or_equal", return_value=False),
+            patch(f"{_MODULE}.is_package_lower_or_equal", side_effect=_torch_2_11_to_2_14),
         ):
             result = detect_pytorch_extension_dir()
             assert result == "py311_cpu"
+
+
+class TestDetectPytorchExtensionDirTorch215:
+    """Tests for torch >= 2.15 behavior (rocm{rocm_version}_hip{hip_version} naming)."""
+
+    def _detect(self, cuda, hip, rocm):
+        mock_version = MagicMock()
+        mock_version.cuda = cuda
+        mock_version.hip = hip
+        mock_version.rocm = rocm
+
+        with (
+            patch(f"{_MODULE}.torch.version", mock_version),
+            patch(f"{_MODULE}.is_package_lower_or_equal", return_value=False),
+        ):
+            return detect_pytorch_extension_dir()
+
+    def test_rocm_and_hip_versions(self, monkeypatch):
+        monkeypatch.setattr(sys, "version_info", MockVersionInfo(major=3, minor=13))
+        assert self._detect(cuda=None, hip="7.14.60850", rocm="7.14.1") == "py313_rocm7141_hip71460850"
+
+    def test_git_sha_suffixes_are_stripped(self, monkeypatch):
+        monkeypatch.setattr(sys, "version_info", MockVersionInfo(major=3, minor=13))
+        assert self._detect(cuda=None, hip="7.2.53211-e4a3f2b1", rocm="7.2.0-abcdef") == "py313_rocm720_hip7253211"
+
+    def test_without_rocm_version(self, monkeypatch):
+        monkeypatch.setattr(sys, "version_info", MockVersionInfo(major=3, minor=13))
+        assert self._detect(cuda=None, hip="7.14.60850-abc123", rocm=None) == "py313_rocm71460850"
+
+    def test_cuda_unchanged(self, monkeypatch):
+        monkeypatch.setattr(sys, "version_info", MockVersionInfo(major=3, minor=13))
+        assert self._detect(cuda="13.2", hip=None, rocm=None) == "py313_cu132"

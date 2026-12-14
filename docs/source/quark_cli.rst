@@ -5,7 +5,7 @@ Quark Command Line Interface (CLI)
 
 The Quark command-line interface (CLI) provides tools for interacting with the Quark framework.
 
-``quark-cli eval`` evaluates models on benchmarks with Quark Eval, an experimental feature; see :doc:`eval/index`.
+``quark-cli eval`` evaluates models on benchmarks with Quark Eval; see :doc:`eval/index`.
 
 Recipes
 -------
@@ -39,7 +39,7 @@ with ``3`` and the closest supported combinations:
 
 .. code-block:: bash
 
-   quark-cli torch-llm-ptq llama --quant-scheme nvfp4 --algo awq --check
+   quark-cli torch-llm-ptq llama --quant-scheme int8 --algo awq --check
 
 A combination that is not in the list is refused the same way when you run it, before anything is
 downloaded or installed.
@@ -122,38 +122,6 @@ a subcommand (``quark-cli torch-llm-ptq --model_dir ...``) keep their own text o
 What the recipe prints goes to the terminal (stdout in text mode, stderr with ``--format json``).
 From the Python API, which prints nothing, it goes to ``output.log`` in the run directory.
 
-From Python
-^^^^^^^^^^^
-
-Everything a recipe command does is a call of :py:mod:`quark.experimental.cli.api`: flags are keyword
-arguments named after the recipe's fields (``--quant-scheme`` is ``quant_scheme=``, a list flag takes a
-list), answers are objects, and errors are exceptions with the exit code the command would give
-(:doc:`CLI APIs <autoapi/cli_apis>`).
-
-.. code-block:: python
-
-   from quark.experimental.cli import api as qcli
-   from quark.experimental.cli.core.errors import UnsupportedError
-
-   qcli.check("torch-llm-ptq", "llama", quant_scheme="int4_wo_128", algo=["rotation", "gptq"]).ok  # --check: True
-
-   plan = qcli.plan(                     # --dry-run: validates, installs and runs nothing
-       "torch-llm-ptq",
-       "llama",
-       environment="current",            # this interpreter, as --no-venv; the default is the recipe's own
-       model_dir="meta-llama/Llama-3.2-1B",
-       output_dir="llama-w4",
-       quant_scheme="int4_wo_128",
-       algo=["rotation", "gptq"],
-       num_calib_data=128,
-   )
-   result = qcli.run(plan)               # the managed environment needs yes=True to be built
-   print(result.status, result.metrics["perplexity"], result.artifacts["model"], result.run_dir)
-
-``plan()`` raises ``UnsupportedError`` (exit code ``3``) for a combination outside the supported ones
-and ``ValidationError`` (``2``) for an invalid value, before anything runs; a recipe that fails while
-running returns a result whose ``status`` is ``failed``, with ``result.error``.
-
 Agent skills
 ^^^^^^^^^^^^
 
@@ -227,18 +195,11 @@ Supported combinations (``--list-supported``):
 
 .. quark-cli-support:: torch-llm-ptq llama
 
-They are every combination the previous ``torch-llm-ptq`` command ran on a Llama checkpoint: each
-one runs and gives the previous command's perplexity on ``JackFram/llama-68m``, and one of each family
-was measured on ``unsloth/Llama-3.2-1B``. ``--help`` also offers schemes and algorithms that are in
-none of them, because they fail with the previous command as well: ``bf16``, ``bfp16``,
-``amdfp4_global16``, ``amdfp4_global32`` and the ``gguf_*`` schemes (their weights cannot be exported as
-safetensors; use the GGUF flow). ``autoround`` is not in them yet either: it runs with the per-group
-``int4``/``uint4`` and MXFP4 schemes, and refuses the others.
+The hidden size of ``arnir0/Tiny-LLM`` (192) is not a multiple of 128, so the group-128 schemes ran
+on ``TinyLlama/TinyLlama-1.1B-Chat-v1.0``.
 
 * A checkpoint whose ``model_type`` is not ``llama`` is refused with exit code ``3``, before the
   environment is built when its ``config.json`` can be read.
-* MXFP4 schemes with AutoSmoothQuant need a ``float16`` or ``bfloat16`` checkpoint: the MXFP4 kernel
-  refuses ``float32`` inputs.
 * AWQ and GPTQ pass every calibration sample through a layer at once: with the default 512 samples
   of 512 tokens, AWQ runs out of memory on an 80 GB GPU even for a 1B model. Give them fewer
   samples, for example ``--num-calib-data 128``.

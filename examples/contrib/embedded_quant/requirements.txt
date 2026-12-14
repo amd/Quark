@@ -1,0 +1,5 @@
+Pillow>=10.0.0
+# ── Image preprocessing ────────────────────────────────────────────────────────
+# timm: model export and calibration data preprocessing for timm models.
+# Pillow: loading real calibration images from disk.
+timm>=1.0.0

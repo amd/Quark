@@ -27,7 +27,7 @@ void LaunchBFPCPUKernel(
   int rounding_mode, int use_compiler_version_cpu_kernel
 );
 
-void Float2BFloat(float* input, int n);
+void Float2BFloat(float* input, int n, int rounding_mode);
 
 void LaunchBFPPrimeCPUKernel(
   const float* input, float* output, int n, const int bit_width,

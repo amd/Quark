@@ -12,6 +12,7 @@ from quark.common.data_type import (
     BaseBFP16,
     BaseDataType,
     BaseFloat16,
+    BaseFP8_E4M3,
     BaseInt8,
     BaseInt16,
     BaseInt32,
@@ -169,6 +170,21 @@ class MXInt8(BaseMXInt8):
     map_onnx_format = ExtendedQuantType.QMX
 
 
+class FP8E4M3FN(BaseFP8_E4M3):
+    """8-bit floating point E4M3FN quark onnx quantization data type.
+
+    This is standard FP8, quantized through the ai.onnx QuantizeLinear/DequantizeLinear
+    operators at opset 21 or above. It is a different format from ``MXFP8E4M3``, which is
+    microscaling FP8 and runs through the ``MXQuantizeDequantize`` custom operator.
+
+    ``map_onnx_format`` points at ONNX Runtime's ``QuantType`` rather than Quark's
+    ``ExtendedQuantType``, which has no FP8 member.
+    """
+
+    onnx_proto_dtype = TensorProto.FLOAT8E4M3FN
+    map_onnx_format = QuantType.QFLOAT8E4M3FN
+
+
 dt_name_map = {
     Int8: "Int8",
     UInt8: "UInt8",
@@ -188,6 +204,7 @@ dt_name_map = {
     MXFP8E5M2: "MXFP8E5M2",
     MXFP8E4M3: "MXFP8E4M3",
     MXInt8: "MXInt8",
+    FP8E4M3FN: "FP8E4M3FN",
 }
 
 name_dt_map = {}

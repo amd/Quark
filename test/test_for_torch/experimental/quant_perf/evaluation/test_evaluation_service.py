@@ -17,6 +17,15 @@ from quark.experimental.torch.quant_perf.evaluation import service as service_mo
 from quark.experimental.torch.quant_perf.session.spec import EvalProfile, Spec
 
 
+@pytest.fixture(autouse=True)
+def prepared_context(monkeypatch):
+    from unittest.mock import Mock
+
+    prepare = Mock(side_effect=lambda model, profile, **kwargs: profile)
+    monkeypatch.setattr(service_module, "prepare_eval_context", prepare)
+    return prepare
+
+
 def _spec(tmp_path: Path) -> Spec:
     return Spec(
         model_dir="/models/quant",
@@ -38,7 +47,7 @@ def _spec(tmp_path: Path) -> Spec:
             enable_thinking=None,
             detection_reason="chat_template",
             schema_version=2,
-            policy_version="quark-quant-perf-gsm8k-profile-v2",
+            policy_version="quark-quant-perf-gsm8k-profile-v3",
             task="gsm8k",
             num_fewshot=5,
             prompting_strategy="cot",
@@ -48,7 +57,7 @@ def _spec(tmp_path: Path) -> Spec:
     )
 
 
-def test_evaluation_service_runs_managed_gate_and_writes_reports(tmp_path):
+def test_evaluation_service_runs_managed_gate_and_writes_reports(tmp_path, prepared_context):
     with patch(
         "quark.experimental.torch.quant_perf.evaluation.gsm8k.gsm8k_eval_offline",
         side_effect=[0.80, 0.78],
@@ -59,6 +68,7 @@ def test_evaluation_service_runs_managed_gate_and_writes_reports(tmp_path):
         )
 
     assert result["status"] == "success"
+    prepared_context.assert_called_once()
     assert result["baseline"] == 0.80
     assert result["quantized"] == 0.78
     assert result["gap"] == pytest.approx(0.025)
@@ -69,6 +79,29 @@ def test_evaluation_service_runs_managed_gate_and_writes_reports(tmp_path):
     report = json.loads((tmp_path / "reports" / "eval.json").read_text())
     assert report["accuracy"]["quantized"] == 0.78
     assert (tmp_path / "reports" / "eval.md").is_file()
+
+
+def test_evaluation_service_refreshes_old_managed_protocol(tmp_path, prepared_context, monkeypatch):
+    current = _spec(tmp_path)
+    refreshed = current.eval_profile
+    old = replace(current, eval_profile=replace(refreshed, policy_version="quark-quant-perf-gsm8k-profile-v2"))
+    monkeypatch.setattr(service_module, "resolve_eval_profile", lambda *args, **kwargs: refreshed)
+    with patch("quark.experimental.torch.quant_perf.evaluation.gsm8k.gsm8k_eval_offline", return_value=0.8):
+        service_module.EvaluationService().run(old, "/models/quant")
+    assert prepared_context.call_args.args[1].policy_version == refreshed.policy_version
+
+
+def test_runtime_fingerprints_read_the_evaluation_environment(tmp_path):
+    spec = _spec(tmp_path)
+    metadata = tmp_path / "vllm-0.0.dist-info" / "METADATA"
+    metadata.parent.mkdir()
+    spec.runtime.runtime_env = {"PYTHONPATH": str(tmp_path)}
+    metadata.write_text("Name: vllm\nVersion: 0.0.first\n")
+    before = service_module._runtime_fingerprints(spec, "/models/quant")
+    metadata.write_text("Name: vllm\nVersion: 0.0.second\n")
+    after = service_module._runtime_fingerprints(spec, "/models/quant")
+    assert before[0] != after[0]
+    assert before[1] != after[1]
 
 
 def test_evaluation_service_reuses_matching_baseline_on_resume(tmp_path):
@@ -178,6 +211,7 @@ def test_evaluation_service_resolves_cli_profile_overrides(
                     "prompting_strategy": "cot",
                     "enable_thinking": False,
                     "max_gen_toks": 768,
+                    "max_model_len": None,
                 },
                 "artifact_dir": tmp_path / "evaluation" / "profile",
             },

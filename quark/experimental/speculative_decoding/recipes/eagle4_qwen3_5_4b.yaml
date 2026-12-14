@@ -1,0 +1,67 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
+# EAGLE-4 quick start: stage-1 (dense draft) training for Qwen3.5-4B through the TorchSpec backend, on a 20,000-prompt set.
+#
+# This trains and exports the draft only. EAGLE-4's second stage (the low-rank candidate head, trained by the standalone
+# tools described in the profile README) and serving (the EAGLE-4 harness) are not part of this recipe, and there is
+# no serving benchmark, because vLLM's `eagle3` method cannot load an EAGLE-4 draft.
+#
+# The profile pins its own TorchSpec revision, so it needs its own cache directory. Prepare it once with:
+#   python3 -m quark.experimental.speculative_decoding.setup --base_model Qwen/Qwen3.5-4B \
+#       --runner-profile qwen3_5_4b_quick_start
+# then run:
+#   python3 -m quark.experimental.speculative_decoding.run --config recipes/eagle4_qwen3_5_4b.yaml
+
+method: eagle4
+
+execution:
+  backend: torchspec
+  runner_profile: qwen3_5_4b_quick_start
+  profile: full
+  image: quark-specdec-rocm:latest
+
+model:
+  target_model_path: Qwen/Qwen3.5-4B
+  trust_remote_code: true
+
+# The draft architecture, auxiliary layers and sliding window come from the profile's shipped draft config
+# (an EAGLE-4 draft is not derivable from the target), so the architecture settings are not repeated here.
+eagle:
+  ttt_length: 7
+
+data:
+  auto_generate: true
+  prompt_dataset: allenai/tulu-3-sft-mixture
+  num_prompts: 20000
+  eval_size: 256
+  # Room for the reasoning block: a sample is its prompt plus this many tokens, inside max_seq_length.
+  generation_max_tokens: 6144
+  quick_num_prompts: 2000
+  quick_eval_size: 64
+  max_seq_length: 8192
+
+# Optional EAGLE-4 stage 2: after the stage-1 export, train the low-rank candidate head on top of it and export the
+# result next to the dense draft as release/draft_hf_stage2. Opt-in because it adds time on four GPUs and
+# about 125 GB of cached target hidden states (cache_rows rows of stage-1 training data, about 30 MB each; estimated
+# from the 27B profile, not measured).
+candidate_head:
+  enabled: false
+  rank: 128
+  num_candidates: 128
+  cache_rows: 4096
+  epochs: 3
+  learning_rate: 1.0e-3
+
+training:
+  extraction: streaming
+  cold_start: true
+  learning_rate: 1.0e-4
+  lr_schedule: cosine
+  warmup_ratio: 0.015
+  num_epochs: 2
+  quick_num_epochs: 1
+  micro_batch_size: 1
+  draft_accumulation_steps: 8
+  train_backend: torchspec
+  output_dir: ckpts/qwen3-5-4b-eagle4

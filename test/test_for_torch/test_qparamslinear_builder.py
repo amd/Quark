@@ -542,3 +542,44 @@ def test_extract_weight_tensors_routes_packed_branch():
     weight, scale, _ = PreserveBuilder._extract_weight_tensors(source, config, reorder=False)
     assert weight.shape == (in_features, out_features // 8)
     assert scale.shape == (in_features // group_size, out_features)
+
+
+def test_preserve_builder_keeps_ue8m0_scale_bytes_of_mxfp8_linear():
+    """An MXFP8 FP8Linear (UE8M0 scale bytes) is preserved with its bytes, not their integer values as floats."""
+    torch.manual_seed(0)
+    source = FP8Linear(in_features=64, out_features=16, bias=False)
+    weight = (torch.randn(16, 64) * 8).to(torch.float8_e4m3fn)
+    source.weight = nn.Parameter(weight, requires_grad=False)
+    scale_bytes = torch.randint(118, 125, (16, 2), dtype=torch.uint8)
+    source.weight_scale_inv = nn.Parameter(scale_bytes.clone(), requires_grad=False)
+    source.block_size = [1, 32]
+    source.activation_scheme = "dynamic"
+
+    preserved = QParamsLinear.from_module(linear=source, custom_mode="quark", pack_method="reorder")
+
+    assert preserved.weight_quantizer.qspec.scale_format == "e8m0"
+    assert preserved.weight_quantizer.scale.dtype == torch.uint8
+    assert torch.equal(preserved.weight_quantizer.scale.cpu(), scale_bytes)
+    scale, _ = preserved.weight_quantizer.unpack_params()
+    assert torch.equal(scale.cpu(), torch.exp2(scale_bytes.to(torch.float32) - 127))
+
+    reference_weight = weight.to(torch.float32) * torch.exp2(scale_bytes.to(torch.float32) - 127).repeat_interleave(
+        32, dim=1
+    )
+    inputs = torch.randn(4, 64)
+    expected = inputs @ reference_weight.t()
+    out = preserved(inputs.to(preserved.weight.device)).float().cpu()
+    # Only the MXFP8 input quantization differs from the reference.
+    assert ((out - expected).norm() / expected.norm()).item() < 0.1
+
+
+def test_preserve_builder_rejects_mismatched_scale_formats():
+    float_spec = QLayerConfig(weight=FP8_PER_TENSOR_SPEC)
+    source = FP8Linear(in_features=8, out_features=8, bias=False)
+    source.weight = nn.Parameter(torch.zeros(8, 8).to(torch.float8_e4m3fn), requires_grad=False)
+    source.weight_scale_inv = nn.Parameter(torch.full((1,), 120, dtype=torch.uint8), requires_grad=False)
+    with (
+        patch.object(_builder_module, "convert_prequantized_module_to_quark_config", return_value=float_spec),
+        pytest.raises(ValueError, match="scale_format='e8m0'"),
+    ):
+        QParamsLinear.from_module(linear=source, custom_mode="quark", pack_method="reorder")

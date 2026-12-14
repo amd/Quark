@@ -41,6 +41,7 @@ from quark.common.torch_cpp_ext import (
     load_or_jit_stable_abi,
     set_rocm_user_architecture,
 )
+from quark.common.torch_windows_rocm_jit import WindowsRocmJitEnvironment
 from quark.common.utils.log import ScreenLogger
 from quark.common.utils.torch_utils import torch_supports_stable_abi
 
@@ -74,7 +75,7 @@ def compile_kernel_legacy(
             extra_cflags.append("-DUSE_CUDA")
             extra_cuda_cflags.append("-DUSE_CUDA")
 
-        with set_rocm_user_architecture():
+        with set_rocm_user_architecture(), WindowsRocmJitEnvironment(sdk_clang_cl=True):
             build_arch = ""
             if torch.version.hip is not None:
                 if os.environ.get("PYTORCH_ROCM_ARCH", None) is not None:
@@ -94,7 +95,7 @@ def compile_kernel_legacy(
                 sources=sources,
                 build_directory=compile_dir,
                 extra_cuda_cflags=extra_cuda_cflags,
-                extra_cflags=extra_cflags,
+                extra_cflags=WindowsRocmJitEnvironment.host_flags(extra_cflags),
                 extra_include_paths=torch_include_paths(),
                 verbose=verbose_flag,
             )

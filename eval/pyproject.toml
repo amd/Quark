@@ -1,0 +1,199 @@
+[build-system]
+requires = ["hatchling", "hatch-vcs"]
+build-backend = "hatchling.build"
+
+[project]
+name = "quark-eval"
+dynamic = ["version"]
+description = "Quark-branded, vendor-neutral evaluation broker that dispatches benchmark requests to pluggable evaluation backends (lm-eval-harness, NeMo Evaluator)."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [{ name = "AMD Quark" }]
+keywords = ["evaluation", "benchmarks", "llm", "lm-eval", "nemo", "broker"]
+dependencies = [
+    "click>=8.0",
+    "pyyaml>=6.0",
+    "pydantic>=2.7",  # use_attribute_docstrings
+    "tomli>=1.1; python_version < '3.11'",  # reads backend uv.lock files
+    "uv>=0.12",   # builds each backend's own venv; no separate install needed
+]
+
+[project.optional-dependencies]
+dev = [
+    # Exact pins for the checkers: pre-commit runs them from this environment (see
+    # .pre-commit-config.yaml), so these lines are the only place their versions live.
+    "pytest>=7.0",
+    "pre-commit>=3.0",
+    "ruff==0.12.12",
+    "mypy==2.4.0",
+    "types-PyYAML==6.0.12.20260906",
+    "pymarkdownlnt==0.9.41",
+]
+
+[project.scripts]
+quark-eval = "quark_eval.cli:cli"
+
+# Version is derived from the latest git tag (hatch-vcs → setuptools-scm), never written into a
+# source file. The release workflow only pushes a `vX.Y.Z` tag — it never commits to main — so the
+# build works with branch protection / a merge queue. A clean checkout at tag vX.Y.Z builds X.Y.Z;
+# commits past the tag build a PEP 440 dev version. Override with SETUPTOOLS_SCM_PRETEND_VERSION
+# (the nightly job does this to stamp a dated `.devYYYYMMDD` wheel).
+[tool.hatch.version]
+source = "vcs"
+# Limit `git describe` to release tags `vX.Y.Z` and exclude the immutable `nightly-*` tags the
+# nightly workflow pushes — otherwise, once any nightly tag exists, git describe picks the closest
+# one (an already-.dev version setuptools-scm can't bump, which hard-fails a plain `pip install .`).
+raw-options = { git_describe_command = "git describe --dirty --tags --long --match v[0-9]* --exclude nightly-*" }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/quark_eval"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["B", "C", "E", "F", "G", "I", "SIM", "UP", "W"]
+# Stricter than the quark monorepo: the full rule set with NO ignores and no relaxed
+# thresholds. Issues are fixed, not muted. (ruff-format keeps lines within line-length.)
+ignore = []
+
+[tool.mypy]
+files = ["src"]
+strict = true
+plugins = ["pydantic.mypy"]
+
+# lm-eval's venv has onnxruntime and, on ROCm, quark-hip-ep (backends/lmeval/scripts/onnx_launch.py runs
+# in it); quark-eval's own does not.
+[[tool.mypy.overrides]]
+module = ["onnxruntime", "quark_hip_ep", "quark_hip_ep.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["--strict-markers", "--strict-config", "-ra"]
+markers = ["e2e: real end-to-end runs of every backend (tests/e2e; needs QUARK_EVAL_E2E_MODEL)"]
+
+# Markdown lint (pymarkdown, the Python port of markdownlint's rules), run by pre-commit.
+[tool.pymarkdown]
+plugins.md013.enabled = false              # line length
+plugins.md024.siblings_only = true         # duplicate headings allowed unless siblings
+plugins.md026.punctuation = ".,;:!"        # no trailing punctuation in headings
+plugins.md029.style = "ordered"            # ordered list numbering
+plugins.md033.enabled = false              # inline HTML allowed
+plugins.md034.enabled = false              # bare URLs allowed
+plugins.md041.enabled = false              # first line need not be a top-level heading
+extensions.front-matter.enabled = true     # agent skills (skills/) start with YAML front matter
+
+# git-cliff: the release workflow (.github/workflows/release.yml) renders the commit range since the
+# last tag into Markdown grouped by Conventional-Commit type; scripts/ai_highlights.py optionally
+# prepends an AI "Highlights" block. git-cliff is a static binary fetched in CI, never a runtime
+# dependency. Section order borrows PyTorch's release notes: Breaking Changes, then Deprecations, then
+# the change groups, then Community Contributions. Commit conventions: CONTRIBUTING "Releases & versioning".
+[tool.git-cliff.changelog]
+# Rendered notes body (no file header/footer — the workflow composes the final release notes).
+#
+# Within each type group, commits carrying a Conventional-Commit SCOPE (`feat(cli): …`) are nested
+# under a `#### Scope` sub-header (PyTorch-style); unscoped commits list flat under the group. Scope
+# labels are title-cased, with a few acronyms fixed up (cli -> CLI, api -> API, …).
+header = ""
+body = """
+{% set repo_url = get_env(name="REPO_URL", default="") -%}
+{% set breaking = commits | filter(attribute="breaking", value=true) -%}
+{% if breaking | length > 0 %}
+### Breaking Changes
+{% for commit in breaking %}
+- {{ commit.message | split(pat="\n") | first | trim }}{% if repo_url %} ([{{ commit.id | truncate(length=7, end="") }}]({{ repo_url }}/commit/{{ commit.id }})){% endif %}{% if commit.author.name %} — {{ commit.author.name }}{% endif %}
+{% for f in commit.footers %}{% if f.token == "Before" %}
+  _Before:_
+  ```
+  {{ f.value }}
+  ```
+{% endif %}{% if f.token == "After" %}
+  _After:_
+  ```
+  {{ f.value }}
+  ```
+{% endif %}{% endfor %}
+{% endfor %}
+{% endif -%}
+{% for group, commits in commits | group_by(attribute="group") %}
+### {{ group | split(pat="|") | last }}
+{% for scope, sc in commits | filter(attribute="scope") | group_by(attribute="scope") %}
+#### {{ scope | title | replace(from="Cli", to="CLI") | replace(from="Api", to="API") | replace(from="Toml", to="TOML") | replace(from="Ci", to="CI") | replace(from="Yaml", to="YAML") }}
+{% for commit in sc %}
+- {{ commit.message | split(pat="\n") | first | trim }}{% if repo_url %} ([{{ commit.id | truncate(length=7, end="") }}]({{ repo_url }}/commit/{{ commit.id }})){% endif %}{% if commit.author.name %} — {{ commit.author.name }}{% endif %}
+{% endfor %}
+{% endfor %}
+{% for commit in commits %}{% if not commit.scope %}
+- {{ commit.message | split(pat="\n") | first | trim }}{% if repo_url %} ([{{ commit.id | truncate(length=7, end="") }}]({{ repo_url }}/commit/{{ commit.id }})){% endif %}{% if commit.author.name %} — {{ commit.author.name }}{% endif %}
+{% endif %}{% endfor %}
+{% endfor %}
+"""
+trim = true
+# The "Full Changelog" compare link + commit count is appended by the release workflow (it has the
+# tags + count in hand), NOT here — git-cliff's footer template context doesn't expose the commit
+# list, so computing it in the workflow shell is simpler and avoids a render error.
+footer = ""
+# Turn a `(#51)` PR reference in a rendered entry into a Markdown link. Runs on the FINAL rendered
+# output (so `$1` = the PR number). The repo base is a literal `__REPO__` placeholder here because
+# the postprocessor can't read env vars; the release workflow seds `__REPO__` to the real repo URL.
+# Inline: git-cliff ignores a [[tool.git-cliff.changelog.postprocessors]] table in pyproject.toml.
+postprocessors = [{ pattern = '\(#(\d+)\)', replace = '([#$1](__REPO__/pull/$1))' }]
+
+[tool.git-cliff.git]
+conventional_commits = true
+# Keep non-conventional commits — don't drop them; bucket them under "Other" so nothing silently
+# vanishes from the notes. (The commit-lint gate keeps new history conventional, but be defensive.)
+filter_unconventional = false
+split_commits = false
+# Map commit subjects to sections. First match wins. Two tiers:
+#   1. Conventional-Commit PREFIXES (feat:/fix:/…) — highest confidence.
+#   2. KEYWORD fallbacks (case-insensitive) for any non-conforming subject, so it still lands
+#      somewhere sensible instead of all piling into "Other".
+# Group names are prefixed with a hidden sort index ("<N>|Name"); the changelog template strips the
+# "<N>|" so only the name shows, while git-cliff orders sections by it. Breaking commits are ALSO
+# rendered in a dedicated "Breaking Changes" section at the top (template filters on
+# commit.breaking), so they appear both there and under their type group.
+commit_parsers = [
+    # release bot's own commits — never in the notes
+    { message = "^chore\\(release\\)", skip = true },
+    { message = "^Revert ", skip = true },
+
+    # community contributions — grouped LAST (highest sort index), omitted when none exist. Keyed
+    # off the `contrib:` prefix (a maintainer tags externally-contributed work with it).
+    { message = "^contrib", group = "50|Community Contributions" },
+
+    # deprecations — their own section (PyTorch-style), before the normal change groups. A commit
+    # announces a deprecation via a `deprecate:`/`deprecation:` type OR a `DEPRECATED:` footer.
+    { message = "^deprecat", group = "0|Deprecations" },
+    { footer = "^DEPRECATED:", group = "0|Deprecations" },
+
+    # tier 1 — conventional prefixes
+    { message = "^feat", group = "1|Features" },
+    { message = "^fix", group = "2|Bug Fixes" },
+    { message = "^perf", group = "3|Performance" },
+    { message = "^refactor", group = "4|Refactor" },
+    { message = "^docs", group = "5|Documentation" },
+    { message = "^test", group = "6|Testing" },
+    { message = "^ci|^build", group = "7|CI & Build" },
+    { message = "^chore", group = "8|Chores" },
+    { message = "^revert", group = "9|Reverts" },
+
+    # tier 2 — keyword fallbacks for non-conventional subjects (case-insensitive).
+    { message = "(?i)^(add|support|introduce|implement|enable|allow)", group = "1|Features" },
+    { message = "(?i)^(fix|resolve|correct|stop |prevent|avoid|repair)", group = "2|Bug Fixes" },
+    { message = "(?i)^(refactor|rework|reorder|rename|restructure|simplify)", group = "4|Refactor" },
+    { message = "(?i)^(doc|readme|document|clarify)", group = "5|Documentation" },
+    { message = "(?i)^(test|cover)", group = "6|Testing" },
+    { message = "(?i)^ci\\b|^ci:", group = "7|CI & Build" },
+
+    # everything else
+    { message = ".*", group = "99|Other" },
+]
+protect_breaking_commits = true
+filter_commits = false
+tag_pattern = "v[0-9]*"
+topo_order = false
+sort_commits = "newest"

@@ -360,7 +360,8 @@ def test_fp8_kv_cache_import(kv_cache_group: list[str], kv_cache_post_rope: bool
                     pack_method="reorder",
                 )
 
-                ref_outputs = quant_model(INPUT_IDS).to_tuple()
+                with PatchEverywhere("get_scaled_mm_fp8_format", lambda _device: None, module_name_prefix="quark"):
+                    ref_outputs = quant_model(INPUT_IDS).to_tuple()
 
                 original_model = get_multi_device_model()
 
@@ -369,7 +370,7 @@ def test_fp8_kv_cache_import(kv_cache_group: list[str], kv_cache_post_rope: bool
                 q_model = import_model_from_safetensors(original_model, model_dir=tmpdir, multi_device=True)
 
                 # scaled_mm has exclusive tests, only naive mode is tested here.
-                with PatchEverywhere("SCALED_MM_AVAILABLE_DEV", None, module_name_prefix="quark"):
+                with PatchEverywhere("get_scaled_mm_fp8_format", lambda _device: None, module_name_prefix="quark"):
                     outputs = q_model(INPUT_IDS).to_tuple()
 
                     for ref_output, output in zip(ref_outputs[0], outputs[0], strict=False):

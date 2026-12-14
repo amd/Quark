@@ -64,12 +64,18 @@ else
   # Both names arrive as argv rather than being interpolated into the source:
   # a repository id carrying a quote would otherwise close the string literal
   # and run whatever follows it inside the container.
-  docker run --rm -v "$MODELS":/models -e HF_HUB_DISABLE_XET=1 --entrypoint python3 "$IMG" -c \
-    "import sys; from huggingface_hub import snapshot_download; snapshot_download(sys.argv[1], local_dir='/models/' + sys.argv[2], ignore_patterns=['*.pth','original/*','*.gguf'])" \
-    "$BASE_MODEL" "$MODEL_NAME"
+  docker run --rm -v "$MODELS":"$MODELS" -e HF_HUB_DISABLE_XET=1 --entrypoint python3 "$IMG" -c \
+    "import os, sys; from huggingface_hub import snapshot_download; snapshot_download(sys.argv[1], local_dir=os.path.join(sys.argv[3], sys.argv[2]), ignore_patterns=['*.pth','original/*','*.gguf'])" \
+    "$BASE_MODEL" "$MODEL_NAME" "$MODELS"
 fi
 
 echo
 info "Setup complete. BASE_MODEL=$BASE_MODEL IMG=$IMG CACHE_DIR=$CACHE_DIR"
 info "Next (pass the same --base_model you used here):"
-echo "    python3 -m quark.experimental.speculative_decoding.run --base_model $BASE_MODEL"
+if [ "$RUNNER_PROFILE" = "qwen3_8_27b_best_recipe" ]; then
+  echo "    python3 -m quark.experimental.speculative_decoding.run --config recipes/eagle4_qwen3_8_27b.yaml"
+elif [ "$RUNNER_PROFILE" = "qwen3_5_4b_quick_start" ]; then
+  echo "    python3 -m quark.experimental.speculative_decoding.run --config recipes/eagle4_qwen3_5_4b.yaml"
+else
+  echo "    python3 -m quark.experimental.speculative_decoding.run --base_model $BASE_MODEL"
+fi

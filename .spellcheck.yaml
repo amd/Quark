@@ -33,7 +33,7 @@
 matrix:
 - name: Markdown
   sources:
-  - ['**/*.md', '!skills/**/*.md']
+  - ['**/*.md', '!skills/**/*.md', '!quark/experimental/torch/quant_perf/skills/fusion/**', '!eval/**', '!build/**']
   expect_match: false
   aspell:
     lang: en
@@ -91,7 +91,7 @@ matrix:
   - pyspelling.filters.url:
 - name: reST
   sources:
-  - ['**/*.rst']
+  - ['**/*.rst', '!eval/**', '!build/**']
   expect_match: false
   aspell:
     lang: en

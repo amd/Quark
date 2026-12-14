@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from quark.experimental.torch.quant_perf.perfopt.guardrails import geak_execution_skip_reason
-from quark.experimental.torch.quant_perf.perfopt.workload_contract import WorkloadContract
+from quark.experimental.torch.quant_perf.perfopt.workload_contract import ServingWorkload, WorkloadContract
 
 
 def run_geak(
@@ -36,6 +36,7 @@ def run_geak(
     knowledge_ids: list[str] | None = None,
     budget: int = 3,
     timeout_s: float = 5400.0,
+    serving: ServingWorkload | None = None,
 ) -> dict[str, Any]:
     """Optimize ONE kernel via GEAK's single-kernel `kernel_workflow`.
 
@@ -48,7 +49,7 @@ def run_geak(
     driver runs the acceptance chain to completion or salvages the best
     verified patch when the timeout expires.
     """
-    from quark.experimental.torch.quant_perf.perfopt.kernel_workflow import gen_workload_spec, run_kernel_workflow
+    from quark.experimental.torch.quant_perf.perfopt.kernel_workflow import run_kernel_workflow
 
     skip_reason = geak_execution_skip_reason(kernel_name, str((source_binding or {}).get("source_symbol") or ""))
     if skip_reason:
@@ -59,6 +60,67 @@ def run_geak(
             "error": skip_reason,
         }
 
+    workload_contract = prepare_kernel_task(run_dir, session_dir, kernel_name, source_binding, serving=serving)
+    effective_task = task + (workload_contract.prompt_suffix() if workload_contract is not None else "")
+
+    workspace_dir = geak_workspace_dir(kernel_file, source_binding)
+
+    from quark.experimental.torch.quant_perf.llm.usage import Invocation
+    from quark.experimental.torch.quant_perf.llm.usage_adapters import GEAK_ADAPTER
+
+    usage = Invocation(
+        session_dir,
+        stage="perfopt",
+        call_type="kernel_optimization",
+        source="geak",
+        model=model or "claude-opus-5-5",
+        adapter=GEAK_ADAPTER,
+    )
+    try:
+        result = run_kernel_workflow(
+            kernel_path=workspace_dir,
+            task=effective_task,
+            gpu_id=gpu_id,
+            run_dir=run_dir,
+            workload_contract=workload_contract,
+            source_repo=str((source_binding or {}).get("source_repo") or ""),
+            budget=budget,
+            model=model or "claude-opus-5-5",
+            hard_timeout_s=timeout_s,
+            usage=usage,
+        )
+    finally:
+        # finish is idempotent: preserve the workflow receipt, or record that it never sent a request.
+        usage.finish("not_sent", complete=True)
+    result = {**result, "workspace_dir": workspace_dir}
+    if session_dir:
+        from quark.experimental.torch.quant_perf.llm.audit import append_llm_call
+
+        append_llm_call(
+            session_dir,
+            call_type="kernel_optimization",
+            invocation_id=usage.invocation_id,
+            model=model or "claude-opus-5-5",
+            round_id=0,
+            prompt=effective_task,
+            output=json.dumps(result, sort_keys=True, default=str),
+            outcome=str(result.get("watchdog_status") or ("verified" if result.get("best_patch") else "no_patch")),
+            knowledge_ids=knowledge_ids,
+        )
+    return result
+
+
+def prepare_kernel_task(
+    run_dir: str,
+    session_dir: str,
+    kernel_name: str,
+    source_binding: dict[str, Any] | None,
+    *,
+    serving: ServingWorkload | None = None,
+) -> WorkloadContract | None:
+    """Record the kernel's source binding and return the workload its optimizer must benchmark."""
+    from quark.experimental.torch.quant_perf.perfopt.kernel_workflow import gen_workload_spec
+
     if source_binding:
         binding_path = Path(run_dir) / "source_binding.json"
         binding_path.parent.mkdir(parents=True, exist_ok=True)
@@ -68,7 +130,7 @@ def run_geak(
         )
 
     # Workload spec from this run's collected trace, targeting THIS kernel, so
-    # kernel_workflow benchmarks the exact (shape,dtype) cases it hits.
+    # the optimizer benchmarks the exact (shape,dtype) cases it hits.
     workload_spec_path = ""
     if session_dir and kernel_name:
         out = str(Path(run_dir) / "workload.json")
@@ -78,49 +140,42 @@ def run_geak(
                     str(Path(session_dir) / trace_name),
                     kernel_name,
                     out,
+                    serving=serving,
                 )
                 or ""
             )
             if workload_spec_path:
                 break
 
-    workload_contract = WorkloadContract.from_spec(
+    return WorkloadContract.from_spec(
         workload_spec_path,
         source_binding,
+        serving=serving,
     )
-    effective_task = task + (workload_contract.prompt_suffix() if workload_contract is not None else "")
 
-    # kernel_workflow expects a kernel DIRECTORY (it copies the tree into its
-    # workspace and runs `cd <dir> && git diff`); passing a bare file made the
-    # engineer's cd fail and its git diff capture the WRONG repo. Hand it the
-    # kernel's directory; the task hint + kernel_name focus the specific symbol.
+
+def geak_workspace_dir(kernel_file: str, source_binding: dict[str, Any] | None = None) -> str:
+    """Return the directory kernel_workflow copies as GEAK's workspace.
+
+    kernel_workflow expects a kernel DIRECTORY (it copies the tree into its
+    workspace and runs `cd <dir> && git diff`); passing a bare file made the
+    engineer's cd fail and its git diff capture the WRONG repo. Hand it the
+    kernel's directory; the task hint + kernel_name focus the specific symbol.
+    A launcher elsewhere in the same repo widens it to their common parent, so
+    launch-level fixes (dispatch, grid, scratch buffers) stay reachable; a common
+    parent at the repo root would copy the whole repo and keeps the kernel dir.
+    """
     kernel_dir = os.path.dirname(kernel_file) if os.path.isfile(kernel_file) else kernel_file
-
-    result = run_kernel_workflow(
-        kernel_path=kernel_dir,
-        task=effective_task,
-        gpu_id=gpu_id,
-        run_dir=run_dir,
-        workload_contract=workload_contract,
-        source_repo=str((source_binding or {}).get("source_repo") or ""),
-        budget=budget,
-        model=model or "claude-opus-4-8",
-        hard_timeout_s=timeout_s,
-    )
-    if session_dir:
-        from quark.experimental.torch.quant_perf.llm.audit import append_llm_call
-
-        append_llm_call(
-            session_dir,
-            call_type="kernel_optimization",
-            model=model or "claude-opus-4-8",
-            round_id=0,
-            prompt=effective_task,
-            output=json.dumps(result, sort_keys=True, default=str),
-            outcome=str(result.get("watchdog_status") or ("verified" if result.get("best_patch") else "no_patch")),
-            knowledge_ids=knowledge_ids,
-        )
-    return result
+    binding = source_binding or {}
+    launcher = str(binding.get("launcher_source_file") or "")
+    repo = str(binding.get("source_repo") or "")
+    if not (launcher and repo and os.path.isfile(launcher)):
+        return kernel_dir
+    repo_root = os.path.abspath(repo)
+    common = os.path.commonpath([os.path.abspath(kernel_dir), os.path.dirname(os.path.abspath(launcher))])
+    if common == repo_root or os.path.commonpath([common, repo_root]) != repo_root:
+        return kernel_dir
+    return common
 
 
 def _match_layer_config(

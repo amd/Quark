@@ -5,7 +5,7 @@
 
 import os
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any
 
 import onnx
 from onnxruntime.quantization.onnx_model import ONNXModel
@@ -71,55 +71,15 @@ def run_shapeshifter_stage(model: onnx.ModelProto, passes: dict[str, Any]) -> on
     return onnx_model.model
 
 
-class ShapeShifterPreprocessResult(NamedTuple):
-    """Outcome of the ShapeShifter preprocessing stage.
+def resolve_shapeshifter_spec(extra_options: dict[str, Any]) -> str | None:
+    """Return the ShapeShifter spec ``extra_options`` asks for, or ``None``.
 
-    :param model: the float model after the preprocess passes (unchanged when no
-        ``ShapeShifterYaml`` / ``PreprocessYAML`` spec was given).
-    :param postprocess_passes: the ``postprocess_passes`` group, to be handed to
-        :func:`run_shapeshifter_stage` after the quantized model is produced. Empty
-        when there is no spec or the spec declares no postprocessing.
-    :param include_cle: the possibly-updated ``include_cle`` flag; forced to False
-        when CLE is declared as a ShapeShifter preprocess pass.
-    :param skip_pre_process_graph_optimization: the possibly-updated flag; forced to
-        True whenever a spec is in effect.
-    """
+    Reads ``ShapeShifterYaml``, falling back to the deprecated ``PreprocessYAML``, with a warning
+    for the deprecated key and another when both are given.
 
-    model: onnx.ModelProto
-    postprocess_passes: dict[str, Any]
-    include_cle: bool
-    skip_pre_process_graph_optimization: bool
-
-
-def apply_shapeshifter_preprocess(
-    float_model: onnx.ModelProto,
-    model_input: str | Path | onnx.ModelProto,
-    extra_options: dict[str, Any],
-    *,
-    include_cle: bool,
-    skip_pre_process_graph_optimization: bool,
-    use_external_data_format: bool,
-) -> ShapeShifterPreprocessResult:
-    """Run the ShapeShifter preprocessing stage for ``quantize_static``.
-
-    Resolves the ``ShapeShifterYaml`` extra option (falling back to the deprecated
-    ``PreprocessYAML``), runs the preprocess pass group on ``float_model``, persists
-    the preprocessed float model, and returns the postprocess pass group for the
-    caller to apply after quantization.
-
-    When neither option is set this is a no-op: the inputs are returned unchanged
-    with an empty postprocess group.
-
-    :param float_model: the float model to preprocess.
-    :param model_input: the original ``quantize_static`` input, used to derive the
-        default preprocessed-model path.
     :param extra_options: ``quantize_static`` extra_options dict; read-only here.
-    :param include_cle: the ``include_cle`` flag from ``quantize_static``.
-    :param skip_pre_process_graph_optimization: the ``SkipPreprocess`` derived flag.
-    :param use_external_data_format: whether to save the preprocessed model with
-        external data.
     """
-    shapeshifter_yaml_spec = extra_options.get("ShapeShifterYaml")
+    shapeshifter_yaml_spec: str | None = extra_options.get("ShapeShifterYaml")
     pre_process_yaml_path = extra_options.get("PreprocessYAML")
     if pre_process_yaml_path is not None:
         logger.warning(
@@ -134,57 +94,27 @@ def apply_shapeshifter_preprocess(
             )
         else:
             shapeshifter_yaml_spec = pre_process_yaml_path
+    return shapeshifter_yaml_spec
 
-    if shapeshifter_yaml_spec is None:
-        return ShapeShifterPreprocessResult(
-            model=float_model,
-            postprocess_passes={},
-            include_cle=include_cle,
-            skip_pre_process_graph_optimization=skip_pre_process_graph_optimization,
-        )
 
-    skip_pre_process_graph_optimization = True
+def default_preprocessed_model_path(model_input: str | Path | onnx.ModelProto) -> str:
+    """Where the ShapeShifter-preprocessed float model is saved when the spec names no path.
 
-    (
-        shapeshifter_preprocess_passes,
-        shapeshifter_postprocess_passes,
-        shapeshifter_preprocessed_model_path,
-    ) = load_shapeshifter_pass_groups(shapeshifter_yaml_spec)
+    ``<input_model_name>_preprocessed.onnx`` in the same directory as the input model, or
+    ``model_preprocessed.onnx`` in the working directory for an in-memory input.
+    """
+    if isinstance(model_input, str | Path):
+        input_dir = os.path.dirname(str(model_input))
+        input_stem = os.path.splitext(os.path.basename(str(model_input)))[0]
+    else:
+        input_dir = ""
+        input_stem = "model"
+    return os.path.join(input_dir, f"{input_stem}_preprocessed.onnx")
 
-    # Avoid running CLE twice: when it is declared as a ShapeShifter preprocess pass,
-    # the ShapeShifter YAML is the single source of truth, so the legacy `include_cle`
-    # flag (which defaults to True) is turned off to prevent a second application in
-    # `apply_pre_process`.
-    if "onnx_cross_layer_equalization" in shapeshifter_preprocess_passes and include_cle:
-        logger.warning("CLE is declared in ShapeShifterYaml; ignoring include_cle to avoid running it twice.")
-        include_cle = False
 
-    float_model = run_shapeshifter_stage(float_model, shapeshifter_preprocess_passes)
-
-    # Persist the float model after the preprocess passes have been applied. The
-    # destination is the ShapeShifterYaml ``preprocessed_model_path`` field, or, when
-    # that field is absent, ``<input_model_name>_preprocessed.onnx`` in the same
-    # directory as the input model.
-    if shapeshifter_preprocess_passes:
-        preprocessed_model_path = shapeshifter_preprocessed_model_path
-        if not preprocessed_model_path:
-            if isinstance(model_input, str | Path):
-                input_dir = os.path.dirname(str(model_input))
-                input_stem = os.path.splitext(os.path.basename(str(model_input)))[0]
-            else:
-                input_dir = ""
-                input_stem = "model"
-            preprocessed_model_path = os.path.join(input_dir, f"{input_stem}_preprocessed.onnx")
-        save_onnx_model_with_external_data(
-            float_model,
-            preprocessed_model_path,
-            save_as_external_data=use_external_data_format or model_size_exceeds(float_model),
-        )
-        logger.info(f"Saved the preprocessed float model to '{preprocessed_model_path}'.")
-
-    return ShapeShifterPreprocessResult(
-        model=float_model,
-        postprocess_passes=shapeshifter_postprocess_passes,
-        include_cle=include_cle,
-        skip_pre_process_graph_optimization=skip_pre_process_graph_optimization,
+def save_shapeshifter_preprocessed_model(model: onnx.ModelProto, path: str, use_external_data_format: bool) -> None:
+    """Persist the float model after the ShapeShifter preprocess passes."""
+    save_onnx_model_with_external_data(
+        model, path, save_as_external_data=use_external_data_format or model_size_exceeds(model)
     )
+    logger.info(f"Saved the preprocessed float model to '{path}'.")

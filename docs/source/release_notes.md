@@ -4,114 +4,345 @@
 
 ## Release 0.14
 
-### Highlights
+AMD Quark 0.14 is tested against PyTorch 2.15.0, with compatibility testing on PyTorch 2.14.1. Linux CI moves to ROCm 7.14 and CUDA 13.2; Windows CUDA CI stays on PyTorch 2.14.1 (CUDA 12.6), and Windows ROCm CI moves to PyTorch 2.15.0 on ROCm 10.2, the latest releases those wheel indexes publish. ONNX Runtime testing moves to 1.31.1, with compatibility testing on 1.30.0; Windows CUDA 12.6 CI uses ONNX Runtime 1.29.0, the latest release on the CUDA 12 feed. Transformers testing moves to 5.22.2, with compatibility testing on 5.21.1; `transformers` 4.x is no longer tested, except in the model lanes that require it (Kimi, chatglm3, and the `llm_eval` contrib example).
 
-- Support for **Python 3.14**, **PyTorch 2.14 and 2.15**, ONNX Runtime 1.29 to 1.31, and `transformers` 5.17 to 5.22 (`transformers` 4.x is tested only where a model or an example requires it). See Supported Platforms in the installation guide.
-- **Windows with AMD GPUs.** AMD Quark now runs on Windows with ROCm.
-- **Model support**: built-in templates for Muse-Spark-Open, EXAONE-3.5 and DeepSeek-V4.1, algorithm configurations for GLM-5.3-Flash, Gemma 4 and Qwen3.5-MoE, and an experimental MiniMax-H3 W4A8 SVDQuant recipe.
-- **Quant-Perf** (experimental): performance-only runs on ATOM and vLLM, new scoring and kernel optimization modes, and Claude Code as the default kernel optimizer.
-- **Speculative decoding** (experimental): EAGLE-4, DFlash2 and DSpark draft training.
-- **Mixed-precision planner** (experimental): MX schemes, and Qwen3.5, Qwen3.5-MoE and MiniMax-M3 models.
-- Weight quantization to the **GGUF** block formats (2-, 4-, 5-, 6- and 8-bit), with imatrix and GPTQ support.
-- **Custom ONNX algorithms**: subclass `QuarkAlgorithm`, register the class with `ALGORITHM_REGISTRY` and request it through `QConfig.algo_config`.
-- An **`FP8` preset** (`FP8_QCONFIG`) for ONNX FP8 + FP16 mixed precision.
-- The ONNX **`embedded_quant` workflow** for embedded quantization, with MX6 Deep Quantization.
-- The **`quark-onnx-accuracy-tuning` agent skill**, which tunes an ONNX quantization against your own accuracy metric and target.
+- **Windows with AMD GPUs.** AMD Quark now runs on Windows with ROCm, as well as with CUDA and on the CPU. Install PyTorch 2.14 or 2.15 for ROCm 10.2 from AMD's package index (it needs AMD Software: Adrenalin Edition 26.10.41.05 or later), then either:
+  - the pre-built ROCm 10.2 wheel from the AMD package index, which ships the kernels compiled for the GPUs listed in the installation guide, or
+  - the universal wheel from PyPI, which compiles them the first time they are imported, using the ROCm SDK installed with PyTorch (`rocm[devel]`).
 
-**Note:** Features marked experimental may change in future releases, including their Python APIs, CLI options, file formats and measured performance.
+  CI builds and tests Quark on a Radeon AI PRO R9700 (`gfx1201`) and a Ryzen AI Max (Strix Halo, `gfx1151`).
+
+- Pre-built wheels are published on the AMD package index for these platforms and PyTorch versions, each for Python 3.11, 3.12 and 3.13 (see Supported Platforms in the installation guide):
+
+  | OS      | CPU                  | NVIDIA GPUs                            | AMD GPUs                                        |
+  | ------- | -------------------- | -------------------------------------- | ----------------------------------------------- |
+  | Linux   | `cpu`: PyTorch 2.14, 2.15 | CUDA 13.2 (`cu132`): PyTorch 2.14, 2.15 | ROCm 7.14 (`rocm714`): PyTorch 2.14, 2.15; ROCm 10.2 (`rocm102`), new: PyTorch 2.14, 2.15 |
+  | Windows | `cpu`: PyTorch 2.14, 2.15 | CUDA 12.6 (`cu126`): PyTorch 2.13, 2.14 | ROCm 10.2 (`rocm102`), new: PyTorch 2.14, 2.15 |
+
+  The Linux GPU wheels move from CUDA 13.0 (`cu130`) and ROCm 7.2 (`rocm72`), last published for 0.13, to CUDA 13.2 and ROCm 7.14. CUDA 12.8 (`cu128`) and ROCm 7.1 (`rocm71`) wheels were last published for 0.12. On a platform no longer listed, upgrade to one of the versions above, or use the universal wheel from PyPI, which compiles its kernels for the PyTorch you have.
+
+  On Linux, the ROCm 10.2 wheels are for AMD's own builds of PyTorch (TheRock, from AMD's package index), the builds Windows ROCm uses; the ROCm 7.14 wheels stay for PyTorch's own ROCm builds. CI tests both.
 
 ### AMD Quark for PyTorch
 
 #### Breaking Changes
 
-- The minimum supported `compressed-tensors` version is now 0.19 (previously 0.15). Checkpoints in the compressed-tensors format that were quantized with `actorder="group"` or `actorder="dynamic"` can no longer be loaded, because `compressed-tensors` 0.19 removed these options.
-- Removed the legacy QAD trainers and datasets from `quark.torch.algorithm.qad_trainer`. Use `quark.torch.training.QADTrainer` and `quark.torch.datasets` instead. See the QAT and QAD guide.
-- Removed the deprecated `"quarot"` algorithm name for the PyTorch backend. Use `"rotation"` and set `r1` to `r4` explicitly: the alias enabled all four.
-- `preprocess_for_quantization(model, quant_config=config)` now keeps the packed MoE experts and quantizes them in one batch when every algorithm of `config` is GPTQ, GPTAQ or Qronos, so the perplexity, memory and speed of these MoE runs can change. FP8 experts are dequantized to bf16 when they are packed, so they use about twice their FP8 memory during quantization; the other FP8 layers (attention, dense MLP) are not dequantized. `examples/torch/language_modeling/llm_ptq/quantize_quark.py` and `quark-cli torch-llm-ptq` pass their configuration. Without `quant_config`, the experts are split as before. The experts are still split per expert for other algorithms, models without packed experts, `gpt_oss`, and a `layer_config` or `exclude_layers` pattern that names single experts (`*.experts.0.*`) or one of their projections (`*.down_proj`). The GGUF formats cannot encode packed experts, so a GGUF scheme with the GPTQ family on a MoE model raises an error. Set `QUARK_UNFUSED_MOE_ALGO=1` to split them as before.
+- A contributed algorithm is now the processor class itself: subclass `QuarkAlgorithm` from `quark.common.algorithm` (which requires a `name`, a `config_class` and a `backend`, with optional `presets`), implement `apply`, and pass the class to `ALGORITHM_REGISTRY.register`. The registry is shared with the ONNX backend and keyed by `(backend, name)`. See the "How to Add a New contrib Algorithm" guide.
+- `LSQObserver` scales now train. Previously the observer re-initialized its scale from the input on every training step (`2 * mean(|x|) / sqrt(quant_max)`), so the optimizer's updates were discarded and, per channel, the scale was replaced by a new `nn.Parameter` the optimizer did not hold. The scale is now initialized from the first training batch only and then learned, so LSQ training results, such as those of `examples/torch/vision/quantize.py`, differ from earlier releases. The LSQ kernel itself (forward, input gradient and scale gradient) is unchanged. A checkpoint saved before the first training step, holding the old placeholders `scale=[1.0]` and `zero_point=[0]`, loads as uninitialized and is initialized by the next training batch.
+- The minimum supported `compressed-tensors` version is now 0.19 (previously 0.15), matching the version CI tests. Loading, inverse quantization and file-to-file quantization of compressed-tensors checkpoints raise an `ImportError` on older versions. Checkpoints quantized with `actorder="group"` or `actorder="dynamic"` (for example some GPTQ checkpoints) can no longer be loaded: `compressed-tensors` 0.19 removed these options and rejects them in `QuantizationArgs` validation, before any Quark code runs.
+- Removed the legacy `QADTrainer` and `QADSFTTrainer` of `quark.torch.algorithm.qad_trainer`, with the `masked_kd_loss` function. Use `quark.torch.training.QADTrainer`, which subclasses `transformers.Trainer`: pass `loss_fn=KDLoss.KL`, `KDLoss.JSD` or a `QADLoss`, and `kd_alpha` for a mix with the model's own loss. The built-in `KDLoss.KL` averages over tokens, while the legacy trainer summed over the sequence and averaged over the batch; `KDLoss.KL_BATCHMEAN` is the legacy reduction. See the QAT and QAD guide.
+- Removed the deprecated `"quarot"` algorithm name for the PyTorch backend. It had been accepted as an alias that rewrote the config to `"rotation"`, enabling `r1` through `r4` unless the config set them explicitly, and dropping `optimized_rotation_path`. A config file still naming it now fails to load with `Unknown algorithm name quarot` (or `Unsupported algorithm type: quarot` when passed to `get_algo_config`). Replace it with `"rotation"` and state the rotations explicitly — note that the alias defaulted to **all four** rotations, so a bare `{"name": "quarot"}` is equivalent to:
+
+  ```json
+  {"name": "rotation", "r1": true, "r2": true, "r3": true, "r4": true}
+  ```
+
+  A `quarot` config that already set `r1`–`r4` itself keeps exactly those values; only the name changes.
+
+- Removed the deprecated `random` field of `RotationConfig`. It used to be auto-converted to `random_r1` and `random_r2` with a warning; a config still using it now fails with a `TypeError` naming the unexpected `random` argument. Set `random_r1` and `random_r2` directly:
+
+  ```json
+  {"name": "rotation", "random_r1": true, "random_r2": true}
+  ```
+
+- Removed `quark.torch.algorithm.qad_trainer.datasets` and the `WikiTextLMDataset`, `PileLMDataset` and `TaskMixDataset` re-exports from `quark.torch.algorithm.qad_trainer`. Use `quark.torch.datasets` instead. `MixtureDataset.for_distillation` produces the same samples as `TaskMixDataset` for the same seed when the tasks are passed in `TaskMixDataset`'s load order (the `TASK_ORDER` list in the QAD examples). A task whose dataset fails to load now raises; pass `skip_failed=True` to skip it as `TaskMixDataset` did:
+
+  ```python
+  from quark.torch.datasets import PILE, MixtureDataset, PackedDataset
+
+  ds = MixtureDataset.for_distillation(tokenizer, 1024, tasks=["math", "arc"], lm_ratio=0.5, seed=0)  # was TaskMixDataset
+  ds = PackedDataset.from_source(tokenizer, PILE, 1024)  # was PileLMDataset
+  ```
 
 #### New Features
 
-- Added experimental QAT and QAD trainers built on Hugging Face `Trainer` (`quark.torch.training`), with built-in training data (`quark.torch.datasets`) and learnable scales and zero points. See the QAT and QAD guide.
-- Added weight quantization to the llama.cpp GGUF block formats (2-, 4-, 5-, 6- and 8-bit), with imatrix and GPTQ support. See the GGUF Exporting guide.
-- Added Local-Hessian calibration (`local_hessian`), which chooses the scale of each static MXFP4 or NVFP4 weight block on the calibration data.
-- File-to-file quantization now recovers `mxfp8` checkpoints and has a new `bf16` scheme.
-- Added `quark.contrib.attention_sparsity`, which calibrates Skip-Softmax Attention ([BLASST](https://arxiv.org/abs/2512.12087)).
-- Added batched GPTQ, GPTAQ and Qronos on the packed MoE experts (`experts.gate_up_proj`, `experts.down_proj`): `preprocess_for_quantization(model, quant_config=config)` keeps the experts packed and rewrites the per-expert patterns of the algorithm configurations (`experts.*.gate_proj`) to them.
+- Added `quark.torch.training` for training models quantized with `ModelQuantizer`. `QATTrainer` subclasses `transformers.Trainer`, and `QADTrainer` adds a distillation loss from a full-precision teacher: `loss_fn=KDLoss.KL`, `KDLoss.JSD` or a `QADLoss` subclass, and `kd_alpha` for a mix with the model's own loss.
 
-#### Quant-Perf (experimental)
+  ```python
+  from quark.torch import ModelQuantizer
+  from quark.torch.training import KDLoss, QADTrainer
 
-- The `quark-torch-quant-perf` skill now handles fixed-recipe PTQ export through `quark-torch-ptq`, as well as full Quant-Perf runs. Both use the same calibration options and session reports.
-- Added performance-only runs on ATOM and vLLM (`--skip-quantization`), which skip quantization and optimize the kernels that serve an existing checkpoint.
-- Added `profile_roofline` scoring for mixed-precision search on vLLM (`--roofline-method profile_roofline`).
-- Added automatic performance targets based on Roofline estimates and default `profile_roofline` scoring for vLLM search, with estimates and targets shown in reports.
-- Added kernel optimization options: kernel mode optimizes each ranked kernel with one Claude Code session by default (`--kernel-optimizer geak` selects GEAK's `kernel_workflow`), and, on vLLM, a GEAK end-to-end mode (`--geak-mode e2e`) and optional small-kernel fusion (`--kernel-fusion`).
-- Added opt-in Day-0 support (`--day0-support`, off by default), which checks model support in stable Transformers or vLLM releases and can fall back to a compatibility export. It keeps the original request and valid artifacts.
-- Added a local web UI for `quark-quant-perf` (`examples/torch/experimental/quant_perf/webui/`).
-- Added LLM token counts and estimated costs for API decisions, PTQ agents, repair rounds and GEAK optimization. The final reports group them by stage and model (`reports/llm_usage.md`).
+  model = ModelQuantizer(quant_config).quantize_model(model, calib_loader)
+  trainer = QADTrainer(model=model, teacher_model=teacher, args=args, train_dataset=ds, loss_fn=KDLoss.KL)
+  trainer.train()
+  model = ModelQuantizer.freeze(trainer.model)
+  ```
 
-See `README.md` and `QUICKSTART.md` in `quark/experimental/torch/quant_perf/`, and `quark/experimental/torch/mix_precision/README.md` for the Roofline scoring methods and the starting recipe.
+- Added `quark.torch.datasets`, an object-oriented package of QAT/QAD training datasets. Each data producer is a `TextSource`. A `Task` pairs a raw source with a formatter, and transforms such as `Cap`, `NormalizeMath` and `FewShot` wrap a task. Built-in tasks are selected by name or tag from the `tasks` registry. `PackedDataset` packs sources into fixed-length token windows, and `MixtureDataset` blends packed datasets by weight. A new task is a `@register`-decorated `Task` subclass.
 
-#### Model Support
+  Example usage:
 
-- Added built-in templates: `muse_spark` for Muse-Spark-Open, `exaone` for EXAONE-3.5 (with an AWQ scaling map), and `deepseek_v41` for DeepSeek-V4.1.
-- Added algorithm configurations: AWQ, GPTQ and Qronos for `glm5_next` (GLM-5.3-Flash); AutoSmoothQuant, GPTAQ and Qronos for `gemma4` (AutoSmoothQuant also for `gemma4_unified`); GPTAQ for `qwen3_5_moe`.
-- Removed the PyTorch FX Graph Mode YOLO-NAS detection example.
-- Added an experimental **MiniMax-H3 W4A8 SVDQuant** calibration and export recipe for vLLM-Omni on AMD Instinct MI350-series GPUs (`examples/torch/experimental/minimax_h3/`). Serving the result requires vLLM-Omni support that is not merged yet.
+  ```python
+  from quark.torch.datasets import PILE, MixtureDataset, PackedDataset, tasks
+
+  ds = MixtureDataset(
+      [
+          (PackedDataset.from_sources(tokenizer, tasks.select("math", "arc"), 1024, seed=0), 0.5),
+          (PackedDataset.from_source(tokenizer, PILE, 1024), 0.5),
+      ]
+  )
+  ```
+
+- Documented QAT and QAD: the QAT and QAD guide, the API reference of `quark.torch.training` and `quark.torch.datasets`, and two tutorial notebooks in `tutorials/torch/llm_qat_qad/`, one for QAT and one for QAD.
+- Learned scales and zero points in `ScaledFakeQuantize`: set `observer_cls=LearnedAffineObserver` and `qat_spec=QATSpec(learn_scale=..., learn_zero_point=...)` on a `QTensorConfig` to train the scale and/or zero point per tensor, channel or group, initialized by calibration. `quark.torch.quantization.observer.get_learnable_qparams(model)` returns them for the optimizer, and `ModelQuantizer.freeze` bakes the trained values into a plain `FrozenScaledFakeQuantize` for export. `LSQObserver` is now a subclass of the new `LearnedQParamsObserver` base.
+- Added `QTensorConfig(clipped_ste=True)`: during QAT, the straight-through estimator zeroes the gradient of values outside the quantization range, so that they cannot drift further out and make training diverge. The default is `False`.
+- Added `OverthinkingLoss`, a `QADLoss` for reasoning models that hesitate after low-bit quantization: it lowers the teacher's logits of hesitation tokens, and a frozen copy of the quantized student anchors the answers it already gets right. See `tutorials/torch/llm_overthinking_qad/`.
+- Added the `TQTThresholdInitMeth._MAX` threshold initialization for `TQTObserver`, which starts the threshold from the range of the tensor, with the one-step margin of the positive side of the signed grid, so nothing is clipped at initialization. With `--tqt`, `examples/torch/vision/quantize.py` now uses it for the classifier output, whose largest values decide the prediction, and initializes all TQT thresholds once from `--tqt_init_size` (default 128) training images instead of the first 24-image training batch. Before, the KL-J threshold on the logits fell on either side of a power-of-2 boundary depending on that batch, so MobileNet-V2 runs ended at about 70.9 or 71.5 Acc@1.
+
+  Example usage:
+
+  ```python
+  from quark.torch.quantization.config.config import TQTSpec
+  from quark.torch.quantization.config.type import TQTThresholdInitMeth
+
+  qat_spec = TQTSpec(threshold_init_meth=TQTThresholdInitMeth._MAX)
+  ```
+
+- Added optional FX subpixel convolution conversion with `QConfig(enable_subpixel_conv=True, quant_mode=QuantizationMode.fx_graph_mode)`. Quark rewrites supported nearest x2 upsampling and 3x3 convolutions before calibration and QAT, including replicate padding and grouped/depthwise convolutions. It is disabled by default and requires no changes to model source code.
+- In FX graph mode, constant folding before quantization now also folds pure constant subgraphs, such as static grid and position-encoding computations.
+- Added GGUF 4-bit and 2-bit weight quantization: Quark quantizes a model to the GGUF formats and `export_gguf` writes the GGUF file.
+  - Formats: 4-bit `gguf_q4_0`, `gguf_q4_1`, `gguf_q4_k`, `gguf_iq4_nl` and `gguf_iq4_xs`, 2-bit `gguf_iq2_xxs`, `gguf_iq2_xs` and `gguf_iq2_s`, and also `gguf_q5_0`, `gguf_q5_1`, `gguf_q5_k`, `gguf_q6_k` and `gguf_q8_0`, as weight-only data types selected with `LLMTemplate.get_config(scheme="gguf_...")`. `LLMTemplate.get_gguf_recipe_config` builds the mixed-precision configuration of the GGUF file types (`q4_k_m`, `q4_k_s`, `q4_0`, `q4_1`, `iq4_nl`, `iq4_xs`, `q5_k_m`, `q5_k_s`, `q5_0`, `q5_1`, `q6_k`, `q8_0`).
+  - Supported models: Qwen3.8-27B, Qwen3.6-35B-A3B and Qwen3.8-Flash-Next. Each has a JSON architecture config that describes its GGUF file (metadata, tensor names and layout), `qwen35.json`, `qwen35moe.json` and `qwen4exp.json` in `examples/torch/language_modeling/llm_ptq/gguf/architectures/`, passed as `export_gguf(..., architecture_config=...)`.
+
+- Added the GGUF block formats to GPTQ: it encodes one GGUF block of input channels at a time, weighted by the diagonal of its Hessian, the importance matrix of the layer input, so GPTQ alone can also quantize to `gguf_iq2_xxs` and `gguf_iq2_xs`. With the new `GPTQConfig(importance_weighting=True)`, GPTQ also weights the choice of the group scales of per-group integer weights. See the GGUF Exporting guide.
+- Added **imatrix** support (`quark.torch.algorithm.imatrix`, via `ImatrixConfig` and `ImatrixApplyConfig`), the importance matrix of [llama.cpp](https://github.com/ggml-org/llama.cpp/tree/master/tools/imatrix): the mean squared activation of each input channel, which weights the quantization error when the weight scales are chosen. The `imatrix` algorithm writes it for the calibration data, and `imatrix_apply` applies it, or a llama.cpp imatrix file (GGUF or `.dat`), to per-group integer weights, to MXFP4 and NVFP4 weights, and to the GGUF formats (`gguf_iq2_xxs` and `gguf_iq2_xs` require it). Both run without a configuration of their own, e.g. `--quant_algo imatrix,imatrix_apply`. `quark.torch.algorithm.imatrix.io.export_llamacpp_imatrix` writes a Quark imatrix as a llama.cpp GGUF imatrix for `llama-quantize --imatrix`. See the [imatrix documentation](https://quark.docs.amd.com/latest/pytorch/imatrix.html).
+- Added Local-Hessian calibration (`LocalHessianConfig`, `--quant_algo local_hessian`), which chooses the scale of each static MXFP4 or NVFP4 weight block by minimizing the Hessian-weighted output reconstruction error on the calibration data. For MXFP4, it can be followed by GPTQ (`--quant_algo local_hessian,gptq`).
+- GPTQ, GPTAQ, Qronos, AWQ, AutoSmoothQuant and SmoothQuant now log a warning at startup, before calibration, when their config selects nothing: an `inside_layer_modules` pattern that matches no module, or a `scaling_layers` group that is dropped because a module it names is missing. Each warning names the pattern or group and the decoder layers it applies to nothing in. Layers that have none of a block of patterns, such as dense layers in a MoE model, are not reported. Before, a selection that matched nothing was skipped without a message and the checkpoint matched plain RTN while carrying the algorithm's name. The warnings do not change which modules are quantized. Algorithms without this check, such as OSSCAR and SVDQuant, now log a warning that no check is done; processors declare support with the `supports_selection_check` class attribute.
+- `QuantFlow.per_block` (`--quant_flow per_block`) now also runs on models that Accelerate dispatched over several devices or offloaded to the CPU (`--multi_gpu`, `--multi_device`): preprocessing, weight calibration, freeze and packing operate one decoder block at a time. Calibration with advanced algorithms is not supported on this path.
+- File-to-file quantization now recovers ``mxfp8`` checkpoints with E8M0-scaled FP8 weights and optional NVFP4 experts, including scales in separate shards. Excluded quantized layers retain their weight values and receive matching Quark scale metadata. See the file-to-file quantization guide.
+- Added the `bf16` scheme for file-to-file quantization (`--quant_scheme bf16`), which writes the selected layers of a pre-quantized checkpoint as their recovered bfloat16 weights, for example to run calibration-based algorithms on a checkpoint that Transformers cannot load as stored.
+- File-to-file quantization now recovers FP8 checkpoints that declare a `weight_block_size`.
+- Added `weight_scale_groups` for file-to-file quantization, set on `QConfig` (via `LLMTemplate.get_config(..., weight_scale_groups=[...])`). It quantizes a weight stored as many high-precision shards (`<module>.shard_<i>.weight`) with a single shared per-tensor scale, exported once as `<module>.weight_scale` instead of an independent scale per shard. An example use case is quantization of the sharded PLE n-gram embedding of `Qwen3.8-Flash-Next` to per-tensor FP8. Note: `weight_scale_groups` supports only high-precision source weights and per-tensor schemes, on a single device.
+- An explicitly-named non-Linear weight (e.g. an embedding named in `layer_quant_config`) can now be quantized in the File-to-file path.
+- Added MX6 and MX9 packed weight export support for PyTorch, including uint8 packed layouts, real-quantizer export/import handling, and pack/unpack validation.
+- Added support for reloading exported models with MX6 and MX9 quantized linear inputs, an MX6/MX9 ResNet18 and LLM example with export and reload, and MX6/MX9 end-to-end tests.
+- Added a **MiniMax-H3 W4A8 SVDQuant** recipe for vLLM-Omni serving on AMD Instinct MI350-series GPUs (`examples/torch/experimental/minimax_h3/`). Models without a diffusers pipeline cannot go through `SVDQuantProcessor`, so the example applies the same smoothing and `_svd_decompose` to the transformer's safetensors offline and writes a calibrated checkpoint that vLLM-Omni's `quark_svdquant` loader reads directly, handling pre-fused grouped-QKV and merged gate/up projections.
+
+  Example usage:
+
+  ```bash
+  cd examples/torch/experimental/minimax_h3
+
+  # Capture per-input-channel activation absmax from the BF16 pipeline
+  PYTHONPATH=calib_hook H3_CALIB_OUT=calib/absmax \
+      python calibrate.py --model /models/MiniMax-H3/FL2VA --steps 8
+
+  # Smooth, factorize and write the calibrated W4A8 SVDQuant checkpoint
+  python export_minimax_h3_svdquant.py \
+      --model /models/MiniMax-H3/FL2VA \
+      --calib 'calib/absmax.rank*.pt' \
+      --out /models/MiniMax-H3-svdquant --rank 32
+  ```
+
+- Added Skip-Softmax Attention ([BLASST](https://arxiv.org/abs/2512.12087)) calibration to `quark.contrib.attention_sparsity`, a block-sparse attention technique that skips key blocks whose contribution to the softmax normalizer is negligible. Calibration fits, per model, the relationship between the skip threshold and the resulting sparsity, so a serving kernel can derive the threshold that hits a given target sparsity. See `examples/contrib/attention_sparsity/README.md` for a Quick Start.
+
+#### quark-cli
+
+- `quark-cli` now imports a subcommand only when it is selected, so `quark-cli --help` and any one subcommand no longer need the packages of every other subcommand. A subcommand whose packages are missing reports them in one line (exit code 1) instead of a traceback, and Ctrl-C ends with "Aborted." (exit code 130). The `cli` extra adds `uv`, `packaging` and `pydantic>=2` for the upcoming per-recipe environments (QUARK-681), which are built from each recipe family's `pyproject.toml` + `uv.lock` and run on Linux and Windows; existing subcommands and their flags are unchanged.
+- New `quark-cli torch-llm-ptq llama`: post-training quantization of Llama-family checkpoints with typed, kebab-case flags (`--quant-scheme`, `--algo`, `--kv-cache-dtype`, ...), a list of validated scheme / algorithm / KV-cache combinations (`--list-supported`, `--check`), JSON output for scripts and agents (`--describe`, `--format json`), and by default a pinned environment built from the family's `uv.lock` on first use (`--yes` to skip the question); `--no-venv` runs in the current environment as it is, installing nothing. `quark-cli torch-llm-ptq --help` now lists the recipes. For models that have no recipe yet, `quark-cli torch-llm-ptq --model_dir ...` still runs the previous command; a model that has a recipe has only that path, so the previous command refuses Llama checkpoints (exit 3) and names the recipe. The recipe keeps the previous command's `--layer-quant-scheme` (as `PATTERN=SCHEME`) and `--multi-device`.
+- `quark-cli torch-llm-ptq llama` takes every option the previous command took for a Llama model, so a Llama checkpoint loses nothing now that the previous command refuses it: every built-in `LLMTemplate` scheme, several algorithms in the order given (`--algo rotation gptq`), the `cnn_dailymail` and `HuggingFaceH4/ultrachat_200k` calibration datasets, `--exclude-layers` with no pattern (every layer quantized) and `--template-file` (the template applies to that run only). `--algo awq,gptq` is refused with the space-separated form to use. Its supported combinations list what was validated; `--algo awq` and `algo="awq"` in the Python API still take a single algorithm.
+- The Quark CLI guide describes recipes: finding them, running them, where they run, their JSON output and exit codes, and how to write one. The APIs menu has a new CLI APIs section for the Python API and the classes a recipe is made of.
+- The `quark-torch-ptq` agent skill runs a model through the `quark-cli torch-llm-ptq` recipe of its model type when the installed Quark has one (`llama` for Llama models; the recipe is named after `model_type`): the skill reads the supported combinations, checks the plan and previews the command from the recipe's JSON answers, and reads the result from its exit code and JSON result. Models without a recipe keep the flat command.
+- New `quark-cli skill <skill-name>-<command>`: an agent skill can ship `quark-cli` commands in its own `cli/` directory, with the same typed flags, `--format json`, exit codes and environments as any recipe, and the commands are copied with the skill. The first is `quark-cli skill quark-torch-ptq-validate`, which runs the four result-validation checks of the `quark-torch-ptq` skill and writes one JSON report per check. A recipe parameter can no longer take the name of a `quark-cli` option such as `check` or `format`.
+- A recipe's pinned environment holds exactly the requirements of the Quark release it ships in, plus that `amd-quark`, so every user of a release gets the same packages. A recipe that a later release stops updating can be frozen on the release it was validated with: its environment keeps that `amd-quark`, whichever Quark is installed.
+- Added `quark-cli gguf-to-safetensors`, which converts a GGUF checkpoint into a Safetensors Hugging Face model (bfloat16 by default) for tools such as vLLM and lm-eval.
+- Added `quark-cli eval`, which evaluates models on benchmarks with Quark Eval (`quark.eval`). Install its dependencies with the `eval` extra; it runs without PyTorch and ONNX Runtime.
 
 #### Agent Skills
 
-- `quark-torch-ptq` is now the single entry point for PyTorch LLM PTQ. It replaces the `quark-torch-file2file-quantization`, `quark-torch-result-validator` and `quark-torch-model-intake` skills, and `quark-install` replaces `quark-torch-install`.
-- Added the `quark-torch-qat-qad` skill, which writes QAT and QAD training code on `quark.torch.training`.
+- `quark-torch-ptq` is now the single entry point for PyTorch LLM PTQ: it also quantizes file-to-file, writes algorithm configurations and validates an existing quantized checkpoint. It replaces the `quark-torch-file2file-quantization`, `quark-torch-result-validator` and `quark-torch-model-intake` skills, and `quark-install` replaces `quark-torch-install`.
+- Added the `quark-torch-qat-qad` agent skill, which writes QAT and QAD training code on `quark.torch.training` from a request or a paper. See the "Using Quark Agent Skills for PyTorch" page.
 
-See the "Using Quark Agent Skills for PyTorch" page.
+#### Mixed-Precision Planner
 
-#### Mixed-Precision Planner (experimental)
+**Note:** The mixed-precision planner is an experimental feature. Its Strategy format and Python APIs may change in future releases.
 
-The planner (`quark-cli torch-mixed-precision`) chooses a quantization scheme per layer, or per MoE layer, under a fixed effective-bit budget, gated by quality metrics. This release adds:
+The planner (`quark.experimental.torch.mixed_precision_planner`, `quark-cli torch-mixed-precision`) chooses a quantization scheme per layer, or per MoE layer, under a fixed effective-bit budget, gated by quality metrics, and compiles the result into an exact `QConfig`. It targets MI355X. In 0.13 it covered dense Qwen3 and Llama models with the `native`, `fp8` and `ptpc_fp8` schemes, Weight-MSE sensitivity and a PPL gate. This release adds:
 
-- The schemes `mxfp4`, `mxfp4_fp8` and `mxfp8_e4m3`.
-- Dense Qwen3.5, Qwen3.5-MoE and MiniMax-M3 models.
-- The sensitivity methods `output_fisher` and `logit_kl`, and the quality metrics `kl` and `gsm8k`.
+- The schemes `mxfp4`, `mxfp4_fp8` and `mxfp8_e4m3`. `decision_space.quantization_formats` selects the candidate schemes, and `module_search_spaces` rules set them per module pattern.
+- Models: dense Qwen3.5 (for example Qwen3.8-27B), Qwen3.5-MoE (for example Qwen3.5-35B-A3B), with the routed experts of each MoE layer searched as one unit, and MiniMax-M3, end to end to a checkpoint that vLLM loads.
+- The sensitivity methods `output_fisher` and `logit_kl`, next to `weight_mse`.
+- The quality metrics `kl` and `gsm8k`, next to `ppl`, and tensor parallelism in the vLLM evaluator for the MX schemes.
+- The Strategy file is now at `schema_version` 2, and a 0.13 Strategy (version 1) is rejected: `sensitivity_profile.methods` becomes `sensitivity_profile.method`, and `plan_selection.quality_gate` becomes `plan_selection.eval_tokens` and `plan_selection.quality_metrics`.
 
 See `examples/torch/experimental/mixed_precision_planner/README.md`.
 
-#### Quark-cli (experimental)
+#### Quant-Perf
 
-- Added the `quark-cli torch-llm-ptq llama` recipe for PTQ of Llama checkpoints. It accepts only validated combinations and runs in an environment of its own by default. See the Quark CLI guide.
-- Added `quark-cli eval` for benchmark evaluation with Quark Eval (`quark.experimental.eval`, `eval` extra), `quark-cli gguf-to-safetensors` for converting GGUF checkpoints to Safetensors, and `quark-cli skill` for commands that agent skills ship.
-- Quark Eval is an experimental feature: its Python API, command line, configuration and result formats may change or be removed at any time, without notice. It is provided "as is", without warranty of any kind, and you use it at your own risk. No evaluator is installed with it: a run that needs one asks before installing it.
+**Note:** Quant-Perf is an experimental feature. Its Python APIs and CLI options may change in future releases.
 
-#### Speculative Decoding (experimental)
+- Changed the MI350X/MI355X starting recipe for module-based mixed-precision search: routed MoE experts start at `mxfp4`, other layer partitions at `ptpc_fp8`, and shared experts, KV cache and attention operations remain native. Both Roofline scoring methods use this recipe, and preparation identity now includes the hardware search policy.
+- Added LLM token usage and estimated costs for Quant-Perf API decisions, PTQ agents, repair CLI rounds, and GEAK's Claude Workflow, with stage/model/source/call-type totals and frozen pricing. Final reports link to `reports/llm_usage.md` for cache token/cost details and preserve partial or unavailable data.
+- Fixed Direct PTQ rejecting the run of a Llama model: the PTQ agent now runs it with the `quark-cli torch-llm-ptq llama` recipe, since the previous command refuses Llama checkpoints, and the check of the recorded command accepts the recipe form as well as the previous command. It reads the command as `quark-cli` does (the last of a repeated flag, an abbreviated flag, the defaults), so `--no-evaluate --evaluate` counts as evaluating, and a recipe must run in the session's environment (`--no-venv`), not in its own managed one with a released Quark.
+- Fixed GEAK usage completion checks to use the owned Claude session and evaluation directory, and added periodic collection of child-agent usage during execution without duplicating saved observations.
+- Fixed the re-check of a timed-out GEAK run's committed round winner when GEAK's COMMANDMENT names the workspace with a placeholder of its own, such as `<your workspace>`. The winner was discarded instead of re-checked.
+- Added `profile_roofline` scoring for mixed-precision search. It collects a baseline decode profile and scales mapped GEMM times by target/native Roofline ratios while retaining fixed costs. Anonymous compiled kernels and ambiguous module invocations stay fixed. Target backend dispatch and additional quantization overhead remain prediction assumptions. The initial collector supports vLLM, ordinary tensor parallelism and native-only KV-cache search. Existing collector profiles must be collected again after the identity protocol update.
 
-- Added EAGLE-4 draft training on the TorchSpec backend for Qwen3.5-4B and Qwen3.8-27B.
-- Added DFlash2 and DSpark draft training on the TorchSpec backend for Qwen3-4B and Qwen3.8-27B.
+  Example usage:
+
+  ```bash
+  quark-quant-perf --model /path/to/checkpoint --framework vllm \
+    --roofline-method profile_roofline --performance-mode measure \
+    --isl 1024 --osl 1024 --bench-concurrency 64
+  ```
+
+- With the default `--inference-moe-backend auto`, Quant-Perf now enables the AITER runtime for every MoE model, quantized or not. Previously it was enabled only for MXFP4 MoE checkpoints and architectures that require AITER, so the original model of other MoE sessions ran without it and the reported throughput gain included a kernel difference. Dense models and explicit `--inference-moe-backend` choices are unchanged, and so are MoE models whose experts use `gelu_pytorch_tanh`, such as Gemma 4, because AITER's MoE kernels do not implement that activation and vLLM would fail to start. Their AITER MoE switch is set off explicitly, so a dense FlyDSL or ASM GEMM backend that enables the AITER runtime does not route their experts to AITER either. Sessions created before this change keep their saved baseline measurements, which were taken without AITER for these models.
+- Added Day-0 compatibility recovery with verified stable runtime releases, checkpoint metadata fallback, and independent artifacts without scores. Use `--retry-compatibility` with the original model and session to resume; reports keep simulation scores, exported accuracy, and measured throughput separate.
+- Added performance-only Quant-Perf runs on ATOM (`--skip-quantization`) that optimize the kernels of an already quantized checkpoint, with accuracy and throughput measured on the ATOM server that kernel patches change. Native ATOM server options, including the tensor-parallel size, are passed with the repeatable `--server-extra-arg`.
+- Added tuning of the BF16, A4W4 and FP8 bpreshuffle GEMM shapes that the AITER-dispatched server reports as untuned, with AITER's own tuners next to Forge tuning of the remaining vendor GEMMs.
+
+  Example usage:
+
+  ```bash
+  quark-quant-perf --model /path/to/checkpoint --framework atom --skip-quantization \
+    --server-extra-arg="-tp 8" --server-extra-arg="--max-num-seqs 64"
+  ```
+
+- Added performance-only Quant-Perf runs on vLLM (`--skip-quantization` with `--framework vllm`), with accuracy and throughput measured on the vLLM server that kernel patches change. Native vLLM engine options are passed with the repeatable `--vllm-extra-arg`.
+- Added serving-faithful GEAK kernel harnesses, so that a kernel patch is judged on the workload that sets end-to-end throughput: trace case counts are scaled to one serving wave of prefill and decode passes, the profiling server records the launches of the selected Triton kernels as replayable fixtures, and a patch may change the framework code that launches the kernel, such as vLLM's Triton attention backend.
+- Added a GEAK end-to-end mode for vLLM (`--geak-mode e2e`) that hands the whole serving stack to GEAK's `e2e_workflow` and validates the overlay it delivers with Quant-Perf's accuracy gate and ABBA throughput retention. `--geak-e2e-timeout` bounds the GEAK run; if GEAK stops before its final deliverable, the last overlay it accepted is validated, together with any kernel rewrite GEAK validated but did not integrate, as a source patch. GEAK's Claude usage in this mode is recorded with the other Quant-Perf LLM usage. The mode supports tensor parallelism only: a session with a pipeline or data parallel size above 1 stops at startup.
+
+  Example usage:
+
+  ```bash
+  quark-quant-perf --model /path/to/checkpoint --framework vllm --skip-quantization \
+    --vllm-extra-arg=--tensor-parallel-size=2 --geak-mode e2e --geak-e2e-timeout 43200
+  ```
+
+- Added `--kernel-optimizer claude`, which in kernel mode optimizes each ranked kernel with one Claude Code session instead of GEAK's `kernel_workflow`, using `--kernel-optimizer-model` (default `claude-opus-5-5`). The session writes its own correctness and timing harness, which loads the baseline from a pristine copy of every file the session may edit and the edited code from the candidate, each side with the editable modules it imports. Quant-Perf keeps only the edits a kernel patch may contain and re-runs the harness on them. The run counts only when the harness exits 0, gives every case an explicit verdict, reproduces the traced workload cases one to one, imports every edited module from both sides, and leaves the repository unchanged with both sides running exactly the pristine copy and the saved edits. With the edits reverted the harness must report parity, and the patch then goes through the same patch checks, accuracy gate and throughput retention as a GEAK patch.
+
+  Example usage:
+
+  ```bash
+  quark-quant-perf --model /path/to/model --framework vllm --target-gain 1.2 \
+    --bottleneck-mode absolute --kernel-optimizer claude --geak-timeout 7200
+  ```
+
+- GEAK runs and repair code generation now default to `claude-opus-5-5` instead of `claude-opus-4-8`, and the Quant-Perf decision points (the classification of accuracy failures during repair and the evaluation-profile discovery) default to `claude-sonnet-5-5` instead of `claude-haiku-4-5`. Set `GEAK_MODEL` (or `--geak-model`), `QUARK_QUANT_PERF_LLM_CODEGEN_MODEL` and `QUARK_QUANT_PERF_LLM_DECISION_MODEL` to keep the previous models.
+- Added optional small-kernel fusion to Quant-Perf when large-kernel optimization misses the throughput target. Writable single-node vLLM tensor-parallel workspaces support trace-guided proposals, local correctness checks, full accuracy validation, matched kernel-count checks, and fresh ABBA throughput validation before retaining source changes. Fusion supports multiple candidates and resumable repairs, is disabled by default, and can be enabled with `--kernel-fusion` or explicitly disabled with `--no-kernel-fusion`.
+
+  Example usage:
+
+  ```bash
+  quark-quant-perf --model /path/to/model --framework vllm --target-gain 1.2 --kernel-fusion
+  ```
+
+- Added `--quantize-only`, which exports one fixed PTQ recipe without inference or evaluation.
+- Added a local web UI for `quark-quant-perf` (`examples/torch/experimental/quant_perf/webui/`).
+
+#### Speculative Decoding
+
+**Note:** Speculative decoding is an experimental feature. Its Python APIs, recipes, CLI flags and measured performance may change in future releases.
+
+- Added EAGLE-4 draft training on the TorchSpec backend. The pipeline trains the dense, single-layer EAGLE-4 draft (one sliding-window attention layer, three tapped target hidden states fused through `fc`, the full vocabulary) and exports it in the native EAGLE-4 layout to `release/draft_hf`. Two runner profiles are provided: `qwen3_5_4b_quick_start` (`recipes/eagle4_qwen3_5_4b.yaml`) as the small entry point for `Qwen/Qwen3.5-4B`, and `qwen3_8_27b_best_recipe` (`recipes/eagle4_qwen3_8_27b.yaml`) for `Qwen/Qwen3.8-27B`. vLLM's `eagle3` method cannot load an EAGLE-4 draft, so the run skips the vLLM benchmark phase. See the "EAGLE-4 Quick Start for Qwen3.5-4B" and "EAGLE-4 Best Recipe for Qwen3.8-27B" guides.
+  Example usage:
+
+  ```bash
+  python3 -m quark.experimental.speculative_decoding.setup \
+    --base_model Qwen/Qwen3.5-4B --runner-profile qwen3_5_4b_quick_start
+  python3 -m quark.experimental.speculative_decoding.run --config recipes/eagle4_qwen3_5_4b.yaml
+  ```
+
+- Added an optional second EAGLE-4 stage: a low-rank candidate head, initialized from a truncated SVD of the dense head and trained by Quark on cached target hidden states, that shortlists candidate tokens for the unchanged dense head. Enable it with `candidate_head.enabled: true` in the recipe (or `STAGE2=1` with `run.sh`); it writes `release/draft_hf_stage2`, adds a held-out evaluation to `report.json`, and leaves `release/draft_hf` unchanged.
+- The speculative decoding `setup` CLI gained `--runner-profile`, which prepares the dependencies of a named runner profile. A profile that pins its own TorchSpec revision, as the EAGLE-4 profiles do, defaults `--torchspec-commit` to that revision and `--cache-dir` to `~/.cache/amd-quark/eagle4`, so it never moves the TorchSpec checkout the EAGLE-3 profiles use. The Qwen3.8-27B profile moved from `eagle3/` to `eagle4/qwen3_8_27b_best_recipe`; its previous name, `qwen3_8_27b_eagle4`, still works.
+- Added `eagle4/qwen3_8_27b_best_recipe/specbench/run_specbench.sh`, which serves one EAGLE-4 draft with SGLang and measures accepted length and throughput on Spec-Bench (480 questions, both MT-Bench turns).
+- TorchSpec runs that resume from a checkpoint now restore the AdamW moments and step counter (`QSD_SITECUSTOMIZE=1`); the pinned TorchSpec revision dropped them and still reported the optimizer as loaded.
+- Added DFlash2 draft training on the TorchSpec backend for a local BF16 Qwen3-4B target: `recipes/dflash2_qwen3_4b.yaml` trains a cold-start block draft for vLLM's `dflash` method at K=7 through data generation, controls, and training for `training.n_epoch` epochs over the whole data pool; export and evaluation are separate commands on the trained run. Evaluation runs on Spec-Bench by default and the suite is selectable with `gate.suite`; acceptance length is reported without a pass/fail threshold.
+  Example usage:
+
+  ```bash
+  python3 -m quark.experimental.speculative_decoding.setup --method dflash2 --base_model <QWEN3_4B_DIR>
+  python3 -m quark.experimental.speculative_decoding.run \
+    --config recipes/dflash2_qwen3_4b.yaml --base_model <QWEN3_4B_DIR> \
+    training.output_dir=<RUN_ROOT> training.n_epoch=2
+  ```
+
+- Added DSpark draft training on the TorchSpec backend for a local BF16 Qwen3-4B target: `recipes/dspark_qwen3_4b.yaml` trains a cold-start block draft for vLLM's `dspark` method at K=7 and is evaluated against its own autoregressive baseline. `recipes/dspark_qwen3_8_27b_tulu3.yaml` applies it to the hybrid Qwen3.8-27B target on the whole Tulu 3 SFT mixture.
+- Added a DFlash2 recipe for a local BF16 Qwen3.8-27B target: `recipes/dflash2_qwen3_8_27b.yaml` selects its target by pinned revision and reuses the Qwen3-4B pipeline.
+
+#### Model Support
+
+- Replaced the YOLO-NAS FX graph mode detection example, whose pre-trained weights are no longer downloadable, with an Ultralytics YOLO26 example (`examples/torch/vision/detection/yolo26/`). It covers INT8 power-of-2 PTQ, QAT, and batch-1 ONNX export, and needs no changes to third-party source code.
+- Added a built-in `muse_spark` template for Muse-Spark-Open, so it no longer has to be registered by hand for quantization.
+- Added a built-in `exaone` template and AWQ scaling map for EXAONE-3.5. The model's own modeling file is not modified. A compatibility dry-run failure is reported as a warning with the original exception, and quantization continues.
+- Added a built-in `deepseek_v41` template for DeepSeek-V4.1.
+- Added algorithm configurations: AWQ, GPTQ and Qronos for `glm5_next` (GLM-5.3-Flash), whose checkpoints are now loaded with `AutoModelForImageTextToText`; AutoSmoothQuant, GPTAQ and Qronos for `gemma4`; GPTAQ for `qwen3_5_moe`. The `gemma4` template now also excludes the `per_layer_input_gate` and `per_layer_projection` layers, which are too small for per-group quantization.
+- Added a tutorial that replaces the large hashed n-gram embedding table of Qwen3.8-Flash-Next and DeepSeek-V4.1-Flash with a small per-token table (`tutorials/torch/llm_ptq/per_token_table/`).
 
 #### Bug Fixes
 
-- Fixed several environment and dependency compatibility issues.
-- GPTQ, GPTAQ and Qronos no longer zero MoE experts that receive no calibration data, and GPTQ no longer aborts when the Hessian factorization of a layer fails.
-- GPTAQ and Qronos now collect the statistics of the quantized path from activation-quantized inputs. Quark disables every fake quantizer while an algorithm runs, so for configurations that quantize the layer inputs (for example MXFP4 W4A4) `H`, `ΔXXᵀ` and `G` were built from inputs without activation quantization, and the algorithms could not account for the error of the activation quantization. The quantized-model path now runs with the dynamic input quantizers of the layer enabled; the full-precision path, weight-only configurations and static input quantizers are unchanged. GPTQ is unchanged. This changes the quantized weights of W4A4 GPTAQ and Qronos runs.
-- `ptpc_fp8` now computes one activation scale per token for all inputs, including batched inputs and MoE experts.
-- Fixed the exported KV-cache scale of some model templates, which ignored the value projection.
-- Fixed several issues with pre-quantized checkpoints, including MXFP8 checkpoints and AWQ or GPTQ on pre-quantized weights.
-- Fixed wrong gradients in the TQT backward on GPU, which could make TQT QAT diverge. `TQTObserver` now also trains bfloat16 models, and float16 models on GPU.
-- Fixed the asymmetric range of `PerTensorPercentileObserver`, which computed both bounds near the data minimum.
+- NaN, ±Inf and values beyond the 64-bit integer range now saturate in Quark's `fake_quantize_per_tensor_affine` kernel (all round modes) as in PyTorch's `fake_quantize_per_tensor_affine`: NaN and -Inf to the lowest quantized value, +Inf to the highest. The kernel converted such values to an integer before clamping, which C++ leaves undefined: on ROCm, it mapped NaN to 0 in every round mode, and in round modes 3 and 8 mapped +Inf to the lowest value and -Inf to the highest. Finite inputs in range give the same results as before.
+- `LLMTemplate.get_config()` returned a config whose `exclude`, `kv_cache_group` and (for `nvfp4`) `shared_scale_groups` held the template's own lists. Editing a returned config, e.g. `config.exclude.append(...)`, therefore changed the template, and every later `get_config()` for that model type in the same process: it then excluded more layers than asked for, quantizing less. It now returns copies.
+- The TQT backward on GPU returned wrong gradients, so `TQTObserver` thresholds were trained in the wrong direction and TQT QAT could diverge, for example `examples/torch/vision/quantize.py --qat --tqt` on MobileNet-V2. It decided whether a value was clipped from its gradient rather than from `round(x / scale)`, used the lower bound for values clipped at the upper bound, and rounded ties up while the forward rounds half to even. The backward now matches the CPU path, and both round half to even (the CPU path rounded negative ties up). On GPU, it also reads non-contiguous inputs correctly, no longer writes into the incoming gradient, and raises an error for non-float32 inputs instead of reading them as float32.
+- Quantizing a compressed-tensors checkpoint with a scheme that shares observers between parallel layers (for example `nvfp4` on Kimi-K2.6) no longer fails with `ValueError: Attempted to offload a module twice` on `compressed-tensors>=0.19`. Quark now converts the loaded model to compressed-tensors offloading before observers are shared, and releases the original tensors of pre-quantized modules with `del` instead of assigning `None`, which compressed-tensors offloaded modules reject. This also fixes RTN quantization of compressed-tensors checkpoints loaded across several devices (`--multi_gpu`, `--multi_device`), which failed on `compressed-tensors>=0.19` with any scheme. Algorithms that update weights through accelerate's offload hooks (for example GPTQ, AWQ) are not covered by this fix: the conversion above drops `_hf_hook`, which those algorithms still read directly, so `--multi_device`/`--multi_gpu` with compressed-tensors and one of these algorithms remains untested and is not claimed to work here.
+- `import quark.torch` and non-LLM quantization work again without `transformers` installed, as the peer-dependency contract intends. Four modules used `transformers` at import time (an unconditional import, annotations evaluated at import, and a DBRX replacement class registered at import); they now use it only when an LLM feature needs it. Likewise, `safetensors` (an optional dependency) is now imported only when a checkpoint is read, so `import quark.torch` works without it too.
+- The universal wheel (`py3-none-any`, what PyPI ships) now builds its kernels on Windows with a ROCm build of PyTorch. The build failed with `'cuda.h' file not found` because PyTorch's hipify skipped every source on Windows. On Windows ROCm, Quark now:
+  - **patches PyTorch's hipify** with the upstream Windows fixes [pytorch/pytorch#194641](https://github.com/pytorch/pytorch/pull/194641) and [#199665](https://github.com/pytorch/pytorch/pull/199665), on PyTorch 2.9.0 to 2.15.x; PyTorch 2.16 is expected to ship them. Before its first kernel build, Quark replaces `torch.utils.hipify.hipify_python.hipify` and `preprocessor` in the running process (nothing on disk changes), and only when their source is one of the PyTorch releases the patch was checked against; any other source is left as is, with a warning.
+  - **uses the ROCm SDK installed with PyTorch** (`rocm[devel]`) while it builds its kernels: it sets `ROCM_HOME`, `ROCM_PATH`, `HIP_PATH` and `HIP_DEVICE_LIB_PATH` to it, overriding an older Windows HIP SDK's `HIP_PATH`. The previous values are restored after the build. Install it with `pip install "rocm[devel]==<your PyTorch's ROCm version>"` from the index you installed PyTorch from, then run `rocm-sdk init`; without it, Quark warns with that command.
+  - **passes host flags that hipcc also accepts** (`-O2` rather than `/O2 /std:c++17`).
+
+- `TQTObserver` now trains bfloat16 models, and float16 models on GPU. The threshold initialization failed on bfloat16 inputs with `TypeError: Got unsupported ScalarType BFloat16`. On GPU, the TQT kernels raised `RuntimeError: Unsupported input data type` for bfloat16 and read float16 inputs as float32, which gave wrong outputs and threshold gradients. The TQT forward and backward now run in float32 and return the input dtype, so bfloat16 and float16 give the same outputs and gradients as float32 for the same values.
+- Setting `TQTObserver.log_threshold` raised `AttributeError: 'TQTObserver' object has no attribute 'bitwidth'`; it now sets the threshold of the given scale.
+- `TQTObserver` raises a `ValueError` for unsigned dtypes. It quantizes on the signed grid `[-2^(b-1), 2^(b-1) - 1]`, so an unsigned dtype such as `Dtype.uint8` silently used half of its levels.
+- Exporting a model with a quantized KV cache no longer drops `v_scale` for templates whose `kv_layers_name` scopes the text decoder with an inner wildcard (e.g. `"*language_model.*k_proj", "*language_model.*v_proj"`). Each `*` of a sibling pattern now takes what the same `*` of the first pattern matched.
+- `import quark.torch` no longer fails when `compressed-tensors<0.19` is installed, as in vLLM images that pin an older version. Features that work on compressed-tensors checkpoints still require `compressed-tensors>=0.19` and now report a clear version error.
+- Per-channel and per-group fake quantization with a float zero point (`zero_point_type="float32"`) now adds the zero point before rounding, as PyTorch and Quark's export do; it was added after. Integer zero points are unchanged.
+- `export_gguf` no longer writes a Q4_1 code of -1 as 15: the codes are clamped before the `uint8` cast.
+- `ptpc_fp8` now quantizes activations with one scale per token on every input layout (new `QTensorConfig.per_token`). Before, only `[1, seq, hidden]` inputs got one scale per token: batched inputs and the `[tokens, hidden]` inputs of MoE experts shared scales between tokens.
+- With a float zero point (`zero_point_type="float32"`), the zero point of a signed asymmetric dtype no longer assumes an unsigned range, and safetensors export no longer truncates the calibrated zero point to an integer.
+- `PerTensorPercentileObserver` computed both bounds near the data minimum in its asymmetric branch, and a per-channel `LSQObserver` with `ch_axis=0` initialized one scalar scale instead of one per channel.
+- GPTQ no longer aborts the run when the Hessian factorization of a layer fails: it logs a warning and uses an identity inverse Hessian for that layer. Qronos no longer zeroes the weights of MoE experts that received no calibration tokens.
+- `export_onnx` no longer fails with `ValueError: remove(x): x not in container` on a model whose `forward` reuses one module instance.
+- Pre-quantized checkpoints: fixed the E8M0 scales of MXFP8 `FP8Linear` layers on export, `FP8Linear` layers that hold non-FP8 weights, and AWQ and GPTQ on pre-quantized weights. File-to-file quantization now keeps the `*.scale` tensors of non-Linear FP8 weights and lists excluded fused-MoE experts in the exported `config.json`.
+- The per-block flow now streams the quantizer buffers of each decoder block with the block, and keeps static calibration statistics whose shape changes between forwards. `--multi_gpu auto` no longer caps the memory of each GPU, and when a model such as Qwen3.8-Flash-Next runs out of memory under it, the error recommends `--multi_gpu balanced`.
+- `import quark.torch` no longer fails on PyTorch builds without the `DTensor` APIs.
+- Depth pruning now keeps `hf_device_map` in sync with the pruned layers, which fixes a device mismatch on models spread over several GPUs.
 
 ### AMD Quark for ONNX
 
 #### Breaking Changes
 
-- Removed the standalone functions that ran a single ONNX algorithm or built a quantizer, such as `apply_CLE`, `apply_GPTQ` and `create_static_quantizer`. Request algorithms through `QConfig.algo_config` instead. `apply_FastFinetune` is kept.
-- Each built-in ONNX algorithm is now configured only through its own config in `algo_config`, which both `QConfig` and `quantize_static` accept. The old `include_*` arguments and algorithm keys in `extra_options` are deprecated and will be removed in AMD Quark 0.15. Until then they still work: they are converted to the matching configs, so quantized models are unchanged, and each one logs a warning showing the config to use instead. Quantizer options, such as calibration and QDQ placement, stay in `extra_options`. The configs keep their 0.13 names and arguments; see the [API reference](https://quark.docs.amd.com/latest/autoapi/quark/onnx/quantization/config/algorithm/index.html) for their fields. Related changes:
-  - The built-in configs are now dataclasses and no longer subclass `AlgoConfig`. `AlgoConfig` and `get_options()` are deprecated; configs built on `AlgoConfig` still work, with a warning. Write new algorithms as a registered `QuarkAlgorithm` instead.
-  - Fast finetuning settings that were previously accepted but ignored now take effect, and an unknown optimization algorithm raises a `ValueError` before quantization starts.
-  - If `algo_config` lists the same algorithm twice, the first one is used and a warning is logged.
-  - `QConfig.extra_options` is no longer filled with algorithm settings during quantization.
-- `quantize_static` no longer writes the settings it derives back into the caller's `extra_options`, so a dict reused across calls stays as the caller wrote it.
+- Removed the function-style entry points to the built-in ONNX algorithms, which `quantize_static` no longer goes through: `apply_CLE`, `apply_SmoothQuant`, `apply_QuaRot`, `apply_pre_quant_algorithms`, `apply_BiasCorrection`, `apply_AutoMixedPrecision`, `apply_GPTQ` and `apply_post_quant_algorithms` of `quark.onnx.algorithm`, `apply_pre_process` and `apply_pre_quantization_algorithms` of `quark.onnx.preprocess`, `apply_post_process` and `apply_post_quantization_algorithms` of `quark.onnx.postprocess`, and `create_static_quantizer`, `create_dynamic_quantizer` and `create_matmul_nbits_quantizer` of `quark.onnx.quantizers`. Request the algorithms through `QConfig.algo_config` instead, and quantize with the `run_*_quantization` functions rather than a quantizer instance. The implementations they called (`cle_transforms`, `smooth_transforms`, `rotation_transforms`, `bias_correction`, `auto_mixprecision`, `fast_finetune`, `GptqProcessor`) are still exported from `quark.onnx.algorithm`, and `apply_FastFinetune`, which fine-tunes a model that is already quantized, is kept.
+
+  Before (removed):
+
+  ```python
+  from quark.onnx.algorithm import apply_CLE
+
+  float_model = apply_CLE(float_model, op_types_to_quantize=["Conv"], extra_options={"CLESteps": 1})
+  ```
+
+  After:
+
+  ```python
+  from quark.onnx import CLEConfig, Int8Spec, ModelQuantizer, QConfig, QLayerConfig, UInt8Spec
+
+  config = QConfig(
+      global_config=QLayerConfig(input_tensors=UInt8Spec(), weight=Int8Spec()),
+      algo_config=[CLEConfig(cle_steps=1)],
+  )
+  ModelQuantizer(config).quantize_model(input_model_path, quantized_model_path, calib_data_reader)
+  ```
+
+- `quantize_static` no longer writes the settings it derives back into the caller's `extra_options` (for example the `FastFinetune` settings implied by `QuantizationPreference`, or `AddQDQPairToWeight`). A dict reused across several calls now starts each call from what the caller wrote.
 
 #### New Features
 
-- You can now add your own ONNX algorithm: subclass `QuarkAlgorithm`, implement `apply`, register the class with `ALGORITHM_REGISTRY`, and request it through `QConfig.algo_config` alongside the built-in algorithms. The built-in algorithms now run through the same registry without changing quantized models, and their names (such as `cle` and `gptq`) are reserved. An algorithm can list in `dependencies` the algorithms it must run after, and Quark runs the requested algorithms in an order that respects them. See the "How to Add a New contrib Algorithm" guide.
+- A contributed algorithm can now target the ONNX backend: subclass `QuarkAlgorithm` from `quark.common.algorithm` (which requires a `name`, a `config_class`, a `backend` and a `stage`), implement `apply`, and pass the class to `ALGORITHM_REGISTRY.register`. The registry is shared with the PyTorch backend and keyed by `(backend, name)`. Registered algorithms are configured through `QConfig.algo_config` alongside the built-in ones.
+- The built-in ONNX algorithms now run through `ALGORITHM_REGISTRY`, the same way as contributed ones. They are registered as `legacy_cle`, `legacy_smooth_quant`, `legacy_quarot`, `legacy_gptq`, `legacy_bias_correction`, `legacy_auto_mixprecision` and `legacy_fast_finetune`, and run the same implementations, with the same options and in the same order as before, so quantized models are unchanged. An ONNX algorithm can declare `dependencies`, the names of the algorithms it must run after: each pass of `quantize_static` runs the algorithms a config requests, built-in or contributed, in an order their dependencies allow, and `ALGORITHM_REGISTRY.register` rejects dependencies that leave no valid order. An ONNX algorithm's `model` argument is now an `OnnxPipelineModel` in both passes, which carries the model with the float model, calibration ranges and settings the pipeline produced for it. See the "How to Add a New contrib Algorithm" guide.
+
+  Example usage:
+
+  ```python
+  class MyPostQuantProcessor(QuarkAlgorithm):
+      name = "mypostalgo"
+      config_class = MyPostAlgoConfig
+      backend = Backend.ONNX
+      stage = AlgorithmStage.POST_QUANT
+      # Runs after GPTQ and bias correction whenever the config requests them too.
+      dependencies = ("legacy_gptq", "legacy_bias_correction")
+  ```
+
 - Added the `FP8` preset (`FP8_QCONFIG`) for FP8 + FP16 mixed precision: `Conv`, `ConvTranspose`, `Gemm` and `MatMul` are quantized to FP8 E4M3FN with per-channel weights, and the rest of the graph runs in FP16. It takes an ordinary FP32 model. Custom configurations can use the new `FP8E4M3FNSpec`. See the Ryzen AI-Specific Tutorials for an example on ResNet50.
 - `VINT8_CONFIG` and `VINT8_QCONFIG` now fold the scalar attention-scaling `Div` into the upstream `MatMul` or `Gemm` projection, controlled by the new `FoldDivIntoMatMul` extra option (default `False`).
 - Supported new BF16 rounding modes in `ExtendedQuantizeLinear`/`ExtendedDequantizeLinear` and `BFPQuantizeDequantize`.
@@ -121,12 +352,14 @@ See `examples/torch/experimental/mixed_precision_planner/README.md`.
 - Added `OpTypeValidationMode`, a new `extra_options` key that validates operator type names in list-valued quantization config fields before quantization begins.
 - Added the ShapeShifter pass `onnx_convert_fp32_to_fp16`, and an `upgrade_only` option for the `onnx_convert_opset_version` pass and the `convert_opset_version` tool that raises a model to a minimum opset without lowering it.
 - Added the community ShapeShifter pass `onnx_convert_upsample_conv_to_subpixel_conv`, the ONNX counterpart of the FX subpixel convolution conversion. It rewrites a nearest ×2 `Resize` followed by a 3×3 `Conv` into a 2×2 `Conv` at the input resolution plus `DepthToSpace` and `Slice`, with up to about 55% fewer multiply-accumulate operations. Run it on the float model before quantization.
-- Added a new workflow embedded_quant for embedded quantization and enabled MX6 Deep Quantization. The example now accepts `--mx6_quant` through fine-tuning and ONNX export, with a regression test covering inference of the exported BFP model.
 
 #### Agent Skills
 
-- `quark-onnx-ptq` now also answers read-only questions such as whether Quark can quantize a model, stopping after the model analysis, and replaces the `quark-onnx-model-intake` skill. `quark-install` now also installs or repairs the ONNX Runtime build that Quark's ONNX flow runs on, and replaces `quark-onnx-install`.
 - Added the `quark-onnx-accuracy-tuning` agent skill, which tunes an ONNX quantization against the user's own accuracy metric and target: it reproduces the float accuracy, searches configurations cheapest first with early stopping, and delivers the tuned model with a script that reproduces it.
+
+#### The embedded_quant Workflow
+
+- Added a new workflow embedded_quant for embedded quantization and enabled MX6 Deep Quantization. The example now accepts `--mx6_quant` through fine-tuning and ONNX export, with a regression test covering inference of the exported BFP model.
 
 #### Bug Fixes
 

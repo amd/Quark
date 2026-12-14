@@ -24,12 +24,6 @@ from quark.torch import export_onnx
 # quark part
 from quark.torch.quantization.api import ModelQuantizer  # TODO still inherit
 from quark.torch.quantization.config.config import QConfig
-
-# Step 3 pre_quant_optimize
-from quark.torch.quantization.graph.optimization.model_optimization import (
-    apply_pre_hw_constrain_passes,
-    trans_opsfunc_2_quant_module,
-)
 from quark.torch.quantization.graph.processor.insert_quantizer import insert_quantizer
 
 # Step 1 prepare the fx graph module
@@ -45,6 +39,7 @@ from quark.torch.quantization.graph.processor.pre_check_befor_quant import pre_q
 # Step 6 post quant optimize
 # Step 7 optimize before export
 from quark.torch.quantization.graph.processor.processor import (
+    _pre_quant_optimize,
     annotate,
     freeze_model,
     post_calib_optimize,
@@ -93,9 +88,7 @@ class FxGraphQuantizer(ModelQuantizer):
         """
         _ = mark_exclude_quant_node(model)  # NOTE may use exclude=self.config.exclude
         # TODO  based on config/opt config
-        model = trans_opsfunc_2_quant_module(model)
-        if hw_constrain:
-            model = apply_pre_hw_constrain_passes(model=model)
+        model = _pre_quant_optimize(model, hw_constrain=hw_constrain, config=self.config)
         # TODO CLE, AQW and other algo here
         return model
 

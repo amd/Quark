@@ -18,7 +18,6 @@ from quark.experimental.torch.quant_perf.repair.signatures import normalize_quan
 from quark.experimental.torch.quant_perf.runtime.recovery import build_runtime_fingerprint, classify_failure
 from quark.experimental.torch.quant_perf.session.progress import write_progress
 from quark.experimental.torch.quant_perf.session.spec import AccuracyResult, Checkpoint, Spec, StageError
-from quark.experimental.torch.quant_perf.workspace.git import get_head_sha
 
 if TYPE_CHECKING:
     from quark.experimental.torch.quant_perf.knowledge.store import ExperienceStore
@@ -29,10 +28,8 @@ class BaselineHealthStage:
 
     def __init__(
         self,
-        repair_service: RepairService,
         experience_store: ExperienceStore | None = None,
     ) -> None:
-        self.repair_service = repair_service
         self.experience_store = experience_store
 
     @staticmethod
@@ -53,15 +50,15 @@ class BaselineHealthStage:
             and reference.get("runtime_fingerprint") == runtime_fingerprint
         )
 
-    @staticmethod
-    def _current_framework_commit(spec: Spec) -> str:
-        repo = spec.active_framework_repo
-        if not repo or not Path(repo).is_dir():
-            return spec.framework_version
-        try:
-            return get_head_sha(repo) or spec.framework_version
-        except OSError:
-            return spec.framework_version
+    @classmethod
+    def can_reuse_baseline(cls, spec: Spec, ckpt: Checkpoint, runtime_fingerprint: str) -> bool:
+        health = ckpt.state.get("baseline_runtime_health")
+        return (
+            isinstance(health, dict)
+            and health.get("status") == "healthy"
+            and health.get("fingerprint") == runtime_fingerprint
+            and cls.baseline_reference_matches_current_runtime(spec, ckpt, runtime_fingerprint)
+        )
 
     @staticmethod
     def _effective_runtime_env(spec: Spec) -> dict[str, str]:
@@ -74,19 +71,11 @@ class BaselineHealthStage:
         gate: AccuracyGate,
         runtime_fingerprint: str,
         framework_commit: str,
+        *,
+        initial_health: tuple[bool, str, float] | None = None,
     ) -> str:
         """Return an empty string when healthy, otherwise the diagnosis."""
-        runtime_health = ckpt.state.get("baseline_runtime_health")
-        if (
-            isinstance(runtime_health, dict)
-            and runtime_health.get("status") == "healthy"
-            and runtime_health.get("fingerprint") == runtime_fingerprint
-            and self.baseline_reference_matches_current_runtime(
-                spec,
-                ckpt,
-                runtime_fingerprint,
-            )
-        ):
+        if self.can_reuse_baseline(spec, ckpt, runtime_fingerprint):
             baseline = ckpt.state.get("baseline_gsm8k")
             if baseline is None:
                 gate.warm_baseline()
@@ -101,10 +90,10 @@ class BaselineHealthStage:
             stage="quantize",
             stage_detail=("checking baseline framework health before quantization"),
         )
-        healthy, diagnosis, baseline = gate.check_baseline_health()
+        healthy, diagnosis, baseline = initial_health or gate.check_baseline_health()
         same_retry_codes: set[str] = set()
         for _ in range(2):
-            if healthy or not spec.fix_base_framework:
+            if healthy or not spec.baseline_repair_enabled:
                 break
             failure = classify_failure(
                 diagnosis,
@@ -155,51 +144,17 @@ class BaselineHealthStage:
             gate._source_cache = None
             healthy, diagnosis, baseline = gate.check_baseline_health()
 
-        failure = classify_failure(
-            diagnosis,
-            framework_repo=spec.active_framework_repo,
-            kernel_repo=spec.active_kernel_repo,
+        ckpt.state.setdefault("baseline_measurements", []).append(
+            {
+                "score": baseline,
+                "healthy": healthy,
+                "diagnosis": diagnosis,
+                "diagnostics": gate.baseline_diagnostics if isinstance(gate.baseline_diagnostics, dict) else {},
+                "runtime_fingerprint": runtime_fingerprint,
+                "artifact": gate._baseline_artifact if isinstance(gate._baseline_artifact, str) else "",
+                "gsm8k_num_samples": spec.gsm8k_num_samples,
+            }
         )
-        if (
-            not healthy
-            and spec.fix_base_framework
-            and spec.can_modify_framework
-            and (failure.repair_eligible or failure.failure_class == "unknown")
-        ):
-            write_progress(
-                spec.session_dir,
-                stage_detail=("repairing baseline framework before quantization"),
-            )
-            repair = self.repair_service.repair(
-                build_repair_request(
-                    spec,
-                    failure_class="load_run",
-                    error=diagnosis,
-                    quant_ckpt_dir=spec.base_model,
-                    verifier_profile="load_inference",
-                )
-            )
-            if repair.status == "fixed":
-                gate._source_cache = None
-                healthy, diagnosis, baseline = gate.check_baseline_health()
-                if healthy and self.experience_store is not None:
-                    framework_commit = self._current_framework_commit(spec)
-                    runtime_fingerprint = build_runtime_fingerprint(
-                        spec,
-                        framework_commit=framework_commit,
-                        runtime_env=self._effective_runtime_env(spec),
-                        stage="baseline_health",
-                    )
-                    self.experience_store.record_baseline_health(
-                        fingerprint=runtime_fingerprint,
-                        framework=spec.framework,
-                        framework_commit=framework_commit,
-                        outcome="fixed",
-                        failure_class="framework",
-                        cache_policy="hard",
-                        diagnosis=("fixed via baseline runtime repair"),
-                    )
-
         if not healthy:
             failure = classify_failure(
                 diagnosis,
@@ -235,6 +190,7 @@ class BaselineHealthStage:
             "base_model": str(Path(spec.base_model).resolve()),
             "runtime_fingerprint": runtime_fingerprint,
             "source": "measured",
+            "artifact": gate._baseline_artifact if isinstance(gate._baseline_artifact, str) else "",
         }
         ckpt.state["baseline_runtime_health"] = {
             "status": "healthy",
@@ -306,7 +262,7 @@ class AccuracyStage:
                     retry_utilization = max(
                         0.1,
                         round(
-                            spec.vllm_gpu_memory_utilization - 0.01,
+                            spec.inference_gpu_memory_utilization - 0.01,
                             2,
                         ),
                     )
@@ -315,7 +271,7 @@ class AccuracyStage:
                         "failure_class": diagnosis.failure_class,
                         "code": diagnosis.code,
                         "action": "decrease_gpu_memory_utilization",
-                        "requested_gpu_memory_utilization": (spec.vllm_gpu_memory_utilization),
+                        "requested_gpu_memory_utilization": (spec.inference_gpu_memory_utilization),
                         "effective_gpu_memory_utilization": (retry_utilization),
                         "outcome": "retrying",
                     }
@@ -366,4 +322,14 @@ class AccuracyStage:
                         f"quantized accuracy repair failed: {current_error}",
                         code=diagnosis.code,
                         diagnostic=str(current_error),
+                    ) from current_error
+                # Accepted source changes must remeasure the original under the
+                # same formal settings before comparing the exported checkpoint.
+                gate._source_cache = None
+                healthy, baseline_diagnosis, _ = gate.check_baseline_health()
+                if not healthy:
+                    raise StageError(
+                        "land",
+                        f"baseline after accuracy repair failed: {baseline_diagnosis}",
+                        code="baseline_unavailable_after_repair",
                     ) from current_error

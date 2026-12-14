@@ -7,6 +7,10 @@ from quark.experimental.torch.mix_precision import MixPrecisionConfig, MixPrecis
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Mix-Precision auto-search with vLLM.")
     parser.add_argument("--model_dir", type=str, required=True, help="Hugging Face model ID or local directory.")
+    parser.add_argument("--roofline-method", choices=["op_roofline", "profile_roofline"], default="op_roofline")
+    parser.add_argument("--roofline-isl", type=int, default=8192)
+    parser.add_argument("--roofline-osl", type=int, default=1024)
+    parser.add_argument("--roofline-concurrency", type=int, default=128)
     parser.add_argument(
         "--granularity",
         type=str,
@@ -115,7 +119,23 @@ def main() -> None:
     args = parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 
+    from quark.experimental.torch.mix_precision.run_helpers import extract_tp_from_vllm_args
+
     config = MixPrecisionConfig(
+        roofline_method=args.roofline_method,
+        roofline_scenario=(
+            dict(
+                gpu_type=args.hardware + "x",
+                num_gpus=extract_tp_from_vllm_args(args.runtime_args),
+                batch_size=args.roofline_concurrency,
+                isl=args.roofline_isl,
+                osl=args.roofline_osl,
+                include_prefill=False,
+                kv_cache_dtype="auto",
+            )
+            if args.roofline_method == "profile_roofline"
+            else None
+        ),
         granularity=args.granularity,
         hardware=args.hardware,
         eval_metrics=[args.eval_metric],

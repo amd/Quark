@@ -15,308 +15,76 @@ The student is the PTQ model with LoRA adapters.
 
 import argparse
 import csv
-import gc
 import math
 import os
 
 import torch
-import torch.nn.functional as F
-from datasets import load_dataset
 from peft import LoraConfig, TaskType, get_peft_model
-from torch.utils.data import DataLoader, Dataset
-from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+from torch.utils.data import DataLoader
+from transformers import (
+    AutoConfig,
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    TrainerCallback,
+    TrainingArguments,
+    default_data_collator,
+)
 
 from quark.common.utils.log import ScreenLogger
+from quark.torch.algorithm.qad_trainer import build_completion_mask
+from quark.torch.datasets import (
+    MixtureDataset,
+    NormalizeMath,
+    PackedDataset,
+    Pile,
+    SlimPajama,
+    Task,
+    TextSource,
+    WikiText,
+    tasks,
+)
+from quark.torch.training import (
+    AttentionLoss,
+    CompletionMaskedLoss,
+    HiddenStateLoss,
+    KDLoss,
+    OnPolicyLoss,
+    QADTrainer,
+    SumLoss,
+)
 from quark.torch.utils.llm.model_preparation import get_model, prepare_for_moe_quant
 
 logger = ScreenLogger(__name__)
 
 
-# ---------------------------------------------------------------------------
-# Datasets
-# ---------------------------------------------------------------------------
-class WikiTextLMDataset(Dataset):
-    def __init__(self, tokenizer, split: str, seq_len: int, max_samples: int | None = None):
-        super().__init__()
-        self.seq_len = seq_len
-
-        raw = load_dataset("wikitext", "wikitext-2-raw-v1", split=split)
-        text = "\n\n".join(raw["text"])
-        tokenized = tokenizer(text, return_attention_mask=False, return_tensors="pt")
-        input_ids = tokenized["input_ids"].squeeze(0)
-
-        total_len = (input_ids.shape[0] // seq_len) * seq_len
-        self.input_ids = input_ids[:total_len].view(-1, seq_len)
-
-        if max_samples is not None and max_samples > 0:
-            self.input_ids = self.input_ids[:max_samples]
-
-        logger.info(f"[KD] WikiText split={split}, samples={len(self.input_ids)}, seq_len={seq_len}")
-
-    def __len__(self):
-        return self.input_ids.shape[0]
-
-    def __getitem__(self, idx: int):
-        ids = self.input_ids[idx]
-        return {"input_ids": ids, "labels": ids.clone()}
-
-
-class PileLMDataset(Dataset):
-    """Diverse training data from The Pile (mit-han-lab/pile-val-backup).
-
-    Concatenates text from the Pile validation set and chunks into
-    fixed-length sequences, same as WikiTextLMDataset.  The Pile covers
-    many domains (news, books, code, academic papers, web) which prevents
-    catastrophic forgetting during LoRA fine-tuning.
-    """
-
-    def __init__(self, tokenizer, seq_len: int, max_samples: int | None = None, max_raw_samples: int = 50000):
-        super().__init__()
-        self.seq_len = seq_len
-
-        raw = load_dataset("mit-han-lab/pile-val-backup", split="validation")
-        if max_raw_samples and len(raw) > max_raw_samples:
-            raw = raw.select(range(max_raw_samples))
-
-        text = "\n\n".join(raw["text"])
-        tokenized = tokenizer(text, return_attention_mask=False, return_tensors="pt")
-        input_ids = tokenized["input_ids"].squeeze(0)
-
-        total_len = (input_ids.shape[0] // seq_len) * seq_len
-        self.input_ids = input_ids[:total_len].view(-1, seq_len)
-
-        if max_samples is not None and max_samples > 0:
-            self.input_ids = self.input_ids[:max_samples]
-
-        logger.info(f"[KD] Pile samples={len(self.input_ids)}, seq_len={seq_len} (from {len(raw)} raw entries)")
-
-    def __len__(self):
-        return self.input_ids.shape[0]
-
-    def __getitem__(self, idx: int):
-        ids = self.input_ids[idx]
-        return {"input_ids": ids, "labels": ids.clone()}
-
-
-def _format_arc_examples(dataset):
-    """Format ARC-Challenge training examples as reasoning prompts."""
-    texts = []
-    label_map = {"A": 0, "B": 1, "C": 2, "D": 3, "E": 4, "1": 0, "2": 1, "3": 2, "4": 3, "5": 4}
-    for ex in dataset:
-        q = ex["question"]
-        choices = ex["choices"]
-        answer_key = ex["answerKey"]
-        answer_idx = label_map.get(answer_key, 0)
-        prompt = f"Question: {q}\n"
-        for i, (label, text) in enumerate(zip(choices["label"], choices["text"], strict=False)):
-            prompt += f"{label}. {text}\n"
-        if answer_idx < len(choices["text"]):
-            prompt += f"Answer: {choices['label'][answer_idx]}. {choices['text'][answer_idx]}\n"
-        texts.append(prompt)
-    return texts
-
-
-def _format_hellaswag_examples(dataset):
-    """Format HellaSwag training examples as commonsense completion prompts."""
-    texts = []
-    for ex in dataset:
-        ctx = ex["ctx"]
-        label = int(ex["label"]) if ex["label"] != "" else 0
-        endings = ex["endings"]
-        if label < len(endings):
-            texts.append(f"{ctx} {endings[label]}")
-        prompt_all = f"Context: {ctx}\nPossible completions:\n"
-        for i, ending in enumerate(endings):
-            prompt_all += f"  {i + 1}. {ending}\n"
-        if label < len(endings):
-            prompt_all += f"Best completion: {label + 1}. {endings[label]}\n"
-        texts.append(prompt_all)
-    return texts
-
-
-def _format_winogrande_examples(dataset):
-    """Format WinoGrande training examples as pronoun resolution prompts."""
-    texts = []
-    for ex in dataset:
-        sentence = ex["sentence"]
-        opt1 = ex["option1"]
-        opt2 = ex["option2"]
-        answer = ex["answer"]
-        correct = opt1 if answer == "1" else opt2
-        filled = sentence.replace("_", correct)
-        texts.append(filled)
-        prompt = f"Sentence: {sentence}\nOption 1: {opt1}\nOption 2: {opt2}\nCorrect: {correct}\n"
-        texts.append(prompt)
-    return texts
-
-
-def _format_boolq_examples(dataset):
-    """Format BoolQ training examples as yes/no reading comprehension prompts."""
-    texts = []
-    for ex in dataset:
-        passage = ex["passage"]
-        question = ex["question"]
-        answer = "Yes" if ex["answer"] else "No"
-        texts.append(f"Passage: {passage}\nQuestion: {question}\nAnswer: {answer}\n")
-        texts.append(f"{passage}\n\n{question}? {answer}.")
-    return texts
-
-
-def _format_openbookqa_examples(dataset):
-    """Format OpenBookQA training examples as science reasoning prompts."""
-    texts = []
-    label_map = {"A": 0, "B": 1, "C": 2, "D": 3, "1": 0, "2": 1, "3": 2, "4": 3}
-    for ex in dataset:
-        q = ex["question_stem"]
-        choices = ex["choices"]
-        answer_key = ex["answerKey"]
-        answer_idx = label_map.get(answer_key, 0)
-        prompt = f"Question: {q}\n"
-        for label, text in zip(choices["label"], choices["text"], strict=False):
-            prompt += f"{label}. {text}\n"
-        if answer_idx < len(choices["text"]):
-            prompt += f"Answer: {choices['label'][answer_idx]}. {choices['text'][answer_idx]}\n"
-        texts.append(prompt)
-    return texts
-
-
-def _format_sciq_examples(dataset):
-    """Format SciQ training examples as science QA prompts with support context."""
-    texts = []
-    for ex in dataset:
-        q = ex["question"]
-        correct = ex["correct_answer"]
-        support = ex.get("support", "")
-        if support:
-            texts.append(f"Context: {support}\nQuestion: {q}\nAnswer: {correct}\n")
-        texts.append(f"Question: {q}\nAnswer: {correct}\n")
-    return texts
-
-
-def _format_commonsenseqa_examples(dataset):
-    """Format CommonsenseQA training examples as multiple-choice reasoning prompts."""
-    texts = []
-    label_map = {"A": 0, "B": 1, "C": 2, "D": 3, "E": 4}
-    for ex in dataset:
-        q = ex["question"]
-        choices = ex["choices"]
-        answer_key = ex["answerKey"]
-        answer_idx = label_map.get(answer_key, 0)
-        prompt = f"Question: {q}\n"
-        for label, text in zip(choices["label"], choices["text"], strict=False):
-            prompt += f"{label}. {text}\n"
-        if answer_idx < len(choices["text"]):
-            prompt += f"Answer: {choices['label'][answer_idx]}. {choices['text'][answer_idx]}\n"
-        texts.append(prompt)
-    return texts
-
-
-def _format_piqa_examples(dataset):
-    """Format PIQA training examples as physical intuition / goal-solution prompts."""
-    texts = []
-    for ex in dataset:
-        goal = ex["goal"]
-        sol1 = ex["sol1"]
-        sol2 = ex["sol2"]
-        label = ex["label"]  # 0 or 1
-        correct = sol1 if label == 0 else sol2
-        texts.append(f"Goal: {goal}\nSolution 1: {sol1}\nSolution 2: {sol2}\nBest solution: {correct}\n")
-        texts.append(f"{goal} {correct}")
-    return texts
-
-
-def _format_siqa_examples(dataset):
-    """Format Social IQA training examples as social reasoning prompts."""
-    texts = []
-    for ex in dataset:
-        ctx = ex["context"]
-        question = ex["question"]
-        a1 = ex["answerA"]
-        a2 = ex["answerB"]
-        a3 = ex["answerC"]
-        label = int(ex["label"]) - 1  # 1-indexed -> 0-indexed
-        answers = [a1, a2, a3]
-        correct = answers[label] if 0 <= label < 3 else a1
-        prompt = f"Context: {ctx}\nQuestion: {question}\nA. {a1}\nB. {a2}\nC. {a3}\nAnswer: {correct}\n"
-        texts.append(prompt)
-    return texts
-
-
-def _format_copa_examples(dataset):
-    """Format COPA training examples as causal reasoning prompts."""
-    texts = []
-    for ex in dataset:
-        premise = ex["premise"]
-        choice1 = ex["choice1"]
-        choice2 = ex["choice2"]
-        question = ex["question"]  # "cause" or "effect"
-        label = ex["label"]  # 0 or 1
-        correct = choice1 if label == 0 else choice2
-        q_word = "cause" if question == "cause" else "effect"
-        texts.append(f"Premise: {premise}\nWhat is the {q_word}?\n1. {choice1}\n2. {choice2}\nAnswer: {correct}\n")
-        texts.append(f"{premise} The {q_word} is: {correct}")
-    return texts
-
-
-def _format_mmlu_examples(dataset):
-    """Format MMLU examples as multi-subject multiple-choice QA prompts."""
-    texts = []
-    label_map = {0: "A", 1: "B", 2: "C", 3: "D"}
-    for ex in dataset:
-        q = ex["question"]
-        choices = ex["choices"]
-        answer_idx = int(ex["answer"])
-        subject = ex.get("subject", "general")
-        prompt = f"Subject: {subject}\nQuestion: {q}\n"
-        for i, c in enumerate(choices):
-            prompt += f"{label_map[i]}. {c}\n"
-        if 0 <= answer_idx < len(choices):
-            prompt += f"Answer: {label_map[answer_idx]}. {choices[answer_idx]}\n"
-        texts.append(prompt)
-    return texts
-
-
-def _format_gsm8k_examples(dataset, include_cot: bool = True):
-    """Format GSM8K as Q + chain-of-thought answer.
-
-    include_cot=True: full concise reasoning ending with #### answer.
-    include_cot=False: just the final numeric answer (reduces verbosity).
-    The CoT format matches GSM8K eval's expected style (concise step-by-step).
-    """
-    texts = []
-    for ex in dataset:
-        q = ex["question"]
-        ans = ex["answer"]
-        if include_cot:
-            texts.append(f"Question: {q}\nAnswer: {ans}\n")
-        else:
-            final = ans.split("####")[-1].strip() if "####" in ans else ans
-            texts.append(f"Question: {q}\nAnswer: The answer is {final}.\n")
-    return texts
-
-
-def _extract_final_number(text: str):
-    """Extract the last numeric value from a math solution string.
-
-    Returns the number as a string, or None if no number found.
-    Handles integers, decimals, negatives, and common formats like $X or X%.
-    """
-    import re
-
-    patterns = [
-        r"####\s*(\-?\$?\d+(?:,\d{3})*(?:\.\d+)?)",
-        r"[Tt]he answer is[:\s]*\$?(\-?\d+(?:,\d{3})*(?:\.\d+)?)",
-        r"=\s*\$?(\-?\d+(?:,\d{3})*(?:\.\d+)?)\s*$",
-    ]
-    for pat in patterns:
-        m = re.search(pat, text)
-        if m:
-            return m.group(1).replace(",", "").replace("$", "")
-    nums = re.findall(r"\-?\d+(?:\.\d+)?", text)
-    return nums[-1] if nums else None
-
-
-MATH_TASK_KEYS = {
+# Load order of the training tasks. A seeded mix depends on it: reordering changes which samples a fixed seed
+# produces. Selected tasks missing from this list load last, in registration order.
+TASK_ORDER = [
+    "arc",
+    "hellaswag",
+    "winogrande",
+    "boolq",
+    "openbookqa",
+    "sciq",
+    "commonsenseqa",
+    "piqa",
+    "siqa",
+    "race",
+    "swag",
+    "qasc",
+    "copa",
+    "copa_sg",
+    "mmlu",
+    "triviaqa",
+    "slimpajama",
+    "gsm8k",
+    "gsm8k_short",
+    "rte",
+    "cb",
+    "multirc",
+    "record",
+    "wic",
+    "aqua_rat",
     "svamp",
     "metamathqa",
     "mathinstruct",
@@ -325,653 +93,13 @@ MATH_TASK_KEYS = {
     "reasoning_jsonl",
     "gptoss_bf16_traces",
     "phi4_bf16_traces",
-}
+]
 
 
-def _postprocess_normalize_math_answers(texts: list, max_reasoning_chars: int = 1500) -> list:
-    """Post-process math training texts to append #### <number> if missing.
-
-    Applied optionally via --normalize_math_answers flag. Truncates long
-    reasoning and ensures every math example ends with GSM8K-compatible format.
-    Does not modify texts that already contain ####.
-    """
-    normalized = []
-    for text in texts:
-        if "####" in text:
-            if len(text) > max_reasoning_chars + 500:
-                parts = text.rsplit("####", 1)
-                cot = parts[0][:max_reasoning_chars]
-                text = cot.rstrip() + "\n#### " + parts[1].strip() + "\n"
-            normalized.append(text)
-            continue
-        num = _extract_final_number(text)
-        if num:
-            if len(text) > max_reasoning_chars:
-                text = text[:max_reasoning_chars]
-            text = text.rstrip() + f"\n#### {num}\n"
-        normalized.append(text)
-    return normalized
-
-
-def _format_gptoss_bf16_traces(jsonl_path: str, max_examples: int = 10000):
-    """Load BF16-generated reasoning traces in GSM8K-compatible format.
-
-    These traces are generated by the GPToss BF16 teacher model using 5-shot
-    prompting, so they're in the model's natural style with #### answers.
-    """
-    import json
-
-    texts = []
-    with open(jsonl_path) as f:
-        for i, line in enumerate(f):
-            if i >= max_examples:
-                break
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                ex = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            msgs = ex.get("messages", [])
-            user_msg = ""
-            assistant_msg = ""
-            for m in msgs:
-                if m.get("role") == "user":
-                    user_msg = m.get("content", "").strip()
-                elif m.get("role") == "assistant":
-                    assistant_msg = m.get("content", "").strip()
-            if user_msg and assistant_msg:
-                texts.append(f"Question: {user_msg}\nAnswer: {assistant_msg}\n")
-    return texts
-
-
-def _format_aqua_rat_examples(dataset, max_examples=10000):
-    """Format AQuA-RAT algebraic word problems with rationales."""
-    texts = []
-    for i, ex in enumerate(dataset):
-        if i >= max_examples:
-            break
-        q = ex["question"]
-        options = ex.get("options", [])
-        rationale = ex.get("rationale", "")
-        correct = ex.get("correct", "")
-        prompt = f"Question: {q}\n"
-        if isinstance(options, list):
-            for opt in options:
-                prompt += f"  {opt}\n"
-        if rationale:
-            prompt += f"Solution: {rationale}\n"
-        prompt += f"Answer: {correct}\n"
-        texts.append(prompt)
-    return texts
-
-
-def _format_svamp_examples(dataset):
-    """Format SVAMP elementary math word problems."""
-    texts = []
-    for ex in dataset:
-        body = ex.get("Body", "")
-        question = ex.get("Question", "")
-        equation = ex.get("Equation", "")
-        answer = ex.get("Answer", "")
-        prompt = f"Question: {body} {question}\n"
-        if equation:
-            prompt += f"Solution: {equation} = {answer}\n"
-        prompt += f"Answer: {answer}\n"
-        texts.append(prompt)
-    return texts
-
-
-def _format_metamathqa_examples(dataset, max_examples=20000):
-    """Format MetaMathQA augmented math problems with step-by-step solutions."""
-    texts = []
-    for i, ex in enumerate(dataset):
-        if i >= max_examples:
-            break
-        query = ex.get("query", "")
-        response = ex.get("response", "")
-        texts.append(f"Question: {query}\nAnswer: {response}\n")
-    return texts
-
-
-def _format_mathinstruct_examples(dataset, max_examples=20000):
-    """Format TIGER-Lab/MathInstruct CoT math problems from diverse sources."""
-    texts = []
-    for i, ex in enumerate(dataset):
-        if i >= max_examples:
-            break
-        instruction = ex.get("instruction", "")
-        output = ex.get("output", "")
-        texts.append(f"Question: {instruction}\nAnswer: {output}\n")
-    return texts
-
-
-def _normalize_reasoning_answer(text: str, max_chars: int = 12000) -> str:
-    """Post-process a reasoning trace: convert \\boxed{} → #### format and truncate.
-
-    Extracts the last \\boxed{...} answer, truncates the chain-of-thought if it
-    exceeds max_chars, and appends the answer in GSM8K-compatible #### format.
-    """
-    import re
-
-    boxed_pat = re.compile(r"\\boxed\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}")
-    matches = list(boxed_pat.finditer(text))
-
-    if matches:
-        answer_content = matches[-1].group(1).strip()
-        cot_end = matches[-1].start()
-        cot = text[:cot_end].rstrip()
-        if len(cot) > max_chars:
-            cot = cot[:max_chars]
-        return f"{cot}\n#### {answer_content}"
-
-    if len(text) > max_chars:
-        text = text[:max_chars]
-    return text
-
-
-def _format_openthoughts_examples(dataset, max_examples=30000):
-    """Format OpenThoughts-114k reasoning examples (math, science, code, puzzles).
-
-    Each example has a conversations list with user question + assistant response
-    containing structured thinking (<|begin_of_thought|>...<|end_of_thought|>)
-    and solution (<|begin_of_solution|>...<|end_of_solution|>).
-    """
-    texts = []
-    for i, ex in enumerate(dataset):
-        if i >= max_examples:
-            break
-        convs = ex.get("conversations", [])
-        if len(convs) < 2:
-            continue
-        user_msg = convs[0].get("value", "").strip()
-        assistant_msg = convs[1].get("value", "").strip()
-        if not user_msg or not assistant_msg:
-            continue
-        assistant_msg = _normalize_reasoning_answer(assistant_msg)
-        texts.append(f"Question: {user_msg}\nAnswer: {assistant_msg}\n")
-    return texts
-
-
-def _format_reasoning_jsonl_examples(jsonl_path: str, max_examples: int = 10000):
-    """Format local JSONL reasoning traces (e.g., QwQ-32B RL-generated).
-
-    Expects JSONL with {"messages": [{"role":"user","content":"..."},
-    {"role":"assistant","content":"..."}], ...} per line.
-    Only uses lines that have both user and assistant messages.
-    """
-    import json
-
-    texts = []
-    with open(jsonl_path) as f:
-        for i, line in enumerate(f):
-            if i >= max_examples:
-                break
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                ex = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            msgs = ex.get("messages", [])
-            user_msg = ""
-            assistant_msg = ""
-            for m in msgs:
-                if m.get("role") == "user":
-                    user_msg = m.get("content", "").strip()
-                elif m.get("role") == "assistant":
-                    assistant_msg = m.get("content", "").strip()
-            if user_msg and assistant_msg:
-                assistant_msg = _normalize_reasoning_answer(assistant_msg)
-                texts.append(f"Question: {user_msg}\nAnswer: {assistant_msg}\n")
-    return texts
-
-
-def _format_slimpajama_examples(dataset, max_examples=80000):
-    """Format SlimPajama as general text for broad LM quality (cleaned RedPajama)."""
-    texts = []
-    for i, ex in enumerate(dataset):
-        if i >= max_examples:
-            break
-        text = ex.get("text", "").strip()
-        if text and len(text) > 100:
-            texts.append(text)
-    return texts
-
-
-def _format_triviaqa_examples(dataset, max_examples=20000):
-    """Format TriviaQA as broad factual knowledge QA (proxy for MMLU breadth)."""
-    texts = []
-    for i, ex in enumerate(dataset):
-        if i >= max_examples:
-            break
-        q = ex.get("question", "")
-        answer = ex.get("answer", {})
-        aliases = answer.get("aliases", [])
-        value = answer.get("value", aliases[0] if aliases else "")
-        if q and value:
-            texts.append(f"Question: {q}\nAnswer: {value}\n")
-    return texts
-
-
-def _format_orcamath_examples(dataset, max_examples=20000):
-    """Format Orca-Math word problems with detailed solutions."""
-    texts = []
-    for i, ex in enumerate(dataset):
-        if i >= max_examples:
-            break
-        q = ex.get("question", "")
-        a = ex.get("answer", "")
-        texts.append(f"Question: {q}\nAnswer: {a}\n")
-    return texts
-
-
-def _format_race_examples(dataset, max_examples=30000):
-    """Format RACE reading comprehension as passage + question + answer prompts."""
-    texts = []
-    label_map = {"A": 0, "B": 1, "C": 2, "D": 3}
-    for i, ex in enumerate(dataset):
-        if i >= max_examples:
-            break
-        article = ex["article"]
-        question = ex["question"]
-        options = ex["options"]
-        answer_key = ex["answer"]
-        answer_idx = label_map.get(answer_key, 0)
-        prompt = f"Passage: {article[:500]}\n\nQuestion: {question}\n"
-        for j, opt in enumerate(options):
-            prompt += f"{'ABCD'[j]}. {opt}\n"
-        if answer_idx < len(options):
-            prompt += f"Answer: {'ABCD'[answer_idx]}. {options[answer_idx]}\n"
-        texts.append(prompt)
-    return texts
-
-
-def _format_swag_examples(dataset):
-    """Format SWAG as sentence-completion prompts (predecessor to HellaSwag)."""
-    texts = []
-    for ex in dataset:
-        sent1 = ex["sent1"]
-        sent2_prefix = ex["sent2"]
-        endings = [ex["ending0"], ex["ending1"], ex["ending2"], ex["ending3"]]
-        label = ex["label"]
-        correct_ending = endings[label] if 0 <= label < 4 else endings[0]
-        texts.append(f"{sent1} {sent2_prefix}{correct_ending}")
-        prompt = f"Context: {sent1} {sent2_prefix}\nPossible completions:\n"
-        for i, e in enumerate(endings):
-            prompt += f"  {i + 1}. {e}\n"
-        prompt += f"Best completion: {label + 1}. {correct_ending}\n"
-        texts.append(prompt)
-    return texts
-
-
-def _format_qasc_examples(dataset):
-    """Format QASC science QA with compositional reasoning facts."""
-    texts = []
-    label_map = {"A": 0, "B": 1, "C": 2, "D": 3, "E": 4, "F": 5, "G": 6, "H": 7}
-    for ex in dataset:
-        q = ex["question"]
-        choices = ex["choices"]
-        answer_key = ex["answerKey"]
-        fact1 = ex.get("fact1", "")
-        fact2 = ex.get("fact2", "")
-        answer_idx = label_map.get(answer_key, 0)
-        choice_labels = choices["label"] if isinstance(choices, dict) else []
-        choice_texts = choices["text"] if isinstance(choices, dict) else []
-        prompt = ""
-        if fact1 and fact2:
-            prompt += f"Fact 1: {fact1}\nFact 2: {fact2}\n"
-        prompt += f"Question: {q}\n"
-        for lbl, txt in zip(choice_labels, choice_texts, strict=False):
-            prompt += f"{lbl}. {txt}\n"
-        if answer_idx < len(choice_texts):
-            prompt += f"Answer: {choice_labels[answer_idx]}. {choice_texts[answer_idx]}\n"
-        texts.append(prompt)
-    return texts
-
-
-def _format_rte_examples(dataset):
-    """Format SuperGLUE RTE (textual entailment) as inference prompts."""
-    texts = []
-    for ex in dataset:
-        premise = ex["premise"]
-        hypothesis = ex["hypothesis"]
-        label = ex["label"]  # 0=entailment, 1=not_entailment
-        answer = "Yes" if label == 0 else "No"
-        texts.append(
-            f"Premise: {premise}\nHypothesis: {hypothesis}\nDoes the premise entail the hypothesis? {answer}\n"
-        )
-    return texts
-
-
-def _format_multirc_examples(dataset):
-    """Format SuperGLUE MultiRC as reading comprehension prompts."""
-    texts = []
-    for ex in dataset:
-        paragraph = ex["paragraph"]
-        question = ex["question"]
-        answer_text = ex["answer"]
-        label = ex["label"]  # 0=incorrect, 1=correct
-        correct = "Yes" if label == 1 else "No"
-        texts.append(
-            f"Passage: {paragraph}\nQuestion: {question}\nCandidate answer: {answer_text}\nIs this correct? {correct}\n"
-        )
-    return texts
-
-
-def _format_record_examples(dataset, max_examples=20000):
-    """Format SuperGLUE ReCoRD as cloze-style reading comprehension."""
-    texts = []
-    for i, ex in enumerate(dataset):
-        if i >= max_examples:
-            break
-        passage = ex["passage"]
-        query = ex["query"]
-        answers = ex["answers"]
-        if answers:
-            filled = query.replace("@placeholder", answers[0])
-            texts.append(f"Passage: {passage}\nQuery: {filled}\n")
-    return texts
-
-
-def _format_wic_examples(dataset):
-    """Format SuperGLUE WiC (word-in-context) as word sense prompts."""
-    texts = []
-    for ex in dataset:
-        word = ex["word"]
-        s1 = ex["sentence1"]
-        s2 = ex["sentence2"]
-        label = ex["label"]  # 0=different sense, 1=same sense
-        answer = "Yes" if label == 1 else "No"
-        texts.append(f'Does "{word}" have the same meaning in these sentences?\n1. {s1}\n2. {s2}\nAnswer: {answer}\n')
-    return texts
-
-
-def _format_cb_examples(dataset):
-    """Format SuperGLUE CB (CommitmentBank) as natural language inference prompts."""
-    texts = []
-    label_names = {0: "entailment", 1: "contradiction", 2: "neutral"}
-    for ex in dataset:
-        premise = ex["premise"]
-        hypothesis = ex["hypothesis"]
-        label = ex["label"]
-        answer = label_names.get(label, "unknown")
-        texts.append(f"Premise: {premise}\nHypothesis: {hypothesis}\nRelation: {answer}\n")
-    return texts
-
-
-def _format_superglue_copa_examples(dataset):
-    """Format SuperGLUE COPA as causal reasoning prompts."""
-    texts = []
-    for ex in dataset:
-        premise = ex["premise"]
-        choice1 = ex["choice1"]
-        choice2 = ex["choice2"]
-        question = ex["question"]
-        label = ex["label"]
-        correct = choice1 if label == 0 else choice2
-        q_word = "cause" if question == "cause" else "effect"
-        texts.append(f"Premise: {premise}\nWhat is the {q_word}?\n1. {choice1}\n2. {choice2}\nAnswer: {correct}\n")
-    return texts
-
-
-class TaskMixDataset(Dataset):
-    """Mix of general LM data + task-formatted training data for task-aware KD.
-
-    Combines general diverse text (Pile and/or SlimPajama) with formatted
-    training examples from downstream tasks. This teaches the student to match
-    the teacher's behavior on both general language AND task-specific reasoning.
-    """
-
-    def __init__(
-        self,
-        tokenizer,
-        seq_len: int,
-        max_samples: int | None = None,
-        pile_ratio: float = 0.5,
-        max_raw_pile: int = 30000,
-        task_include: str = "all",
-        use_slimpajama: bool = False,
-        max_raw_slimpajama: int = 30000,
-        max_per_task: int = 0,
-        normalize_math_answers: bool = False,
-        max_reasoning_chars: int = 1500,
-    ):
-        super().__init__()
-        self.seq_len = seq_len
-        all_texts = []
-
-        # Task data — load reasoning/QA benchmarks (filterable via task_include)
-        include_set = None
-        if task_include and task_include.lower() != "all":
-            include_set = {t.strip().lower() for t in task_include.split(",")}
-            logger.info(f"[KD] Task filter: only loading {include_set}")
-
-        task_loaders = [
-            (
-                "arc",
-                "ARC-Challenge",
-                lambda: _format_arc_examples(load_dataset("allenai/ai2_arc", "ARC-Challenge", split="train")),
-            ),
-            (
-                "hellaswag",
-                "HellaSwag",
-                lambda: _format_hellaswag_examples(load_dataset("Rowan/hellaswag", split="train")),
-            ),
-            (
-                "winogrande",
-                "WinoGrande",
-                lambda: _format_winogrande_examples(load_dataset("allenai/winogrande", "winogrande_xl", split="train")),
-            ),
-            ("boolq", "BoolQ", lambda: _format_boolq_examples(load_dataset("google/boolq", split="train"))),
-            (
-                "openbookqa",
-                "OpenBookQA",
-                lambda: _format_openbookqa_examples(load_dataset("allenai/openbookqa", "main", split="train")),
-            ),
-            ("sciq", "SciQ", lambda: _format_sciq_examples(load_dataset("allenai/sciq", split="train"))),
-            (
-                "commonsenseqa",
-                "CommonsenseQA",
-                lambda: _format_commonsenseqa_examples(load_dataset("tau/commonsense_qa", split="train")),
-            ),
-            ("piqa", "PIQA", lambda: _format_piqa_examples(load_dataset("lighteval/piqa", split="train"))),
-            ("siqa", "Social IQA", lambda: _format_siqa_examples(load_dataset("lighteval/siqa", split="train"))),
-            ("race", "RACE", lambda: _format_race_examples(load_dataset("ehovy/race", "all", split="train"))),
-            ("swag", "SWAG", lambda: _format_swag_examples(load_dataset("allenai/swag", "regular", split="train"))),
-            ("qasc", "QASC", lambda: _format_qasc_examples(load_dataset("allenai/qasc", split="train"))),
-            (
-                "copa",
-                "COPA (balanced)",
-                lambda: _format_copa_examples(load_dataset("pkavumba/balanced-copa", split="train")),
-            ),
-            (
-                "copa_sg",
-                "COPA (SuperGLUE)",
-                lambda: _format_superglue_copa_examples(load_dataset("aps/super_glue", "copa", split="train")),
-            ),
-            ("mmlu", "MMLU", lambda: _format_mmlu_examples(load_dataset("cais/mmlu", "all", split="auxiliary_train"))),
-            (
-                "triviaqa",
-                "TriviaQA",
-                lambda: _format_triviaqa_examples(load_dataset("trivia_qa", "rc.nocontext", split="train")),
-            ),
-            (
-                "slimpajama",
-                "SlimPajama",
-                lambda: _format_slimpajama_examples(load_dataset("DKYoon/SlimPajama-6B", split="train")),
-            ),
-            (
-                "gsm8k",
-                "GSM8K",
-                lambda: _format_gsm8k_examples(load_dataset("openai/gsm8k", "main", split="train"), include_cot=True),
-            ),
-            (
-                "gsm8k_short",
-                "GSM8K (short)",
-                lambda: _format_gsm8k_examples(load_dataset("openai/gsm8k", "main", split="train"), include_cot=False),
-            ),
-            (
-                "rte",
-                "SuperGLUE-RTE",
-                lambda: _format_rte_examples(load_dataset("aps/super_glue", "rte", split="train")),
-            ),
-            ("cb", "SuperGLUE-CB", lambda: _format_cb_examples(load_dataset("aps/super_glue", "cb", split="train"))),
-            (
-                "multirc",
-                "SuperGLUE-MultiRC",
-                lambda: _format_multirc_examples(load_dataset("aps/super_glue", "multirc", split="train")),
-            ),
-            (
-                "record",
-                "SuperGLUE-ReCoRD",
-                lambda: _format_record_examples(load_dataset("aps/super_glue", "record", split="train")),
-            ),
-            (
-                "wic",
-                "SuperGLUE-WiC",
-                lambda: _format_wic_examples(load_dataset("aps/super_glue", "wic", split="train")),
-            ),
-            (
-                "aqua_rat",
-                "AQuA-RAT",
-                lambda: _format_aqua_rat_examples(load_dataset("deepmind/aqua_rat", "raw", split="train")),
-            ),
-            ("svamp", "SVAMP", lambda: _format_svamp_examples(load_dataset("ChilleD/SVAMP", split="train"))),
-            (
-                "metamathqa",
-                "MetaMathQA",
-                lambda: _format_metamathqa_examples(load_dataset("meta-math/MetaMathQA", split="train")),
-            ),
-            (
-                "mathinstruct",
-                "MathInstruct",
-                lambda: _format_mathinstruct_examples(load_dataset("TIGER-Lab/MathInstruct", split="train")),
-            ),
-            (
-                "orcamath",
-                "OrcaMath",
-                lambda: _format_orcamath_examples(
-                    load_dataset("microsoft/orca-math-word-problems-200k", split="train")
-                ),
-            ),
-            (
-                "openthoughts",
-                "OpenThoughts-114k",
-                lambda: _format_openthoughts_examples(load_dataset("open-thoughts/OpenThoughts-114k", split="train")),
-            ),
-            (
-                "reasoning_jsonl",
-                "QwQ-32B Reasoning (local JSONL)",
-                lambda: _format_reasoning_jsonl_examples(
-                    os.path.join(os.environ.get("QUARK_ROOT", "."), "qwq32b_reasoning_generated.jsonl")
-                ),
-            ),
-            (
-                "gptoss_bf16_traces",
-                "GPToss BF16 Reasoning Traces",
-                lambda: _format_gptoss_bf16_traces(
-                    os.path.join(os.environ.get("QUARK_ROOT", "."), "gptoss_bf16_reasoning_traces.jsonl")
-                ),
-            ),
-            (
-                "phi4_bf16_traces",
-                "Phi-4 BF16 Reasoning Traces",
-                lambda: _format_gptoss_bf16_traces(
-                    os.path.join(os.environ.get("QUARK_ROOT", "."), "phi4_bf16_reasoning_traces.jsonl")
-                ),
-            ),
-        ]
-
-        import random
-
-        for key, name, loader_fn in task_loaders:
-            if include_set is not None and key not in include_set:
-                logger.info(f"[KD]   {name}: excluded by task_include filter")
-                continue
-            try:
-                texts = loader_fn()
-                if max_per_task > 0 and len(texts) > max_per_task:
-                    random.shuffle(texts)
-                    texts = texts[:max_per_task]
-                    logger.info(f"[KD]   {name}: {len(texts)} examples (capped from larger set)")
-                else:
-                    logger.info(f"[KD]   {name}: {len(texts)} formatted examples")
-                if normalize_math_answers and key in MATH_TASK_KEYS:
-                    texts = _postprocess_normalize_math_answers(texts, max_reasoning_chars=max_reasoning_chars)
-                    logger.info(f"[KD]   {name}: normalized to #### answer format (max {max_reasoning_chars} chars)")
-                all_texts.extend(texts)
-            except Exception as e:
-                logger.info(f"[KD]   {name}: skipped ({e})")
-
-        random.shuffle(all_texts)
-        task_text = "\n\n".join(all_texts)
-        logger.info(f"[KD] Task text: {len(all_texts)} examples, {len(task_text)} chars")
-
-        # General LM data: Pile + (optionally) SlimPajama
-        lm_texts = []
-
-        logger.info("[KD] Loading Pile data...")
-        pile_raw = load_dataset("mit-han-lab/pile-val-backup", split="validation")
-        if max_raw_pile and len(pile_raw) > max_raw_pile:
-            pile_raw = pile_raw.select(range(max_raw_pile))
-        lm_texts.extend(pile_raw["text"])
-        logger.info(f"[KD] Pile: {len(pile_raw)} entries")
-
-        if use_slimpajama:
-            logger.info("[KD] Loading SlimPajama data...")
-            pajama_raw = load_dataset("DKYoon/SlimPajama-6B", split="train", streaming=True)
-            pajama_texts = []
-            for i, ex in enumerate(pajama_raw):
-                if i >= max_raw_slimpajama:
-                    break
-                pajama_texts.append(ex["text"])
-            lm_texts.extend(pajama_texts)
-            logger.info(f"[KD] SlimPajama: {len(pajama_texts)} entries")
-
-        lm_text = "\n\n".join(lm_texts)
-        logger.info(f"[KD] General LM total: {len(lm_texts)} entries, {len(lm_text)} chars")
-
-        # Tokenize both
-        task_ids = tokenizer(task_text, return_attention_mask=False, return_tensors="pt")["input_ids"].squeeze(0)
-        pile_ids = tokenizer(lm_text, return_attention_mask=False, return_tensors="pt")["input_ids"].squeeze(0)
-
-        # Chunk into sequences
-        task_len = (task_ids.shape[0] // seq_len) * seq_len
-        task_chunks = task_ids[:task_len].view(-1, seq_len)
-
-        pile_len = (pile_ids.shape[0] // seq_len) * seq_len
-        pile_chunks = pile_ids[:pile_len].view(-1, seq_len)
-
-        logger.info(f"[KD] Task chunks: {len(task_chunks)}, LM chunks: {len(pile_chunks)}")
-
-        # Mix according to ratio (pile_ratio controls general LM fraction)
-        n_task = len(task_chunks)
-        n_lm_target = int(n_task * pile_ratio / max(1.0 - pile_ratio, 0.01))
-        n_lm_target = min(n_lm_target, len(pile_chunks))
-
-        self.input_ids = torch.cat([task_chunks, pile_chunks[:n_lm_target]], dim=0)
-
-        # Shuffle
-        perm = torch.randperm(len(self.input_ids))
-        self.input_ids = self.input_ids[perm]
-
-        if max_samples is not None and max_samples > 0:
-            self.input_ids = self.input_ids[:max_samples]
-
-        logger.info(
-            f"[KD] TaskMix final: {len(self.input_ids)} samples "
-            f"(task={n_task}, lm={n_lm_target}, ratio={n_task / (n_task + n_lm_target):.1%} task)"
-        )
-
-    def __len__(self):
-        return self.input_ids.shape[0]
-
-    def __getitem__(self, idx: int):
-        ids = self.input_ids[idx]
-        return {"input_ids": ids, "labels": ids.clone()}
+def select_tasks(*selection: str) -> list[Task]:
+    """The registered tasks matching ``selection`` (names / tags), in :data:`TASK_ORDER`."""
+    rank = {name: i for i, name in enumerate(TASK_ORDER)}
+    return sorted(tasks.select(*selection), key=lambda t: rank.get(t.name, len(rank)))
 
 
 # ---------------------------------------------------------------------------
@@ -995,277 +123,43 @@ def evaluate_ppl(model, dataloader, device, multi_gpu=False):
     return math.exp(sum(losses) / max(1, len(losses)))
 
 
-# ---------------------------------------------------------------------------
-# Distillation loss helpers
-# ---------------------------------------------------------------------------
-def kd_logit_loss(student_logits, teacher_logits, temperature=2.0):
-    """KL-divergence between teacher and student output distributions.
+class PPLEvalCallback(TrainerCallback):
+    """Evaluates the PPL every ``eval_every`` optimizer steps and adds it to ``state.log_history``."""
 
-    Computes per-token KL then averages over (batch * seq_len) so the scale
-    is comparable to the per-token CE loss (~2-5 range).
-    """
-    s = student_logits.view(-1, student_logits.size(-1))
-    t = teacher_logits.view(-1, teacher_logits.size(-1))
-    log_s = F.log_softmax(s / temperature, dim=-1)
-    prob_t = F.softmax(t / temperature, dim=-1)
-    kl = F.kl_div(log_s, prob_t, reduction="sum") / s.size(0)
-    return kl * (temperature**2)
+    def __init__(self, eval_loader, device, multi_gpu, eval_every):
+        self.eval_loader, self.device, self.multi_gpu, self.eval_every = eval_loader, device, multi_gpu, eval_every
+
+    def on_step_end(self, args, state, control, model=None, **kwargs):
+        if state.global_step % self.eval_every == 0 and state.is_world_process_zero:
+            ppl = evaluate_ppl(model, self.eval_loader, self.device, multi_gpu=self.multi_gpu)
+            logger.info(f"[KD] >>> step {state.global_step} eval PPL: {ppl:.4f}")
+            state.log_history.append({"step": state.global_step, "eval_ppl": ppl})
+            model.train()
 
 
-def kd_jsd_loss(student_logits, teacher_logits, temperature=2.0, beta=0.5, chunk_size=4096):
-    """Jensen-Shannon Divergence between teacher and student distributions.
+class LossCurveCallback(TrainerCallback):
+    """Logs the loss at every logging step and writes the training log (``state.log_history``) to a CSV file."""
 
-    JSD is symmetric and interpolates between forward and reverse KL.
-    UPQ (2025) shows JSD outperforms standard KL for 2-bit instruct models
-    on MMLU and instruction-following benchmarks.
+    FIELDS = ["step", "loss", "learning_rate", "eval_ppl"]
 
-    Chunks across the vocabulary dimension to avoid holding multiple
-    full-vocab tensors simultaneously (prevents OOM on 64 GiB GPUs).
-    """
-    s = student_logits.view(-1, student_logits.size(-1)) / temperature
-    t = teacher_logits.view(-1, teacher_logits.size(-1)) / temperature
-    n_tokens = s.size(0)
-    vocab = s.size(-1)
+    def __init__(self, path):
+        self.path = path
 
-    if vocab <= chunk_size:
-        p_t = F.softmax(t, dim=-1)
-        p_s = F.softmax(s, dim=-1)
-        p_m = beta * p_t + (1 - beta) * p_s
-        log_m = torch.log(p_m + 1e-8)
-        jsd = beta * F.kl_div(log_m, p_t, reduction="sum") + (1 - beta) * F.kl_div(log_m, p_s, reduction="sum")
-        return (jsd / n_tokens) * (temperature**2)
+    def on_log(self, args, state, control, logs=None, **kwargs):
+        if logs and "loss" in logs:
+            logger.info(
+                f"[KD] step {state.global_step}/{state.max_steps}  loss={logs['loss']:.4f}  lr={logs.get('learning_rate', 0.0):.2e}"
+            )
 
-    # Chunked: compute softmax once (full), then chunk the KL accumulation
-    p_t = F.softmax(t, dim=-1)
-    p_s = F.softmax(s, dim=-1)
-    del s, t
-
-    jsd = torch.tensor(0.0, device=student_logits.device)
-    for start in range(0, vocab, chunk_size):
-        end = min(start + chunk_size, vocab)
-        pt_c = p_t[:, start:end]
-        ps_c = p_s[:, start:end]
-        pm_c = beta * pt_c + (1 - beta) * ps_c
-        log_m_c = torch.log(pm_c + 1e-8)
-        jsd = (
-            jsd
-            + beta * F.kl_div(log_m_c, pt_c, reduction="sum")
-            + (1 - beta) * F.kl_div(log_m_c, ps_c, reduction="sum")
-        )
-        del pt_c, ps_c, pm_c, log_m_c
-
-    del p_t, p_s
-    return (jsd / n_tokens) * (temperature**2)
-
-
-def kd_hidden_loss(student_hiddens, teacher_hiddens):
-    """Normalized MSE between hidden states at each layer.
-
-    Normalizes by hidden dimension so the loss doesn't scale with model width.
-    """
-    loss = torch.tensor(0.0, device=student_hiddens[0].device)
-    n = min(len(student_hiddens), len(teacher_hiddens))
-    for i in range(n):
-        sh = student_hiddens[i].float()
-        th = teacher_hiddens[i].float()
-        # Cosine-distance inspired: normalize by hidden dim magnitude
-        # MSE already averages over all elements, so this is well-scaled
-        loss = loss + F.mse_loss(sh, th)
-    return loss / max(n, 1)
-
-
-def kd_attention_loss(student_attns, teacher_attns):
-    """KL-divergence between attention distributions, averaged per-position.
-
-    Attention maps are already probability distributions over the last dim (keys).
-    We compute per-query-position KL and average over (batch, heads, queries).
-    """
-    loss = torch.tensor(0.0, device=student_attns[0].device)
-    n = min(len(student_attns), len(teacher_attns))
-    for i in range(n):
-        # shape: (batch, num_heads, seq_q, seq_k) — already probabilities
-        sa = student_attns[i].float().clamp(min=1e-8)
-        ta = teacher_attns[i].float().clamp(min=1e-8)
-        # Per-position KL: sum over seq_k (last dim), mean over (batch, heads, seq_q)
-        kl = (ta * (ta.log() - sa.log())).sum(dim=-1).mean()
-        loss = loss + kl
-    return loss / max(n, 1)
-
-
-# ---------------------------------------------------------------------------
-# On-policy KD: student generates, teacher supervises
-# ---------------------------------------------------------------------------
-@torch.no_grad()
-def _collect_on_policy_prompts(train_loader, data_iter, prompt_len, num_prompts, multi_gpu):
-    """Extract prompt prefixes from training data for on-policy generation."""
-    prompts = []
-    for _ in range(num_prompts):
-        try:
-            batch = next(data_iter)
-        except StopIteration:
-            data_iter = iter(train_loader)
-            batch = next(data_iter)
-        ids = batch["input_ids"]
-        if ids.dim() == 1:
-            ids = ids.unsqueeze(0)
-        prompts.append(ids[:, :prompt_len])
-    return torch.cat(prompts, dim=0), data_iter
-
-
-class _SanitizeLogitsProcessor:
-    """Replaces NaN/Inf in logits with large finite values to prevent CUDA asserts
-    during sampling. 2-bit quantized models occasionally produce degenerate logits
-    during autoregressive generation."""
-
-    def __call__(self, input_ids, scores):
-        if torch.isnan(scores).any() or torch.isinf(scores).any():
-            scores = torch.nan_to_num(scores, nan=0.0, posinf=1e4, neginf=-1e4)
-        return scores
-
-
-def on_policy_kd_step(
-    student, teacher, prompt_ids, max_gen_len, gen_temperature, kd_temperature, kd_loss_fn, kd_alpha, multi_gpu=False
-):
-    """On-policy KD: student generates a sequence, teacher provides supervision.
-
-    1. Student generates tokens autoregressively (no gradient).
-    2. Teacher computes logits on the student-generated sequence.
-    3. Student re-computes logits with gradient on its own generated sequence.
-    4. KD + CE loss is computed on the generated (non-prompt) portion only.
-
-    This directly addresses error compounding: the student learns to handle
-    its own distributional drift, not just teacher-forced ground truth.
-    """
-    # 1. Student generates (no gradient, sampling)
-    student.eval()
-    with torch.no_grad():
-        generated = student.generate(
-            input_ids=prompt_ids,
-            max_new_tokens=max_gen_len,
-            do_sample=True,
-            temperature=gen_temperature,
-            top_p=0.9,
-            pad_token_id=0,
-            logits_processor=[_SanitizeLogitsProcessor()],
-        )
-    student.train()
-
-    prompt_len = prompt_ids.shape[1]
-    if generated.shape[1] <= prompt_len + 1:
-        return None, None
-
-    # 2. Teacher logits on student-generated sequence
-    with torch.inference_mode():
-        teacher_out = teacher(input_ids=generated)
-
-    # 3. Student logits WITH gradient on its own generated sequence
-    labels = generated.clone()
-    labels[:, :prompt_len] = -100  # mask prompt tokens from CE loss
-    student_out = student(input_ids=generated, labels=labels)
-
-    loss_device = student_out.logits.device
-    teacher_logits = teacher_out.logits.detach().to(loss_device)
-
-    # 4. Compute KD loss only on generated tokens (after prompt)
-    gen_student_logits = student_out.logits[:, prompt_len - 1 : -1, :]
-    gen_teacher_logits = teacher_logits[:, prompt_len - 1 : -1, :]
-
-    kd_loss = kd_loss_fn(gen_student_logits, gen_teacher_logits, kd_temperature)
-    ce_loss = student_out.loss if student_out.loss is not None else torch.tensor(0.0, device=loss_device)
-
-    total_loss = kd_alpha * kd_loss + (1.0 - kd_alpha) * ce_loss
-
-    del teacher_out, teacher_logits, student_out, generated, labels
-    torch.cuda.empty_cache()
-
-    return total_loss, kd_loss.item()
-
-
-# ---------------------------------------------------------------------------
-# Completion masking: build loss masks for prompt-completion formatted data
-# ---------------------------------------------------------------------------
-def build_completion_mask(input_ids, tokenizer, marker_text="Answer:"):
-    """Build a binary mask that is 1 for completion tokens and 0 for prompt tokens.
-
-    For each sequence in the batch, finds the LAST occurrence of marker_text
-    and sets the mask to 1 for all tokens after it. If the marker is not found,
-    the entire sequence is unmasked (all 1s) to avoid zero gradients.
-    """
-    batch_size, seq_len = input_ids.shape
-    mask = torch.ones(batch_size, seq_len, device=input_ids.device, dtype=torch.float32)
-
-    marker_ids = tokenizer.encode(marker_text, add_special_tokens=False)
-    if not marker_ids:
-        return mask
-
-    marker_len = len(marker_ids)
-    marker_tensor = torch.tensor(marker_ids, device=input_ids.device)
-
-    for b in range(batch_size):
-        last_match = -1
-        for i in range(seq_len - marker_len + 1):
-            if torch.equal(input_ids[b, i : i + marker_len], marker_tensor):
-                last_match = i
-        if last_match >= 0:
-            mask[b, : last_match + marker_len] = 0.0
-
-    return mask
-
-
-def masked_kd_loss(student_logits, teacher_logits, mask, temperature, loss_fn):
-    """Compute KD loss only on masked (completion) tokens.
-
-    Args:
-        student_logits: (B, T, V)
-        teacher_logits: (B, T, V)
-        mask: (B, T) binary mask, 1 = compute loss here
-        temperature: KD temperature
-        loss_fn: 'jsd' or 'kl'
-    """
-    B, T, V = student_logits.shape
-    flat_mask = mask[:, :T].reshape(-1)
-    active_idx = flat_mask.nonzero(as_tuple=True)[0]
-
-    if active_idx.numel() == 0:
-        return (student_logits * 0.0).sum()
-
-    s_flat = student_logits.reshape(-1, V)[active_idx]
-    t_flat = teacher_logits.reshape(-1, V)[active_idx]
-
-    s_scaled = s_flat / temperature
-    t_scaled = t_flat / temperature
-
-    if loss_fn == "jsd":
-        p_t = F.softmax(t_scaled, dim=-1)
-        p_s = F.softmax(s_scaled, dim=-1)
-        p_m = 0.5 * p_t + 0.5 * p_s
-        log_m = torch.log(p_m + 1e-8)
-        jsd = 0.5 * F.kl_div(log_m, p_t, reduction="sum") + 0.5 * F.kl_div(log_m, p_s, reduction="sum")
-        return (jsd / active_idx.numel()) * (temperature**2)
-    else:
-        log_s = F.log_softmax(s_scaled, dim=-1)
-        prob_t = F.softmax(t_scaled, dim=-1)
-        kl = F.kl_div(log_s, prob_t, reduction="sum") / active_idx.numel()
-        return kl * (temperature**2)
-
-
-def masked_ce_loss(logits, labels, mask):
-    """Cross-entropy loss only on masked (completion) tokens."""
-    B, T, V = logits.shape
-    shift_logits = logits[:, :-1, :].contiguous()
-    shift_labels = labels[:, 1:].contiguous()
-    shift_mask = mask[:, 1:T].contiguous()
-
-    flat_logits = shift_logits.reshape(-1, V)
-    flat_labels = shift_labels.reshape(-1)
-    flat_mask = shift_mask.reshape(-1)
-
-    active_idx = flat_mask.nonzero(as_tuple=True)[0]
-    if active_idx.numel() == 0:
-        return (logits * 0.0).sum()
-
-    ce = F.cross_entropy(flat_logits[active_idx], flat_labels[active_idx])
-    return ce
+    def on_train_end(self, args, state, control, **kwargs):
+        if not state.is_world_process_zero:
+            return
+        rows = sorted((r for r in state.log_history if "loss" in r or "eval_ppl" in r), key=lambda r: r["step"])
+        with open(self.path, "w", newline="") as f:
+            writer = csv.DictWriter(f, self.FIELDS, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(rows)
+        logger.info(f"[KD] Loss curve saved to {self.path}")
 
 
 def _parse_block_ranges(spec: str) -> set:
@@ -1491,12 +385,6 @@ def parse_args():
     p.add_argument("--kd_hidden_weight", type=float, default=1.0, help="Weight for hidden-state MSE loss")
     p.add_argument("--kd_attn_weight", type=float, default=1.0, help="Weight for attention KL loss")
     p.add_argument(
-        "--use_qad_trainer",
-        action="store_true",
-        help="Train via Quark's QADTrainer (peft LoRA + QADTrainer KD loop) instead of "
-        "the built-in manual loop. The LoRA adapters (peft) are used either way.",
-    )
-    p.add_argument(
         "--kd_loss_type",
         type=str,
         default="kl",
@@ -1684,30 +572,33 @@ def main():
     # ------------------------------------------------------------------
     if args.dataset == "taskmix":
         logger.info("[KD] Using TaskMix (task-formatted + Pile) for training")
-        train_dataset = TaskMixDataset(
+        task_list = select_tasks(*args.task_include.split(","))
+        if getattr(args, "normalize_math_answers", False):
+            max_chars = getattr(args, "max_reasoning_chars", 1500)
+
+            def normalize(task: Task) -> Task:
+                return NormalizeMath(task, max_chars) if "normalize_math" in task.tags else task
+
+            task_list = [normalize(t) for t in task_list]
+        corpora: list[TextSource] = [Pile(max_raw=30000)]
+        if args.use_slimpajama:
+            corpora.append(SlimPajama(max_raw=args.max_raw_slimpajama))
+        train_dataset = MixtureDataset.for_distillation(
             tokenizer,
-            seq_len=args.seq_len,
-            max_samples=args.max_train_samples,
-            pile_ratio=args.pile_ratio,
-            task_include=args.task_include,
-            use_slimpajama=args.use_slimpajama,
-            max_raw_slimpajama=args.max_raw_slimpajama,
+            args.seq_len,
+            tasks=task_list,
+            lm_ratio=args.pile_ratio,
+            corpora=corpora,
             max_per_task=args.max_per_task,
-            normalize_math_answers=getattr(args, "normalize_math_answers", False),
-            max_reasoning_chars=getattr(args, "max_reasoning_chars", 1500),
+            max_samples=args.max_train_samples,
         )
     elif args.dataset == "pile":
         logger.info("[KD] Using Pile (diverse) for training")
-        train_dataset = PileLMDataset(tokenizer, seq_len=args.seq_len, max_samples=args.max_train_samples)
+        train_dataset = PackedDataset.from_source(tokenizer, Pile(), args.seq_len, args.max_train_samples)
     else:
         logger.info("[KD] Using WikiText-2 for training")
-        train_dataset = WikiTextLMDataset(
-            tokenizer, split="train", seq_len=args.seq_len, max_samples=args.max_train_samples
-        )
-    eval_dataset = WikiTextLMDataset(
-        tokenizer, split="validation", seq_len=args.seq_len, max_samples=args.max_eval_samples
-    )
-    train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True)
+        train_dataset = PackedDataset.from_source(tokenizer, WikiText("train"), args.seq_len, args.max_train_samples)
+    eval_dataset = PackedDataset.from_source(tokenizer, WikiText("validation"), args.seq_len, args.max_eval_samples)
     eval_loader = DataLoader(eval_dataset, batch_size=args.batch_size, shuffle=False)
 
     # ------------------------------------------------------------------
@@ -1764,294 +655,94 @@ def main():
         logger.info("[KD] Gradient checkpointing disabled")
 
     # ------------------------------------------------------------------
-    # Optional path: train via Quark's QADTrainer (peft LoRA student + QADTrainer
-    # KD loop) instead of the built-in manual loop. The LoRA adapters are the same.
+    # 6. Train with QADTrainer: loss = alpha * KD + (1 - alpha) * CE
     # ------------------------------------------------------------------
-    if args.use_qad_trainer:
-        from transformers import TrainingArguments
-
-        from quark.torch.algorithm.qad_trainer import QADTrainer
-
-        student.teacher = teacher  # QADTrainer expects model.teacher
-        targs = TrainingArguments(
-            output_dir=args.output_dir,
-            max_steps=args.num_steps,
-            warmup_steps=args.warmup_steps,
-            per_device_train_batch_size=args.batch_size,
-            gradient_accumulation_steps=args.grad_accum_steps,
-            learning_rate=args.lr,
-            logging_steps=25,
-            save_steps=max(args.num_steps, 1_000_000),
-            report_to=[],
-            bf16=True,
-            remove_unused_columns=False,
+    if args.completion_loss_only:
+        kd_loss = CompletionMaskedLoss(
+            KDLoss(args.kd_loss_type).build(args.kd_temperature), tokenizer, args.completion_marker
         )
-        trainer = QADTrainer(
-            model=student,
-            args=targs,
-            train_dataset=train_dataset,
-            processing_class=tokenizer,
-            temperature=args.kd_temperature,
-            kd_loss_type=args.kd_loss_type,
-            kd_alpha=args.kd_alpha,
-            kd_mode=args.kd_mode,
-            log_loss_breakdown=True,
+    else:
+        kd_loss = KDLoss(args.kd_loss_type).build(args.kd_temperature)
+    losses = [(1.0, kd_loss)]
+    if args.kd_mode in ("layer", "attention"):
+        losses.append((args.kd_hidden_weight, HiddenStateLoss()))
+    if args.kd_mode == "attention":
+        losses.append((args.kd_attn_weight, AttentionLoss()))
+    if args.on_policy_kd:
+        gas = args.grad_accum_steps
+        # --on_policy_alpha 0: ramp the weight from 0 to 0.5 over the first 60% of training.
+        on_policy_alpha, ramp_calls = (
+            (args.on_policy_alpha, 0) if args.on_policy_alpha > 0 else (0.5, int(0.6 * args.num_steps * gas))
         )
-        logger.info(
-            f"[KD] Using Quark QADTrainer (peft LoRA + QADTrainer KD) for {args.num_steps} steps "
-            f"(kd_loss={args.kd_loss_type}, T={args.kd_temperature}, alpha={args.kd_alpha})"
+        on_policy = OnPolicyLoss(
+            KDLoss(args.kd_loss_type).build(args.kd_temperature),
+            student,
+            teacher,
+            every=args.on_policy_every * gas,
+            alpha=on_policy_alpha,
+            ramp_calls=ramp_calls,
+            prompt_len=args.on_policy_prompt_len,
+            max_gen_len=args.on_policy_max_gen_len,
+            gen_temperature=args.on_policy_temperature,
+            pad_token_id=tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id,
         )
-        trainer.train()
-        student.teacher = None  # don't serialize the teacher
-        if args.save_model:
-            student.save_pretrained(args.output_dir)
-            tokenizer.save_pretrained(args.output_dir)
-            logger.info(f"[KD] Saved LoRA+KD (QADTrainer) model to {args.output_dir}")
-        return
+        losses.append((1.0, on_policy))
 
-    # Determine forward kwargs based on distillation mode
-    need_hidden = args.kd_mode in ("layer", "attention")
-    need_attn = args.kd_mode == "attention"
+    def collate(samples: list[dict]) -> dict:
+        batch = default_data_collator(samples)
+        if args.completion_loss_only:  # CE on the completion tokens only, like the KD loss
+            mask = build_completion_mask(batch["input_ids"], tokenizer, args.completion_marker)
+            masked_labels = batch["labels"].masked_fill(mask == 0, -100)
+            # With no target left (the marker ends every sequence), the mean CE would be NaN: keep the labels.
+            if (masked_labels[:, 1:] != -100).any():
+                batch["labels"] = masked_labels
+        return batch
 
-    logger.info(f"[KD] Distillation mode: {args.kd_mode}")
-    logger.info(f"[KD]   temperature={args.kd_temperature}, alpha={args.kd_alpha}")
-    logger.info(f"[KD]   hidden_weight={args.kd_hidden_weight}, attn_weight={args.kd_attn_weight}")
-    logger.info(f"[KD]   need_hidden={need_hidden}, need_attn={need_attn}")
+    optimizer = torch.optim.AdamW([p for p in student.parameters() if p.requires_grad], lr=args.lr, weight_decay=0.01)
 
-    # ------------------------------------------------------------------
-    # 6. Training loop with KD + cosine LR schedule
-    # ------------------------------------------------------------------
-    optimizer = torch.optim.AdamW(
-        [p for p in student.parameters() if p.requires_grad],
-        lr=args.lr,
-        weight_decay=0.01,
-    )
-
-    # Cosine schedule with linear warmup
-    def lr_lambda(current_step):
-        if current_step < args.warmup_steps:
-            return float(current_step) / max(1, args.warmup_steps)
-        progress = float(current_step - args.warmup_steps) / max(1, args.num_steps - args.warmup_steps)
+    # Cosine schedule with linear warmup, floored at 5% of the peak LR.
+    def lr_lambda(step: int) -> float:
+        if step < args.warmup_steps:
+            return step / max(1, args.warmup_steps)
+        progress = (step - args.warmup_steps) / max(1, args.num_steps - args.warmup_steps)
         return max(0.05, 0.5 * (1.0 + math.cos(math.pi * progress)))
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
-    student.train()
-    data_iter = iter(train_loader)
-    best_ppl = float("inf")
+    os.makedirs(args.output_dir, exist_ok=True)
+    callbacks = [LossCurveCallback(os.path.join(args.output_dir, "loss_curve.csv"))]
+    if args.eval_every > 0:
+        callbacks.append(PPLEvalCallback(eval_loader, device, multi_gpu, args.eval_every))
 
-    grad_accum = args.grad_accum_steps
-
-    # Loss curve CSV logging
-    loss_csv_path = os.path.join(args.output_dir, "loss_curve.csv")
-    # Held open for the whole training loop and closed after it; a `with` here
-    # would mean indenting the entire loop.
-    loss_csv_file = open(loss_csv_path, "w", newline="")  # noqa: SIM115
-    loss_csv_writer = csv.writer(loss_csv_file)
-    loss_csv_writer.writerow(["step", "loss", "ce", "logit_kd", "hidden_kd", "attn_kd", "lr", "eval_ppl"])
-    logger.info(f"[KD] Loss curve will be saved to {loss_csv_path}")
-
-    # Select KD loss function for reuse
-    kd_loss_fn = kd_jsd_loss if args.kd_loss_type == "jsd" else kd_logit_loss
-
-    # On-policy KD setup
-    use_on_policy = args.on_policy_kd
-    if use_on_policy:
-        logger.info(
-            f"[KD] On-policy KD ENABLED: every {args.on_policy_every} steps, "
-            f"gen_len={args.on_policy_max_gen_len}, prompt_len={args.on_policy_prompt_len}, "
-            f"gen_temp={args.on_policy_temperature}"
-        )
-    else:
-        logger.info("[KD] On-policy KD disabled (v7 behavior)")
-
-    # Completion masking setup
-    use_completion_mask = args.completion_loss_only
-    if use_completion_mask:
-        logger.info(f"[KD] Completion-only loss ENABLED: marker='{args.completion_marker}'")
-    else:
-        logger.info("[KD] Completion masking disabled (v7 behavior — loss on all tokens)")
-
-    logger.info(
-        f"[KD] Starting LoRA+KD training for {args.num_steps} steps "
-        f"(warmup={args.warmup_steps}, grad_accum={grad_accum}, eff_batch={args.batch_size * grad_accum})"
+    targs = TrainingArguments(
+        output_dir=args.output_dir,
+        max_steps=args.num_steps,
+        per_device_train_batch_size=args.batch_size,
+        gradient_accumulation_steps=args.grad_accum_steps,
+        learning_rate=args.lr,
+        logging_steps=10,
+        save_strategy="no",
+        report_to=[],
+        bf16=True,
+        remove_unused_columns=False,
     )
-    for step in range(1, args.num_steps + 1):
-        accum_loss = 0.0
-        accum_ce = 0.0
-        accum_logit_kd = 0.0
-        accum_hidden_kd = 0.0
-        accum_attn_kd = 0.0
-        accum_on_policy = 0.0
-
-        # ---- On-policy KD step (student generates, teacher supervises) ----
-        is_on_policy_step = use_on_policy and step % args.on_policy_every == 0
-        if is_on_policy_step:
-            prompt_batch, data_iter = _collect_on_policy_prompts(
-                train_loader, data_iter, args.on_policy_prompt_len, num_prompts=args.batch_size, multi_gpu=multi_gpu
-            )
-            if not multi_gpu:
-                prompt_batch = prompt_batch.to(device)
-
-            try:
-                on_policy_loss, on_policy_kd_val = on_policy_kd_step(
-                    student,
-                    teacher,
-                    prompt_batch,
-                    max_gen_len=args.on_policy_max_gen_len,
-                    gen_temperature=args.on_policy_temperature,
-                    kd_temperature=args.kd_temperature,
-                    kd_loss_fn=kd_loss_fn,
-                    kd_alpha=args.kd_alpha,
-                    multi_gpu=multi_gpu,
-                )
-            except (RuntimeError, torch.AcceleratorError) as e:
-                logger.info(f"[KD] On-policy step {step} skipped due to generation error: {e}")
-                on_policy_loss = None
-                student.train()
-                torch.cuda.empty_cache()
-
-            if on_policy_loss is not None:
-                # Ramp on-policy weight: starts at 0, reaches target at 60% of training
-                if args.on_policy_alpha > 0:
-                    op_weight = args.on_policy_alpha
-                else:
-                    ramp_progress = min(1.0, step / (0.6 * args.num_steps))
-                    op_weight = 0.5 * ramp_progress
-
-                (on_policy_loss * op_weight / grad_accum).backward()
-                accum_on_policy = on_policy_loss.item() * op_weight
-                del on_policy_loss
-                torch.cuda.empty_cache()
-
-        # ---- Standard off-policy KD step (teacher-forced, existing v7 logic) ----
-        for micro in range(grad_accum):
-            try:
-                batch = next(data_iter)
-            except StopIteration:
-                data_iter = iter(train_loader)
-                batch = next(data_iter)
-
-            if multi_gpu:
-                input_ids = batch["input_ids"]
-                labels = batch["labels"]
-            else:
-                input_ids = batch["input_ids"].to(device, non_blocking=True)
-                labels = batch["labels"].to(device, non_blocking=True)
-
-            # Build completion mask if enabled
-            comp_mask = None
-            if use_completion_mask:
-                comp_mask = build_completion_mask(input_ids, tokenizer, args.completion_marker)
-
-            with torch.inference_mode():
-                teacher_out = teacher(
-                    input_ids=input_ids,
-                    output_hidden_states=need_hidden,
-                    output_attentions=need_attn,
-                )
-
-            student_out = student(
-                input_ids=input_ids,
-                labels=labels,
-                output_hidden_states=need_hidden,
-                output_attentions=need_attn,
-            )
-
-            loss_device = student_out.logits.device
-            teacher_logits = teacher_out.logits.detach().to(loss_device)
-            if not need_hidden and not need_attn:
-                del teacher_out
-                torch.cuda.empty_cache()
-
-            # Compute losses — masked or standard depending on flag
-            if use_completion_mask and comp_mask is not None:
-                ce_loss = masked_ce_loss(student_out.logits, labels, comp_mask)
-                logit_kd = masked_kd_loss(
-                    student_out.logits, teacher_logits, comp_mask, args.kd_temperature, args.kd_loss_type
-                )
-            else:
-                ce_loss = student_out.loss
-                logit_kd = kd_loss_fn(student_out.logits, teacher_logits, args.kd_temperature)
-
-            hidden_kd = torch.tensor(0.0, device=loss_device)
-            attn_kd = torch.tensor(0.0, device=loss_device)
-
-            if need_hidden:
-                teacher_hiddens = [h.to(loss_device) for h in teacher_out.hidden_states]
-                hidden_kd = kd_hidden_loss(student_out.hidden_states, teacher_hiddens)
-            if need_attn:
-                teacher_attns = [a.to(loss_device) for a in teacher_out.attentions]
-                attn_kd = kd_attention_loss(student_out.attentions, teacher_attns)
-
-            kd_loss = logit_kd + args.kd_hidden_weight * hidden_kd + args.kd_attn_weight * attn_kd
-            loss = args.kd_alpha * kd_loss + (1.0 - args.kd_alpha) * ce_loss
-            (loss / grad_accum).backward()
-
-            accum_loss += loss.item() / grad_accum
-            accum_ce += ce_loss.item() / grad_accum
-            accum_logit_kd += logit_kd.item() / grad_accum
-            accum_hidden_kd += hidden_kd.item() / grad_accum
-            accum_attn_kd += attn_kd.item() / grad_accum
-
-            if need_hidden or need_attn:
-                del teacher_out
-            del student_out, teacher_logits
-            del ce_loss, logit_kd, hidden_kd, attn_kd, kd_loss, loss
-            del input_ids, labels, batch
-            if comp_mask is not None:
-                del comp_mask
-            if need_hidden:
-                del teacher_hiddens
-            if need_attn:
-                del teacher_attns
-            torch.cuda.empty_cache()
-
-        torch.nn.utils.clip_grad_norm_(student.parameters(), max_norm=1.0)
-        optimizer.step()
-        scheduler.step()
-        optimizer.zero_grad(set_to_none=True)
-
-        if step % 25 == 0:
-            gc.collect()
-            torch.cuda.empty_cache()
-
-        cur_lr = scheduler.get_last_lr()[0]
-        if step % 10 == 0 or step <= 5 or step == args.num_steps:
-            on_policy_str = f"  on_policy={accum_on_policy:.4f}" if use_on_policy else ""
-            logger.info(
-                f"[KD] step {step}/{args.num_steps}  "
-                f"loss={accum_loss:.4f}  ce={accum_ce:.4f}  "
-                f"logit_kd={accum_logit_kd:.4f}  hidden_kd={accum_hidden_kd:.4f}  "
-                f"attn_kd={accum_attn_kd:.4f}{on_policy_str}  lr={cur_lr:.2e}"
-            )
-            loss_csv_writer.writerow(
-                [
-                    step,
-                    f"{accum_loss:.4f}",
-                    f"{accum_ce:.4f}",
-                    f"{accum_logit_kd:.4f}",
-                    f"{accum_hidden_kd:.4f}",
-                    f"{accum_attn_kd:.4f}",
-                    f"{cur_lr:.2e}",
-                    "",
-                ]
-            )
-            loss_csv_file.flush()
-
-        # Periodic eval + checkpoint
-        if args.eval_every > 0 and step % args.eval_every == 0:
-            mid_ppl = evaluate_ppl(student, eval_loader, device, multi_gpu=multi_gpu)
-            logger.info(f"[KD] >>> step {step} eval PPL: {mid_ppl:.4f}")
-            loss_csv_writer.writerow([step, "", "", "", "", "", "", f"{mid_ppl:.4f}"])
-            loss_csv_file.flush()
-            if mid_ppl < best_ppl:
-                best_ppl = mid_ppl
-                logger.info(f"[KD] New best PPL: {mid_ppl:.4f} (skipping intermediate checkpoint save)")
-            student.train()
-
-    loss_csv_file.close()
-    logger.info(f"[KD] Loss curve saved to {loss_csv_path}")
+    trainer = QADTrainer(
+        model=student,
+        teacher_model=teacher,
+        loss_fn=SumLoss(*losses),
+        kd_alpha=args.kd_alpha,
+        args=targs,
+        train_dataset=train_dataset,
+        data_collator=collate,
+        processing_class=tokenizer,
+        optimizers=(optimizer, scheduler),
+        callbacks=callbacks,
+    )
+    logger.info(
+        f"[KD] Starting LoRA+KD training for {args.num_steps} steps (kd_mode={args.kd_mode}, "
+        f"kd_loss={args.kd_loss_type}, T={args.kd_temperature}, alpha={args.kd_alpha})"
+    )
+    trainer.train()
 
     # ------------------------------------------------------------------
     # 7. Final evaluation

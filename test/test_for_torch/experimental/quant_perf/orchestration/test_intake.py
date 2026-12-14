@@ -8,13 +8,14 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from quark.experimental.torch.quant_perf.cli import build_parser
 from quark.experimental.torch.quant_perf.orchestration.intake import (
-    build_spec,
     compute_arch_fingerprint,
     load_model_config,
+    model_arch,
 )
 
 QWEN_LIKE_CONFIG = {
@@ -59,26 +60,12 @@ def test_load_model_config_from_local_dir(tmp_path):
     assert loaded == QWEN_LIKE_CONFIG
 
 
-def test_build_spec_records_model_arch_family(tmp_path):
+@pytest.mark.parametrize("text_config", [None, {"model_type": "qwen3_5_moe_text"}])
+def test_model_arch_records_top_level_family(text_config):
     config = dict(QWEN_LIKE_CONFIG, model_type="qwen3_5_moe")
-    (tmp_path / "config.json").write_text(json.dumps(config))
-
-    spec = build_spec(build_parser().parse_args(["--model", str(tmp_path)]))
-
-    assert spec.model_arch == "qwen3_5_moe"
-
-
-def test_build_spec_prefers_top_level_model_family(tmp_path):
-    config = dict(
-        QWEN_LIKE_CONFIG,
-        model_type="qwen3_5_moe",
-        text_config={"model_type": "qwen3_5_moe_text"},
-    )
-    (tmp_path / "config.json").write_text(json.dumps(config))
-
-    spec = build_spec(build_parser().parse_args(["--model", str(tmp_path)]))
-
-    assert spec.model_arch == "qwen3_5_moe"
+    if text_config is not None:
+        config["text_config"] = text_config
+    assert model_arch(config) == "qwen3_5_moe"
 
 
 def test_fingerprint_uses_nested_text_config_and_distinguishes_model_sizes():

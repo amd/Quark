@@ -88,7 +88,13 @@ class TestLayerImportancePrunerProcessorApply:
         assert [layer.layer_idx for layer in model.layers] == [0, 1]
         assert model.config.num_hidden_layers == 2
 
-    def test_apply_with_user_assigned_layers_returns_early(self) -> None:
+    def test_apply_with_user_assigned_layers_skips_search_but_finalizes_model(self) -> None:
+        """
+        Verify that user-assigned layers skip the PPL search but still leave a consistent model.
+
+        The pruned model must report the new layer count and re-index the surviving layers, otherwise
+        it cannot be saved and reloaded correctly (QUARK-1836).
+        """
         model = _Model(num_layers=4, nested_config=False)
         proc = self._make_processor(model, num_layers=4, delete_layers_index=[1, 2], delete_layer_num=1)
 
@@ -103,10 +109,13 @@ class TestLayerImportancePrunerProcessorApply:
 
         assert calls == [[0, 1, 2, 3], [0, 3]]
         assert len(model.layers) == 2
-        # The search loop never ran, so no candidate bookkeeping and no config rewrite.
+        # The search loop never ran, so there is no candidate bookkeeping...
         assert proc.ppl_list == []
         assert proc.best_del_idx == []
-        assert model.config.num_hidden_layers == 4
+        # ...but the model is finalized like after a search: the config follows the deleted layers
+        # and the survivors (original layers 0 and 3) are re-indexed contiguously.
+        assert model.config.num_hidden_layers == 2
+        assert [layer.layer_idx for layer in model.layers] == [0, 1]
         assert model.config.use_cache is True
 
     def test_apply_restores_cache_when_eval_raises(self) -> None:

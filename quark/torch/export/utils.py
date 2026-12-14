@@ -13,7 +13,6 @@ from typing import Any
 
 import torch
 import torch.nn as nn
-from torch.distributed._tensor import DTensor, Replicate, distribute_tensor  # type: ignore[attr-defined]
 from tqdm import tqdm
 
 from quark.common.utils.import_utils import is_accelerate_available, is_transformers_available
@@ -289,22 +288,41 @@ def split_params_for_DbrxExperts(model_state_dict: dict[str, Any], dbrx_experts_
 
 
 def find_patterns_groups(patterns: list[list[str]] | None, layer_names: list[str]) -> list[list[str]]:
+    """
+    Group layers that belong together, such as the ``k_proj`` and ``v_proj`` of one attention block.
+
+    Every layer matching the first pattern of a group starts a group. The other patterns name its
+    siblings. Siblings missing from ``layer_names`` are left out.
+
+    :param list[list[str]] | None patterns: Pattern groups; the first pattern of each selects the layers.
+    :param list[str] layer_names: Layer names to search.
+    :return: One list of layer names per layer matching a first pattern, that layer first.
+    :rtype: list[list[str]]
+    """
     pattern_groups: list[list[str]] = []
     if patterns is None:
         return pattern_groups
     for pattern in patterns:
         pattern0 = pattern[0]
+        # Each "*" becomes a capture group, so a sibling name can be rebuilt from what it matched.
+        pattern0_regex = re.compile("(.*)".join(re.escape(part) for part in pattern0.split("*")))
         for key in layer_names:
             if fnmatch.fnmatch(key, pattern0):
-                word0 = pattern0.replace("*", "")
+                match = pattern0_regex.fullmatch(key)
                 key_list = [key]
                 for other in pattern[1:]:
-                    other_word = other.replace("*", "")
-                    other_key = key.replace(word0, other_word)
-                    if other_key in layer_names:
+                    other_parts = other.split("*")
+                    if match is not None and len(other_parts) == len(match.groups()) + 1:
+                        other_key = other_parts[0] + "".join(
+                            wildcard + part for wildcard, part in zip(match.groups(), other_parts[1:], strict=True)
+                        )
+                    else:
+                        # The wildcards do not line up (e.g. a different number of them): fall back to
+                        # swapping the patterns' literal text.
+                        other_key = key.replace(pattern0.replace("*", ""), other.replace("*", ""))
+                    if other_key != key and other_key in layer_names:
                         key_list.append(other_key)
-                if key_list and len(key_list) > 0:
-                    pattern_groups.append(key_list)
+                pattern_groups.append(key_list)
     return pattern_groups
 
 
@@ -625,6 +643,13 @@ def _convert_e4m3fn_to_e4m3fnuz(model: nn.Module) -> None:
     if TPDeviceManager._tp_mesh is None:
         return
 
+    try:
+        from torch.distributed._tensor import DTensor, Replicate, distribute_tensor  # type: ignore[attr-defined]
+    except ImportError as exc:
+        raise RuntimeError(
+            "Tensor-parallel FP8 conversion requires a PyTorch build with distributed DTensor support."
+        ) from exc
+
     named_modules = dict(model.named_modules(remove_duplicate=False))
     for module_name, float_module in tqdm(named_modules.items()):
         if isinstance(float_module, QParamsLinear):
@@ -659,7 +684,8 @@ def get_state_dict_for_export(model: nn.Module) -> dict[str, torch.Tensor]:
 
     # TODO: eventually remove this once ``QParamsLinear`` parameters/buffers keys match the serialized checkpoints keys.
     """
-    state_dict = model.state_dict()
+    adapter = getattr(model, "_quark_hf_per_block", None)
+    state_dict = adapter.state_dict() if adapter is not None else model.state_dict()
     if hasattr(model, "_fix_state_dict_keys_on_save"):
         state_dict = model._fix_state_dict_keys_on_save(state_dict)  # type: ignore[no-untyped-call]
 
@@ -756,10 +782,10 @@ def _fix_loaded_weights_key_mismatch(
         else:
             load_map = LOAD_MAP
 
-        for subname in load_map:
-            if subname in key:
-                weight_dict[key.replace(subname, load_map[subname])] = weight_dict.pop(key)
-                break
+        prefix, separator, name = key.rpartition(".")
+        mapped_name = load_map.get(name)
+        if mapped_name is not None:
+            weight_dict[prefix + separator + mapped_name] = weight_dict.pop(key)
 
     return weight_dict
 

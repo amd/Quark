@@ -6,6 +6,7 @@
 #pragma once
 
 #include "qdq/cuda/quantize_linear.cuh"
+#include "qdq/round_mode.h"
 
 namespace quark_onnx {
 
@@ -71,7 +72,8 @@ namespace quark_onnx {
     void op(                                                                 \
       cudaStream_t stream, int64_t N, int64_t broadcast_dim,                 \
       int64_t block_size, const InT* input, const InT* scale, OutT* output,  \
-      const OutT* zero_point                                                 \
+      const OutT* zero_point,                                                \
+      QDQRoundMode /*round_mode*/ = QDQRoundMode::kHalfEven                  \
     ) {                                                                      \
       for (size_t n = 0; n < static_cast<size_t>(N); n++) {                  \
         for (size_t bd = 0; bd < static_cast<size_t>(broadcast_dim); bd++) { \

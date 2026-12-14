@@ -5,9 +5,8 @@
     "self_attn.v_proj",
     "self_attn.q_proj",
     "self_attn.o_proj",
-    "w1",
-    "w2",
-    "w3"
+    "experts.gate_up_proj",
+    "experts.down_proj"
   ],
   "model_decoder_layers": "model.layers",
   "block_size": 8

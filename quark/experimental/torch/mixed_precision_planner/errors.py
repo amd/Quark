@@ -28,6 +28,10 @@ class SolverUnavailableError(SearchError):
     """Raised when PuLP or CBC is unavailable."""
 
 
+class SensitivityProfileError(MixedPrecisionError):
+    """Raised when a sensitivity method cannot produce reliable scores."""
+
+
 class ModelSourceError(MixedPrecisionError):
     """Raised when a checkpoint source cannot be resolved to an immutable snapshot."""
 
@@ -69,5 +73,6 @@ __all__ = [
     "PlanSelectionError",
     "SchemaValidationError",
     "SearchError",
+    "SensitivityProfileError",
     "SolverUnavailableError",
 ]

@@ -1,0 +1,6 @@
+pycocotools>=2.0.11
+# Quark imports transformers in quark.torch, and Quark FX graph mode needs torchao, but Quark does
+# not declare either as a dependency.
+torchao
+transformers
+ultralytics==8.4.183

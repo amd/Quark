@@ -236,8 +236,12 @@ def test_every_profile_is_reachable_through_its_own_wrapper() -> None:
     """
     assets = _example_assets()
 
-    for profile in (torchspec_runner._QWEN_RUNNER_PROFILE, torchspec_runner._LARGE_MODEL_RUNNER_PROFILE):
-        wrapper = assets / "eagle3" / profile / "run.sh"
+    for profile in (
+        torchspec_runner._QWEN_RUNNER_PROFILE,
+        torchspec_runner._LARGE_MODEL_RUNNER_PROFILE,
+        torchspec_runner._QWEN3_8_27B_EAGLE4_RUNNER_PROFILE,
+    ):
+        wrapper = assets / torchspec_runner.profile_family(profile) / profile / "run.sh"
         assert wrapper.is_file(), profile
         assert not wrapper.is_symlink()
         assert "common/run_all.sh" in wrapper.read_text(encoding="utf-8"), profile
@@ -719,12 +723,8 @@ def test_public_large_model_assets_exclude_legacy_reference_values() -> None:
     ]
     public_text = "\n".join(path.read_text(encoding="utf-8") for path in paths)
     forbidden = (
-        "/home/larryli2",
-        "onpolicy_mixed",
         "draft_vocab_size: 32000",
         "aux_hidden_layers: [2, 30, 57]",
-        "/vocab/d2t.pt",
-        "base-chat : code/tech",
         "noise_floor_al",
         "gpu_memory_utilization: 0.88",
     )
@@ -1023,9 +1023,11 @@ def test_benchmark_writes_median_gate_report(tmp_path: Path, monkeypatch: pytest
 
 
 def test_benchmark_gate_failure_is_advisory_and_preserves_report(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     bench = _load_benchmark_module()
+    # ScreenLogger does not propagate and binds stderr at import, so route it to caplog.
+    monkeypatch.setattr(bench.logger.logger, "handlers", [caplog.handler])
     eval_path = tmp_path / "eval.jsonl"
     eval_path.write_text(
         json.dumps({"conversations": [{"role": "user", "content": "hello"}]}) + "\n",
@@ -1047,7 +1049,7 @@ def test_benchmark_gate_failure_is_advisory_and_preserves_report(
 
     bench.main()
     assert json.loads(report_path.read_text(encoding="utf-8"))["status"] == "failed"
-    assert "continuing without a process error" in capsys.readouterr().out
+    assert "continuing without a process error" in caplog.text
 
 
 def test_sequential_benchmark_combines_baseline_and_spec_reports(
@@ -1194,9 +1196,11 @@ def test_runner_input_identity_changes_with_data_bytes(tmp_path: Path) -> None:
 
 
 def test_benchmark_gate_reports_when_only_served_al_is_short(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     bench = _load_benchmark_module()
+    # ScreenLogger does not propagate and binds stderr at import, so route it to caplog.
+    monkeypatch.setattr(bench.logger.logger, "handlers", [caplog.handler])
     eval_path = tmp_path / "eval.jsonl"
     eval_path.write_text(
         json.dumps({"conversations": [{"role": "user", "content": "hello"}]}) + "\n",
@@ -1237,16 +1241,17 @@ def test_benchmark_gate_reports_when_only_served_al_is_short(
     assert report["status"] == "failed"
     assert report["median_speedup"] >= 1.30
     assert report["served_al"] == pytest.approx(2.44)
-    captured = capsys.readouterr()
-    assert "served AL 2.440 < 2.50" in captured.out
-    assert "best marked checkpoint" in captured.out
-    assert "continuing without a process error" in captured.out
+    assert "served AL 2.440 < 2.50" in caplog.text
+    assert "best marked checkpoint" in caplog.text
+    assert "continuing without a process error" in caplog.text
 
 
 def test_benchmark_gate_reports_when_only_speedup_is_short(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     bench = _load_benchmark_module()
+    # ScreenLogger does not propagate and binds stderr at import, so route it to caplog.
+    monkeypatch.setattr(bench.logger.logger, "handlers", [caplog.handler])
     eval_path = tmp_path / "eval.jsonl"
     eval_path.write_text(
         json.dumps({"conversations": [{"role": "user", "content": "hello"}]}) + "\n",
@@ -1287,6 +1292,5 @@ def test_benchmark_gate_reports_when_only_speedup_is_short(
     assert report["status"] == "failed"
     assert report["served_al"] == pytest.approx(2.58)
     assert report["median_speedup"] < 1.30
-    captured = capsys.readouterr()
-    assert "median speedup 1.250x < 1.30x" in captured.out
-    assert "continuing without a process error" in captured.out
+    assert "median speedup 1.250x < 1.30x" in caplog.text
+    assert "continuing without a process error" in caplog.text

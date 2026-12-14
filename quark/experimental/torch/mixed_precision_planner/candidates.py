@@ -11,10 +11,11 @@ from enum import StrEnum
 from pathlib import Path
 
 from ._artifact import Artifact
-from ._serialization import StrictSchema
+from ._serialization import StrictSchema, sha256_json
 from .decision_space import DecisionSpace
 from .errors import SchemaValidationError
-from .mixed_precision_strategy import MixedPrecisionStrategy
+from .mixed_precision_strategy import BudgetScope, MixedPrecisionStrategy
+from .quantizable_modules import ModuleStatus
 from .sensitivity_profile import SensitivityProfile
 
 
@@ -69,6 +70,9 @@ class CandidatesPayload(StrictSchema):
     termination_reason: SearchTerminationReason
     requested_candidates: int
     budget_effective_bits: float
+    budget_scope: BudgetScope
+    # Denominator of effective_bits for budget_scope; equals total_quantizable_params for "quantizable".
+    budget_param_count: int
     budget_limit_bits: float
     total_quantizable_params: int
     minimum_feasible_bits: int
@@ -100,10 +104,15 @@ class CandidatesPayload(StrictSchema):
             or not math.isfinite(self.budget_limit_bits)
             or self.budget_limit_bits <= 0
             or self.total_quantizable_params <= 0
+            or self.budget_param_count <= 0
             or self.minimum_feasible_bits <= 0
             or self.fixed_native_bits < 0
         ):
             raise SchemaValidationError("Invalid candidate budget accounting.")
+        if self.budget_scope is BudgetScope.QUANTIZABLE and self.budget_param_count != self.total_quantizable_params:
+            raise SchemaValidationError("A 'quantizable' budget must count every quantizable parameter.")
+        if self.budget_scope is BudgetScope.SEARCHABLE and self.fixed_native_bits != 0:
+            raise SchemaValidationError("A 'searchable' budget must not count fixed-native storage.")
         if self.diversity_unit_ids != tuple(sorted(set(self.diversity_unit_ids))):
             raise SchemaValidationError("Candidate diversity unit ids must be sorted and unique.")
         if not 1 <= self.min_diversity_differences <= len(self.diversity_unit_ids):
@@ -125,7 +134,7 @@ class CandidatesPayload(StrictSchema):
         for candidate in self.candidates:
             if candidate.total_bits > self.budget_limit_bits + 1e-6:
                 raise SchemaValidationError("Candidate exceeds the requested budget.")
-            expected = candidate.total_bits / self.total_quantizable_params
+            expected = candidate.total_bits / self.budget_param_count
             if not math.isclose(candidate.effective_bits, expected, rel_tol=0.0, abs_tol=1e-12):
                 raise SchemaValidationError("Candidate effective_bits does not match total_bits.")
 
@@ -178,7 +187,42 @@ class Candidates:
         self.artifact.save(path)
 
 
+def validate_assignment(decision_space: DecisionSpace, candidate: Candidate) -> str:
+    """Validate exact coverage, forced-native rules, and unit capabilities."""
+    assignment = {entry.module_name: entry.scheme for entry in candidate.assignment}
+    expected_names = {module.name for module in decision_space.payload.modules}
+    missing = sorted(expected_names - set(assignment))
+    unknown = sorted(set(assignment) - expected_names)
+    if missing or unknown:
+        raise SchemaValidationError(f"Assignment coverage mismatch; missing={missing}, unknown={unknown}.")
+
+    allowed_by_module = {
+        member: set(unit.selectable_schemes)
+        for unit in decision_space.payload.decision_units
+        for member in unit.members
+    }
+    for unit in decision_space.payload.decision_units:
+        schemes = {assignment[member] for member in unit.members}
+        if len(schemes) != 1:
+            raise SchemaValidationError(
+                f"Decision unit {unit.unit_id!r} members must use one deployment-compatible scheme."
+            )
+    for module in decision_space.payload.modules:
+        scheme = assignment[module.name]
+        if module.status is ModuleStatus.SEARCHABLE:
+            if scheme not in allowed_by_module[module.name]:
+                raise SchemaValidationError(f"Module {module.name!r} uses unsupported scheme {scheme!r}.")
+        elif scheme != "native":
+            raise SchemaValidationError(f"Module {module.name!r} is {module.status.value} and must remain native.")
+
+    assignment_hash = sha256_json([entry.to_dict() for entry in candidate.assignment])
+    if candidate.candidate_id != assignment_hash:
+        raise SchemaValidationError("candidate_id does not match the canonical assignment.")
+    return assignment_hash
+
+
 __all__ = [
+    "validate_assignment",
     "AssignmentEntry",
     "Candidate",
     "Candidates",

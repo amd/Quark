@@ -2,6 +2,8 @@
 # Copyright (C) 2023 - 2026 Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
 #
+from __future__ import annotations
+
 import itertools
 import json
 import re
@@ -9,13 +11,12 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from safetensors import safe_open
-
 from quark.common.profiler import GlobalProfiler
 from quark.common.utils.import_utils import (
     is_accelerate_available,
     is_compressed_tensors_available,
     is_package_lower_or_equal,
+    is_safetensors_available,
     is_torch_available,
     is_transformers_available,
     is_transformers_version_higher_or_equal,
@@ -40,6 +41,9 @@ if is_transformers_available():
     else:  # pragma: no cover
         from transformers.modeling_utils import no_init_weights  # type: ignore[attr-defined, no-redef]
 
+if is_safetensors_available():  # optional: only needed to read a checkpoint
+    from safetensors import safe_open
+
 if is_accelerate_available():
     from accelerate import dispatch_model, init_empty_weights
     from accelerate.utils import get_balanced_memory, infer_auto_device_map, set_module_tensor_to_device
@@ -49,6 +53,10 @@ if is_compressed_tensors_available():
     import compressed_tensors
     from compressed_tensors.compressors import ModelCompressor
     from compressed_tensors.quantization import apply_quantization_config
+
+    # compressed_tensors.offload only exists from 0.19 on; _load_from_compressed_tensors raises a version error before.
+    if not is_package_lower_or_equal("compressed-tensors", "0.18.99"):
+        from compressed_tensors.offload import from_accelerate
 
 logger = ScreenLogger(__name__)
 
@@ -66,7 +74,7 @@ def _is_meta_device_map(device_map: object) -> bool:
 
 
 # TODO: Remove all `  # pragma: no cover` in this file once once test/test_for_torch/test_inverse_quantizer.py's test_kimi_k25_quantize_export and test_kimi_k25_nvfp4_quantization_and_export are adapted to support transformers>=5.0 which is used in PR CIs.
-def _is_compressed_tensors_model(config: "AutoConfig") -> bool:  # pragma: no cover
+def _is_compressed_tensors_model(config: AutoConfig) -> bool:  # pragma: no cover
     """
     Return True if the config describes an already-compressed compressed-tensors checkpoint.
     """
@@ -210,7 +218,7 @@ def _load_from_compressed_tensors(
     Flow:
       1. Build an empty model skeleton on meta device.
       2. Use ModelCompressor to set up quantized module structure
-         (CompressedLinear on <=0.14, decompression hook on >=0.15).
+         (a decompression hook that runs on the first forward pass).
       3. For a meta target, return the structural model without reading checkpoint weights.
       4. Otherwise, load safetensors weights from disk via accelerate.
       5. Move the model to the target device(s).
@@ -227,14 +235,13 @@ def _load_from_compressed_tensors(
             config, trust_remote_code=trust_remote_code, attn_implementation="eager"
         )
 
-    if is_package_lower_or_equal("compressed-tensors", "0.14.99"):
+    if is_package_lower_or_equal("compressed-tensors", "0.18.99"):
         raise ImportError(
-            f"inverse_quantizer.py requires compressed-tensors>=0.15, but found compressed-tensors=={compressed_tensors.__version__} in the environment. Please update compressed-tensors."
+            f"Loading compressed-tensors checkpoints requires compressed-tensors>=0.19, but found compressed-tensors=={compressed_tensors.__version__} in the environment. Please update compressed-tensors."
         )
-    else:
-        # `ModelCompressor.from_pretrained` API was removed in compressed-tensors==0.15.
-        compression_config = CompressedTensorsConfig.from_dict(config.quantization_config)  # type: ignore[no-untyped-call, attr-defined]
-        compressor = ModelCompressor.from_compression_config(compression_config)
+
+    compression_config = CompressedTensorsConfig.from_dict(config.quantization_config)  # type: ignore[no-untyped-call, attr-defined]
+    compressor = ModelCompressor.from_compression_config(compression_config)
 
     if compressor is None:
         raise ValueError(
@@ -350,5 +357,17 @@ def _load_from_compressed_tensors(
         model.to(single_device)
     else:
         dispatch_model(model, device_map=device_map)
+
+    # The compressed-tensors decompression hook converts the model to compressed-tensors offloading on the
+    # first forward pass, visiting `named_modules(remove_duplicate=False)`. Quark later makes parallel layers
+    # (e.g. gate_proj / up_proj with nvfp4 shared scales) share one observer instance, which that conversion
+    # would offload twice ("Attempted to offload a module twice"). Converting now, while no module is shared yet,
+    # makes the hook's call a no-op, as `from_accelerate` returns early on an already converted model.
+    # `from_accelerate` keeps the placement but drops `hf_device_map`, which Quark still reads to detect a
+    # multi-device model (e.g. `ModelQuantizer._check_model_device`), so restore it.
+    hf_device_map = getattr(model, "hf_device_map", None)
+    from_accelerate(model)
+    if hf_device_map is not None:
+        model.hf_device_map = hf_device_map
 
     return model

@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <string>
 
+#include "bfloat_convert.cuh"
 #include "bfp/cuda/bfp_kernel.h"
 
 // Get a unsinged value of the biased exponent.
@@ -34,22 +35,6 @@ __device__ uint32_t GetMantissa(float v) {
   return uint_v & 0x7fffff;
 }
 
-__device__ uint32_t Rand(int seed) {
-  curandState state;
-  curand_init(static_cast<uint64_t>(clock()) + seed, 0, 0, &state);
-  return curand(&state);
-}
-
-__device__ float RandUniform(int seed) {
-  curandState state;
-  curand_init(static_cast<uint64_t>(clock()) + seed, 0, 0, &state);
-  return curand_uniform(&state);
-}
-
-__device__ float StochsticRound(float v, int seed) {
-  return floorf(v + RandUniform(seed));
-}
-
 __device__ float dpu_round(float x) {
   return ((x < 0) && (x - std::floor(x) == 0.5)) ? std::ceil(x) : std::round(x);
 }
@@ -66,45 +51,15 @@ __device__ float py3_round(float x) {
     return x_floor;
 }
 
-namespace quark_onnx {
-
-typedef union value_convert_gpu {
-  uint32_t u;
-  int32_t i;
-  float f;
-} value_convert_gpu_t;
-
-inline __device__ uint32_t f_to_u_gpu(float data) {
-  value_convert_gpu_t vc{};
-  vc.f = data;
-  return vc.u;
-}
-
-inline __device__ float u_to_f_gpu(uint32_t data) {
-  value_convert_gpu_t vc{};
-  vc.u = data;
-  return vc.f;
-}
-
-float __device__ float2bfloat_gpu(const float x) {
-  uint32_t itmp = f_to_u_gpu(x);            // float32 bitwise to int32
-  if ((itmp & 0x00008000) == 0x00008000) {  // half even
-    if ((itmp & 0xFFFF) > 0x00008000 ||
-        (((itmp & 0xFFFF) == 0x00008000) && (itmp & 0x10000) == 0x10000)) {
-      itmp += 0x10000;
-    }
-  }
-  itmp &= 0xFFFF0000;
-  return u_to_f_gpu(itmp);  // int32 bitwise to float32
-}
-}  // namespace quark_onnx
-
-__global__ void BFloatCUDAKernel(float* input, int num_threads) {
+__global__ void BFloatCUDAKernel(
+  float* input, int num_threads, int rounding_mode
+) {
   int index = blockDim.x * blockIdx.x + threadIdx.x;
   if (index >= num_threads) {
     return;
   }
-  input[index] = quark_onnx::float2bfloat_gpu(input[index]);
+  input[index] =
+    quark_onnx::Float2BfloatGpuWithMode(input[index], rounding_mode);
 }
 
 __global__ void BFPCUDAKernel(
@@ -259,12 +214,13 @@ __global__ void BFPCUDAKernelCompiler(
     }
   }
 }
-void LaunchBFloatCUDAKernel(float* input, int n) {
+
+void LaunchBFloatCUDAKernel(float* input, int n, int rounding_mode) {
   int threads_per_block = 256;
   int blocks =
     static_cast<int>(std::ceil(static_cast<float>(n) / threads_per_block));
   cudaDeviceSynchronize();
-  BFloatCUDAKernel<<<blocks, threads_per_block>>>(input, n);
+  BFloatCUDAKernel<<<blocks, threads_per_block>>>(input, n, rounding_mode);
   cudaDeviceSynchronize();
 }
 void LaunchBFPCUDAKernel(
@@ -291,6 +247,34 @@ void LaunchBFPCUDAKernel(
     );
   }
   cudaDeviceSynchronize();
+}
+
+// Mirrors round_bits() from bfp_kernel.cc: rounds the mantissa x by discarding
+// num_tail_bits, respecting the rounding mode and the max representable value.
+__device__ uint32_t round_bits_gpu(
+  int sign, uint32_t x, uint32_t num_tail_bits, uint32_t upper_bound,
+  rounding_mode_enum rounding_mode
+) {
+  if (num_tail_bits == 0) return x;
+  if (num_tail_bits > 25) return 0;
+  uint32_t half = 1u << (num_tail_bits - 1);
+  uint32_t tail = x & ((1u << num_tail_bits) - 1);
+  uint32_t ret = x >> num_tail_bits;
+
+  if (ret == upper_bound) return ret;
+  if (tail < half) return ret;
+  if (tail > half) return ret + 1;
+  // Exact tie — mode decides.
+  switch (rounding_mode) {
+    case STD_ROUND:
+      return ret + 1;
+    case DPU_ROUND:
+      return sign == -1 ? ret : ret + 1;
+    case PY3_ROUND:
+      return ret % 2 == 1 ? ret + 1 : ret;
+    default:
+      return ret;
+  }
 }
 
 // Notable things:
@@ -344,38 +328,20 @@ __global__ void BFPPrimeCUDAKernel(
         mantissa = 0;
       } else {
         // Add leading 1.
-        mantissa = (input_x & 0x7fffff) | (1 << m_float);
+        mantissa = (input_x & 0x7fffff) | (1u << m_float);
       }
-      // Right shift mantissa by the exponent difference + the mantissa bitwidth
-      // difference
-      uint32_t num_bits_shifting = shared_exp - shift - exp + m_float - m_bfp;
-      if (num_bits_shifting >= 32) {
-        // Shift a number of bits equal or greater than the bit width is
-        // undefined behavior.
-        num_bits_shifting = 31;
-      }
-      mantissa >>= num_bits_shifting;
-      // Do not round up if mantissa is all 1s.
-      if (rounding_mode != 0 && mantissa != ((1 << (m_bfp + 1)) - 1)) {
-        // 0: Round toward zero
-        // 1: Round half away from zero
-        // 2: Stochstic rounding
-        if (rounding_mode == 1) {
-          mantissa += 1;
-        } else if (rounding_mode == 2) {
-          if (num_bits_shifting < 1 + m_float) {
-            uint32_t mask = (1 << (num_bits_shifting + 1)) - 1;
-            uint32_t p = Rand(idx);
-            if ((p & mask) < (input_x & mask)) {
-              mantissa += 2;
-            }
-          }
-        }
-      }
-
-      // Truncate the last bit
-      mantissa >>= 1;
+      // Right shift mantissa by the exponent difference + mantissa bitwidth
+      // difference. +1 because round_bits_gpu shifts num_tail_bits internally
+      // and the final kept field is m_bfp bits wide (matches CPU).
+      uint32_t num_bits_shifting =
+        shared_exp - shift - exp + m_float - m_bfp + 1;
       int sign = input_x & 0x80000000 ? -1 : 1;
+      // The element field is m_bfp+1 bits including sign, so the largest
+      // representable magnitude is 2^m_bfp - 1. Do not round up past it.
+      mantissa = round_bits_gpu(
+        sign, mantissa, num_bits_shifting, (1u << m_bfp) - 1,
+        (rounding_mode_enum)rounding_mode
+      );
       // If any number in a block is +-Inf/NaN,
       // then every number in the output is a NaN.
       if (shared_exp == 0xff) {
@@ -387,7 +353,7 @@ __global__ void BFPPrimeCUDAKernel(
           std::pow(
             2.0, static_cast<int>(shared_exp - exp_bias - shift + 1 - m_bfp)
           ) *
-          mantissa;
+          static_cast<int>(mantissa);
       }
     }
   }

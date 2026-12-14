@@ -5,47 +5,58 @@
 
 from __future__ import annotations
 
-import hashlib
-from collections.abc import Mapping
+import math
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-import torch
 from torch import nn
 
 from quark.torch.quantization.config.template import LLMTemplate
 from quark.torch.utils.llm.model_preparation import preprocess_for_quantization
 
 from ._artifact import Artifact
-from ._serialization import StrictSchema, sha256_json
-from .backend_capability import apply_deployment_constraints
-from .cost_accounting import WeightStorageCost, calculate_weight_storage
-from .decision_space import DecisionSpace
-from .errors import ArtifactCompatibilityError, SchemaValidationError
-from .mixed_precision_strategy import MixedPrecisionStrategy
+from ._serialization import StrictSchema
+from .accounting.budget import BudgetAccounting, resolve_budget_accounting
+from .accounting.cost import WeightStorageCost, calculate_weight_storage
+from .data import TokenDataset, validate_calibration_tokens
+from .decision_space import DecisionSpace, DecisionUnit
+from .deployment_backends import apply_deployment_constraints
+from .errors import ArtifactCompatibilityError, InfeasibleBudgetError, SchemaValidationError
+from .fingerprints import model_behavior_fingerprint, model_state_fingerprint, model_structure_fingerprint
+from .mixed_precision_strategy import MixedPrecisionStrategy, SensitivityMethod
 from .quantizable_modules import (
+    OUTSIDE_QUANTIZABLE_SCOPE,
     ModuleStatus,
     QuantizableModule,
     enumerate_linear_modules,
-    model_structure_fingerprint,
 )
-from .weight_mse import WeightMseScore, calculate_weight_mse
+from .sensitivity_methods import SENSITIVITY_METHODS, ProfileContext, UnitView
 
 
 @dataclass(frozen=True, slots=True)
 class SensitivityRecord(StrictSchema):
+    """Method-neutral sensitivity of one ``(unit, scheme)`` pair.
+
+    ``loss`` is the only value search reads: it must be finite, non-negative and additive across units.
+    ``diagnostics`` holds method-specific values for inspection and is ignored by search.
+    """
+
     unit_id: str
     scheme: str
-    method: str
-    method_version: int
-    score: WeightMseScore
+    loss: float
+    diagnostics: dict[str, float]
     cost: WeightStorageCost
 
     def __post_init__(self) -> None:
         if not self.unit_id or not self.scheme:
             raise SchemaValidationError("Sensitivity record unit_id and scheme must not be empty.")
-        if self.method != "weight_mse" or self.method_version != 1:
-            raise SchemaValidationError("MVP sensitivity records must use weight_mse version 1.")
+        if not math.isfinite(self.loss) or self.loss < 0:
+            raise SchemaValidationError("Sensitivity record loss must be finite and non-negative.")
+        if any(not key for key in self.diagnostics):
+            raise SchemaValidationError("Sensitivity record diagnostic names must not be empty.")
+        if any(not math.isfinite(value) for value in self.diagnostics.values()):
+            raise SchemaValidationError("Sensitivity record diagnostics must be finite.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +77,8 @@ class SensitivityProfilePayload(StrictSchema):
     decision_space_id: str
     model_state_fingerprint: str
     model_behavior_fingerprint: str
+    method: SensitivityMethod
+    method_version: int
     records: tuple[SensitivityRecord, ...]
     fixed_native_costs: tuple[FixedNativeCost, ...]
     total_quantizable_params: int
@@ -77,6 +90,8 @@ class SensitivityProfilePayload(StrictSchema):
             or not self.model_behavior_fingerprint.startswith("sha256:")
         ):
             raise SchemaValidationError("Profile input ids must be SHA-256 values.")
+        if isinstance(self.method_version, bool) or self.method_version <= 0:
+            raise SchemaValidationError("Sensitivity method_version must be a positive integer.")
         pairs = [(record.unit_id, record.scheme) for record in self.records]
         if len(pairs) != len(set(pairs)):
             raise SchemaValidationError("Sensitivity Profile contains duplicate unit-scheme records.")
@@ -111,6 +126,7 @@ class SensitivityProfile:
         *,
         decision_space: DecisionSpace,
         strategy: MixedPrecisionStrategy,
+        calibration_token_hash: str | None = None,
     ) -> SensitivityProfile:
         artifact = Artifact.create(
             "sensitivity_profile",
@@ -120,6 +136,7 @@ class SensitivityProfile:
                 "sensitivity_profile": strategy.sensitivity_profile,
                 "model_state_fingerprint": payload.model_state_fingerprint,
                 "model_behavior_fingerprint": payload.model_behavior_fingerprint,
+                "calibration_token_hash": calibration_token_hash,
             },
             upstream={"decision_space": decision_space.artifact_id},
         )
@@ -135,50 +152,6 @@ class SensitivityProfile:
         self.artifact.save(path)
 
 
-def model_state_fingerprint(model: nn.Module) -> str:
-    """Hash the complete model state used for profiling and candidate evaluation."""
-    digest = hashlib.sha256()
-    for name, tensor in sorted(model.state_dict().items()):
-        if not isinstance(tensor, torch.Tensor):
-            raise SchemaValidationError(f"Model state entry {name!r} is not a tensor.")
-        value = tensor.detach().contiguous()
-        digest.update(name.encode())
-        digest.update(str(value.dtype).encode())
-        digest.update(str(tuple(value.shape)).encode())
-        digest.update(value.view(torch.uint8).cpu().numpy().tobytes())
-    return f"sha256:{digest.hexdigest()}"
-
-
-def _normalize_config_value(value: object) -> object:
-    if isinstance(value, Mapping):
-        return {str(key): _normalize_config_value(item) for key, item in value.items()}
-    if isinstance(value, list | tuple):
-        return [_normalize_config_value(item) for item in value]
-    return value
-
-
-def model_behavior_fingerprint(model: nn.Module) -> str:
-    """Hash the model and config classes plus behavior-relevant configuration."""
-    config = getattr(model, "config", None)
-    if config is None:
-        raise SchemaValidationError("The model must expose config for behavior fingerprinting.")
-    to_dict = getattr(config, "to_dict", None)
-    config_payload = to_dict() if callable(to_dict) else vars(config)
-    if not isinstance(config_payload, Mapping):
-        raise SchemaValidationError("Model config serialization must return a mapping.")
-    ignored_fields = {"_commit_hash", "_name_or_path", "name_or_path", "transformers_version"}
-    normalized_config = {
-        str(key): _normalize_config_value(value) for key, value in config_payload.items() if key not in ignored_fields
-    }
-    return sha256_json(
-        {
-            "model_class": f"{type(model).__module__}.{type(model).__qualname__}",
-            "config_class": f"{type(config).__module__}.{type(config).__qualname__}",
-            "config": normalized_config,
-        }
-    )
-
-
 def _fixed_native_costs(
     modules: tuple[QuantizableModule, ...],
     *,
@@ -186,7 +159,7 @@ def _fixed_native_costs(
 ) -> tuple[FixedNativeCost, ...]:
     grouped: dict[str, list[QuantizableModule]] = {}
     for module in modules:
-        if module.status in (ModuleStatus.SEARCHABLE, ModuleStatus.TEMPLATE_EXCLUDED):
+        if module.status is ModuleStatus.SEARCHABLE or module.status in OUTSIDE_QUANTIZABLE_SCOPE:
             continue
         grouped.setdefault(module.storage_id, []).append(module)
 
@@ -208,18 +181,6 @@ def _fixed_native_costs(
     return tuple(result)
 
 
-def _aggregate_score(scores: list[WeightMseScore]) -> WeightMseScore:
-    squared_error = sum(score.squared_error for score in scores)
-    signal_power = sum(score.signal_power for score in scores)
-    relative_mse = squared_error / signal_power if signal_power else 0.0
-    return WeightMseScore(
-        squared_error=squared_error,
-        signal_power=signal_power,
-        relative_mse=relative_mse,
-        weighted_score=sum(score.weighted_score for score in scores),
-    )
-
-
 def _aggregate_cost(costs: list[WeightStorageCost]) -> WeightStorageCost:
     weight_bits = sum(cost.weight_bits for cost in costs)
     metadata_bits = sum(cost.metadata_bits for cost in costs)
@@ -234,13 +195,97 @@ def _aggregate_cost(costs: list[WeightStorageCost]) -> WeightStorageCost:
     )
 
 
-def _fused_unit_weight(unit_members: tuple[str, ...], module_map: dict[str, nn.Linear]) -> torch.Tensor:
-    weights = [module_map[member].weight for member in unit_members]
-    input_features = {weight.shape[1] for weight in weights}
-    dtypes = {weight.dtype for weight in weights}
-    if len(input_features) != 1 or len(dtypes) != 1:
-        raise SchemaValidationError(f"Fused Decision Unit members have incompatible weights: {unit_members}.")
-    return torch.cat([weight.detach() for weight in weights], dim=0)
+def _unit_storage_cost(
+    unit: DecisionUnit,
+    modules_by_name: Mapping[str, QuantizableModule],
+    scheme: str,
+    *,
+    model_type: str,
+) -> WeightStorageCost:
+    """Serialized storage of one Decision Unit, computed from module shapes only.
+
+    A fused unit is stored as one concatenated weight, so its cost is that of the concatenated shape;
+    otherwise (including routed-expert units) the members are costed separately and summed.
+    """
+    members = unit.members
+    modules = [modules_by_name[member] for member in members]
+    if unit.fused:
+        if (
+            len({module.weight_shape[1] for module in modules}) != 1
+            or len({module.source_dtype for module in modules}) != 1
+        ):
+            raise SchemaValidationError(f"Fused Decision Unit members have incompatible weights: {members}.")
+        fused_shape = (sum(module.weight_shape[0] for module in modules), modules[0].weight_shape[1])
+        return calculate_weight_storage(fused_shape, modules[0].source_dtype, scheme, model_type=model_type)
+    return _aggregate_cost(
+        [
+            calculate_weight_storage(module.weight_shape, module.source_dtype, scheme, model_type=model_type)
+            for module in modules
+        ]
+    )
+
+
+def _minimum_feasible_bits(
+    decision_space: DecisionSpace,
+    fixed_native_bits: int,
+    unit_cost_bits: Callable[[DecisionUnit, str], int],
+) -> int:
+    """Storage of the cheapest assignment: fixed-native storage plus each unit's cheapest selectable scheme."""
+    return fixed_native_bits + sum(
+        min(unit_cost_bits(unit, scheme) for scheme in unit.selectable_schemes)
+        for unit in decision_space.payload.decision_units
+    )
+
+
+def _check_minimum_bits(
+    minimum_feasible_bits: int,
+    accounting: BudgetAccounting,
+    strategy: MixedPrecisionStrategy,
+) -> float:
+    """Return the budget in bits, or raise when it is below ``minimum_feasible_bits``."""
+    total_params = accounting.param_count
+    budget_limit_bits = strategy.search.budget.value * total_params
+    if budget_limit_bits + 1e-6 < minimum_feasible_bits:
+        raise InfeasibleBudgetError(
+            f"Budget {strategy.search.budget.value:.6g} effective bits is infeasible; "
+            f"minimum is {_reported_minimum(minimum_feasible_bits, total_params):.6g}."
+        )
+    return budget_limit_bits
+
+
+def _reported_minimum(minimum_feasible_bits: int, total_params: int, significant_digits: int = 6) -> float:
+    """Round the minimum effective bits up so that the reported value passes when used as the budget."""
+    value = minimum_feasible_bits / total_params
+    scale = 10 ** (significant_digits - 1 - math.floor(math.log10(value)))
+    steps = math.ceil(value * scale)
+    # value * scale can round down onto a digit boundary; step up until the reported budget is feasible.
+    while steps / scale * total_params + 1e-6 < minimum_feasible_bits:
+        steps += 1
+    return steps / scale
+
+
+def _check_budget_feasibility(decision_space: DecisionSpace, strategy: MixedPrecisionStrategy) -> None:
+    """Reject a budget no assignment can meet, using Decision Space shapes only.
+
+    Units are costed with the same helpers as the profile records, so the minimum equals the bound that
+    ``search_candidates`` enforces.
+    """
+    payload = decision_space.payload
+    accounting = resolve_budget_accounting(decision_space, strategy.search.budget.scope)
+    modules_by_name = {module.name: module for module in payload.modules}
+    fixed_native_bits = (
+        sum(item.cost.total_bits for item in _fixed_native_costs(payload.modules, model_type=payload.model_type))
+        if accounting.counts_fixed_native
+        else 0
+    )
+    minimum_feasible_bits = _minimum_feasible_bits(
+        decision_space,
+        fixed_native_bits,
+        lambda unit, scheme: (
+            _unit_storage_cost(unit, modules_by_name, scheme, model_type=payload.model_type).total_bits
+        ),
+    )
+    _check_minimum_bits(minimum_feasible_bits, accounting, strategy)
 
 
 def _validate_profile_matrix(records: tuple[SensitivityRecord, ...], decision_space: DecisionSpace) -> None:
@@ -258,9 +303,24 @@ def build_sensitivity_profile(
     model: nn.Module,
     decision_space: DecisionSpace,
     strategy: MixedPrecisionStrategy,
+    calibration_tokens: TokenDataset | None = None,
 ) -> SensitivityProfile:
-    """Measure Weight-MSE and serialized weight cost for every unit-scheme pair."""
+    """Measure sensitivity and serialized weight cost for every unit-scheme pair.
+
+    The sensitivity method is selected by ``strategy.sensitivity_profile.method``. ``calibration_tokens`` is
+    required by methods that run the model on data and ignored by the others.
+    """
     decision_space.validate_compatibility(strategy)
+    method_cls = SENSITIVITY_METHODS[strategy.sensitivity_profile.method]
+    if method_cls.requires_calibration:
+        if calibration_tokens is None:
+            raise SchemaValidationError(f"Sensitivity method {method_cls.name.value!r} requires calibration tokens.")
+        validate_calibration_tokens(calibration_tokens, strategy)
+    else:
+        # Unused tokens must not become a profile input, or they would invalidate reuse for no reason.
+        calibration_tokens = None
+    # The budget is not a Decision Space input; reject an unreachable one before the costly profiling.
+    _check_budget_feasibility(decision_space, strategy)
     preprocess_for_quantization(model)
     template = LLMTemplate.get(decision_space.payload.model_type)
     inventory = enumerate_linear_modules(
@@ -279,52 +339,36 @@ def build_sensitivity_profile(
     module_map = {
         name: module for name, module in model.named_modules(remove_duplicate=False) if isinstance(module, nn.Linear)
     }
+    unit_views = tuple(
+        UnitView(
+            unit=unit,
+            modules=tuple(module_map[member] for member in unit.members),
+        )
+        for unit in decision_space.payload.decision_units
+    )
+    method = method_cls(
+        ProfileContext(
+            model=model,
+            model_type=decision_space.payload.model_type,
+            total_quantizable_params=decision_space.payload.total_quantizable_params,
+            calibration_tokens=calibration_tokens,
+            units=unit_views,
+            batch_size=strategy.sensitivity_profile.batch_size,
+        )
+    )
     records: list[SensitivityRecord] = []
     modules_by_name = {module.name: module for module in inventory.modules}
-    for unit in decision_space.payload.decision_units:
+    for unit_view in unit_views:
+        unit = unit_view.unit
         for scheme in unit.allowed_schemes:
-            if decision_space.payload.deployment_backend == "vllm" and len(unit.members) > 1:
-                fused_weight = _fused_unit_weight(unit.members, module_map)
-                score = calculate_weight_mse(
-                    fused_weight,
-                    scheme,
-                    total_quantizable_params=decision_space.payload.total_quantizable_params,
-                    model_type=decision_space.payload.model_type,
-                )
-                cost = calculate_weight_storage(
-                    tuple(fused_weight.shape),
-                    modules_by_name[unit.members[0]].source_dtype,
-                    scheme,
-                    model_type=decision_space.payload.model_type,
-                )
-            else:
-                scores = [
-                    calculate_weight_mse(
-                        module_map[member].weight,
-                        scheme,
-                        total_quantizable_params=decision_space.payload.total_quantizable_params,
-                        model_type=decision_space.payload.model_type,
-                    )
-                    for member in unit.members
-                ]
-                costs = [
-                    calculate_weight_storage(
-                        modules_by_name[member].weight_shape,
-                        modules_by_name[member].source_dtype,
-                        scheme,
-                        model_type=decision_space.payload.model_type,
-                    )
-                    for member in unit.members
-                ]
-                score = _aggregate_score(scores)
-                cost = _aggregate_cost(costs)
+            score = method.score(unit_view, scheme)
+            cost = _unit_storage_cost(unit, modules_by_name, scheme, model_type=decision_space.payload.model_type)
             records.append(
                 SensitivityRecord(
                     unit_id=unit.unit_id,
                     scheme=scheme,
-                    method="weight_mse",
-                    method_version=1,
-                    score=score,
+                    loss=score.loss,
+                    diagnostics=dict(score.diagnostics),
                     cost=cost,
                 )
             )
@@ -335,6 +379,8 @@ def build_sensitivity_profile(
         decision_space_id=decision_space.artifact_id,
         model_state_fingerprint=model_state_fingerprint(model),
         model_behavior_fingerprint=model_behavior_fingerprint(model),
+        method=method_cls.name,
+        method_version=method_cls.version,
         records=resolved_records,
         fixed_native_costs=_fixed_native_costs(
             resolved_modules,
@@ -342,7 +388,12 @@ def build_sensitivity_profile(
         ),
         total_quantizable_params=decision_space.payload.total_quantizable_params,
     )
-    return SensitivityProfile.create(payload, decision_space=decision_space, strategy=strategy)
+    return SensitivityProfile.create(
+        payload,
+        decision_space=decision_space,
+        strategy=strategy,
+        calibration_token_hash=None if calibration_tokens is None else calibration_tokens.token_hash,
+    )
 
 
 __all__ = [
@@ -351,6 +402,4 @@ __all__ = [
     "SensitivityProfilePayload",
     "SensitivityRecord",
     "build_sensitivity_profile",
-    "model_behavior_fingerprint",
-    "model_state_fingerprint",
 ]

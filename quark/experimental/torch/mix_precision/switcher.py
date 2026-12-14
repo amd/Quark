@@ -112,14 +112,21 @@ def apply_quant_config(
         if calib_dataloader is None:
             from quark.torch.utils.llm.data_preparation import get_calib_dataloader
 
+            assert tokenizer is not None
             device = next(model.parameters()).device
-            calib_dataloader = get_calib_dataloader(
-                tokenizer=tokenizer,
-                dataset_name="pileval",
-                seqlen=calib_seq_len,
-                num_calib_data=num_calib_samples,
-                device=device,
-            )
+            original_pad = tokenizer.pad_token
+            try:
+                if original_pad is None and tokenizer.eos_token is not None:
+                    tokenizer.pad_token = tokenizer.eos_token
+                calib_dataloader = get_calib_dataloader(
+                    tokenizer=tokenizer,
+                    dataset_name="pileval",
+                    seqlen=calib_seq_len,
+                    num_calib_data=num_calib_samples,
+                    device=device,
+                )
+            finally:
+                tokenizer.pad_token = original_pad
 
         # Use ModelQuantizer with calibration
         quantizer = ModelQuantizer(qconfig)

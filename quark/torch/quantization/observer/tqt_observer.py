@@ -24,6 +24,11 @@ from quark.torch.quantization.utils import get_num_bits
 class TQTObserver(UniformScalingObserver):
     def __init__(self, qspec: QTensorConfig, device: torch.device | None = None) -> None:
         super().__init__(qspec)
+        if qspec.dtype.name.startswith("uint"):
+            raise ValueError(
+                f"TQTObserver quantizes on the signed grid [-2^(b-1), 2^(b-1) - 1] and does not support the unsigned "
+                f"dtype {qspec.dtype}."
+            )
         _num_bits = get_num_bits(qspec.dtype)
         assert isinstance(_num_bits, int)
         self.register_buffer("_bitwidth", torch.tensor([_num_bits], dtype=torch.uint8))
@@ -36,14 +41,21 @@ class TQTObserver(UniformScalingObserver):
 
     def forward(self, x_orig: torch.Tensor) -> None:
         if self._warmup_enable[0] == 1:
-            data = x_orig.cpu().numpy()
+            # NumPy has no bfloat16, and a bfloat16 log2 threshold would lose the precision of its fractional part.
+            init_dtype = torch.float32 if x_orig.dtype == torch.bfloat16 else x_orig.dtype
+            data = x_orig.detach().to(init_dtype).cpu().numpy()
             if self.threshold_init_meth == TQTThresholdInitMeth._3SD:
                 self._log_threshold.data[0] = torch.log2(
-                    torch.tensor(self._3SD(data), dtype=x_orig.dtype, device=x_orig.device)
+                    torch.tensor(self._3SD(data), dtype=init_dtype, device=x_orig.device)
                 )
             elif self.threshold_init_meth == TQTThresholdInitMeth._KL_J:
                 self._log_threshold.data[0] = torch.log2(
-                    torch.tensor(self._KL_J(data, self._bitwidth), dtype=x_orig.dtype, device=x_orig.device)
+                    torch.tensor(self._KL_J(data, self._bitwidth), dtype=init_dtype, device=x_orig.device)
+                )
+            elif self.threshold_init_meth == TQTThresholdInitMeth._MAX:
+                # In float16 the threshold could round down onto the power of two that the positive margin clears.
+                self._log_threshold.data[0] = torch.log2(
+                    torch.tensor(self._MAX(data), dtype=torch.float32, device=x_orig.device)
                 )
             self._log_threshold.data = self._log_threshold.to(x_orig.device)
             self._domain.data = self._domain.to(x_orig.device)
@@ -52,6 +64,14 @@ class TQTObserver(UniformScalingObserver):
     def _3SD(self, x: np.ndarray[Any, np.dtype[Any]]) -> Any:
         y = x.astype(np.float32) if x.dtype == np.float16 else x
         return np.abs(np.mean(y + 1e-6)) + 3 * np.std(y)
+
+    def _MAX(self, x: np.ndarray[Any, np.dtype[Any]]) -> Any:
+        y = x.astype(np.float32) if x.dtype == np.float16 else x
+        domain = self._domain.item()
+        # The signed grid reaches -domain * scale but only (domain - 1) * scale on the positive side.
+        threshold = max(float(np.max(y)) * domain / (domain - 1), -float(np.min(y)))
+        # An all-zero tensor would give log2(0) = -inf and a zero scale.
+        return max(threshold, 1e-6)
 
     def _KL_J(self, x: np.ndarray[Any, np.dtype[Any]], bitwidth: torch.Tensor) -> Any:
         """
@@ -127,6 +147,10 @@ class TQTObserver(UniformScalingObserver):
 
     @log_threshold.setter
     def log_threshold(self, scale: torch.Tensor) -> None:
-        fix_position = torch.log2(1 / scale)
-        self._log_threshold.data = torch.tensor([self.bitwidth - 1 - fix_position], dtype=self._log_threshold.dtype)
+        fix_position = torch.log2(1 / scale).item()
+        self._log_threshold.data = torch.tensor(
+            [self._bitwidth.item() - 1 - fix_position],
+            dtype=self._log_threshold.dtype,
+            device=self._log_threshold.device,
+        )
         self._warmup_enable[0] = 0

@@ -227,6 +227,17 @@ class TestTensorQuantize(unittest.TestCase):
         comp_equal = np.allclose(output, output_golden, atol=1e-1)
         self.assertEqual(comp_equal, True)
 
+    @use_temporary_directory
+    def test_quantize_accepts_path_objects(self, tmpdir: str):
+        input_model_path, output_model_path = prepare_model(tmpdir)
+        quantizer = prepare_quantizer(QConfig.from_dict(quant_dict_golden))
+        quantizer.quantize_model(
+            Path(input_model_path),
+            Path(output_model_path),
+            prepare_data(),
+        )
+        self.assertTrue(Path(output_model_path).is_file())
+
     def test_qconfig_ignore_warnings_defaults_true(self):
         with patch("warnings.simplefilter") as simplefilter:
             ModelQuantizer(self._qconfig())

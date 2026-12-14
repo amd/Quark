@@ -1,0 +1,31 @@
+# BFCL generate then evaluate against a vLLM server quark-eval starts itself, in a container of
+# ${IMAGE} (runtime.kind: docker). No api_key: bfcl waits for its server by polling /v1/models
+# without one. Two cases: with one, `bfcl evaluate` fails computing a latency standard deviation.
+api_version: quark-eval/v1
+services:
+  main:
+    engine:
+      type: vllm
+      model: "${MODEL}"
+      startup_timeout: 900
+      # A 21 MB model: a sliver of the GPU, no graph capture, seeded, as the served cases' server.
+      args: ["--max-model-len", "8192", "--seed", "0", "--gpu-memory-utilization", "0.05", "--enforce-eager"]
+    runtime:
+      kind: docker
+      image: "${IMAGE}"
+      env:
+        ${GPU_VAR}: "${GPUS}"   # HIP_ or CUDA_VISIBLE_DEVICES, the machine's
+      # The test adds QUARK_EVAL_E2E_DOCKER_ARGS here as runtime.args (CI's container labels).
+output_dir: ${OUT}
+workloads:
+  - backend: bfcl
+    service: main
+    tasks: [simple_python]
+    args:
+      model: Qwen/Qwen3-8B-FC     # the BFCL handler; with local-model-path it sends ${MODEL} as the model
+      local-model-path: ${MODEL}
+      temperature: 0.0            # greedy, so reruns match
+      num-threads: 1
+      allow-overwrite: true
+      test_case_ids_to_generate:
+        simple_python: [simple_python_0, simple_python_1]

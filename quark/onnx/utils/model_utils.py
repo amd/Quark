@@ -24,6 +24,7 @@ from quark.common.profiler import ProfileStep, profile_scope
 from quark.common.utils.log import ScreenLogger, log_errors
 from quark.onnx.operators.custom_ops import get_library_path
 from quark.onnx.quantization.quant_utils import (
+    COP_BFP_OP_NAME,
     DEQUANT_OP_TYPES,
     FN_OP_TYPES,
     QUANT_OP_TYPES,
@@ -177,7 +178,7 @@ def copy_shared_nodes(model: ModelProto) -> ModelProto:
         if node.op_type not in type_idx:
             type_idx[node.op_type] = 1
         node.name = node.op_type + "_" + str(type_idx[node.op_type])
-        logger.info("Add node name: ", node.name)
+        logger.info(f"Add node name: {node.name}")
         type_idx[node.op_type] += 1
 
     modified_flag = True
@@ -201,14 +202,14 @@ def copy_shared_nodes(model: ModelProto) -> ModelProto:
 
                     if isinstance(producer, onnx.TensorProto):
                         new_nodes[new_node.name] = new_node
-                        logger.info("Need to update init: ", node.name, inp_id, new_node.name)
+                        logger.info(f"Need to update init: {node.name}, {inp_id}, {new_node.name}")
                         node_inputs_to_rename.append((node.name, inp_id, new_node.name))
                         tensor_to_consumer_map[input_tensor].append(node)
                     elif isinstance(producer, onnx.NodeProto):
                         if producer.op_type in ["DequantizeLinear"]:
                             new_node.output[0] = new_node.name + "_out"
                             new_nodes[new_node.name] = new_node
-                            logger.info("Need to update: ", node.name, inp_id, new_node.output[0])
+                            logger.info(f"Need to update: {node.name}, {inp_id}, {new_node.output[0]}")
                             node_inputs_to_rename.append((node.name, inp_id, new_node.output[0]))
                             tensor_to_consumer_map[input_tensor].append(node)
                     else:
@@ -222,7 +223,7 @@ def copy_shared_nodes(model: ModelProto) -> ModelProto:
         for node_name, inp_id, new_node_name in node_inputs_to_rename:
             modified_flag = True
             node = name_to_node_map[node_name]
-            logger.info("Update node input", node_name, inp_id, new_node_name)
+            logger.info(f"Update node input: {node_name}, {inp_id}, {new_node_name}")
             node.input[inp_id] = new_node_name
 
     return model
@@ -719,7 +720,7 @@ def onnx_save_model_with_encryption(model: ModelProto, path: str | Path, secret_
     :param path: the path for the saving
     :param secret_key: 48 bytes secret key, 16 bytes for iv and 32 bytes as key
     """
-    assert len(secret_key) == 48 and "This is an invalid secret key"
+    assert len(secret_key) == 48, "This is an invalid secret key"
 
     model_bytes = model.SerializeToString()
 
@@ -737,7 +738,7 @@ def onnx_load_model_with_decryption(path: str | Path, secret_key: bytes) -> Mode
     :param secret_key: 48 bytes secret key, 16 bytes for iv and 32 bytes as key
     :return the loaded and decrypted model
     """
-    assert len(secret_key) == 48 and "This is an invalid secret key"
+    assert len(secret_key) == 48, "This is an invalid secret key"
 
     with open(path, "rb") as f:
         encrypted_data = f.read()
@@ -1152,3 +1153,338 @@ def check_shared_initializers(onnx_model: onnx.ModelProto) -> bool:
         )
 
     return exist_shared_initializers
+
+
+_COMPUTE_OP_TYPES: set[str] = {"Conv", "ConvTranspose"}
+_FUSED_OP_TYPES: set[str] = {
+    "Add",
+    "Sub",
+    "Mul",
+    "MaxPool",
+    "AveragePool",
+    "GlobalAveragePool",
+    "Relu",
+    "LeakyRelu",
+    "PRelu",
+}
+
+
+def refine_bf16_rounding_mode(model: ModelProto) -> ModelProto:
+    """Adjust convert_to_bfloat_before_bfp / convert_to_bfloat_with_rounding_mode
+    attributes on BFPQuantizeDequantize nodes surrounding compute nodes.
+
+    Pass 1 — weight / bias BFP nodes for every compute node:
+      - input[1] (weight): convert_to_bfloat_before_bfp = 1, convert_to_bfloat_with_rounding_mode = 3
+      - input[2] (bias):   convert_to_bfloat_before_bfp = 2, convert_to_bfloat_with_rounding_mode = 3
+
+    Pass 2 — activation BFP nodes (rules based on the BFP node's producer):
+
+      For all rules, consumer-based selection first:
+        successor_is_compute = any BFP consumer is a compute node
+        convert_to_bfloat_before_bfp = 1 if successor_is_compute else 2
+
+      Rule 1: producer is a compute node (_COMPUTE_OP_TYPES)
+        convert_to_bfloat_with_rounding_mode = 0
+
+      Rule 2: producer is a fused node (_FUSED_OP_TYPES) that has a compute
+              ancestor (reachable through quant/BFP nodes, and that compute node
+              has exactly one consumer)
+        convert_to_bfloat_with_rounding_mode = 0
+
+      Rule 3: producer is a graph input (no producing node in the graph)
+        convert_to_bfloat_with_rounding_mode = 2 if successor_is_compute else 0
+
+      Rule 4: producer is none of the above (not compute, not fused/SiLU, not graph input)
+        convert_to_bfloat_with_rounding_mode = 2 if successor_is_compute else 0
+    """
+
+    def _set_bfp_attr(node: NodeProto, name: str, value: int) -> None:
+        for attr in node.attribute:
+            if attr.name == name:
+                attr.i = value
+                return
+        node.attribute.append(onnx.helper.make_attribute(name, value))
+
+    out_name_to_node: dict[str, NodeProto] = {}
+    in_name_to_nodes: dict[str, list[NodeProto]] = {}
+    for node in model.graph.node:
+        for out in node.output:
+            if out:
+                out_name_to_node[out] = node
+        for inp in node.input:
+            if inp:
+                in_name_to_nodes.setdefault(inp, []).append(node)
+
+    # Node types that are transparent when tracing back to find a compute ancestor.
+    _transparent_types: set[str] = set(QUANT_OP_TYPES) | set(DEQUANT_OP_TYPES) | set(FN_OP_TYPES)
+
+    def _has_compute_ancestor(node: NodeProto) -> bool:
+        """Return True if a compute node with a single consumer is reachable by tracing back through quant/BFP nodes.
+
+        The single-consumer requirement on the compute node ensures the fused
+        relationship is unambiguous: if the compute output is split across
+        multiple BFP nodes (one per consumer), the activation path is not a
+        simple linear fused chain and Rule 2 should not apply.
+        """
+        visited: set[str] = set()
+        stack = [t for t in node.input if t]
+        while stack:
+            tensor = stack.pop()
+            if tensor in visited:
+                continue
+            visited.add(tensor)
+            producer = out_name_to_node.get(tensor)
+            if producer is None:
+                continue
+            if producer.op_type in _COMPUTE_OP_TYPES:
+                compute_output = producer.output[0] if producer.output else ""
+                if compute_output and len(in_name_to_nodes.get(compute_output, [])) == 1:
+                    return True
+                continue
+            if producer.op_type in _transparent_types:
+                stack.extend(t for t in producer.input if t)
+        return False
+
+    def _skip_quant_nodes(tensor: str) -> str:
+        """Trace only the data input through quantization nodes.
+
+        QuantizeLinear / DequantizeLinear also have scale and zero-point
+        inputs; those must not be considered activation ancestors.
+        """
+        visited: set[str] = set()
+        while tensor and tensor not in visited:
+            visited.add(tensor)
+            producer = out_name_to_node.get(tensor)
+            if producer is None or producer.op_type not in _transparent_types:
+                return tensor
+            tensor = producer.input[0] if producer.input else ""
+        return ""
+
+    def _is_silu_fused_op(node: NodeProto) -> bool:
+        """Return True if `node` is the Mul at the end of a SiLU fused with a compute node.
+
+        Match Mul(x, Sigmoid(x)), allowing shared or dedicated quantization
+        nodes before Sigmoid, after Sigmoid, and on Mul's direct input.
+        Both arms must originate from the same compute-output tensor.
+        """
+        if node.op_type != "Mul" or len(node.input) != 2:
+            return False
+
+        arms = [_skip_quant_nodes(tensor) for tensor in node.input]
+        for sigmoid_idx, direct_idx in ((0, 1), (1, 0)):
+            sigmoid = out_name_to_node.get(arms[sigmoid_idx])
+            if sigmoid is None or sigmoid.op_type != "Sigmoid" or not sigmoid.input:
+                continue
+            sigmoid_source = _skip_quant_nodes(sigmoid.input[0])
+            if not sigmoid_source or sigmoid_source != arms[direct_idx]:
+                continue
+            producer = out_name_to_node.get(sigmoid_source)
+            if producer is not None and producer.op_type in _COMPUTE_OP_TYPES:
+                return True
+        return False
+
+    # Pass 1: weight and bias BFP nodes for all compute nodes.
+    parameter_bfp_outputs: set[str] = set()
+    for node in model.graph.node:
+        if node.op_type not in _COMPUTE_OP_TYPES:
+            continue
+        for idx, tensor_name in enumerate(node.input):
+            if idx not in (1, 2) or not tensor_name:
+                continue
+            producer = out_name_to_node.get(tensor_name)
+            if producer is None or producer.op_type != COP_BFP_OP_NAME:
+                continue
+            parameter_bfp_outputs.add(tensor_name)
+            if idx == 1:
+                _set_bfp_attr(producer, "convert_to_bfloat_before_bfp", 1)
+                _set_bfp_attr(producer, "convert_to_bfloat_with_rounding_mode", 3)
+            else:  # idx == 2
+                _set_bfp_attr(producer, "convert_to_bfloat_before_bfp", 2)
+                _set_bfp_attr(producer, "convert_to_bfloat_with_rounding_mode", 3)
+
+    graph_input_names: set[str] = {vi.name for vi in model.graph.input}
+
+    # Pass 2: activation BFP nodes — Rules 1, 2 and 3.
+    for node in model.graph.node:
+        if node.op_type != COP_BFP_OP_NAME:
+            continue
+
+        bfp_input = node.input[0] if node.input else ""
+        if not bfp_input:
+            continue
+
+        bfp_output = node.output[0] if node.output else ""
+        if bfp_output in parameter_bfp_outputs:
+            continue
+        consumers = in_name_to_nodes.get(bfp_output, [])
+        successor_is_compute = any(n.op_type in _COMPUTE_OP_TYPES for n in consumers)
+
+        producer = out_name_to_node.get(bfp_input)
+        if producer is None:
+            if bfp_input not in graph_input_names:
+                continue
+            # Rule 3: graph input producer
+            _set_bfp_attr(node, "convert_to_bfloat_before_bfp", 1 if successor_is_compute else 2)
+            _set_bfp_attr(node, "convert_to_bfloat_with_rounding_mode", 2 if successor_is_compute else 0)
+        elif producer.op_type in _COMPUTE_OP_TYPES:
+            # Rule 1: compute node producer
+            _set_bfp_attr(node, "convert_to_bfloat_before_bfp", 1 if successor_is_compute else 2)
+            _set_bfp_attr(node, "convert_to_bfloat_with_rounding_mode", 0)
+        elif (producer.op_type in _FUSED_OP_TYPES and _has_compute_ancestor(producer)) or _is_silu_fused_op(producer):
+            # Rule 2: fused node (including SiLU Mul) following a compute node
+            _set_bfp_attr(node, "convert_to_bfloat_before_bfp", 1 if successor_is_compute else 2)
+            _set_bfp_attr(node, "convert_to_bfloat_with_rounding_mode", 0)
+        elif producer is not None:
+            # Rule 4: any other producer; convert_to_bfloat_with_rounding_mode = 2
+            _set_bfp_attr(node, "convert_to_bfloat_before_bfp", 1 if successor_is_compute else 2)
+            _set_bfp_attr(node, "convert_to_bfloat_with_rounding_mode", 2 if successor_is_compute else 0)
+
+    return model
+
+
+def remove_qdq_conv_silu(model: ModelProto) -> ModelProto:
+    """Remove quantization nodes surrounding Sigmoid ops that are part of a SiLU.
+
+    SiLU = Mul(x, Sigmoid(x)).  Because SiLU is fused with the preceding
+    compute node by downstream compilers, quantization nodes inserted inside
+    the activation path are unnecessary and should be removed.
+
+    Iteration is anchored on compute nodes (Conv, ConvTranspose, Gemm,
+    MatMul), then follows their output through any quant node to reach the
+    activation node.  This makes it straightforward to extend the function to
+    other fused activations (GeLU, PReLU, etc.) in the future.
+
+    Both Q/DQ pairs (QuantizeLinear / DequantizeLinear and their custom-op
+    variants) and single functional nodes (BFPQuantizeDequantize /
+    MXQuantizeDequantize) are handled.
+
+    The bypass rewires edges:
+    - Pre-activation quant: activation reads from the quant-node input directly.
+    - Post-activation quant: reads from activation output directly.
+
+    Orphaned quant nodes (no remaining consumers) are pruned from the graph.
+    """
+    out_name_to_node: dict[str, NodeProto] = {}
+    in_name_to_nodes: dict[str, list[NodeProto]] = {}
+    for node in model.graph.node:
+        for out in node.output:
+            if out:
+                out_name_to_node[out] = node
+        for inp in node.input:
+            if inp:
+                in_name_to_nodes.setdefault(inp, []).append(node)
+
+    def _collect_quant_forward(tensor_name: str) -> tuple[str, list[NodeProto]]:
+        """Walk forward past at most one quant or functional node from tensor_name.
+
+        Three cases are handled:
+
+        - **Functional node** (BFPQuantizeDequantize / MXQuantizeDequantize): the
+          node itself is collected and its output tensor is returned.
+        - **Q/DQ pair** (QuantizeLinear → DequantizeLinear or their custom-op
+          equivalents): both nodes are collected and the DQ output tensor is returned.
+          If the quantize output has more than one consumer (no single DQ node),
+          only the quantize node is collected and its output tensor is returned.
+        - **No quant node**: the input tensor is returned unchanged with an empty list.
+
+        :param str tensor_name: Name of the tensor whose consumers are inspected.
+
+        :return: A tuple ``(effective_tensor, quant_node_list)`` where effective_tensor
+            is the tensor name after skipping any quant node(s) and quant_node_list
+            is the list of the skipped quant node(s).
+        """
+        quant_node_list: list[NodeProto] = []
+        consumers = in_name_to_nodes.get(tensor_name, [])
+        if len(consumers) != 1:
+            return tensor_name, quant_node_list
+        candidate = consumers[0]
+
+        if candidate.op_type in FN_OP_TYPES:
+            quant_node_list.append(candidate)
+            return candidate.output[0], quant_node_list
+
+        if candidate.op_type in QUANT_OP_TYPES:
+            quant_node_list.append(candidate)
+            q_output = candidate.output[0]
+            dq_consumers = in_name_to_nodes.get(q_output, [])
+            if len(dq_consumers) == 1 and dq_consumers[0].op_type in DEQUANT_OP_TYPES:
+                quant_node_list.append(dq_consumers[0])
+                return dq_consumers[0].output[0], quant_node_list
+            return q_output, quant_node_list
+
+        return tensor_name, quant_node_list
+
+    def _is_silu(act_node: NodeProto) -> bool:
+        """Return True if act_node is the Sigmoid half of a SiLU (Mul(x, Sigmoid(x))).
+
+        Checks that act_node is a Sigmoid node and that its output (possibly
+        through a quant node) is consumed by a Mul node.  The quant node check
+        uses _collect_quant_forward so both plain and custom-op Q/DQ variants
+        are transparently skipped.
+
+        :param NodeProto act_node: The candidate activation NodeProto to test.
+
+        :return: True if act_node is Sigmoid and its downstream output (skipping any
+            intervening quant node) is consumed by a Mul node, False otherwise.
+        """
+        if act_node.op_type != "Sigmoid":
+            return False
+        act_output = act_node.output[0] if act_node.output else ""
+        bypass_output, _ = _collect_quant_forward(act_output)
+        return any(n.op_type == "Mul" for n in in_name_to_nodes.get(bypass_output, []))
+
+    onnx_model = ONNXModel(model)
+    nodes_to_remove: list[NodeProto] = []
+
+    for compute_node in model.graph.node:
+        if compute_node.op_type not in _COMPUTE_OP_TYPES:
+            continue
+
+        compute_output = compute_node.output[0] if compute_node.output else ""
+        if not compute_output:
+            continue
+
+        # Walk forward from compute output, past any quant node, to reach act_input.
+        # act_input may have multiple consumers (e.g. in SiLU: Sigmoid and Mul),
+        # so we look for the activation node among them rather than assuming one.
+        #
+        # When the quantizer inserts a separate quant node per consumer (e.g.
+        # conv2_out -> BFP_for_sigmoid and conv2_out -> BFP_for_mul), there are
+        # multiple consumers and _collect_quant_forward returns compute_output
+        # unchanged.  In that case, walk one level deeper: for each consumer of
+        # compute_output that is a quant/functional node, look among its own
+        # consumers for a Sigmoid.
+        act_input, pre_quant_nodes = _collect_quant_forward(compute_output)
+        act_consumers = in_name_to_nodes.get(act_input, [])
+
+        # Currently only SiLU (Sigmoid + Mul) is handled.
+        act_node = next((n for n in act_consumers if n.op_type == "Sigmoid"), None)
+        if act_node is None:
+            # Fallback: each consumer of compute_output may be its own quant node
+            # leading to a Sigmoid (split-BFP pattern).
+            for consumer in act_consumers:
+                if consumer.op_type not in (set(QUANT_OP_TYPES) | set(DEQUANT_OP_TYPES) | set(FN_OP_TYPES)):
+                    continue
+                deeper_input, _ = _collect_quant_forward(consumer.output[0] if consumer.output else "")
+                candidate = next(
+                    (n for n in in_name_to_nodes.get(deeper_input, []) if n.op_type == "Sigmoid"),
+                    None,
+                )
+                if candidate is not None and _is_silu(candidate):
+                    act_node = candidate
+                    break
+        if act_node is None or not _is_silu(act_node):
+            continue
+
+        act_output = act_node.output[0] if act_node.output else ""
+
+        # Remove useless quant nodes (according to kernels) and rewire consumers.
+        final_output, quant_nodes = _collect_quant_forward(act_output)
+        if quant_nodes:
+            onnx_model.replace_input_of_all_nodes(final_output, act_output)
+            nodes_to_remove.extend(quant_nodes)
+
+    onnx_model.remove_nodes(nodes_to_remove)
+    onnx_model.topological_sort()
+
+    return onnx_model.model

@@ -4,8 +4,7 @@
 #
 """On-policy KD: student generates, teacher supervises.
 
-Standalone utility — not yet wired into QADTrainer.training_step.
-Can be called directly for custom training loops that need on-policy KD.
+Used by ``quark.torch.training.OnPolicyLoss``, and callable directly from custom training loops.
 
 On-policy KD addresses exposure bias: during standard (off-policy) KD, the
 student only sees teacher-forced ground-truth inputs. At inference time the
@@ -75,6 +74,7 @@ def on_policy_kd_step(
             temperature=gen_temperature,
             top_p=0.9,
             pad_token_id=pad_token_id,
+            remove_invalid_values=True,  # 2-bit students occasionally produce NaN/Inf logits
         )
     student.train()
 

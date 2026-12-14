@@ -1,0 +1,35 @@
+<!doctype html>
+<!--
+  Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+  SPDX-License-Identifier: MIT
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Quark</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header>
+    <h1>Quark</h1>
+    <span class="badge mock" id="mode-badge" hidden title="The server runs with --mock: searches are scripted, no GPU workload">MOCK MODE</span>
+    <nav>
+      <a href="#/new" data-nav="new">New run</a>
+      <a href="#/runs" data-nav="runs">Runs</a>
+    </nav>
+    <span class="versions" id="versions"></span>
+  </header>
+  <main id="app"></main>
+  <div class="tooltip" id="tooltip" hidden></div>
+  <dialog id="fs-dialog">
+    <div class="inline"><strong>Select directory</strong><span class="muted mono" id="fs-path"></span></div>
+    <div class="fs-list" id="fs-list"></div>
+    <div class="inline" style="justify-content: flex-end">
+      <button type="button" id="fs-cancel">Cancel</button>
+      <button type="button" class="primary" id="fs-choose">Use this directory</button>
+    </div>
+  </dialog>
+  <script src="/static/app.js"></script>
+</body>
+</html>

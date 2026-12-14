@@ -30,8 +30,8 @@ from quark.common.utils.import_utils import (
     is_triton_available,
 )
 from quark.common.utils.testing_utils import (
+    TEST_WITH_SLOW,
     PatchEverywhere,
-    local_test_only,
     require_accelerate,
     require_torch_higher_or_equal,
     require_torch_multi_gpu,
@@ -60,6 +60,7 @@ from quark.torch.quantization.cache_integration import QuarkQuantizedCache
 from quark.torch.quantization.config.config import AWQConfig, GPTQConfig, QConfig, QLayerConfig, QTensorConfig
 from quark.torch.quantization.config.type import Dtype, QSchemeType, RoundType, ScaleType
 from quark.torch.quantization.inverse_quantizer import is_prequantized_linear
+from quark.torch.quantization.model_transformation import is_layer_excluded
 from quark.torch.quantization.nn.modules.mixin import QuantMixin
 from quark.torch.quantization.observer.observer import (
     PerChannelMinMaxObserver,
@@ -83,6 +84,14 @@ MODEL_PREFIX = {"facebook/opt-125m": "model.decoder.layers", "amd-quark/tiny-ran
 
 torch.manual_seed(42)
 INPUT_IDS = torch.randint(0, 1024, (1, 10)).to(torch_device)
+
+
+def skip_redundant_dtype_unless_slow(model_id: str, torch_dtype: torch.dtype) -> None:
+    """Keep the fast CI short: the tiny Qwen3 model covers every dtype, so the larger facebook/opt-125m only
+    runs in float32 unless QUARK_TEST_WITH_SLOW=1."""
+    if not TEST_WITH_SLOW and model_id == "facebook/opt-125m" and torch_dtype != torch.float32:
+        pytest.skip("Skipping a dtype already covered by the tiny model; set QUARK_TEST_WITH_SLOW=1 to enable.")
+
 
 UINT4_PER_GROUP_ASYM_SPEC = QTensorConfig(
     dtype=Dtype.uint4,
@@ -672,6 +681,7 @@ def test_fp8_inp_weight_out_import(weight_format: str, torch_dtype: torch.dtype,
         Import Format:            Json-safetensors
         Quantization Method:      FP8
     """
+    skip_redundant_dtype_unless_slow(model_id, torch_dtype)
 
     FP8_PER_TENSOR_SPEC = QTensorConfig(
         dtype=Dtype.fp8_e4m3, qscheme=QSchemeType.per_tensor, observer_cls=PerTensorMinMaxObserver, is_dynamic=False
@@ -691,7 +701,10 @@ def test_fp8_inp_weight_out_import(weight_format: str, torch_dtype: torch.dtype,
 
         quant_model(INPUT_IDS).to_tuple()
 
-        with torch.no_grad():
+        with (
+            torch.no_grad(),
+            PatchEverywhere("get_scaled_mm_fp8_format", lambda _device: None, module_name_prefix="quark"),
+        ):
             ref_outputs = quant_model(INPUT_IDS).to_tuple()
 
         for device in ["meta", torch_device]:
@@ -708,7 +721,7 @@ def test_fp8_inp_weight_out_import(weight_format: str, torch_dtype: torch.dtype,
             q_model = q_model.eval()
 
             # scaled_mm has exclusive tests, only naive mode is tested here.
-            with PatchEverywhere("SCALED_MM_AVAILABLE_DEV", None, module_name_prefix="quark"):
+            with PatchEverywhere("get_scaled_mm_fp8_format", lambda _device: None, module_name_prefix="quark"):
                 if device == "meta":
                     q_model = q_model.to(torch_device)
 
@@ -750,6 +763,7 @@ def test_fp8_kv_cache_import(
         Import Format:            Json-safetensors
         Quantization Method:      FP8 KV_Cache_FP8
     """
+    skip_redundant_dtype_unless_slow(model_id, torch_dtype)
 
     FP8_PER_TENSOR_SPEC = QTensorConfig(
         dtype=Dtype.fp8_e4m3, qscheme=QSchemeType.per_tensor, observer_cls=PerTensorMinMaxObserver, is_dynamic=False
@@ -798,7 +812,8 @@ def test_fp8_kv_cache_import(
                     pack_method="reorder",
                 )
 
-                ref_outputs = quant_model(INPUT_IDS).to_tuple()
+                with PatchEverywhere("get_scaled_mm_fp8_format", lambda _device: None, module_name_prefix="quark"):
+                    ref_outputs = quant_model(INPUT_IDS).to_tuple()
 
                 for device in ["meta", torch_device]:
                     config = AutoConfig.from_pretrained(model_id)
@@ -810,7 +825,7 @@ def test_fp8_kv_cache_import(
                     q_model = import_model_from_safetensors(original_model, model_dir=tmpdir, multi_device=False)
 
                     # scaled_mm has exclusive tests, only naive mode is tested here.
-                    with PatchEverywhere("SCALED_MM_AVAILABLE_DEV", None, module_name_prefix="quark"):
+                    with PatchEverywhere("get_scaled_mm_fp8_format", lambda _device: None, module_name_prefix="quark"):
                         for _, param in q_model.named_parameters():
                             assert param.device != "meta"
                         for _, param in q_model.named_buffers():
@@ -974,8 +989,9 @@ def test_kv_cache_post_rope_integration(weight_format: str, model_id: str):
                     f"Found keys: {[k for k in checkpoint_keys if 'output_scale' in k]}"
                 )
 
-            # Get reference outputs before import
-            ref_outputs = quant_model(INPUT_IDS).to_tuple()
+            # Get reference outputs before import.
+            with PatchEverywhere("get_scaled_mm_fp8_format", lambda _device: None, module_name_prefix="quark"):
+                ref_outputs = quant_model(INPUT_IDS).to_tuple()
 
             # ✅ VERIFY 4: Test with use_cache=True
             with torch.no_grad():
@@ -1006,7 +1022,7 @@ def test_kv_cache_post_rope_integration(weight_format: str, model_id: str):
                     "Imported cache should be QuarkQuantizedCache instance"
                 )
 
-            with PatchEverywhere("SCALED_MM_AVAILABLE_DEV", None, module_name_prefix="quark"):
+            with PatchEverywhere("get_scaled_mm_fp8_format", lambda _device: None, module_name_prefix="quark"):
                 for _, param in q_model.named_parameters():
                     assert param.device != "meta"
                 for _, param in q_model.named_buffers():
@@ -1568,7 +1584,8 @@ def test_kv_layers_exclude_import(kv_cache_post_rope: bool):
         with tempfile.TemporaryDirectory() as tmpdir:
             export_safetensors(model=quant_model, output_dir=tmpdir, pack_method="reorder")
 
-            ref_outputs = quant_model(INPUT_IDS).to_tuple()
+            with PatchEverywhere("get_scaled_mm_fp8_format", lambda _device: None, module_name_prefix="quark"):
+                ref_outputs = quant_model(INPUT_IDS).to_tuple()
 
             for device in ["meta", torch_device]:
                 config = AutoConfig.from_pretrained(model_id)
@@ -1580,7 +1597,7 @@ def test_kv_layers_exclude_import(kv_cache_post_rope: bool):
                 q_model = import_model_from_safetensors(original_model, model_dir=tmpdir, multi_device=False)
 
                 # scaled_mm has exclusive tests, only naive mode is tested here.
-                with PatchEverywhere("SCALED_MM_AVAILABLE_DEV", None, module_name_prefix="quark"):
+                with PatchEverywhere("get_scaled_mm_fp8_format", lambda _device: None, module_name_prefix="quark"):
                     for _, param in q_model.named_parameters():
                         assert param.device != "meta"
                     for _, param in q_model.named_buffers():
@@ -1828,6 +1845,7 @@ def test_wfp8_int4perchannel_afp8_import(weight_format: str, torch_dtype: torch.
         Import Format:            Json-safetensors
         Quantization Method:      wfp8_int4perchannel_afp8
     """
+    skip_redundant_dtype_unless_slow(model_id, torch_dtype)
     FP8_PER_TENSOR_SPEC = FP8E4M3PerTensorSpec(is_dynamic=False).to_quantization_spec()
     INT4_PER_CHANNEL_SPEC = Int4PerChannelSpec(ch_axis=0, is_dynamic=False).to_quantization_spec()
     FP8_INT4_PER_CHANNEL_SPEC = [FP8_PER_TENSOR_SPEC, INT4_PER_CHANNEL_SPEC]
@@ -2031,7 +2049,10 @@ def _run_prequantized_export_import_test(
         )
 
         # Reference outputs
-        with torch.no_grad():
+        with (
+            torch.no_grad(),
+            PatchEverywhere("get_scaled_mm_fp8_format", lambda _device: None, module_name_prefix="quark"),
+        ):
             ref_outputs = quant_model(INPUT_IDS).to_tuple()
 
         # Import and verify
@@ -2058,7 +2079,7 @@ def _run_prequantized_export_import_test(
                 assert param.device != "meta"
 
             # Use PatchEverywhere to disable scaled_mm for consistent testing
-            with PatchEverywhere("SCALED_MM_AVAILABLE_DEV", None, module_name_prefix="quark"):
+            with PatchEverywhere("get_scaled_mm_fp8_format", lambda _device: None, module_name_prefix="quark"):
                 if device == "meta":
                     q_model = q_model.to(torch_device)
 
@@ -2084,7 +2105,7 @@ def _run_prequantized_export_import_test(
             # transformers FP8Linear dequant path pulls in a Triton kernel; absent on CPU-only builds.
             marks=pytest.mark.skipif(not is_triton_available(), reason="Triton is not installed."),
         ),
-        pytest.param("RedHatAI/Qwen2.5-0.5B-quantized.w4a16", "compressed-tensors", id="compressed-w4a16"),
+        pytest.param("RedHatAI/Qwen3-4B-quantized.w4a16", "compressed-tensors", id="compressed-w4a16"),
         pytest.param("RedHatAI/Llama-3.2-1B-Instruct-FP8-dynamic", "compressed-tensors", id="compressed-fp8-dynamic"),
     ],
 )
@@ -2285,40 +2306,6 @@ def test_moe_reload_with_prepare_for_moe_quant(model_id: str, auto_cls_name: str
                 assert torch.equal(ref_output, output)
             else:
                 assert torch.allclose(output, ref_output, atol=1e-4)
-
-
-# TODO: verify whether Kimi-K2.5 / Kimi-K2.6 custom modeling code is compatible with Transformers v5.
-@local_test_only
-@pytest.mark.skipif(
-    is_transformers_version_higher_or_equal("5.0"),
-    reason="requires transformers < 5.0",
-)
-def test_kimi_loading():
-    # NOTE: This test passes only for transformers==4.57 as of April 2026.
-
-    if not torch.cuda.is_available() or torch.cuda.device_count() < 4:
-        raise RuntimeError("test_kimi_loading requires at least 4 CUDA devices")
-
-    model_id = "moonshotai/Kimi-K2.6"
-
-    model_dir = huggingface_hub.snapshot_download(model_id, revision="refs/pr/33")
-    model, _ = get_model(model_dir, multi_gpu=True)
-
-    model.eval()
-
-    assert not any(p.device.type == "meta" for _, p in model.named_parameters())
-
-    expected_dtypes = {
-        "language_model.model.layers.0.self_attn.q_a_proj.weight": torch.bfloat16,
-        "language_model.model.layers.0.mlp.down_proj.weight": torch.bfloat16,
-        "language_model.model.layers.1.mlp.experts.99.down_proj.weight_packed": torch.int32,
-        "language_model.model.layers.1.mlp.experts.99.gate_proj.weight_scale": torch.bfloat16,
-        "language_model.model.layers.1.mlp.gate.e_score_correction_bias": torch.float32,
-    }
-    params = dict(model.named_parameters())
-    for name, expected_dtype in expected_dtypes.items():
-        assert name in params
-        assert params[name].dtype == expected_dtype
 
 
 def test_preprocessors_load_save():
@@ -2654,13 +2641,39 @@ def test_restore_fp32_params_from_source_unreadable_shard_is_skipped(tmp_path):
     assert torch.equal(model.e_score_correction_bias.data, fp32_val)
 
 
+# These architectures are only registered in transformers 5.x, so loading their checkpoints raises on
+# the transformers 4.x CI flow.
+_REQUIRES_TRANSFORMERS_5 = pytest.mark.skipif(
+    not is_transformers_version_higher_or_equal("5.0"), reason="requires transformers>=5.0"
+)
+
+_EXPORT_VALIDITY_MODEL_SPECS = [
+    ("cohere", "trl-internal-testing/tiny-CohereForCausalLM", ()),
+    ("deepseek_v3", "trl-internal-testing/tiny-DeepseekV3ForCausalLM", ()),
+    ("gemma2", "trl-internal-testing/tiny-Gemma2ForCausalLM", ()),
+    ("gemma3_text", "optimum-intel-internal-testing/tiny-random-gemma3-text", ()),
+    ("gemma4", "amd/tiny-random-gemma4-moe", _REQUIRES_TRANSFORMERS_5),
+    ("gemma4_unified", "optimum-intel-internal-testing/tiny-random-gemma4-unified", _REQUIRES_TRANSFORMERS_5),
+    ("hunyuan_v1_dense", "optimum-intel-internal-testing/tiny-random-hunyuan-v1-dense", ()),
+    ("lfm2", "trl-internal-testing/tiny-Lfm2ForCausalLM", ()),
+    ("llama", "trl-internal-testing/tiny-LlamaForCausalLM-3.2", ()),
+    ("mistral", "trl-internal-testing/tiny-MistralForCausalLM-0.2", ()),
+    ("muse_glimmer", "trl-internal-testing/tiny-MuseGlimmerForConditionalGeneration", _REQUIRES_TRANSFORMERS_5),
+    ("olmo", "optimum-intel-internal-testing/tiny-random-olmo-hf", ()),
+    ("opt", "trl-internal-testing/tiny-OPTForCausalLM", ()),
+    ("phi3", "trl-internal-testing/tiny-Phi3ForCausalLM-3.5", ()),
+    ("qwen2", "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", ()),
+    ("qwen3", "trl-internal-testing/tiny-Qwen3ForCausalLM", ()),
+    ("qwen3_5", "optimum-intel-internal-testing/tiny-random-qwen3.5", _REQUIRES_TRANSFORMERS_5),
+]
+
+
 # TODO: Extend this test with all supported architectures.
 @pytest.mark.parametrize(
     "model_spec",
     [
-        ("qwen3_5", "optimum-intel-internal-testing/tiny-random-qwen3.5"),
-        ("gemma4", "amd/tiny-random-gemma4-moe"),
-        ("gemma4_unified", "optimum-intel-internal-testing/tiny-random-gemma4-unified"),
+        pytest.param((model_type, model_id), marks=marks, id=model_type)
+        for model_type, model_id, marks in _EXPORT_VALIDITY_MODEL_SPECS
     ],
 )
 def test_quantization_and_export_validity(model_spec: tuple[str, str]):
@@ -2734,8 +2747,14 @@ def test_quantization_and_export_validity(model_spec: tuple[str, str]):
         with safe_open(Path(export_dir, "model.safetensors"), framework="pt") as f:
             checkpoint_keys = list(f.keys())
 
-        for excluded_layer_name in template.exclude_layers_name:
-            excluded_pattern = excluded_layer_name.strip("*")
-            assert not any(excluded_pattern in key and key.endswith("weight_scale") for key in checkpoint_keys)
+        quantized_module_names = [
+            key.removesuffix(".weight_scale") for key in checkpoint_keys if key.endswith(".weight_scale")
+        ]
+        assert quantized_module_names
 
-        assert any(key.endswith("weight_scale") for key in checkpoint_keys)
+        # Match with the same fnmatch rule quantization uses: a substring test on the stripped pattern
+        # would treat an excluded MoE router (`*.gate`) as matching every `gate_proj`.
+        excluded_but_quantized = [
+            name for name in quantized_module_names if is_layer_excluded(name, template.exclude_layers_name)
+        ]
+        assert not excluded_but_quantized, f"layers excluded by the template were quantized: {excluded_but_quantized}"

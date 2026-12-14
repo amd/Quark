@@ -24,14 +24,12 @@ C++ Compilation Issues
 
 .. code-block:: bash
 
-   [QUARK-INFO]: C++ kernel loading check start.
-   [QUARK-INFO]: Compiling stable ABI hw_emulation extension via JIT. First-time compilation may take a few minutes...
-
-With PyTorch older than 2.10, the second line starts with ``Legacy JIT build directory: [cache folder path]/torch_extensions/`` instead.
+   [QUARK-INFO]: Configuration checking start.
+   [QUARK-INFO]: C++ kernel build directory [cache folder path]/torch_extensions/py39...
 
 **Solution**:
 
-Delete the cache folder ``[cache folder path]/torch_extensions`` (by default ``~/.cache/torch_extensions`` on Linux) and run AMD Quark again.
+Delete the cache folder ``[cache folder path]/torch_extensions`` and run AMD Quark again.
 
 FlyDSL / native inference issues (gfx950)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

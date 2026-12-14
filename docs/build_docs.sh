@@ -115,6 +115,11 @@ build_docs() {
     # Delete unused files
     rm -f ./_docs/readme_for_zip.md
 
+    # quark-eval's docs (the eval/ submodule): quark-eval adapts its own sources for the name it has here
+    # (quark.eval, the `quark-cli eval` command), and the result is one more subtree of the build.
+    python ../eval/docs/embed.py --package quark.eval --command "quark-cli eval" --out ./_docs/eval \
+        --host "AMD Quark" --install-command 'pip install "amd-quark[eval]"' --python-range "3.11 to 3.13"
+
     # Contrib components are self-contained: each ships its docs under
     # quark/contrib/<component>/docs/. Copy each into a per-component subdir of the
     # build tree (preserving structure so per-component index.rst files never

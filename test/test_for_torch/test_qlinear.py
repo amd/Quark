@@ -3,13 +3,18 @@
 # SPDX-License-Identifier: MIT
 #
 
+import subprocess
+import sys
+from pathlib import Path
+from unittest.mock import Mock
+
 import pytest
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, Dataset
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
-from quark.common.utils.import_utils import export_for_training
+from quark.common.utils.import_utils import export_for_training, is_compressed_tensors_available
 from quark.common.utils.testing_utils import torch_device
 from quark.torch import ModelQuantizer
 from quark.torch.quantization import AutoSmoothQuantConfig, Int8PerTensorSpec, QConfig, QLayerConfig
@@ -18,6 +23,9 @@ from quark.torch.quantization.config.type import Dtype, QSchemeType, Quantizatio
 from quark.torch.quantization.nn.modules.quantize_linear import QLoRaQuantLinear, QuantLinear
 from quark.torch.quantization.observer.observer import PerTensorPowOf2MinMaxObserver
 from quark.torch.quantization.tensor_quantize import FakeQuantizeBase
+
+if is_compressed_tensors_available():
+    from compressed_tensors.offload import OffloadCache, offload_module
 
 INT8_PER_TENSOR_SPEC = Int8PerTensorSpec(is_dynamic=False).to_quantization_spec()
 
@@ -168,7 +176,7 @@ class _FakeQuantizationStatus:
 class FakeCompressedLinear(nn.Linear):
     """Minimal fake compressed-tensors module for unit-testing QuantLinear.from_prequantized.
 
-    Mimics the >=0.15 compressed-tensors API where compressed modules are plain
+    Mimics the >=0.19 compressed-tensors API where compressed modules are plain
     ``nn.Linear`` with ``quantization_status == COMPRESSED``.
     """
 
@@ -205,6 +213,130 @@ class TestQuantLinearPrequantized:
             assert ql.in_features == 64 and ql.out_features == 32
             assert (ql.bias is not None) == has_bias
 
+    @pytest.mark.skipif(not is_compressed_tensors_available(), reason="requires compressed-tensors")
+    def test_from_prequantized_on_compressed_tensors_offloaded_module(self) -> None:
+        """
+        from_prequantized must clear the original tensors of a module already converted to
+        compressed-tensors offloading, whose parameter cache rejects ``None`` assignments.
+        """
+        from unittest.mock import patch
+
+        from quark.torch.quantization.inverse_quantizer import CompressedLinearInverseQuantizer
+
+        fake = FakeCompressedLinear(64, 32)
+        expected_weight = fake.weight.detach().clone()
+        offload_module(fake, torch.device("cpu"), torch.device("cpu"))
+
+        with patch(
+            "quark.torch.quantization.inverse_quantizer.create_inverse_quantizer",
+            return_value=CompressedLinearInverseQuantizer(fake),
+        ):
+            quant_linear = QuantLinear.from_prequantized(fake, QLayerConfig())
+
+        assert torch.equal(quant_linear.weight.to(torch.float32), expected_weight.to(torch.float32))
+        assert not hasattr(fake, "weight_scale")
+
+    @pytest.mark.skipif(not is_compressed_tensors_available(), reason="requires compressed-tensors")
+    def test_from_prequantized_preserves_compressed_tensors_offload(self) -> None:
+        """
+        from_prequantized must keep a compressed-tensors offloaded module offloaded: the new
+        QuantLinear must still be wrapped in an OffloadCache on the same (onload, offload)
+        devices, not have its weight permanently materialized on the onload (execution)
+        device with offloading silently dropped.
+        """
+        from unittest.mock import patch
+
+        from quark.torch.quantization.inverse_quantizer import CompressedLinearInverseQuantizer
+
+        onload_device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+        offload_device = torch.device("cpu")
+
+        fake = FakeCompressedLinear(64, 32)
+        offload_module(fake, onload_device, offload_device)
+
+        with patch(
+            "quark.torch.quantization.inverse_quantizer.create_inverse_quantizer",
+            return_value=CompressedLinearInverseQuantizer(fake),
+        ):
+            quant_linear = QuantLinear.from_prequantized(fake, QLayerConfig())
+
+        assert isinstance(quant_linear._parameters, OffloadCache)
+        assert isinstance(quant_linear._buffers, OffloadCache)
+        assert quant_linear._parameters.onload_device == onload_device
+        assert torch.device(quant_linear._parameters.offload_device) == offload_device
+        assert quant_linear._parameters.offloaded_values["weight"].device == offload_device
+
+    @pytest.mark.skipif(not is_compressed_tensors_available(), reason="requires compressed-tensors")
+    def test_from_float_preserves_compressed_tensors_offload(self) -> None:
+        """
+        from_float must keep a compressed-tensors offloaded float module offloaded: an
+        ignored/non-quantized Linear in a CT-offloaded model must not get pinned on the
+        onload (execution) device just because QuantLinear.from_float only knew how to
+        preserve accelerate hooks, not compressed-tensors offload caches.
+        """
+        onload_device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+        offload_device = torch.device("cpu")
+
+        float_linear = nn.Linear(64, 32)
+        offload_module(float_linear, onload_device, offload_device)
+
+        quant_linear = QuantLinear.from_float(float_linear, QLayerConfig())
+
+        assert isinstance(quant_linear._parameters, OffloadCache)
+        assert quant_linear._parameters.onload_device == onload_device
+        assert torch.device(quant_linear._parameters.offload_device) == offload_device
+        assert quant_linear._parameters.offloaded_values["weight"].device == offload_device
+
+    @pytest.mark.skipif(not is_compressed_tensors_available(), reason="requires compressed-tensors")
+    def test_from_prequantized_offloaded_module_forward(self) -> None:
+        """
+        A QuantLinear built from a CPU-offloaded compressed-tensors module must run forward
+        without a device mismatch: the inverse quantizer's scale is a separate submodule and
+        must be onloaded together with the weight, not left behind on the offload device.
+        """
+        from compressed_tensors.quantization import (
+            QuantizationArgs,
+            QuantizationScheme,
+            QuantizationStrategy,
+            QuantizationType,
+        )
+
+        onload_device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+        offload_device = torch.device("cpu")
+
+        fake = FakeCompressedLinear(64, 32)
+        fake.quantization_scheme = QuantizationScheme(
+            targets=["Linear"],
+            weights=QuantizationArgs(
+                num_bits=8, type=QuantizationType.FLOAT, strategy=QuantizationStrategy.CHANNEL, symmetric=True
+            ),
+            format="float-quantized",
+        )
+        offload_module(fake, onload_device, offload_device)
+
+        quant_linear = QuantLinear.from_prequantized(fake, QLayerConfig())
+
+        assert isinstance(quant_linear._weight_quantizer_inv._buffers, OffloadCache)  # type: ignore[union-attr]
+        assert (
+            quant_linear._weight_quantizer_inv._buffers.offloaded_values["scale"].device  # type: ignore[union-attr]
+            == offload_device
+        )
+
+        output = quant_linear(torch.randn(2, 64, device=onload_device))
+        assert output.device.type == onload_device.type
+        assert output.shape == (2, 32)
+
+    def test_get_compressed_tensors_offload_cache_without_compressed_tensors(self, monkeypatch) -> None:
+        """_get_compressed_tensors_offload_cache returns None when compressed-tensors offloading isn't available,
+        even for a module whose _parameters would otherwise look like an offload cache."""
+        monkeypatch.setattr(
+            "quark.torch.quantization.nn.modules.quantize_linear._compressed_tensors_offload_available",
+            False,
+        )
+
+        fake = FakeCompressedLinear(64, 32)
+        assert QuantLinear._get_compressed_tensors_offload_cache(fake) is None
+
     def test_get_quant_weight_and_dequantized_weight(self) -> None:
         """get_quant_weight and get_dequantized_weight use inverse quantizer for pre-quantized;
         get_dequantized_weight returns self.weight for normal QuantLinear."""
@@ -231,6 +363,295 @@ class TestQuantLinearPrequantized:
         normal = QuantLinear(64, 32, device=torch.device("cpu"), bias=True, quant_config=QLayerConfig())
         assert normal.is_prequantized is False
         assert normal.get_dequantized_weight().data_ptr() == normal.weight.data_ptr()
+
+    @pytest.mark.parametrize("storage_dtype", [torch.int32, torch.int8, torch.bfloat16])
+    def test_awq_dequantizes_prequantized_quantlinear_weight(self, storage_dtype: torch.dtype) -> None:
+        """AWQ normalizes integer and floating pre-quantized weights before scale search."""
+        from quark.torch.algorithm.awq.awq import AwqProcessor
+
+        quant_linear = QuantLinear.__new__(QuantLinear)
+        nn.Module.__init__(quant_linear)
+        quant_linear.weight = nn.Parameter(torch.ones(2, 2, dtype=storage_dtype), requires_grad=False)
+        original_weight = quant_linear.weight
+        inverse_quantizer = Mock()
+        inverse_quantizer.dequantize.return_value = torch.full((2, 2), 3.0, dtype=torch.float32)
+        quant_linear._weight_quantizer_inv = inverse_quantizer
+
+        module = nn.Module()
+        module.quant_linear = quant_linear
+
+        AwqProcessor._dequantize_prequantized_weights_for_awq(module)
+
+        assert module.quant_linear.weight.dtype == torch.float32
+        assert torch.equal(module.quant_linear.weight, torch.full((2, 2), 3.0))
+        assert module.quant_linear._weight_quantizer_inv is None
+        inverse_quantizer.dequantize.assert_called_once()
+        assert inverse_quantizer.dequantize.call_args.args[0] is original_weight
+
+        AwqProcessor._dequantize_prequantized_weights_for_awq(module)
+        inverse_quantizer.dequantize.assert_called_once()
+        assert module.quant_linear._awq_dequantized_from_prequantized is True
+
+    @pytest.mark.parametrize("processor", ["awq", "gptq"])
+    @pytest.mark.parametrize("prefix_depth", [0, 1, 2])
+    @pytest.mark.parametrize("materialized", [False, True])
+    def test_prequantized_quantlinear_rejects_disk_offload(
+        self, tmp_path: Path, processor: str, prefix_depth: int, materialized: bool
+    ) -> None:
+        """Reject disk offload before changing weights or inverse quantization state."""
+        pytest.importorskip("accelerate")
+        from accelerate.hooks import AlignDevicesHook, add_hook_to_module
+        from accelerate.utils import OffloadedWeightsLoader, PrefixedDataset, offload_state_dict
+
+        from quark.torch.algorithm.awq.awq import AwqProcessor
+        from quark.torch.algorithm.gptq.gptq import GptqProcessor
+
+        quant_linear = QuantLinear.__new__(QuantLinear)
+        nn.Module.__init__(quant_linear)
+        stored_weight = torch.ones(2, 2)
+        quant_linear.weight = nn.Parameter(stored_weight.clone(), requires_grad=False)
+        inverse_quantizer = Mock()
+        inverse_quantizer.dequantize.return_value = torch.full((2, 2), 3.0)
+        quant_linear._weight_quantizer_inv = inverse_quantizer
+
+        key = "block." * prefix_depth + "weight"
+        offload_state_dict(tmp_path, {key: stored_weight})
+        weights_map = OffloadedWeightsLoader(save_folder=tmp_path)
+        for _ in range(prefix_depth):
+            weights_map = PrefixedDataset(weights_map, "block.")
+        hook = AlignDevicesHook(execution_device="cpu", offload=True, weights_map=weights_map)
+        add_hook_to_module(quant_linear, hook)
+        if materialized:
+            hook.pre_forward(quant_linear)
+        original_weight = quant_linear.weight
+        original_files = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+
+        with pytest.raises(NotImplementedError, match="AWQ/GPTQ.*disk offload"):
+            if processor == "awq":
+                AwqProcessor._dequantize_prequantized_weights_for_awq(quant_linear)
+            else:
+                GptqProcessor._dequantize_prequantized_weight_for_gptq(quant_linear)
+
+        assert quant_linear.weight is original_weight
+        assert quant_linear._weight_quantizer_inv is inverse_quantizer
+        assert not hasattr(quant_linear, "_gptq_dequantized_from_prequantized")
+        inverse_quantizer.dequantize.assert_not_called()
+        assert torch.equal(weights_map["weight"], stored_weight)
+        assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == original_files
+        # The hook can still load the original weight after the rejected operation.
+        hook.pre_forward(quant_linear)
+        assert torch.equal(quant_linear.weight, stored_weight)
+
+    @pytest.mark.parametrize("processor", ["awq", "gptq"])
+    @pytest.mark.parametrize("map_kind", ["dict", "cpu_loader", "prefixed"])
+    @pytest.mark.parametrize("storage_dtype", [torch.int32, torch.int8, torch.float8_e4m3fn])
+    @pytest.mark.parametrize("offload_buffers", [False, True])
+    def test_prequantized_quantlinear_dequantizes_cpu_offload(
+        self, processor: str, map_kind: str, storage_dtype: torch.dtype, offload_buffers: bool
+    ) -> None:
+        """Load real offloaded values and preserve dequantized weights across forwards."""
+        pytest.importorskip("accelerate")
+        from accelerate.hooks import AlignDevicesHook, add_hook_to_module
+        from accelerate.utils import OffloadedWeightsLoader, PrefixedDataset
+
+        from quark.torch.algorithm.awq.awq import AwqProcessor
+        from quark.torch.algorithm.gptq.gptq import GPTQ, GptqProcessor
+        from quark.torch.quantization.inverse_quantizer import InverseWeightQuantizer
+
+        class TestInverseQuantizer(InverseWeightQuantizer):
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("scale", torch.tensor(0.25))
+
+            def dequantize(self, quantized_weight: torch.Tensor) -> torch.Tensor:
+                weight = quantized_weight.float()
+                if quantized_weight.dtype == torch.int32:
+                    # Simulate unpacking: the dequantized shape differs from storage.
+                    weight = weight.repeat_interleave(2, dim=-1)
+                return weight * self.scale
+
+        quant_linear = QuantLinear(4, 2, device=torch.device("cpu"), bias=False, quant_config=QLayerConfig())
+        stored_shape = (2, 2) if storage_dtype == torch.int32 else (2, 4)
+        stored_weight = torch.arange(1, 1 + 2 * stored_shape[1]).reshape(stored_shape).to(storage_dtype)
+        quant_linear.weight = nn.Parameter(stored_weight, requires_grad=False)
+        quant_linear._weight_quantizer_inv = TestInverseQuantizer()
+        expected_weight = quant_linear.get_dequantized_weight().clone()
+        weights_map = {name: tensor.clone() for name, tensor in quant_linear.state_dict().items()}
+        if map_kind == "cpu_loader":
+            weights_map = OffloadedWeightsLoader(state_dict=weights_map)
+        elif map_kind == "prefixed":
+            weights_map = PrefixedDataset(
+                OffloadedWeightsLoader(state_dict={"block." + name: tensor for name, tensor in weights_map.items()}),
+                "block.",
+            )
+        hook = AlignDevicesHook(
+            execution_device="cpu",
+            offload=True,
+            weights_map=weights_map,
+            offload_buffers=offload_buffers,
+            place_submodules=True,
+        )
+        add_hook_to_module(quant_linear, hook)
+        assert quant_linear.weight.device.type == "meta"
+
+        if processor == "awq":
+            AwqProcessor._dequantize_prequantized_weights_for_awq(quant_linear)
+        else:
+            GptqProcessor._dequantize_prequantized_weight_for_gptq(quant_linear)
+            assert quant_linear._gptq_dequantized_from_prequantized is True
+
+        assert quant_linear._weight_quantizer_inv is None
+        assert quant_linear.weight.device.type == "cpu"
+        assert quant_linear.weight.dtype == torch.float32
+        torch.testing.assert_close(quant_linear.weight, expected_weight)
+        assert weights_map["weight"].dtype == torch.float32
+        torch.testing.assert_close(weights_map["weight"], expected_weight)
+        inputs = torch.tensor([[1.0, -1.0, 2.0, -2.0]])
+        expected_output = torch.nn.functional.linear(inputs, expected_weight)
+        for _ in range(2):
+            torch.testing.assert_close(quant_linear(inputs), expected_output)
+            assert quant_linear.weight.device.type == "meta"
+            assert quant_linear.weight.dtype == torch.float32
+            assert quant_linear.weight.shape == expected_weight.shape
+
+        if processor == "awq":
+            # AWQ also releases a weight that has returned to meta after a forward.
+            AwqProcessor._release_dequantized_prequantized_weights_for_awq(
+                quant_linear, {"": torch.float16}, torch.bfloat16
+            )
+            expected_released = expected_weight.to(torch.float16)
+            assert quant_linear.weight.device.type == "meta"
+            assert quant_linear.weight.dtype == torch.float16
+            assert quant_linear._awq_dequantized_from_prequantized is False
+            torch.testing.assert_close(weights_map["weight"], expected_released)
+            for _ in range(2):
+                torch.testing.assert_close(
+                    quant_linear(inputs), torch.nn.functional.linear(inputs, expected_released.float())
+                )
+                assert quant_linear.weight.device.type == "meta"
+                assert quant_linear.weight.dtype == torch.float16
+
+        if processor == "gptq":
+            # Exercise GPTQ's real writeback path with a result distinct from the input.
+            algorithm = GPTQ.__new__(GPTQ)
+            algorithm.layer = quant_linear
+            quantized_weight = expected_weight + 10.123
+            algorithm._set_weight(quantized_weight, torch.float32)
+            torch.testing.assert_close(weights_map["weight"], quantized_weight)
+
+            GptqProcessor._release_dequantized_prequantized_weight_for_gptq(quant_linear)
+
+            expected_released = quantized_weight.to(torch.bfloat16)
+            assert quant_linear.weight.device.type == "meta"
+            assert quant_linear.weight.dtype == torch.bfloat16
+            assert quant_linear.weight.shape == expected_released.shape
+            assert weights_map["weight"].device.type == "cpu"
+            torch.testing.assert_close(weights_map["weight"], expected_released)
+            assert quant_linear._gptq_dequantized_from_prequantized is False
+            for _ in range(2):
+                torch.testing.assert_close(
+                    quant_linear(inputs), torch.nn.functional.linear(inputs, expected_released.float())
+                )
+                assert quant_linear.weight.device.type == "meta"
+                assert quant_linear.weight.dtype == torch.bfloat16
+            # A repeated release must not touch the result or allocate a real parameter.
+            released_placeholder = quant_linear.weight
+            GptqProcessor._release_dequantized_prequantized_weight_for_gptq(quant_linear)
+            assert quant_linear.weight is released_placeholder
+
+    def test_gptq_release_rejects_prequantized_meta_without_offload_data(self) -> None:
+        """Keep the release marker when a meta parameter has no backing weight data."""
+        from quark.torch.algorithm.gptq.gptq import GptqProcessor
+
+        quant_linear = QuantLinear.__new__(QuantLinear)
+        nn.Module.__init__(quant_linear)
+        quant_linear.weight = nn.Parameter(torch.empty(2, 2, device="meta"), requires_grad=False)
+        quant_linear._gptq_dequantized_from_prequantized = True
+        original_weight = quant_linear.weight
+
+        with pytest.raises(ValueError, match="meta weight without an offload map"):
+            GptqProcessor._release_dequantized_prequantized_weight_for_gptq(quant_linear)
+        assert quant_linear.weight is original_weight
+        assert quant_linear._gptq_dequantized_from_prequantized is True
+
+    def test_prequantized_quantlinear_rejects_meta_without_offload_data(self) -> None:
+        """Reject a data-less meta parameter without discarding inverse quantization state."""
+        from quark.torch.algorithm.gptq.gptq import GptqProcessor
+
+        quant_linear = QuantLinear.__new__(QuantLinear)
+        nn.Module.__init__(quant_linear)
+        quant_linear.weight = nn.Parameter(torch.empty(2, 2, device="meta"), requires_grad=False)
+        original_weight = quant_linear.weight
+        inverse_quantizer = Mock()
+        quant_linear._weight_quantizer_inv = inverse_quantizer
+
+        with pytest.raises(ValueError, match="meta weight without an offload hook"):
+            GptqProcessor._dequantize_prequantized_weight_for_gptq(quant_linear)
+        assert quant_linear.weight is original_weight
+        assert quant_linear._weight_quantizer_inv is inverse_quantizer
+        inverse_quantizer.dequantize.assert_not_called()
+
+    @pytest.mark.parametrize("storage_dtype", [torch.int32, torch.int8, torch.bfloat16])
+    def test_gptq_dequantizes_and_releases_prequantized_quantlinear_weight(self, storage_dtype: torch.dtype) -> None:
+        """GPTQ temporarily dequantizes integer and floating weights before releasing fp32 storage."""
+        from quark.torch.algorithm.gptq.gptq import GptqProcessor
+
+        quant_linear = QuantLinear.__new__(QuantLinear)
+        nn.Module.__init__(quant_linear)
+        quant_linear.weight = nn.Parameter(torch.ones(2, 2, dtype=storage_dtype), requires_grad=False)
+        original_weight = quant_linear.weight
+        inverse_quantizer = Mock()
+        inverse_quantizer.dequantize.return_value = torch.full((2, 2), 5.0, dtype=torch.float32)
+        quant_linear._weight_quantizer_inv = inverse_quantizer
+
+        GptqProcessor._dequantize_prequantized_weight_for_gptq(quant_linear)
+
+        assert quant_linear.weight.dtype == torch.float32
+        assert torch.equal(quant_linear.weight, torch.full((2, 2), 5.0))
+        assert quant_linear._weight_quantizer_inv is None
+        assert quant_linear._gptq_dequantized_from_prequantized is True
+        inverse_quantizer.dequantize.assert_called_once()
+        assert inverse_quantizer.dequantize.call_args.args[0] is original_weight
+
+        GptqProcessor._release_dequantized_prequantized_weight_for_gptq(quant_linear)
+
+        assert quant_linear.weight.dtype == torch.bfloat16
+        assert torch.equal(quant_linear.weight, torch.full((2, 2), 5.0, dtype=torch.bfloat16))
+        assert quant_linear._gptq_dequantized_from_prequantized is False
+
+    def test_awq_skips_prequantized_quantlinear_without_weight(self) -> None:
+        """AWQ leaves a pre-quantized layer unchanged when its weight is missing."""
+        from quark.torch.algorithm.awq.awq import AwqProcessor
+
+        quant_linear = QuantLinear.__new__(QuantLinear)
+        nn.Module.__init__(quant_linear)
+        quant_linear.weight = None
+        inverse_quantizer = Mock()
+        quant_linear._weight_quantizer_inv = inverse_quantizer
+
+        module = nn.Module()
+        module.quant_linear = quant_linear
+
+        AwqProcessor._dequantize_prequantized_weights_for_awq(module)
+
+        assert quant_linear.weight is None
+        assert quant_linear._weight_quantizer_inv is inverse_quantizer
+        inverse_quantizer.dequantize.assert_not_called()
+
+    def test_gptq_release_clears_marker_for_non_fp32_prequantized_quantlinear_weight(self) -> None:
+        """GPTQ clears the release marker without replacing a non-fp32 weight."""
+        from quark.torch.algorithm.gptq.gptq import GptqProcessor
+
+        quant_linear = QuantLinear.__new__(QuantLinear)
+        nn.Module.__init__(quant_linear)
+        quant_linear.weight = nn.Parameter(torch.ones(2, 2, dtype=torch.bfloat16), requires_grad=False)
+        original_weight = quant_linear.weight
+        quant_linear._gptq_dequantized_from_prequantized = True
+
+        GptqProcessor._release_dequantized_prequantized_weight_for_gptq(quant_linear)
+
+        assert quant_linear.weight is original_weight
+        assert quant_linear._gptq_dequantized_from_prequantized is False
 
 
 # =============================================================================
@@ -418,3 +839,30 @@ def test_quant_linear_weight_updates_with_optimizer_after_ptq_eager():
     assert not torch.equal(weight_before, weight_after), (
         "QuantLinear.weight must change after optimizer.step() (eager_mode)"
     )
+
+
+_IMPORT_WITH_OLD_COMPRESSED_TENSORS = """
+import importlib.metadata
+
+_version = importlib.metadata.version
+importlib.metadata.version = lambda name: "0.13.0" if name == "compressed_tensors" else _version(name)
+
+from quark.torch.kernel import mx
+from quark.torch.integrations.compressed_tensors import loading
+from quark.torch.quantization.nn.modules import quantize_linear
+from quark.torch.utils.llm import model_preparation
+
+assert not quantize_linear._compressed_tensors_offload_available
+assert not hasattr(quantize_linear, "_OffloadCache")
+assert not hasattr(loading, "from_accelerate")
+"""
+
+
+@pytest.mark.skipif(not is_compressed_tensors_available(), reason="requires compressed-tensors")
+def test_quark_imports_with_compressed_tensors_older_than_0_19() -> None:
+    """vLLM images pin compressed-tensors < 0.19, which has no compressed_tensors.offload. vLLM imports
+    `quark.torch.kernel.mx` for MXFP4 models, so that import must keep working with offloading disabled."""
+    result = subprocess.run(
+        [sys.executable, "-c", _IMPORT_WITH_OLD_COMPRESSED_TENSORS], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr[-3000:]

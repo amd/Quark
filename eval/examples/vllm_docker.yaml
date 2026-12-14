@@ -1,0 +1,30 @@
+# lm-eval gsm8k against a vLLM server quark-eval starts in a container of a vendor image,
+# with the image's own vLLM and ROCm: no virtualenv is built for the server.
+#
+#   quark-eval run --config examples/vllm_docker.yaml --dry-run
+#
+# See docs/source/services.md ("The docker runtime") for the command it runs and its options.
+api_version: quark-eval/v1
+
+services:
+  model:
+    engine:
+      type: vllm
+      model: Qwen/Qwen3-0.6B                  # an HF id (from the shared HF cache) or a local directory
+      args: ["--max-model-len", "8192", "--seed", "0"]
+    runtime:
+      kind: docker
+      # The image provides the engine. For a reproducible run, name it by digest:
+      # rocm/vllm@sha256:<digest>
+      image: rocm/vllm:rocm10.1.0_ubuntu24.04_py3.14-pytorch_2.13.0_vllm-0.29.0
+      env:
+        HIP_VISIBLE_DEVICES: "0"              # CUDA_VISIBLE_DEVICES on NVIDIA
+      args: ["--shm-size", "16g"]             # any other `docker run` option
+
+output_dir: ./results/vllm_docker
+
+workloads:
+  - backend: lm-eval
+    service: model
+    tasks: [gsm8k]
+    args: { limit: 50 }

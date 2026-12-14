@@ -4,12 +4,13 @@
 #
 """Quark fakequant worker for vLLM."""
 
+import copy
 import dataclasses
 import fnmatch
 import hashlib
 import json
 import os
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from typing import Any
 
@@ -29,8 +30,10 @@ except ImportError:
     SchedulerOutput = None  # type: ignore[assignment]
     BaseWorker = object  # type: ignore[assignment,misc]
 
+from quark.common.config import BaseQTensorConfig
 from quark.common.utils.log import ScreenLogger  # type: ignore[import-not-found]
 from quark.experimental.torch.plugin.vllm_plugin import (
+    VLLM_LAYER_PATTERN_MAP,
     VLLM_MOE_EXPERTS_PATTERN,
     QKVOutputObserverQuantizer,
     adapt_kv_cache_pattern_for_vllm,
@@ -42,6 +45,7 @@ from quark.experimental.torch.plugin.vllm_plugin import (
     reset_vllm_fake_quant_model,
     set_vllm_online_quantization_state,
 )
+from quark.experimental.torch.roofline.quant_config import LayerConfigResolver
 from quark.torch import LLMTemplate, ModelQuantizer
 from quark.torch.quantization.config import config as quant_config_module
 from quark.torch.quantization.config.config import DataTypeSpec, QConfig, QLayerConfig
@@ -438,6 +442,12 @@ def _create_spec_instance(spec_class: type, tensor_config: dict[str, Any]) -> An
     if "scale_calculation_mode" in spec_fields:
         kwargs["scale_calculation_mode"] = tensor_config.get("scale_calculation_mode", "even")
 
+    # Per-token activations (``ptpc_fp8``): one scale per token on vLLM's flat ``[tokens, hidden]`` inputs.
+    if tensor_config.get("per_token", False):
+        if "per_token" not in spec_fields:
+            raise ValueError(f"{spec_class.__name__} cannot express a per-token tensor config: {tensor_config}.")
+        kwargs["per_token"] = True
+
     return spec_class(**kwargs)
 
 
@@ -780,6 +790,7 @@ def _adapt_exclude_patterns_for_vllm(config: QConfig) -> None:
 def _restrict_to_explicit_vllm_layers(
     config: QConfig,
     named_modules: dict[str, torch.nn.Module],
+    exact_targets: set[str] | None = None,
 ) -> None:
     """Exclude every quantizable vLLM layer that is not explicitly targeted.
 
@@ -788,14 +799,18 @@ def _restrict_to_explicit_vllm_layers(
     global/layer fallback behavior.
     """
     explicit_patterns = list(config.layer_quant_config.keys()) + list(config.kv_cache_quant_config.keys())
-    if not explicit_patterns:
+    if exact_targets is None and not explicit_patterns:
         return
 
     exclude_patterns = list(config.exclude or [])
     explicitly_targeted_module_ids = {
         id(module)
         for layer_name, module in named_modules.items()
-        if any(fnmatch.fnmatch(layer_name, pattern) for pattern in explicit_patterns)
+        if (
+            layer_name in exact_targets
+            if exact_targets is not None
+            else any(fnmatch.fnmatch(layer_name, pattern) for pattern in explicit_patterns)
+        )
     }
     explicit_excludes: list[str] = []
     for layer_name, module in named_modules.items():
@@ -992,8 +1007,250 @@ def _extract_and_save_kv_scales(model: torch.nn.Module, quark_config: QConfig | 
         )
 
 
-def _adapt_config_for_vllm(model: torch.nn.Module, config: QConfig) -> None:
+def _bind_source_configs_for_vllm(
+    config: QConfig,
+    named_modules: dict[str, torch.nn.Module],
+    source_modules: Sequence[tuple[str, Sequence[str]]],
+    weight_name_mapper: Any = None,
+    packed_modules_mapping: dict[str, list[str]] | None = None,
+) -> tuple[dict[str, QLayerConfig], set[str]]:
+    """Resolve source policy once, then bind expressible recipes to physical runtime layers."""
+    resolver = LayerConfigResolver(config)
+    groups: dict[int, list[tuple[str, QLayerConfig | None, bool]]] = {}
+    aliases: dict[int, list[str]] = {}
+    packed_relations = {targets[0]: set(members) for members, targets in VLLM_LAYER_PATTERN_MAP}
+    for packed, members in (packed_modules_mapping or {}).items():
+        packed_relations.setdefault(packed, set()).update(members)
+    packed_members: dict[tuple[str, str], list[str]] = {}
+    source_targets: dict[str, set[int]] = {}
+    for name, module in named_modules.items():
+        aliases.setdefault(id(module), []).append(name)
+    for name, types in source_modules:
+        functional_name = None
+        if not types:
+            # Global Linear recipes do not apply to functional projections.
+            # Still reject an explicit request on either parameter or module name.
+            functional_name = next(
+                (
+                    alias
+                    for alias in (name, name.removesuffix(".weight"))
+                    if any(
+                        fnmatch.fnmatch(alias, pattern)
+                        for pattern in (*config.layer_quant_config, *config.kv_cache_quant_config)
+                    )
+                ),
+                None,
+            )
+        layer = resolver.resolve(
+            functional_name or name,
+            ("torch.nn.modules.linear.Linear",) if functional_name is not None else tuple(types),
+        )
+        active = layer is not None and any(
+            getattr(layer, field) is not None
+            for field in (
+                "weight",
+                "input_tensors",
+                "output_tensors",
+                "bias",
+            )
+        )
+        if not types and active:
+            raise ValueError(f"Functional source projection cannot be quantized in simulation: {name}")
+        weight_name = name if name.endswith(".weight") else name + ".weight"
+        runtime_names = weight_name_mapper.apply_list([weight_name]) if weight_name_mapper is not None else [name]
+        parent, _, source_projection = name.removesuffix(".weight").rpartition(".")
+        projections = {source_projection}
+        matches: set[int] = set()
+        for runtime_name in runtime_names:
+            runtime_name = runtime_name.removesuffix(".weight")
+            projection = runtime_name.rpartition(".")[2]
+            projections.add(projection)
+            if weight_name_mapper is not None and runtime_name in named_modules:
+                matches.add(id(named_modules[runtime_name]))
+                continue
+            candidates = (
+                runtime_name,
+                *adapt_layer_patterns_for_vllm(runtime_name, include_fallbacks=False, source_binding=True),
+            )
+            declared = {
+                id(named_modules[target])
+                for packed, members in (packed_modules_mapping or {}).items()
+                if projection in members
+                for candidate in candidates
+                if (target := ".".join((*candidate.split(".")[:-1], packed))) in named_modules
+            }
+            if declared and runtime_name in named_modules and id(named_modules[runtime_name]) not in declared:
+                raise ValueError(f"Contradictory exact and packed runtime mapping for source projection: {name}")
+            matches.update(declared or {id(named_modules[alias]) for alias in candidates if alias in named_modules})
+        source_targets[name] = matches
+        for packed, related_projections in packed_relations.items():
+            if projections.intersection(related_projections):
+                packed_members.setdefault((parent, packed), []).append(name)
+        if not matches and active:
+            raise ValueError(f"No quantizable runtime mapping for source projection: {name}")
+        if weight_name_mapper is not None and len(matches) > 1:
+            raise ValueError(f"Ambiguous declared runtime mapping for source projection: {name}")
+        kv = any(fnmatch.fnmatch(name, pattern) for pattern in config.kv_cache_quant_config)
+        for identity in matches:
+            groups.setdefault(identity, []).append((name, layer if active else None, kv))
+
+    if weight_name_mapper is not None:
+        missing = [
+            name
+            for name, module in named_modules.items()
+            if type(module) in LAYER_TO_QUANT_LAYER_MAP and id(module) not in groups
+        ]
+        if missing:
+            raise ValueError(f"No source mapping for quantizable runtime layers: {missing[:8]}")
+
+    # Only an actual packed target imposes a shared source-member obligation.
+    # Unfused runtimes and absent optional members remain valid.
+    for (_, packed), members in packed_members.items():
+        identities = {
+            identity
+            for name in members
+            for identity in source_targets[name]
+            if any(path.rpartition(".")[2] == packed for path in aliases[identity])
+        }
+        for identity in identities:
+            missing = [name for name in members if identity not in source_targets[name]]
+            if missing:
+                raise ValueError(f"Incomplete fused source mapping for {aliases[identity][0]}: {missing}")
+
+    expected: dict[str, QLayerConfig] = {}
+    kv_targets: set[str] = set()
+    for identity, assignments in groups.items():
+        paths = aliases[identity]
+        layers = [layer for _, layer, _ in assignments]
+        layer = layers[0]
+        is_qkv = any(path.endswith(("qkv_proj", "query_key_value")) for path in paths)
+        if is_qkv and any(
+            item is not None and item.output_tensors is not None and not kv for _, item, kv in assignments
+        ):
+            raise ValueError(f"Fused QKV cannot apply ordinary output quantization: {paths[0]}")
+        if any(item != layer for item in layers[1:]):
+            # A single fused wrapper must express every source member, including native members.
+            concrete = [(name, item or QLayerConfig(), kv) for name, item, kv in assignments]
+            layer = concrete[0][1]
+            fields = ("weight", "input_tensors", "bias") if is_qkv else ("weight", "output_tensors", "bias")
+            if any(any(getattr(item, field) != getattr(layer, field) for field in fields) for _, item, _ in concrete):
+                raise ValueError(f"Fused runtime layer cannot express source recipes: {paths[0]}")
+            if is_qkv:
+                outputs = [item.output_tensors for _, item, _ in concrete if item.output_tensors is not None]
+                if not outputs or any(output != outputs[0] for output in outputs):
+                    raise ValueError(f"Fused QKV accepts differing outputs only for KV cache observers: {paths[0]}")
+                layer = dataclasses.replace(layer, output_tensors=outputs[0])
+            elif any(path.endswith(".experts") for path in paths):
+                inputs: dict[str, BaseQTensorConfig | list[BaseQTensorConfig] | None] = {}
+                for source, item, _ in concrete:
+                    boundary = "a2" if source.endswith(("down_proj", ".w2")) else "a1"
+                    if boundary in inputs and inputs[boundary] != item.input_tensors:
+                        raise ValueError(f"Per-expert input recipes cannot be expressed: {paths[0]}")
+                    inputs[boundary] = item.input_tensors
+                a1, a2 = inputs.get("a1"), inputs.get("a2")
+                if isinstance(a1, list) or isinstance(a2, list) or (a1 is None) != (a2 is None):
+                    raise ValueError(f"Fused MoE input recipes cannot be expressed: {paths[0]}")
+                layer = dataclasses.replace(
+                    layer, input_tensors=[a1, a2] if a1 is not None and a2 is not None else None
+                )
+            else:
+                raise ValueError(f"Aliased runtime layer has conflicting source recipes: {paths[0]}")
+        if layer is not None:
+            expected.update(dict.fromkeys(paths, layer))
+            if any(kv for _, _, kv in assignments):
+                kv_targets.update(paths)
+    config.layer_quant_config = expected.copy()
+    config.layer_type_quant_config = {}
+    config.kv_cache_quant_config = {name: expected[name] for name in kv_targets}
+    config.exclude = []
+    _restrict_to_explicit_vllm_layers(config, named_modules, exact_targets=set(expected))
+    return copy.deepcopy(expected), kv_targets
+
+
+def _validate_bound_source_configs(
+    model: torch.nn.Module,
+    expected: dict[str, QLayerConfig],
+    kv_targets: set[str],
+) -> None:
+    """Verify configured execution components before a candidate can be scored."""
+    seen: set[int] = set()
+    for name, layer in expected.items():
+        try:
+            module = model.get_submodule(name)
+        except AttributeError:
+            module = None
+        if module is None or not isinstance(module, QuantMixin):
+            raise ValueError(f"Source recipe was not installed on runtime layer: {name}")
+        if id(module) in seen:
+            continue
+        seen.add(id(module))
+        if getattr(module, "bias", None) is None:
+            layer = dataclasses.replace(layer, bias=None)
+        actual = getattr(module, "_quant_config", None)
+        if actual is None:
+            actual = dataclasses.replace(
+                layer,
+                **{
+                    field: getattr(module, "_" + component + "_qspec", None)
+                    for field, component in (
+                        ("weight", "weight"),
+                        ("input_tensors", "input"),
+                        ("output_tensors", "output"),
+                        ("bias", "bias"),
+                    )
+                },
+            )
+        if actual != layer:
+            raise ValueError(f"Runtime layer configuration differs from the source recipe: {name}")
+        matched = bool(getattr(module, "_source_matches_target", False))
+        weight_matched = matched or bool(getattr(module, "_source_weight_matches_target", False))
+        obligations: list[tuple[object, Any, bool]]
+        if hasattr(module, "_get_moe_quantizers"):
+            a1, a2, w13, w2 = module._get_moe_quantizers()
+            input_specs: Sequence[BaseQTensorConfig | None]
+            if isinstance(layer.input_tensors, list):
+                input_specs = layer.input_tensors
+            else:
+                input_specs = [layer.input_tensors] * 2
+            runtime_inputs = bool(getattr(module, "_runtime_handles_moe_activation_quantization", False))
+            obligations = [
+                (input_specs[0], a1, matched or runtime_inputs),
+                (input_specs[-1], a2, matched or runtime_inputs),
+            ]
+            identity = weight_matched or bool(getattr(module, "_source_mxfp4_weight_identity", False))
+            obligations += [(layer.weight, w13, identity), (layer.weight, w2, identity)]
+            obligations += [(layer.output_tensors, None, False), (layer.bias, None, False)]
+        else:
+            obligations = [
+                (layer.weight, getattr(module, "_weight_quantizer", None), weight_matched),
+                (layer.input_tensors, getattr(module, "_input_quantizer", None), matched),
+                (layer.output_tensors, getattr(module, "_output_quantizer", None), False),
+                (layer.bias, getattr(module, "_bias_quantizer", None), False),
+            ]
+            output = obligations[2][1]
+            if isinstance(output, QKVOutputObserverQuantizer) and name not in kv_targets:
+                raise ValueError(f"KV observer cannot fulfill ordinary output quantization: {name}")
+        if any(spec is not None and quantizer is None and not fulfilled for spec, quantizer, fulfilled in obligations):
+            raise ValueError(f"Runtime layer lacks a required quantization component: {name}")
+
+
+def _adapt_config_for_vllm(
+    model: torch.nn.Module,
+    config: QConfig,
+    source_modules: Sequence[tuple[str, Sequence[str]]] | None = None,
+    *,
+    use_model_weight_name_mapper: bool = False,
+) -> tuple[dict[str, QLayerConfig], set[str]] | None:
     named_modules = dict(model.named_modules(remove_duplicate=False))
+    if source_modules is not None:
+        mapper = getattr(model, "hf_to_vllm_mapper", None) if use_model_weight_name_mapper else None
+        return _bind_source_configs_for_vllm(
+            config,
+            named_modules,
+            source_modules,
+            mapper,
+            getattr(model, "packed_modules_mapping", None),
+        )
     logger.info("[QUARK] LAYER_TO_QUANT_LAYER_MAP size: %s", len(LAYER_TO_QUANT_LAYER_MAP))
     quantizable_named_modules = {
         name: module for name, module in named_modules.items() if type(module) in LAYER_TO_QUANT_LAYER_MAP
@@ -1010,7 +1267,7 @@ def _adapt_config_for_vllm(model: torch.nn.Module, config: QConfig) -> None:
                 break
         logger.info("[QUARK] No quantizable vLLM layers found in model.")
         logger.info("[QUARK] Sample module types: %s", sample_types)
-        return
+        return None
 
     # kv_cache_quant_config: Quark HF style（*k_proj, *v_proj）-> vLLM attention（*self_attn*）
     if config.kv_cache_quant_config:
@@ -1097,6 +1354,7 @@ def _adapt_config_for_vllm(model: torch.nn.Module, config: QConfig) -> None:
             "[QUARK] Still no matching patterns after adaptation. First layers: %s",
             layer_names[:10],
         )
+    return None
 
 
 class VLLMModelQuantizer(ModelQuantizer):
@@ -1107,8 +1365,8 @@ class VLLMModelQuantizer(ModelQuantizer):
     This class calls calibrate_moe_weight_params after standard calibration, so MoE calibration is under _do_calibration.
     """
 
-    def _calibrate_all_params(self, model: torch.nn.Module) -> None:
-        super()._calibrate_all_params(model)
+    def _calibrate_all_params(self, model: torch.nn.Module, target_device: torch.device | None = None) -> None:
+        super()._calibrate_all_params(model, target_device=target_device)
         calibrate_moe_weight_params(model)
 
 
@@ -1136,6 +1394,24 @@ class _VllmCalibrationProxy(torch.nn.Module):
 
 
 class QuarkFakeQuantWorker(BaseWorker):
+    def validate_source_bindings(
+        self, model_dir: str, adapter_path: str = "", source_metadata: dict[str, Any] | None = None
+    ) -> bool:
+        """Check Day 0 adapter coverage without changing the loaded weights."""
+        from quark.experimental.torch.mix_precision.checkpoint_metadata import CheckpointMetadata
+        from quark.experimental.torch.mix_precision.utils import create_qconfig_from_quant_config
+
+        model = self._get_base_model()
+        metadata = (
+            CheckpointMetadata.from_dict(source_metadata)
+            if source_metadata is not None
+            else CheckpointMetadata.from_checkpoint(model_dir, adapter_path=adapter_path)
+        )
+        config = create_qconfig_from_quant_config(metadata, {f"{p}_mode": "fp8" for p in metadata.partition_layers})
+        inventory = {**dict.fromkeys(metadata.excluded_layers, ()), **metadata.module_types}
+        _adapt_config_for_vllm(model, config, tuple(inventory.items()), use_model_weight_name_mapper=True)
+        return True
+
     def load_model(self, *args: Any, **kwargs: Any) -> Any:
         """Negotiate search adapters before vLLM creates backend-specific weights."""
         from quark.experimental.torch.plugin.vllm_search_moe import SearchMoeSelector
@@ -1341,6 +1617,8 @@ class QuarkFakeQuantWorker(BaseWorker):
         self,
         model: torch.nn.Module,
         calibration_token_ids: tuple[tuple[int, ...], ...] | None = None,
+        source_modules: Sequence[tuple[str, Sequence[str]]] | None = None,
+        use_model_weight_name_mapper: bool = False,
     ) -> torch.nn.Module:
         quark_config = _load_quark_config(self.model_runner)
         if quark_config is None:
@@ -1348,7 +1626,9 @@ class QuarkFakeQuantWorker(BaseWorker):
 
         # Single-line to avoid interleaving with multi-TP worker logs
         logger.info("[QUARK] Quantization configuration: %s", str(quark_config).replace("\n", " "))
-        _adapt_config_for_vllm(model, quark_config)
+        bound = _adapt_config_for_vllm(
+            model, quark_config, source_modules, use_model_weight_name_mapper=use_model_weight_name_mapper
+        )
         if calibration_token_ids is None:
             tokenizer = _load_calibration_tokenizer(self.model_runner.model_config.tokenizer)
             calib_dl_kwargs: dict[str, Any] = {
@@ -1370,6 +1650,8 @@ class QuarkFakeQuantWorker(BaseWorker):
 
         quantizer = VLLMModelQuantizer(quark_config)
         model = quantizer._prepare_model(model)
+        if bound is not None:
+            _validate_bound_source_configs(model, *bound)
         # Log module tree with live quantizer state now that quantizers are attached.
         self._log_model_structure(model)
         proxy = _VllmCalibrationProxy(self, model)
@@ -1432,6 +1714,8 @@ class QuarkFakeQuantWorker(BaseWorker):
         calibration_token_ids: Any = None,
         calibration_token_hash: str | None = None,
         runtime_qconfig_hash: str | None = None,
+        source_modules: Sequence[tuple[str, Sequence[str]]] | None = None,
+        use_model_weight_name_mapper: bool = False,
     ) -> dict[str, Any]:
         normalized_token_ids = (
             _normalize_calibration_token_ids(calibration_token_ids) if calibration_token_ids is not None else None
@@ -1463,7 +1747,9 @@ class QuarkFakeQuantWorker(BaseWorker):
             with set_current_vllm_config(self.vllm_config), disable_compilation(model):
                 self._reset_quantized_model(model)
                 if _has_quant_cfg():
-                    self._calibrate_with_quark(model, normalized_token_ids)
+                    self._calibrate_with_quark(
+                        model, normalized_token_ids, source_modules, use_model_weight_name_mapper
+                    )
                     self._validate_search_moe_qdq(model)
                 else:
                     logger.info("[QUARK] Requantization skipped because QUANT_CFG is empty after reset.")
@@ -1581,7 +1867,7 @@ class QuarkFakeQuantWorker(BaseWorker):
         logger.debug("[QUARK]\n%s", "\n".join(lines))
 
     def compile_or_warm_up_model(self) -> Any:
-        register_vllm_quantization_plugins()
+        register_vllm_quantization_plugins(self.model_runner.model)
 
         # Load config to show kv_cache_quant_config in log (env-only quant_config has no kv_cache)
         _quark_cfg = _load_quark_config(self.model_runner)

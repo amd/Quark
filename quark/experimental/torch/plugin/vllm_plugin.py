@@ -12,6 +12,7 @@ import dataclasses
 import fnmatch
 import inspect
 import os
+import re
 from typing import Any
 
 from packaging import version as packaging_version
@@ -47,6 +48,7 @@ from quark.torch.quantization import model_transformation
 from quark.torch.quantization.config.config import QLayerConfig
 from quark.torch.quantization.config.type import Dtype
 from quark.torch.quantization.nn.modules.mixin import QuantMixin
+from quark.torch.quantization.observer.observer import PerBlockMXObserver
 from quark.torch.quantization.tensor_quantize import FakeQuantizeBase, ScaledFakeQuantize, SequentialQuantize
 from quark.torch.utils import getattr_recursive, setattr_recursive
 
@@ -143,7 +145,7 @@ except ImportError as exc:
 # Linear attention (Qwen3.5) uses in_proj_qkv -> in_proj_qkvz and in_proj_a/b -> in_proj_ba patterns.
 VLLM_LAYER_PATTERN_MAP: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
     (("q_proj", "k_proj", "v_proj"), ("qkv_proj",)),
-    (("in_proj_qkv",), ("in_proj_qkvz",)),  # Linear attention qkv+z
+    (("in_proj_qkv", "in_proj_z", "in_proj_qkvz"), ("in_proj_qkvz",)),  # Linear attention qkv+z
     (("in_proj_a", "in_proj_b"), ("in_proj_ba",)),  # Linear attention b+a
     (("q_a_proj", "kv_a_proj_with_mqa", "fused_qkv_a_proj"), ("fused_qkv_a_proj",)),
     (("gate_proj", "up_proj", "gate_up_proj"), ("gate_up_proj", "*experts*")),
@@ -967,11 +969,14 @@ def _install_quark_kv_cache_calib_patch() -> None:
         logger.info("[QUARK] Installed KV-cache calib patch on %d target(s).", len(patched_targets))
 
 
-def adapt_layer_patterns_for_vllm(pattern: str, *, include_fallbacks: bool = True) -> tuple[str, ...]:
+def adapt_layer_patterns_for_vllm(
+    pattern: str, *, include_fallbacks: bool = True, source_binding: bool = False
+) -> tuple[str, ...]:
     """HF pattern -> vLLM pattern(s). Returns all patterns that should match vLLM layer names.
     Linear: one-to-one (e.g. *q_proj* -> *qkv_proj*). MoE: gate_proj/up_proj also need *experts*.
     Set ``include_fallbacks=False`` to obtain only equivalent projection/prefix
     mappings, without the broad MoE/shared-expert defaults.
+    ``source_binding`` composes concrete source aliases for the inventory-based simulation path.
     """
 
     is_shared_expert_pattern = "shared_expert" in pattern
@@ -981,15 +986,38 @@ def adapt_layer_patterns_for_vllm(pattern: str, *, include_fallbacks: bool = Tru
         for base in base_patterns:
             if base not in expanded:
                 expanded.append(base)
-            # DeepSeek-V4 and related runtimes rename the Hugging Face decoder
-            # feed-forward path from ``mlp`` to ``ffn``.
+            if source_binding:
+                expert = re.sub(r"\.experts\.\d+\.(?:gate_proj|up_proj|down_proj|w[123])$", ".experts", base)
+                if expert != base:
+                    expanded.append(expert)
+                if base.endswith(".mlp.gate") or base.endswith(".block_sparse_moe.gate"):
+                    parent = base.rsplit(".", 1)[0]
+                    expanded.extend(
+                        (parent + ".experts.gate", parent + ".experts._gate", parent + ".experts.runner._gate")
+                    )
+                for shared in (".shared_expert.", ".shared_experts."):
+                    if shared in base:
+                        expanded.extend(
+                            base.replace(shared, alias)
+                            for alias in (
+                                ".experts._shared_experts.",
+                                ".experts.runner._shared_experts.",
+                                ".experts.shared_experts._layer.",
+                            )
+                        )
+        # Compose concrete fusion/router aliases with decoder-prefix aliases.
+        for base in expanded if source_binding else base_patterns:
             if ".mlp." in base:
                 ffn_alias = base.replace(".mlp.", ".ffn.")
                 if ffn_alias not in expanded:
                     expanded.append(ffn_alias)
             for hf_prefix, vllm_prefix in VLLM_PREFIX_PATTERN_MAP:
-                if base.startswith(hf_prefix):
-                    alias = base.replace(hf_prefix, vllm_prefix, 1)
+                if (source_binding and base == hf_prefix.rstrip(".")) or base.startswith(hf_prefix):
+                    alias = (
+                        vllm_prefix.rstrip(".")
+                        if base == hf_prefix.rstrip(".")
+                        else base.replace(hf_prefix, vllm_prefix, 1)
+                    )
                     if alias not in expanded:
                         expanded.append(alias)
                     break
@@ -1074,6 +1102,9 @@ def adapt_layer_patterns_for_vllm(pattern: str, *, include_fallbacks: bool = Tru
                 elif "in_proj_a" in p:
                     p = p.replace("in_proj_a", "in_proj_ba")
             return _with_mla_variants((p,) + extra)
+        # Keep every primary packed name stable when adapting it again.
+        if primary in pattern.rpartition(".")[2]:
+            return _with_mla_variants((pattern,) + extra)
         p = pattern
         for k in keys:
             p = p.replace(k, primary)
@@ -3391,15 +3422,50 @@ if VLLM_AVAILABLE:
                 if is_not_calibrated:
                     if w.device == torch.device("meta"):
                         continue
-                    _ = module.get_quant_weight(w)
+                    # Calibration needs qparams, not the large dequantized return
+                    # tensor. Drop that result before moving to the next weight.
+                    module.get_quant_weight(w)
                 q.disable_observer()
+                if not q.is_dynamic and isinstance(q.observer, PerBlockMXObserver):
+                    # Static MX scales are now baked into q.scale. The per-block
+                    # maxima are no longer needed and otherwise accumulate.
+                    q.observer.reset_state()
         if source_identity_modules:
             logger.info(
                 "[QUARK] Reused source weights without redundant requantization for %d MoE wrapper(s).",
                 source_identity_modules,
             )
 
-    def register_vllm_quantization_plugins() -> None:
+    def _linear_subclass_wrapper(wrapper: type[Any], source_type: type[Any]) -> type[Any]:
+        class QuantLinearSubclass(wrapper, source_type):
+            @classmethod
+            def from_float(
+                cls,
+                float_module: torch.nn.Module,
+                layer_quant_config: QLayerConfig,
+                device: torch.device | None = None,
+                **kwargs: Any,
+            ) -> Any:
+                # Preserve the loaded subclass layout without rebuilding a base
+                # constructor (e.g. QKV with additional indexer projections).
+                quant_layer = cls.__new__(cls)
+                quant_layer.__dict__ = {
+                    name: copy.copy(value) if isinstance(value, dict | list | set) else value
+                    for name, value in float_module.__dict__.items()
+                }
+                if device is None:
+                    device = float_module.weight.device
+                QuantVLLMParallelLinearBase.__init__(quant_layer, quant_config=layer_quant_config, device=device)
+                if is_prequantized_vllm_linear(float_module):
+                    _configure_prequantized_linear_wrapper(quant_layer, float_module, layer_quant_config)
+                else:
+                    quant_layer._source_module = float_module
+                    quant_layer._init_quantizers()
+                return quant_layer
+
+        return QuantLinearSubclass
+
+    def register_vllm_quantization_plugins(model: torch.nn.Module | None = None) -> None:
         layer_map: dict[type[Any], type[QuantMixin]] = {
             vllm_linear.ReplicatedLinear: QuantVLLMReplicatedLinear,
             vllm_linear.RowParallelLinear: QuantVLLMRowParallelLinear,
@@ -3411,10 +3477,10 @@ if VLLM_AVAILABLE:
         # MoERunner; the runtime module type is MoERunner (weights on its nested
         # RoutedExperts). Older versions keep FusedMoE as a real class matched by
         # type(module). Register whichever the current version actually uses.
-        if vllm_moe_runner is not None:
-            layer_map[vllm_moe_runner] = QuantVLLMMoERunner
-        else:
+        if isinstance(vllm_fused_moe_layer.FusedMoE, type):
             layer_map[vllm_fused_moe_layer.FusedMoE] = QuantVLLMFusedMoE
+        elif vllm_moe_runner is not None:
+            layer_map[vllm_moe_runner] = QuantVLLMMoERunner
         if vllm_kimi_k3_rocm_latent_moe_runner is not None:
             layer_map[vllm_kimi_k3_rocm_latent_moe_runner] = QuantVLLMMoERunner
         if vllm_latent_moe_runner is not None:
@@ -3427,6 +3493,30 @@ if VLLM_AVAILABLE:
             layer_map[vllm_shared_fused_moe.SharedFusedMoE] = QuantVLLMSharedFusedMoE
         if vllm_deepseek_v2_fused_qkv_a_proj_linear is not None:
             layer_map[vllm_deepseek_v2_fused_qkv_a_proj_linear] = QuantVLLMDeepSeekV2FusedQkvAProjLinear
+        if model is not None:
+            for module in model.modules():
+                module_type = type(module)
+                if (
+                    module_type in layer_map
+                    or module_type in model_transformation.LAYER_TO_QUANT_LAYER_MAP
+                    or isinstance(module, QuantMixin)
+                ):
+                    continue
+                base: type[Any] | None = next((base for base in module_type.__mro__[1:] if base in layer_map), None)
+                wrapper = layer_map.get(base)
+                if (
+                    base is not None
+                    and wrapper is not None
+                    and issubclass(wrapper, QuantVLLMParallelLinearBase)
+                    and module_type.forward is base.forward
+                ):
+                    layer_map[module_type] = _linear_subclass_wrapper(wrapper, module_type)
+                    continue
+                if wrapper not in (QuantVLLMFusedMoE, QuantVLLMSharedFusedMoE):
+                    continue
+                holder = getattr(module, "routed_experts", module)
+                if all(isinstance(getattr(holder, name, None), torch.Tensor) for name in ("w13_weight", "w2_weight")):
+                    layer_map[module_type] = wrapper
         model_transformation.LAYER_TO_QUANT_LAYER_MAP.update(layer_map)
         _install_alias_preserving_layer_replacement_patch()
         _install_safe_rocm_unquantized_linear_patch()
@@ -3438,7 +3528,7 @@ else:
     def calibrate_moe_weight_params(model: torch.nn.Module) -> None:
         logger.warning("vLLM is not available. Cannot calibrate MoE weight parameters.")
 
-    def register_vllm_quantization_plugins() -> None:
+    def register_vllm_quantization_plugins(model: torch.nn.Module | None = None) -> None:
         logger.warning("vLLM is not available. Cannot register vLLM quantization plugins.")
 
     def reset_vllm_fake_quant_model(model: torch.nn.Module) -> torch.nn.Module:

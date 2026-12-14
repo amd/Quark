@@ -6,6 +6,7 @@
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
+from quark.common.algorithm import Backend, EveryArchitecture
 from quark.torch.quantization.config.config import (
     AlgoConfig,
     AutoRoundConfig,
@@ -66,6 +67,31 @@ AWQ_MAP = {
             {"prev_op": "ln_1", "layers": ["attn.c_attn"], "inp": "attn.c_attn", "module2inspect": "attn"},
             {"prev_op": "ln_2", "layers": ["mlp.w2", "mlp.w1"], "inp": "mlp.w2", "module2inspect": "mlp"},
             {"prev_op": "mlp.w1", "layers": ["mlp.c_proj"], "inp": "mlp.c_proj"},
+        ],
+        model_decoder_layers="transformer.h",
+    ),
+    # EXAONE-3.5. c_fc_0 is the SiLU gate and c_fc_1 is the unactivated up-projection,
+    # so the down-projection is smoothed from c_fc_1 the same way Llama uses up_proj.
+    "exaone": AWQConfig(
+        scaling_layers=[
+            {
+                "prev_op": "ln_1",
+                "layers": ["attn.attention.q_proj", "attn.attention.k_proj", "attn.attention.v_proj"],
+                "inp": "attn.attention.q_proj",
+                "module2inspect": "attn",
+            },
+            {
+                "prev_op": "attn.attention.v_proj",
+                "layers": ["attn.attention.out_proj"],
+                "inp": "attn.attention.out_proj",
+            },
+            {
+                "prev_op": "ln_2",
+                "layers": ["mlp.c_fc_0", "mlp.c_fc_1"],
+                "inp": "mlp.c_fc_0",
+                "module2inspect": "mlp",
+            },
+            {"prev_op": "mlp.c_fc_1", "layers": ["mlp.c_proj"], "inp": "mlp.c_proj"},
         ],
         model_decoder_layers="transformer.h",
     ),
@@ -137,11 +163,10 @@ AWQ_MAP = {
         ]
         + [
             {
-                "prev_op": f"mlp.experts.{i}.up_proj",
-                "layers": [f"mlp.experts.{i}.down_proj"],
-                "inp": f"mlp.experts.{i}.down_proj",
+                "prev_op": "up_proj",
+                "layers": ["mlp.experts.*.down_proj"],
+                "inp": "down_proj",
             }
-            for i in range(60)
         ],
         model_decoder_layers="model.layers",
     ),
@@ -223,12 +248,11 @@ AWQ_MAP = {
         ]
         + [
             {
-                "prev_op": f"moe_block.experts.{i}.linear",
-                "layers": [f"moe_block.experts.{i}.linear_1"],
-                "inp": f"moe_block.experts.{i}.linear_1",
+                "prev_op": "linear",
+                "layers": ["moe_block.experts.*.linear_1"],
+                "inp": "linear_1",
                 "has_kwargs": False,
             }
-            for i in range(8)
         ],
         model_decoder_layers="model.layers",
     ),
@@ -503,6 +527,21 @@ AWQ_MAP = {
     "qwen4_exp_text": AWQConfig(
         scaling_layers=[{"prev_op": "up_proj", "layers": ["down_proj"], "inp": "down_proj"}],
         model_decoder_layers="model.layers",
+    ),
+    "glm5_next": AWQConfig(
+        scaling_layers=[
+            {
+                "prev_op": "up_proj",
+                "layers": ["mlp.experts.*.down_proj"],
+                "inp": "down_proj",
+            },
+            {
+                "prev_op": "mlp.shared_experts.up_proj",
+                "layers": ["mlp.shared_experts.down_proj"],
+                "inp": "mlp.shared_experts.down_proj",
+            },
+        ],
+        model_decoder_layers="model.language_model.layers",
     ),
 }
 
@@ -842,6 +881,18 @@ GPTQ_MAP = {
         ],
         model_decoder_layers="model.layers",
     ),
+    "glm5_next": GPTQConfig(
+        inside_layer_modules=[
+            "mlp.experts.*.gate_proj",
+            "mlp.experts.*.up_proj",
+            "mlp.experts.*.down_proj",
+            "mlp.shared_experts.gate_proj",
+            "mlp.shared_experts.up_proj",
+            "mlp.shared_experts.down_proj",
+        ],
+        model_decoder_layers="model.language_model.layers",
+        desc_act=True,
+    ),
     "qwen3_5_moe": GPTQConfig(
         # Same hybrid attention layout as the dense qwen3_5 config, with the dense MLP replaced by
         # the sparse MoE block: a shared expert plus routed experts. `mlp.gate` (the router) and
@@ -1020,6 +1071,41 @@ GPTAQ_MAP = {
     "granitemoehybrid": GPTAQConfig(
         inside_layer_modules=["self_attn.k_proj", "self_attn.v_proj", "self_attn.q_proj", "self_attn.o_proj"],
         model_decoder_layers="model.layers",
+    ),
+    "gemma4": GPTAQConfig(
+        inside_layer_modules=[
+            "self_attn.k_proj",
+            "self_attn.v_proj",
+            "self_attn.q_proj",
+            "self_attn.o_proj",
+            "mlp.up_proj",
+            "mlp.gate_proj",
+            "mlp.down_proj",
+            "experts.*.up_proj",
+            "experts.*.gate_proj",
+            "experts.*.down_proj",
+        ],
+        model_decoder_layers="model.language_model.layers",
+    ),
+    "qwen3_5_moe": GPTAQConfig(
+        inside_layer_modules=[
+            "self_attn.k_proj",
+            "self_attn.v_proj",
+            "self_attn.q_proj",
+            "self_attn.o_proj",
+            "linear_attn.in_proj_qkv",
+            "linear_attn.in_proj_z",
+            "linear_attn.in_proj_a",
+            "linear_attn.in_proj_b",
+            "linear_attn.out_proj",
+            "mlp.experts.*.up_proj",
+            "mlp.experts.*.gate_proj",
+            "mlp.experts.*.down_proj",
+            "mlp.shared_expert.gate_proj",
+            "mlp.shared_expert.up_proj",
+            "mlp.shared_expert.down_proj",
+        ],
+        model_decoder_layers="model.language_model.layers",
     ),
     # See qwen3_5 note in GPTQ_MAP above — both self_attn.* and linear_attn.* patterns
     # are listed since layers are heterogeneous; unmatched patterns are skipped per-layer.
@@ -1490,12 +1576,11 @@ SQ_MAP = {
         ]
         + [
             {
-                "prev_op": f"moe_block.experts.{i}.linear",
-                "layers": [f"moe_block.experts.{i}.linear_1"],
-                "inp": f"moe_block.experts.{i}.linear_1",
+                "prev_op": "linear",
+                "layers": ["moe_block.experts.*.linear_1"],
+                "inp": "linear_1",
                 "has_kwargs": False,
             }
-            for i in range(8)
         ],
         model_decoder_layers="model.layers",
     ),
@@ -1676,6 +1761,22 @@ QRONOS_MAP = {
         model_decoder_layers="model.language_model.layers",
         block_size=128,
     ),
+    "gemma4": QronosConfig(
+        inside_layer_modules=[
+            "self_attn.k_proj",
+            "self_attn.v_proj",
+            "self_attn.q_proj",
+            "self_attn.o_proj",
+            "mlp.up_proj",
+            "mlp.gate_proj",
+            "mlp.down_proj",
+            "experts.*.up_proj",
+            "experts.*.gate_proj",
+            "experts.*.down_proj",
+        ],
+        model_decoder_layers="model.language_model.layers",
+        block_size=128,
+    ),
     "qwen4_exp": QronosConfig(
         inside_layer_modules=[
             "gate_proj",
@@ -1692,6 +1793,19 @@ QRONOS_MAP = {
             "down_proj",
         ],
         model_decoder_layers="model.layers",
+    ),
+    # GLM-5.3-Flash: routed experts and the shared experts of the MoE layers; attention, the router and the
+    # dense MLP of the first layers are excluded by the glm5_next template (see template.py).
+    "glm5_next": QronosConfig(
+        inside_layer_modules=[
+            "mlp.experts.*.gate_proj",
+            "mlp.experts.*.up_proj",
+            "mlp.experts.*.down_proj",
+            "mlp.shared_experts.gate_proj",
+            "mlp.shared_experts.up_proj",
+            "mlp.shared_experts.down_proj",
+        ],
+        model_decoder_layers="model.language_model.layers",
     ),
     "qwen3_5_moe": QronosConfig(
         inside_layer_modules=[
@@ -1784,11 +1898,10 @@ AUTOSMOOTHQUANT_MAP = {
         ]
         + [
             {
-                "prev_op": f"mlp.experts.{i}.up_proj",
-                "layers": [f"mlp.experts.{i}.down_proj"],
-                "inp": f"mlp.experts.{i}.down_proj",
+                "prev_op": "up_proj",
+                "layers": ["mlp.experts.*.down_proj"],
+                "inp": "down_proj",
             }
-            for i in range(128)
         ],
         model_decoder_layers="model.layers",
     ),
@@ -1891,6 +2004,41 @@ AUTOSMOOTHQUANT_MAP = {
     "qwen3_5_moe": AutoSmoothQuantConfig(
         scaling_layers=[
             {"prev_op": "up_proj", "layers": ["down_proj"], "inp": "down_proj"},
+        ],
+        model_decoder_layers="model.language_model.layers",
+        compute_scale_loss="MAE",
+    ),
+    # Smooth ONLY the MLP, not attention -- same reasoning as the gemma4 AWQ/SmoothQuant configs: gemma4's
+    # q_norm/k_norm re-normalize the q/k projection outputs over head_dim, distorting the activation-magnitude
+    # signal the scale search relies on, so smoothing attention hurts the quant grid. The wildcard third entry
+    # smooths the routed experts (26B MoE) and no-ops on the dense E-series (E2B/E4B/31B); do NOT collapse it
+    # to ``["down_proj"]`` or the MoE routing glob would also re-match ``mlp.down_proj`` (already smoothed by
+    # entry 2). One config serves both variants under the shared model_type=gemma4.
+    "gemma4": AutoSmoothQuantConfig(
+        scaling_layers=[
+            {
+                "prev_op": "pre_feedforward_layernorm",
+                "layers": ["mlp.gate_proj", "mlp.up_proj"],
+                "inp": "mlp.gate_proj",
+                "module2inspect": "mlp",
+            },
+            {"prev_op": "mlp.up_proj", "layers": ["mlp.down_proj"], "inp": "mlp.down_proj"},
+            {"prev_op": "up_proj", "layers": ["experts.*.down_proj"], "inp": "down_proj"},
+        ],
+        model_decoder_layers="model.language_model.layers",
+        compute_scale_loss="MAE",
+    ),
+    # Dense E-series (E2B/E4B/31B): same MLP-only smoothing as gemma4 but with no routed experts, so no
+    # wildcard third entry -- only the shared MLP exists. Mirrors the gemma4_unified AWQ/SmoothQuant configs.
+    "gemma4_unified": AutoSmoothQuantConfig(
+        scaling_layers=[
+            {
+                "prev_op": "pre_feedforward_layernorm",
+                "layers": ["mlp.gate_proj", "mlp.up_proj"],
+                "inp": "mlp.gate_proj",
+                "module2inspect": "mlp",
+            },
+            {"prev_op": "mlp.up_proj", "layers": ["mlp.down_proj"], "inp": "mlp.down_proj"},
         ],
         model_decoder_layers="model.language_model.layers",
         compute_scale_loss="MAE",
@@ -2042,7 +2190,6 @@ ALGORITHM_CONFIG_MAPS: dict[str, Mapping[str, AlgoConfig]] = {
     "qronos": QRONOS_MAP,
     "smoothquant": SQ_MAP,
     "autosmoothquant": AUTOSMOOTHQUANT_MAP,
-    "rotation": ROTATION_MAP,
     "autoround": AUTOROUND_MAP,
     "twobitscalar": TWOBITSCALAR_MAP,
 }
@@ -2051,8 +2198,14 @@ ALGORITHM_CONFIG_MAPS: dict[str, Mapping[str, AlgoConfig]] = {
 def get_supported_algorithm_types() -> list[str]:
     """Return the supported algorithm type names, core's own followed by the registry's.
 
-    A ``QuarkAlgorithm`` claiming a core algorithm's name is listed once, in core's position: it
+    A registered processor claiming a core algorithm's name is listed once, in core's position: it
     overrides that algorithm rather than adding a second one.
+
+    The names are normalized, matching core's own, because every caller compares a lower-cased
+    algorithm name against this list --- or, in ``LLMTemplate``, keys a dict by what is in it.
+    ``ALGORITHM_REGISTRY.get_names()`` is what makes that true; ``algorithm.name`` is the
+    as-written spelling, which would list ``"ReviewAlgo"`` for an algorithm only reachable as
+    ``"reviewalgo"``. Only torch algorithms are listed: an ONNX one is never dispatched here.
     """
     # Imported lazily: an algorithm module imports the config classes defined alongside this one,
     # so a module-level import here would be a cycle.
@@ -2060,12 +2213,22 @@ def get_supported_algorithm_types() -> list[str]:
 
     supported_algorithm_types = list(ALGORITHM_CONFIG_MAPS)
     supported_algorithm_types.extend(
-        algorithm.name
-        for algorithm in ALGORITHM_REGISTRY.get_algorithms()
-        if algorithm.name not in ALGORITHM_CONFIG_MAPS
+        name for name in ALGORITHM_REGISTRY.get_names(Backend.TORCH) if name not in ALGORITHM_CONFIG_MAPS
     )
 
     return supported_algorithm_types
+
+
+def has_layout_independent_default(algo_type: str) -> bool:
+    """Whether the algorithm's default configuration names no module of the model, so that it suits a model of
+    any layout. True for an algorithm registered with :py:class:`~quark.common.algorithm.EveryArchitecture`
+    presets; core's own maps are written per architecture and are not."""
+    from quark.torch.algorithm.registry import ALGORITHM_REGISTRY
+
+    name = algo_type.lower()
+    return ALGORITHM_REGISTRY.resolve(Backend.TORCH, name) and isinstance(
+        ALGORITHM_REGISTRY.get(Backend.TORCH, name).presets, EveryArchitecture
+    )
 
 
 def get_algo_config(algo_type: str, model_type: str) -> AlgoConfig | None:
@@ -2073,16 +2236,17 @@ def get_algo_config(algo_type: str, model_type: str) -> AlgoConfig | None:
 
     normalized_algorithm_type = algo_type.lower()
 
-    # The registry is consulted first, so a `QuarkAlgorithm` claiming a core algorithm's name ships
-    # the defaults for it — the same precedence the config loader and the processor dispatch use.
-    algorithm = ALGORITHM_REGISTRY.get(normalized_algorithm_type)
-    if algorithm is not None:
-        # `algo_config_map` is typed on `BaseAlgoConfig`, `AlgoConfig`'s base, so an algorithm may
-        # hold a config that is not statically an `AlgoConfig`. Not narrowed at runtime: core's own
+    # The registry is consulted first, so a registered algorithm claiming a core algorithm's name
+    # ships the defaults for it — the same precedence the config loader and the dispatch use. Read
+    # off the class: this runs at config-load time, long before any processor is instantiated.
+    if ALGORITHM_REGISTRY.resolve(Backend.TORCH, normalized_algorithm_type):
+        algorithm = ALGORITHM_REGISTRY.get(Backend.TORCH, normalized_algorithm_type)
+        # `presets` is typed on `BaseAlgoConfig`, `AlgoConfig`'s base, so an algorithm may hold a
+        # config that is not statically an `AlgoConfig`. Not narrowed at runtime: core's own
         # `TWOBITSCALAR_MAP` above puts exactly such a value in an `AlgoConfig`-typed map under the
         # same suppression, so rejecting one here would make a registered algorithm stricter than
         # the identical built-in. `AlgoConfig` is an empty marker subclass; nothing reads past it.
-        return algorithm.algo_config_map.get(model_type)  # type: ignore[return-value]
+        return algorithm.presets.get(model_type)  # type: ignore[return-value]
 
     if normalized_algorithm_type not in ALGORITHM_CONFIG_MAPS:
         supported_algorithm_types = ", ".join(get_supported_algorithm_types())

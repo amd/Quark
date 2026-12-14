@@ -11,14 +11,15 @@ from .config.algorithm import (
     BiasCorrectionConfig,
     CLEConfig,
     GPTQConfig,
+    LegacyAlgoConfig,
     QuarotConfig,
     SmoothQuantConfig,
-    _algo_flag,
 )
 from .config.config import QConfig
 
 __all__ = [
     "AlgoConfig",
+    "LegacyAlgoConfig",
     "SmoothQuantConfig",
     "CLEConfig",
     "BiasCorrectionConfig",
@@ -27,6 +28,5 @@ __all__ = [
     "AdaRoundConfig",
     "AdaQuantConfig",
     "QuarotConfig",
-    "_algo_flag",
     "QConfig",
 ]

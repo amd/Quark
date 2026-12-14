@@ -12,6 +12,13 @@ from quark.experimental.torch.quant_perf.landing.atom_adapter import start_atom_
 from quark.experimental.torch.quant_perf.landing.base import ensure_port_available, wait_ready
 from quark.experimental.torch.quant_perf.landing.vllm_adapter import start_vllm_server
 
+pytestmark = pytest.mark.usefixtures("isolated_gpu_visibility")
+
+
+@pytest.fixture(autouse=True)
+def isolate_source_queries_from_mocked_server_processes(monkeypatch):
+    monkeypatch.setattr("quark.experimental.torch.quant_perf.evaluation.execution._cache_source_facts", lambda env: {})
+
 
 @patch("quark.experimental.torch.quant_perf.landing.base.socket.socket")
 def test_port_check_defaults_to_loopback(mock_socket):

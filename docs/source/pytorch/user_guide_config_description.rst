@@ -50,11 +50,10 @@ The class :py:class:`.QTensorConfig` aims to describe the quantization specifica
                                        observer_cls=PerTensorMinMaxObserver,
                                        is_dynamic=False)
 
-   # The helper classes such as Int8PerTensorSpec take scale_type and round_method as strings.
    INT8_PER_TENSOR_SPEC = Int8PerTensorSpec(observer_method="min_max",
                                            symmetric=True,
-                                           scale_type="float",
-                                           round_method="half_even",
+                                           scale_type=ScaleType.float,
+                                           round_method=RoundType.half_even,
                                            is_dynamic=False).to_quantization_spec()
 
    UINT4_PER_GROUP_ASYM_SPEC = QTensorConfig(dtype=Dtype.uint4,

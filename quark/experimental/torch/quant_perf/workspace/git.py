@@ -9,7 +9,13 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import tempfile
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
+
+from quark.experimental.torch.quant_perf.session.persistence import write_json_atomic
 
 
 def find_git_root(path: Path | None) -> Path | None:
@@ -120,39 +126,166 @@ def commit_selected_changes(
     repo: str,
     paths: list[str] | tuple[str, ...],
     message: str,
+    *,
+    diagnostic_path: str | Path | None = None,
+    automation_identity: bool = False,
 ) -> bool:
-    """Commit only the explicitly authorized tracked source paths."""
+    """Save selected paths, preserving unrelated index entries and diagnostics."""
+    result = save_selected_changes(
+        repo, paths, message, automation_identity=automation_identity, diagnostic_path=diagnostic_path
+    )
+    return result.success
+
+
+@dataclass
+class SourceSaveResult:
+    """Separate a source-save failure from candidate quality or performance."""
+
+    success: bool = False
+    committed: bool = False
+    index_synchronized: bool = False
+    failure_step: str = ""
+    head_before: str = ""
+    head_after: str = ""
+    selected_paths: list[str] = field(default_factory=list)
+    commands: list[dict[str, Any]] = field(default_factory=list)
+    expected_tree: str = ""
+    commit_message: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        from dataclasses import asdict
+
+        return asdict(self)
+
+
+def save_selected_changes(
+    repo: str,
+    paths: list[str] | tuple[str, ...],
+    message: str,
+    *,
+    automation_identity: bool = False,
+    diagnostic_path: str | Path | None = None,
+) -> SourceSaveResult:
+    """Use a private index and retain every native Git command's result.
+
+    Automation identity is command-scoped and must only be requested for an
+    owned integration worktree. It changes no user/global Git configuration.
+    Failure leaves candidate bytes and the real index available for diagnosis.
+    """
+    selected = list(dict.fromkeys(path for path in paths if path))
+    result = SourceSaveResult(selected_paths=selected, commit_message=message)
+
+    def persist() -> None:
+        if diagnostic_path is not None:
+            write_json_atomic(Path(diagnostic_path), result.to_dict())
+
+    if not selected or any(
+        Path(path).is_absolute()
+        or ".." in Path(path).parts
+        or not Path(path).parts
+        or Path(path).parts[0] == ".git"
+        or (Path(repo) / path).is_dir()
+        for path in selected
+    ):
+        result.failure_step = "invalid_selected_paths"
+        return result
+    prefix = ["git"]
+    if automation_identity:
+        prefix += ["-c", "user.name=Quark Quant-Perf", "-c", "user.email=quant-perf@localhost"]
+
+    def run(step: str, args: list[str], env: dict[str, str], expected: int = 0) -> subprocess.CompletedProcess[str]:
+        started = datetime.now(UTC).isoformat()
+        process = subprocess.run(prefix + args, cwd=repo, env=env, capture_output=True, text=True)
+        result.commands.append(
+            {
+                "step": step,
+                "argv": prefix + args,
+                "cwd": str(Path(repo).resolve()),
+                "started_at": started,
+                "finished_at": datetime.now(UTC).isoformat(),
+                "returncode": process.returncode,
+                "stdout": process.stdout,
+                "stderr": process.stderr,
+            }
+        )
+        if process.returncode != expected:
+            result.failure_step = step
+        persist()
+        return process
+
+    environment = dict(os.environ)
+    head = run("head_before", ["rev-parse", "HEAD"], environment)
+    if result.failure_step:
+        return result
+    result.head_before = head.stdout.strip()
+    persist()
+    with tempfile.TemporaryDirectory(prefix="quant-perf-index-") as temporary:
+        private_environment = {**environment, "GIT_INDEX_FILE": str(Path(temporary) / "index")}
+        for step, args, expected in (
+            ("read_tree", ["read-tree", "HEAD"], 0),
+            ("stage_selected", ["--literal-pathspecs", "add", "--", *selected], 0),
+            ("check_selected_diff", ["--literal-pathspecs", "diff", "--cached", "--quiet", "--", *selected], 1),
+        ):
+            run(step, args, private_environment, expected)
+            if result.failure_step:
+                return result
+        expected_tree = run("expected_tree", ["write-tree"], private_environment).stdout.strip()
+        if result.failure_step:
+            return result
+        result.expected_tree = expected_tree
+        persist()
+        run("commit", ["commit", "-m", message], private_environment)
+        if result.failure_step:
+            return result
+        result.committed = True
+        persist()
+    result.head_after = run("head_after", ["rev-parse", "HEAD"], environment).stdout.strip()
+    if not result.failure_step:
+        actual_tree = run("committed_tree", ["rev-parse", "HEAD^{tree}"], environment).stdout.strip()
+        if actual_tree != expected_tree:
+            result.failure_step = "committed_tree_mismatch"
+    if not result.failure_step:
+        # Align only the saved entries; unrelated staged content stays staged.
+        run("update_selected_index", ["--literal-pathspecs", "reset", "--quiet", "HEAD", "--", *selected], environment)
+        result.index_synchronized = not result.failure_step
+    result.success = not result.failure_step and result.head_after != result.head_before
+    persist()
+    return result
+
+
+@dataclass(frozen=True)
+class CommitResult:
+    step: str
+    returncode: int
+    stdout: str = ""
+    stderr: str = ""
+
+    @property
+    def success(self) -> bool:
+        return self.step == "commit" and self.returncode == 0
+
+    @property
+    def diagnostic(self) -> str:
+        return f"git {self.step} returned {self.returncode}\nstdout:\n{self.stdout}\nstderr:\n{self.stderr}"
+
+
+def commit_selected_changes_result(repo: str, paths: list[str] | tuple[str, ...], message: str) -> CommitResult:
+    """Preserve commit/check diagnostics without changing the boolean caller API."""
     selected = tuple(dict.fromkeys(path for path in paths if path))
     if not selected:
-        return False
-    reset = subprocess.run(
-        ["git", "reset", "--quiet"],
-        cwd=repo,
-        capture_output=True,
+        return CommitResult("select", 1, stderr="No source paths selected")
+    steps = (
+        ("reset", ["reset", "--quiet"], 0),
+        ("add", ["--literal-pathspecs", "add", "--", *selected], 0),
+        ("diff", ["--literal-pathspecs", "diff", "--cached", "--quiet", "--", *selected], 1),
+        ("commit", ["commit", "-m", message], 0),
     )
-    if reset.returncode != 0:
-        return False
-    staged = subprocess.run(
-        ["git", "--literal-pathspecs", "add", "--", *selected],
-        cwd=repo,
-        capture_output=True,
-    )
-    if staged.returncode != 0:
-        return False
-    diff = subprocess.run(
-        ["git", "--literal-pathspecs", "diff", "--cached", "--quiet", "--", *selected],
-        cwd=repo,
-        capture_output=True,
-    )
-    if diff.returncode != 1:
-        return False
-    result = subprocess.run(
-        ["git", "commit", "-m", message],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-    )
-    return result.returncode == 0
+    for step, args, expected in steps:
+        result = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True)
+        diagnostic = CommitResult(step, result.returncode, result.stdout, result.stderr)
+        if result.returncode != expected:
+            return diagnostic
+    return diagnostic
 
 
 def has_uncommitted_changes(repo: str) -> bool:

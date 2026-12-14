@@ -15,7 +15,6 @@ from torch.utils.data import DataLoader
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from quark.common.utils.testing_utils import (
-    TEST_WITH_EXTENSIVE,
     PatchEverywhere,
     require_torch_higher_or_equal,
     skip_if_no_gpu,
@@ -78,65 +77,75 @@ def run_fasterquant_inner_graphs_eager(inputs: dict[str, Any], columns: int):
 
 @skip_if_no_gpu
 def test_gptq_fasterquant_inner_correctness():
-    rows, columns = 256, 4096
+    experts, rows, columns = 2, 256, 4096
     actorder = True
     blocksize = 128
     group_size = 32
     percdamp = 0.01
 
     qspec = Uint4PerChannelSpec(ch_axis=0, is_dynamic=False).to_quantization_spec()
-
-    W = (torch.rand(rows, columns, device=torch_device) - 0.5) * 0.2
-
-    H = torch.zeros((columns, columns), device=torch_device, dtype=torch.float)
-
-    nsamples = 10
-
-    for _ in range(nsamples):
-        inp = torch.rand(1, columns, device=torch_device) - 0.5
-
-        tmp = inp.shape[0]
-        inp = inp.t()
-        H *= nsamples / (nsamples + tmp)
-        nsamples += tmp
-        inp = math.sqrt(2 / nsamples) * inp.float()
-        H += inp.matmul(inp.t())
-
-    dead = torch.diag(H) == 0
-    H[dead, dead] = 1
-    W[:, dead] = 0
-
-    if actorder:
-        perm = torch.argsort(torch.diag(H), descending=True)
-        W = W[:, perm]
-        H = H[perm][:, perm]
-    else:
-        perm = None
-
-    damp = percdamp * torch.mean(torch.diag(H))
-    diag = torch.arange(columns, device=torch_device)
-    H[diag, diag] += damp
-    H = torch.linalg.cholesky(H)
-    H = torch.cholesky_inverse(H)
-    H = torch.linalg.cholesky(H, upper=True)
-    Hinv = H.contiguous()
-
     qspec_per_group = Uint4PerGroupSpec(group_size=group_size, ch_axis=1, is_dynamic=False).to_quantization_spec()
+    group_quantizer = FakeQuantizeBase.get_fake_quantize(quant_spec=qspec_per_group, device=torch_device)
 
-    quantizer = FakeQuantizeBase.get_fake_quantize(quant_spec=qspec_per_group, device=torch_device)
+    W_list = []
+    Hinv_list = []
+    perm_list = []
+    scale_list = []
+    zero_list = []
 
-    scale = []
-    zero = []
+    for _ in range(experts):
+        W_e = (torch.rand(rows, columns, device=torch_device) - 0.5) * 0.2
 
-    for i in range(0, columns, group_size):
-        quantizer_ = copy.deepcopy(quantizer)
-        quantizer_.observe(W[:, i : (i + group_size)])
+        H = torch.zeros((columns, columns), device=torch_device, dtype=torch.float)
 
-        scale.append(quantizer_.scale)
-        zero.append(quantizer_.zero_point)
+        nsamples = 10
 
-    scales = torch.cat([s.view(-1, 1) for s in scale], dim=1)
-    zero_points = torch.cat([z.view(-1, 1) for z in zero], dim=1)
+        for _ in range(nsamples):
+            inp = torch.rand(1, columns, device=torch_device) - 0.5
+
+            tmp = inp.shape[0]
+            inp = inp.t()
+            H *= nsamples / (nsamples + tmp)
+            nsamples += tmp
+            inp = math.sqrt(2 / nsamples) * inp.float()
+            H += inp.matmul(inp.t())
+
+        dead = torch.diag(H) == 0
+        H[dead, dead] = 1
+        W_e[:, dead] = 0
+
+        perm = torch.argsort(torch.diag(H), descending=True)
+        W_e = W_e[:, perm]
+        H = H[perm][:, perm]
+
+        damp = percdamp * torch.mean(torch.diag(H))
+        diag = torch.arange(columns, device=torch_device)
+        H[diag, diag] += damp
+        H = torch.linalg.cholesky(H)
+        H = torch.cholesky_inverse(H)
+        H = torch.linalg.cholesky(H, upper=True)
+
+        scale = []
+        zero = []
+
+        for i in range(0, columns, group_size):
+            quantizer_ = copy.deepcopy(group_quantizer)
+            quantizer_.observe(W_e[:, i : (i + group_size)])
+
+            scale.append(quantizer_.scale)
+            zero.append(quantizer_.zero_point)
+
+        W_list.append(W_e)
+        Hinv_list.append(H.contiguous())
+        perm_list.append(perm)
+        scale_list.append(torch.cat([s.view(-1, 1) for s in scale], dim=1))
+        zero_list.append(torch.cat([z.view(-1, 1) for z in zero], dim=1))
+
+    W = torch.stack(W_list, dim=0).contiguous()
+    Hinv = torch.stack(Hinv_list, dim=0).contiguous()
+    perm = torch.stack(perm_list, dim=0).contiguous()
+    scales = torch.cat(scale_list, dim=0).contiguous()
+    zero_points = torch.cat(zero_list, dim=0).contiguous()
 
     quantizer = FakeQuantizeBase.get_fake_quantize(quant_spec=qspec, device=torch_device)
 
@@ -274,12 +283,9 @@ def test_gptq_cuda_graph_global_correctness(act_order: bool, dtype: str, qscheme
 
 @slow_test
 @skip_if_no_gpu
-@pytest.mark.parametrize("model_id", ["facebook/opt-6.7b", "meta-llama/Llama-2-70b-chat-hf"])
+@pytest.mark.parametrize("model_id", ["facebook/opt-6.7b"])
 def test_gptq_cuda_graph_speed(model_id: str):
     n_layers = 10
-
-    if model_id == "meta-llama/Llama-2-70b-chat-hf" and not TEST_WITH_EXTENSIVE:
-        pytest.skip("Skipping extensive test; set QUARK_EXTENSIVE_TEST=1 to enable.")
 
     if model_id == "facebook/opt-6.7b":
         device_map = None

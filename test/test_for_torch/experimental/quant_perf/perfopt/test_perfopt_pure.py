@@ -85,9 +85,8 @@ def test_find_comparable_traces_uses_same_trace_kind_on_both_sides(tmp_path):
     quant_raw = quant_dir / "dp0_rank0.quant.pt.trace.json.gz"
     baseline_raw = baseline_dir / "dp0_rank0.baseline.pt.trace.json.gz"
     baseline_decode = baseline_dir / "decode_only_steady_state_rank0.baseline.json.gz"
-    quant_raw.touch()
-    baseline_raw.touch()
-    baseline_decode.touch()
+    for path in (quant_raw, baseline_raw, baseline_decode):
+        _write_kernel_trace(path, [])
 
     quant_trace, baseline_trace, trace_kind = find_comparable_traces(quant_dir, baseline_dir)
 
@@ -99,10 +98,24 @@ def test_find_comparable_traces_uses_same_trace_kind_on_both_sides(tmp_path):
 def test_existing_trace_selection_ignores_async_frontend(tmp_path):
     frontend = tmp_path / "host_123.async_llm.1.pt.trace.json.gz"
     engine = tmp_path / "dp0_pp0_tp0_dcp0_ep0_rank0.2.pt.trace.json.gz"
-    frontend.touch()
-    engine.touch()
+    _write_kernel_trace(frontend, [])
+    _write_kernel_trace(engine, [])
 
     assert find_best_existing_trace(tmp_path) == engine
+
+
+def test_trace_selection_ignores_empty_steady_state_outputs(tmp_path):
+    roots = [tmp_path / "quant", tmp_path / "baseline"]
+    raw_traces = []
+    for root in roots:
+        root.mkdir()
+        raw = root / "worker_rank0.pt.trace.json.gz"
+        _write_kernel_trace(raw, [{"cat": "kernel", "name": "gemm", "dur": 1}])
+        for kind in ("decode_only", "mixed"):
+            (root / f"{kind}_steady_state_rank0.json.gz").touch()
+        assert find_best_existing_trace(root) == raw
+        raw_traces.append(raw)
+    assert find_comparable_traces(*roots) == (*raw_traces, "raw")
 
 
 def test_comparable_trace_selection_rejects_frontend_only_side(tmp_path):

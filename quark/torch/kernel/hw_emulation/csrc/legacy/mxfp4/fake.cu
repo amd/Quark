@@ -14,7 +14,15 @@ constexpr int kBlockSizeSmall = 64;
 // in-place variant).
 void launch_qdq_mxfp4(torch::Tensor a, int group_size, void* out_ptr) {
   at::DeviceGuard device_guard(a.device());
+  TORCH_CHECK(
+    group_size == MXFP4_GROUP_SIZE, "Expected group_size=32 in qdq_mxfp4!"
+  );
+  TORCH_CHECK(a.is_contiguous(), "Expected qdq_mxfp4 input to be contiguous!");
+
   int numel = a.numel();
+  if (numel == 0) {
+    return;
+  }
   int block_size;
 
   if (numel % kBlockSizeLarge == 0) {
@@ -28,11 +36,6 @@ void launch_qdq_mxfp4(torch::Tensor a, int group_size, void* out_ptr) {
       "it is not!"
     );
   }
-
-  TORCH_CHECK(
-    group_size == MXFP4_GROUP_SIZE, "Expected group_size=32 in qdq_mxfp4!"
-  );
-  TORCH_CHECK(a.is_contiguous(), "Expected qdq_mxfp4 input to be contiguous!");
 
   dim3 dimGrid(numel / block_size, 1, 1);
   dim3 dimBlock(block_size, 1, 1);  // < 1024: we are good!

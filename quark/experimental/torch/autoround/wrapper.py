@@ -19,6 +19,7 @@ import torch.nn.functional as F
 from quark.experimental.torch.autoround.mxfp_quant import mxfp4_fake_quantize, mxfp4_scale, round_ste
 from quark.torch.kernel.hw_emulation.hw_emulation_interface import fake_quantize_per_channel_affine
 from quark.torch.quantization.config.type import Dtype
+from quark.torch.quantization.utils import clamp_inclusive_grad
 
 
 def attach_int4_fakequant(linear: nn.Module, group_size: int, bits: int = 4) -> nn.Module:
@@ -58,7 +59,7 @@ def attach_int4_fakequant(linear: nn.Module, group_size: int, bits: int = 4) -> 
         wg = w.reshape(out_f, ng, self.ar_group_size)
         s = self.ar_scale
         zp = self.ar_zp
-        w_int = torch.clamp(round_ste(wg / s + zp), 0, self.ar_qmax)
+        w_int = clamp_inclusive_grad(round_ste(wg / s + zp), 0, self.ar_qmax)
         w_deq = (w_int - zp) * s
         w_deq = w_deq.reshape(out_f, in_f)
         return F.linear(x, w_deq, self.bias)
@@ -258,6 +259,7 @@ class WrapperLinearInt(_WrapperLinearBase):
             group_size = self.group_size
             quant_min, quant_max = self.quant_min, self.quant_max
             scale, zero_point = self._recompute_scale_zp()
+            kernel_zero_point_dtype = torch.int32
         else:
             # Production processor path: prefer the layer's own Quark weight quantizer
             # (a ScaledFakeQuantize, populated by calibration) over the test-only ar_* buffers.
@@ -267,12 +269,14 @@ class WrapperLinearInt(_WrapperLinearBase):
             if weight_quantizer is not None:
                 scale = weight_quantizer.scale
                 zero_point = weight_quantizer.zero_point
+                kernel_zero_point_dtype = zero_point.dtype
                 quant_min = weight_quantizer.quant_min
                 quant_max = weight_quantizer.quant_max
                 group_size = weight_quantizer.group_size
             else:
                 scale = self.linear.ar_scale
                 zero_point = self.linear.ar_zp
+                kernel_zero_point_dtype = torch.int32
                 quant_min = 0
                 quant_max = self.linear.ar_qmax
                 group_size = self.linear.ar_group_size
@@ -294,19 +298,33 @@ class WrapperLinearInt(_WrapperLinearBase):
         # Forward: Quark's real kernel directly, so it can't drift from deployment. V is
         # injected by shifting the input by V*scale: round((w + V*scale)*inv_scale) ==
         # round(w*inv_scale + V), a no-op at V=0.
+        # The kernel adds a floating zero point before rounding and an integer one after. The tuned and test-only
+        # zero points are integer-valued but stored as float, and AutoRound (like the smooth path below) rounds
+        # first, so they are passed as int32. The quantizer's own zero point keeps its dtype, as in deployment.
         with torch.no_grad():
             shifted = (wg + vg.detach() * scale_flat.unsqueeze(-1)).detach().contiguous()
             w_deq_exact = fake_quantize_per_channel_affine(
-                shifted, scale_flat, zero_point_flat, axis=0, quant_min=quant_min, quant_max=quant_max
+                shifted,
+                scale_flat,
+                zero_point_flat.to(kernel_zero_point_dtype),
+                axis=0,
+                quant_min=quant_min,
+                quant_max=quant_max,
             )
 
         # Backward: round_ste's gradient is already exact here (a single round()), unlike
         # MXFP4's multi-step grid snap, which needs a derived surrogate (mxfp_quant._mxfp4_grid_smooth).
-        w_int_smooth = round_ste(wg * (1.0 / scale_flat.unsqueeze(-1)) + vg)
-        w_int_smooth = torch.clamp(w_int_smooth + zero_point_flat.unsqueeze(-1), quant_min, quant_max)
+        # The surrogate rounds in the same order as the forward kernel, so that its clamp mask agrees with it.
+        zero_point_col = zero_point_flat.unsqueeze(-1)
+        w_scaled = wg * (1.0 / scale_flat.unsqueeze(-1)) + vg
+        if kernel_zero_point_dtype.is_floating_point:
+            w_int_smooth = clamp_inclusive_grad(round_ste(w_scaled + zero_point_col), quant_min, quant_max)
+        else:
+            w_int_smooth = clamp_inclusive_grad(round_ste(w_scaled) + zero_point_col, quant_min, quant_max)
         w_deq_smooth = (w_int_smooth - zero_point_flat.unsqueeze(-1)) * scale_flat.unsqueeze(-1)
 
-        w_deq = (w_deq_exact - w_deq_smooth).detach() + w_deq_smooth
+        # Equal to `w_deq_exact` bit for bit (`a - a.detach()` is exactly zero), with the gradient of `w_deq_smooth`.
+        w_deq = w_deq_exact + (w_deq_smooth - w_deq_smooth.detach())
         return w_deq.reshape(out_features, in_features)
 
 

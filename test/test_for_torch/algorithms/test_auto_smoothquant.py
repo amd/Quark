@@ -27,6 +27,8 @@ def test_using_accelerate_tracks_hf_hook(monkeypatch: pytest.MonkeyPatch, has_ho
     monkeypatch.setattr(AutoSmoothQuantProcessor, "init_quant", lambda self: ([], {}, []))
     monkeypatch.setattr(auto_smooth_module, "init_device_map", lambda model: {})
     monkeypatch.setattr(auto_smooth_module, "get_num_attn_heads_from_model", lambda model: (8, 8))
+    # __init__ builds the selection plan, which needs a real decoder-layer tree.
+    monkeypatch.setattr(auto_smooth_module, "build_scaling_selection_plan", lambda *args, **kwargs: MagicMock())
 
     model = nn.Module()
     model.device = torch.device("cpu")
@@ -434,6 +436,7 @@ def test_awq_apply_cpu_offload_respects_accelerate(monkeypatch: pytest.MonkeyPat
     processor = object.__new__(AwqProcessor)
     processor.model = MagicMock()
     processor.modules = [layer]
+    processor.inps = [torch.zeros(1, 1, dtype=torch.float32)]
     # Non-CPU so the layer's own placement stays distinguishable from an offload.
     processor.device_map = {"layers.0": "cuda:0"}
     processor.model_decoder_layers = "layers"

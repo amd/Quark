@@ -1,34 +1,31 @@
 ---
 name: quark-torch-quant-perf
 description: >
-  Run, resume, monitor, diagnose, and report Quark Quant-Perf workflows for
-  PyTorch and HuggingFace transformers models. Use whenever the user asks for
-  mixed-precision search, Quark MXFP4/FP8/PTPC-FP8 quantization with accuracy
-  and performance validation, vLLM throughput, TraceLens bottleneck analysis,
-  GEAK kernel optimization, PerfOpt retries, workspace source discovery, or a
-  natural-language request that must become a quark-quant-perf command. Not for
-  ONNX models.
-layer: l2-workflows
-backend: torch
-primary_artifact: session_report.md
-source_knowledge:
-  - quark/experimental/torch/quant_perf/README.md
-  - quark/experimental/torch/quant_perf/cli.py
-  - quark/experimental/torch/quant_perf/orchestration/orchestrator.py
-  - quark/experimental/torch/quant_perf/quantize/search.py
-  - quark/experimental/torch/quant_perf/reporting/service.py
-  - quark/experimental/torch/quant_perf/workspace/sources.py
+  Runs managed Quant-Perf sessions for PyTorch and HuggingFace models, with
+  configuration search, baseline-versus-quantized accuracy acceptance,
+  throughput measurement, performance optimization, and persistent execution
+  records. Covers session creation, continuation, status, diagnosis, and final
+  reports, including fixed-recipe checkpoint export within a requested managed
+  session. Preserves requested calibration, precision, GPU allocation, and
+  framework or kernel source policy. Not for ONNX models.
 ---
 
 # Quark Torch Quant-Perf
 
 ## Purpose
 
-Translate a user's PyTorch or HuggingFace quantization request into the current
-`quark-quant-perf` CLI, run or resume its managed Orchestrator, monitor the
-session to a terminal state, and report the generated artifacts. Preserve the
-user's accuracy, workload, source, and explicit performance requirements
-throughout.
+Manage a PyTorch or HuggingFace quantization session through the current
+`quark-quant-perf` CLI and its Orchestrator. A session binds the source request,
+configuration, attempts, live progress, accepted results, and terminal reports.
+Its stages cover configuration search, baseline comparisons, accuracy
+acceptance, and performance work within the requested scope. Preserve the
+user's accuracy, workload, source, and performance requirements throughout.
+
+For a managed export session that ends at checkpoint export, use a fixed
+`--quant-strategy` with `--quantize-only`. This runs PTQ and artifact
+validation followed by FINAL, without an inference runtime or accuracy/performance
+evaluation. Ordinary requests keep the pipeline below, including the accuracy gate
+when performance is `off`.
 
 Use the managed pipeline:
 
@@ -39,7 +36,8 @@ input and runtime validation
 → real quantized accuracy gate
 → [measure or optimize] baseline and quantized throughput
 → [optimize, when the target is missed] conditional TraceLens / vendor tuning /
-  GEAK → candidate validation and retention
+  GEAK → shared candidate verification and retention → optional small-kernel fusion
+  authoring/local checks → shared verification with matched kernel-count and measured non-regression validation
 → FINAL reports
 ```
 
@@ -53,6 +51,8 @@ Do not replace a stage with a custom evaluation, benchmark, or proxy metric.
 ## Inputs
 
 - Model path or HuggingFace model ID.
+- Requested session lifecycle, configuration search, baseline comparison, or
+  measured accuracy/performance acceptance.
 - Accuracy-gap requirement and optional performance intent.
 - GPU type, GPU index, TP, ISL, OSL, and concurrency when specified.
 - Fixed quantization intent, or a mixed-precision search space.
@@ -61,6 +61,7 @@ Do not replace a stage with a custom evaluation, benchmark, or proxy metric.
   PTQ; `QUARK_ROOT` may select one explicitly.
 - Existing session directory when resuming.
 - Optional TraceLens architecture JSON and backend overrides.
+- Fusion instructions packaged with Quant-Perf and loaded by its runtime, with an optional complete directory override (`--fusion-skill-dir`).
 
 Only `--model` is required by the CLI. Preserve CLI defaults for omitted
 options rather than inventing values.
@@ -83,6 +84,8 @@ The managed FINAL stage produces:
 ```text
 <session>/reports/final.json
 <session>/reports/final.md
+<session>/reports/llm_usage.json
+<session>/reports/llm_usage.md
 <session>/session_breakdown.json
 <session>/session_report.md
 ```
@@ -90,6 +93,8 @@ The managed FINAL stage produces:
 Treat `session_breakdown.json` as the complete structured fact source and
 `session_report.md` as the detailed human-readable result. A terminal failure
 may still have complete reports and useful quantized artifacts.
+The LLM usage artifacts provide token/cost details from the same saved accounting
+snapshot; session/final Markdown reports contain a compact summary and detail links.
 
 ## Interaction Flow
 
@@ -107,11 +112,58 @@ may still have complete reports and useful quantized artifacts.
      search space.
    - If the user does not request throughput or performance optimization,
      leave performance at the default `off`.
+   - Precision choices, GPU allocation, and a model output directory are task
+     parameters; they do not add session management, search, evaluation, or
+     optimization to the requested deliverables.
    - Inspect existing session state before creating a duplicate run.
 
 2. **Route**
+   - Fusion is disabled by default; use `--kernel-fusion` when the user requests it.
+     When enabled, it runs after PTQ/search or input-checkpoint selection, accuracy and large-kernel
+     retention/reconciliation when the optimization target is missed. Eligible
+     mechanisms include shared input quantization and compatible sibling GEMMs;
+     unmeasured shape/tiling concerns cannot prove rejection. Managed scope is
+     single-node vLLM TP>=1, PP=1, DP=1, with tracked Python dispatch changes
+     using existing device primitives. Other scopes keep existing optimization.
+   - Use `--no-kernel-fusion` to disable it explicitly. On resume, omit both fusion
+     policy flags to preserve the saved setting. To add fusion after PerfOpt already
+     finished, use `--retry-perfopt --kernel-fusion` (reruns large-kernel optimization
+     too); `--kernel-fusion` alone does not reopen a finished stage. `--fusion-skill-dir` or
+     `QUARK_QUANT_PERF_FUSION_SKILL_DIR` overrides the packaged instructions; a
+     missing override directory is an input failure.
+     `--fusion-context-dir PREVIOUS_FUSION_DIR` imports historical
+     proposals/ledgers/failure diagnostics only; new acceptance runs fresh.
+   - The parent owns runtime execution and verifies a frozen candidate: complete
+     numerical/state/fallback/production-graph correctness, full accuracy within
+     `--fusion-max-absolute-accuracy-drop` (default 0.005), exact per-rank count
+     reductions, and fresh stable ABBA multiplier >=1.0. A/A stability has its
+     own tolerance. Repeat-arm drift must be <=1.5% and adjacent directions must
+     agree; inconclusive controls remain pending. Later retained candidates also
+     require cumulative ABBA against the initial B0. Global target misses remain
+     visible; local wins cannot substitute for target verification.
+   - `--fusion-max-candidates` counts mechanisms; repairs keep the same attempt.
+     `--fusion-max-repair-rounds` (default 5) bounds repairs, while
+     `--fusion-max-delivery-retries` (default 2) bounds SDK continuations within a
+     phase. `--fusion-max-turns 0` removes turn/background-wait limits without
+     relaxing gates. Valid failed comparisons require changed implementation;
+     unchanged failures cannot be resampled or their frozen contracts relaxed.
+   - Inspect `<session>/fusion/` for pinned instructions, plans, ledgers, native
+     receipts, revisions and verification. Pending attempts retain identity,
+     source bindings and consumed budgets. Follow
+     [session lifecycle](references/session-lifecycle.md) for ownership, failure
+     diagnosis and continuation after saved large-kernel retention.
+   - For an already exported vLLM or Atom checkpoint, use `--skip-quantization --model PATH`
+     with `--framework vllm` or `--framework atom` and optimize against that checkpoint as
+     the 1.0x input baseline. Exported-checkpoint framework repair remains unsupported.
+     vLLM fusion follows the managed accuracy, throughput and large-kernel stages.
    - Omit `--quant-strategy` for mixed-precision search.
    - Use `--quant-strategy "<normalized intent>"` for one fixed PTQ recipe.
+   - Add `--quantize-only` when a managed session's requested stages end at
+     model export and artifact validation.
+     Omit search, inference, accuracy, and performance options for this scope;
+     retain model, calibration, exclusions, GPU, and session choices.
+   - Report unrequested checks as `not_requested`; artifact validity does not
+     establish accuracy. Changing a saved PTQ recipe or scope requires a new session.
    - For fixed PTQ, use the automatically discovered Quark checkout when
      available. Set `QUARK_ROOT` only when discovery fails or the user selects
      a specific checkout.
@@ -132,22 +184,19 @@ may still have complete reports and useful quantized artifacts.
      PerfOpt source modification remains specific to `optimize`.
 
 3. **Plan**
-   - Maintain the native task plan for every multi-stage run. Use
-     `update_plan` in Codex and `TaskCreate` / `TaskUpdate` in Claude Code.
-   - Before launch, show every applicable top-level task derived from the
-     resolved run intent. Always include validation, baseline health,
-     quantization or search, the real accuracy gate, and FINAL reporting. Add
-     throughput for `measure` or `optimize`, and add the PerfOpt decision plus
-     conditional bottleneck, optimization, and retention tasks for `optimize`.
-     Do not use one universal task list for every performance mode.
-   - Keep exactly one plan step in progress.
-   - Mark an applicable conditional task as completed with the skip reason when
-     the Orchestrator does not need it. Add candidate, retry, repair, and kernel
-     subtasks dynamically when command output, `state.json`, `progress.json`,
-     or an artifact shows that they exist.
-   - On resume or context compaction, reconstruct the complete run-specific
-     plan from the persisted run specification and current session evidence
-     rather than conversation memory.
+   - Maintain a conversation panel using [progress display](references/progress-display.md)
+     for layout, status labels, and metrics. Also use native task tools when
+     available; do not depend on CLI task output or open a separate terminal
+     just for the display.
+   - Derive the complete task list from the requested work and actual session.
+     Group or split tasks as needed; include only applicable work, and mark
+     conditional work skipped with a reason when it becomes unnecessary.
+   - Before launch, show the panel and exact shell-quoted command. An explicit
+     request to execute that workflow authorizes launch; planning-only requests
+     stop after the command is shown.
+   - After resume or context compaction, reconstruct the panel from the saved
+     specification, session evidence, and process handle. Continue monitoring
+     an active session without launching a competing run.
 
 4. **Execute**
    - Launch through `quark-quant-perf`; do not call internal stage functions as
@@ -159,26 +208,28 @@ may still have complete reports and useful quantized artifacts.
      approval unless immediate system safety or data loss is at risk.
 
 5. **Monitor and summarize**
-   - Poll process output while the run is active. When no new output arrives,
-     inspect `state.json` and `progress.json` about every 30 seconds. Do not
-     redraw an unchanged plan, but always refresh it before a status response
-     or wait.
-   - Use `progress.json` for the current `stage` and `stage_detail`, and use
-     `state.json` for completed, failed, resumed, and terminal facts.
-   - During mixed-precision search, show the persisted
-     `total_configs_evaluated` / `total_configs_available` counts. Also account
-     for `candidate_cursor`, `candidate_queue`, `partial_timeout`, and
-     `termination_reason` when describing export fallback or a salvaged search.
-   - Keep all applicable top-level tasks visible throughout the run. Enrich the
-     active task and add retry, repair, candidate, and kernel subtasks when
-     their corresponding attempts, measurements, journeys, or artifacts appear.
-   - Use terminal output to enrich the current task, not as the sole evidence
-     for completion.
-   - Distinguish search accuracy from the authoritative real accuracy gate.
-   - Distinguish local kernel speedup from final retained end-to-end gain.
-   - Continue through FINAL even when accuracy or performance targets fail.
-   - Report the terminal status, selected quantization, accuracy, throughput,
-     retained patches, rejected attempts, and artifact paths.
+   - Poll the managed process and read `state.json` and `progress.json` about
+     every 30 seconds while it is active, including when logs are quiet.
+     Refresh the evidence before a status response, wait, or yield.
+   - Update the conversation panel when current work, candidates, attempts,
+     repair phases, or measured results change. Keep unchanged updates brief;
+     show the current panel when the user asks for status or context is restored.
+     Refresh the accompanying usage table's Tokens and Estimated cost columns
+     and session total on every task-list update, following the progress
+     display guide.
+   - Use `progress.json` for live detail and `state.json` for accepted results
+     and lifecycle facts. Discard stale details or warnings when newer session
+     evidence contradicts them. If a file is temporarily unreadable, label the
+     last known status and retry on the next poll without disturbing the run.
+   - During search, use the saved evaluated/available counts and queue/cursor;
+     report timeouts and termination reasons when relevant. Present results
+     using the progress display guide.
+   - Keep failures visible while FINAL runs. Check the workflow outcome and
+     report status separately before declaring completion; include relevant
+     results, retained changes, and artifact paths in the final summary.
+   - Maintain the display through existing read-only status information and
+     agent task tools. Do not modify source code, rewrite session artifacts,
+     or send input to the running process merely to display progress.
 
 ## Command Rules
 
@@ -248,6 +299,28 @@ evidence still match the current runtime fingerprint.
 
 ## Recovery
 
+- New sessions default to Day 0 support disabled. Use `--day0-support` only
+  when the user requests new-model compatibility exploration. It controls
+  extra implementations, released runtime versions, managed repair and
+  compatibility-driven file2file fallback. `--day0-support` includes baseline
+  repair; `--fix-base-framework` enables it separately for ordinary runs.
+- Ordinary managed repair may restore author-declared missing dependencies in
+  an isolated environment without Day 0. Automated model repair must never
+  modify Quark source or checkpoint weights. Accepted dependency environments
+  and framework/kernel patches must be used by the real workers.
+- Day 0 version exploration is bidirectional and not capped by the reference
+  stack. vLLM's Quark and Transformers pins are advisory for these isolated
+  candidates; actual runtime, accuracy and identity checks determine acceptance.
+- Baseline and quantized accuracy repair use the configured formal sample count.
+  Short generation alone does not accept an accuracy repair.
+- `--no-day0-support` prohibits further automatic support exploration on
+  resume while preserving already accepted runtime facts. Omitted policy
+  flags reuse the saved policy. `--retry-compatibility` does not authorize
+  Day 0 actions or custom model code.
+- A normal explicit or preplanned file2file export remains available with
+  Day 0 disabled. An independent unscored fallback is a partial artifact,
+  never a completed accuracy/performance workflow.
+
 - Reuse the same session when the user asks to continue or resume.
 - Diagnose the failing boundary before changing code or configuration.
 - Use `--recheck-baseline` only to bypass an exact cached baseline failure.
@@ -261,3 +334,15 @@ evidence still match the current runtime fingerprint.
   cached measurements and rerun the required managed gates.
 - Preserve failure logs and candidate evidence even when the candidate source
   change is reverted.
+
+## Provenance
+
+Maintainer drift-check references into the Quark source tree. These are **not** runtime
+dependencies of this skill:
+
+- `quark/experimental/torch/quant_perf/README.md`
+- `quark/experimental/torch/quant_perf/cli.py`
+- `quark/experimental/torch/quant_perf/orchestration/orchestrator.py`
+- `quark/experimental/torch/quant_perf/quantize/search.py`
+- `quark/experimental/torch/quant_perf/reporting/service.py`
+- `quark/experimental/torch/quant_perf/workspace/sources.py`

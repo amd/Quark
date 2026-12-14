@@ -29,7 +29,17 @@ void launch_qdq_mxfp4(
   const torch::stable::Tensor& a, int64_t group_size, void* out_ptr
 ) {
   quark::DeviceGuard guard(a);
+  STD_TORCH_CHECK(
+    group_size == MXFP4_GROUP_SIZE, "Expected group_size=32 in qdq_mxfp4!"
+  );
+  STD_TORCH_CHECK(
+    a.is_contiguous(), "Expected qdq_mxfp4 input to be contiguous!"
+  );
+
   int numel = a.numel();
+  if (numel == 0) {
+    return;
+  }
   int block_size;
 
   if (numel % kBlockSizeLarge == 0) {
@@ -43,13 +53,6 @@ void launch_qdq_mxfp4(
       "it is not!"
     );
   }
-
-  STD_TORCH_CHECK(
-    group_size == MXFP4_GROUP_SIZE, "Expected group_size=32 in qdq_mxfp4!"
-  );
-  STD_TORCH_CHECK(
-    a.is_contiguous(), "Expected qdq_mxfp4 input to be contiguous!"
-  );
 
   dim3 dimGrid(numel / block_size, 1, 1);
   dim3 dimBlock(block_size, 1, 1);  // < 1024: we are good!

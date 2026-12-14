@@ -4,7 +4,7 @@
 """
 Full-weight QAD (no LoRA): student weights stay in BF16/FP16 but every forward
 uses GPTQ-style grouped 2-bit fake-quant on linear weights (STE). Teacher is
-frozen BF16; loss = KD (KL/JSD) + CE like QADTrainer.
+frozen BF16; loss = KD (KL/JSD) + CE, trained with ``quark.torch.training.QADTrainer``.
 
 Memory: loads *both* student and teacher — plan for ~2× model weights in VRAM
 plus optimizer states on all student parameters. Use multi-GPU (device_map),
@@ -14,19 +14,18 @@ DeepSpeed (pass a json via HF TrainingArguments).
 Speed: pass ``--attn_implementation sdpa`` (default) for faster attention; use
 ``--gradient_checkpointing`` only if you hit OOM.
 
-Dataset: uses TaskMixDataset / WikiText from
-``quark.torch.algorithm.qad_trainer.datasets`` (task_include, SlimPajama caps,
-teacher reasoning traces, etc.).
+Dataset: ``MixtureDataset.for_distillation`` / WikiText from ``quark.torch.datasets``
+(task_include, SlimPajama caps, teacher reasoning traces, etc.).
 """
 
 from __future__ import annotations
 
 import argparse
-import inspect
 import math
 import os
 
 import torch
+from host_memory import host_rss_gb, pin_glibc_mmap_threshold, release_host_memory
 from qad_weight_fakequant import (
     Linear2BitGroupSTE,
     bake_experts_2bit_ste,
@@ -35,21 +34,29 @@ from qad_weight_fakequant import (
     strip_group_2bit_ste_to_linear,
 )
 from torch.utils.data import DataLoader
-from transformers import Trainer, TrainingArguments
+from transformers import TrainingArguments
 from transformers.trainer_callback import TrainerCallback, TrainerControl, TrainerState
 
 from quark.common.utils.log import ScreenLogger
 from quark.torch.algorithm.blockwise_tuning.blockwise_utils import block_forward
-from quark.torch.algorithm.qad_trainer import QADTrainer
 from quark.torch.algorithm.utils.prepare import (
     get_model_layers,
     init_blockwise_algo,
     init_device_map,
 )
 from quark.torch.algorithm.utils.utils import clear_memory
+from quark.torch.training import AttentionLoss, HiddenStateLoss, KDLoss, OnPolicyLoss, QADTrainer, SumLoss
 from quark.torch.utils.llm.model_preparation import get_model
 
 logger = ScreenLogger(__name__)
+
+
+def _log_host_rss(where: str) -> None:
+    rss_gb = host_rss_gb()
+    if rss_gb is None:
+        logger.info(f"[QAD-2bit] Host RSS {where}: unavailable")
+        return
+    logger.info(f"[QAD-2bit] Host RSS {where}: {rss_gb:.1f} GB")
 
 
 class _PPLEvalCallback(TrainerCallback):
@@ -237,6 +244,12 @@ def run_block_ap_warmup(
         f"quant_lr={args.block_ap_quant_lr}, samples={args.block_ap_samples}, "
         f"seq_len={args.block_ap_seq_len}"
     )
+    # Before the first ~20 MiB activation is freed. See host_memory.py.
+    if not pin_glibc_mmap_threshold():
+        logger.warning(
+            "[Block-AP] Could not pin the glibc mmap threshold; "
+            "activation caches may stay resident after they are freed"
+        )
 
     # -- Collect calibration data as a simple DataLoader of input_ids tensors --
     logger.info("[Block-AP] Loading calibration data from SlimPajama...")
@@ -267,6 +280,7 @@ def run_block_ap_warmup(
     decoder_layers_path = args.block_ap_decoder_layers
     logger.info(f"[Block-AP] Capturing block inputs via {decoder_layers_path}...")
     modules, module_kwargs, inps = init_blockwise_algo(student, decoder_layers_path, cal_loader)
+    del cal_ids, cal_loader
     modules_fp = get_model_layers(teacher, decoder_layers_path)
     device_map = init_device_map(student)
 
@@ -277,6 +291,8 @@ def run_block_ap_warmup(
     # -- Block-wise loop (same structure as BlockwiseTuningProcessor.apply) --
     cache_on_gpu = False
     layer_inputs = [inp.detach().requires_grad_(False) for inp in inps]
+    # detach() shares storage with ``inps``; drop the list so block 0's cache can be freed.
+    del inps
     layer_outputs: list[torch.Tensor] = []
     fp_layer_inputs = list(layer_inputs)
     fp_layer_outputs: list[torch.Tensor] = []
@@ -349,10 +365,13 @@ def run_block_ap_warmup(
     student.config.use_cache = fwd_use_cache
     teacher.config.use_cache = fwd_use_cache
     student.train()
+    del modules, module_kwargs, modules_fp, device_map
+    del layer_inputs, layer_outputs, fp_layer_inputs, fp_layer_outputs
+    release_host_memory()
+    _log_host_rss("after Block-AP release")
     logger.info("[Block-AP] Block-wise warmup complete")
 
 
-# Datasets (general-LM + task-mix) live in the quark qad_trainer library.
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer  # noqa: E402
 
 
@@ -380,11 +399,61 @@ def _load_student_ignore_quant(ckpt_path: str, args: argparse.Namespace) -> torc
     )
 
 
-from quark.torch.algorithm.qad_trainer.datasets import (  # noqa: E402
-    PileLMDataset,
-    TaskMixDataset,
-    WikiTextLMDataset,
+from quark.torch.datasets import (  # noqa: E402
+    MixtureDataset,
+    PackedDataset,
+    Pile,
+    SlimPajama,
+    Task,
+    TextSource,
+    WikiText,
+    tasks,
 )
+
+# Load order of the training tasks. A seeded mix depends on it: reordering changes which samples a fixed seed
+# produces (and the golden losses in
+# tools/ci/golden/llm_qad_losses.csv). Selected tasks missing from this list load last, in registration order.
+TASK_ORDER = [
+    "arc",
+    "hellaswag",
+    "winogrande",
+    "boolq",
+    "openbookqa",
+    "sciq",
+    "commonsenseqa",
+    "piqa",
+    "siqa",
+    "race",
+    "swag",
+    "qasc",
+    "copa",
+    "copa_sg",
+    "mmlu",
+    "triviaqa",
+    "slimpajama",
+    "gsm8k",
+    "gsm8k_short",
+    "rte",
+    "cb",
+    "multirc",
+    "record",
+    "wic",
+    "aqua_rat",
+    "svamp",
+    "metamathqa",
+    "mathinstruct",
+    "orcamath",
+    "openthoughts",
+    "reasoning_jsonl",
+    "gptoss_bf16_traces",
+    "phi4_bf16_traces",
+]
+
+
+def select_tasks(*selection: str) -> list[Task]:
+    """The registered tasks matching ``selection`` (names / tags), in :data:`TASK_ORDER`."""
+    rank = {name: i for i, name in enumerate(TASK_ORDER)}
+    return sorted(tasks.select(*selection), key=lambda t: rank.get(t.name, len(rank)))
 
 
 def parse_args() -> argparse.Namespace:
@@ -468,13 +537,7 @@ def parse_args() -> argparse.Namespace:
         "--logging_steps",
         type=int,
         default=10,
-        help="HF Trainer log interval; also controls QAD loss breakdown print frequency.",
-    )
-    p.add_argument(
-        "--log_loss_breakdown",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Print total / logit_kd / kd_total / ce every ~logging_steps optimizer steps (default: on).",
+        help="HF Trainer log interval.",
     )
     p.add_argument("--save_steps", type=int, default=1000)
     p.add_argument("--kd_temperature", type=float, default=1.2)
@@ -666,6 +729,8 @@ def _collate(batch: list[dict]) -> dict:
 
 def main() -> None:
     args = parse_args()
+    if not pin_glibc_mmap_threshold():
+        logger.warning("[QAD-2bit] Could not pin the glibc mmap threshold; freed host allocations may stay resident")
     os.makedirs(args.output_dir, exist_ok=True)
 
     if torch.cuda.is_available():
@@ -749,7 +814,7 @@ def main() -> None:
     if args.block_ap_resume:
         logger.info(f"[QAD-2bit] Resuming from Block-AP checkpoint: {args.block_ap_resume}")
         del student
-        clear_memory()
+        release_host_memory()
         student = _load_student_ignore_quant(args.block_ap_resume, args)
         replaced = replace_linears_with_group_2bit_ste(
             student,
@@ -782,7 +847,8 @@ def main() -> None:
         # HuggingFace's device_map="auto") with clean fake-quant wrappers.
         del student
         del teacher
-        clear_memory()
+        release_host_memory()
+        _log_host_rss("after Block-AP model unload")
         logger.info(f"[QAD-2bit] Reloading student from Block-AP checkpoint: {block_ap_ckpt}")
         student = _load_student_ignore_quant(block_ap_ckpt, args)
         logger.info(f"[QAD-2bit] Reloading teacher from {args.teacher_model_dir or args.model_dir}")
@@ -817,27 +883,26 @@ def main() -> None:
             student.gradient_checkpointing_enable()
 
     student.train()
-    # QADTrainer expects model.teacher
-    student.teacher = teacher  # type: ignore[attr-defined]
 
     if args.dataset == "taskmix":
-        train_ds = TaskMixDataset(
+        corpora: list[TextSource] = [Pile(max_raw=args.max_raw_pile)]
+        if args.use_slimpajama:
+            corpora.append(SlimPajama(max_raw=args.max_raw_slimpajama))
+        train_ds = MixtureDataset.for_distillation(
             tokenizer,
-            seq_len=args.seq_len,
-            max_samples=args.max_train_samples,
-            pile_ratio=args.pile_ratio,
-            task_include=args.task_include,
-            use_slimpajama=args.use_slimpajama,
-            max_raw_slimpajama=args.max_raw_slimpajama,
+            args.seq_len,
+            tasks=select_tasks(*args.task_include.split(",")),
+            lm_ratio=args.pile_ratio,
+            corpora=corpora,
             max_per_task=args.max_per_task,
-            max_raw_pile=args.max_raw_pile,
+            max_samples=args.max_train_samples,
         )
     elif args.dataset == "pile":
-        train_ds = PileLMDataset(tokenizer, seq_len=args.seq_len, max_samples=args.max_train_samples)
+        train_ds = PackedDataset.from_source(tokenizer, Pile(), args.seq_len, args.max_train_samples)
     else:
-        train_ds = WikiTextLMDataset(tokenizer, split="train", seq_len=args.seq_len, max_samples=args.max_train_samples)
+        train_ds = PackedDataset.from_source(tokenizer, WikiText("train"), args.seq_len, args.max_train_samples)
 
-    eval_ds = WikiTextLMDataset(tokenizer, split="validation", seq_len=args.seq_len, max_samples=args.max_eval_samples)
+    eval_ds = PackedDataset.from_source(tokenizer, WikiText("validation"), args.seq_len, args.max_eval_samples)
 
     dl_workers = args.dataloader_num_workers
     train_kw: dict = dict(
@@ -873,12 +938,6 @@ def main() -> None:
         train_kw.pop("optim", None)
         targs = TrainingArguments(**train_kw)
 
-    # Transformers >= ~4.46 uses ``processing_class``; older versions used ``tokenizer``.
-    _tok_kw: dict = (
-        {"processing_class": tokenizer}
-        if "processing_class" in inspect.signature(Trainer.__init__).parameters
-        else {"tokenizer": tokenizer}
-    )
     callbacks = []
     if args.eval_every > 0:
         callbacks.append(_PPLEvalCallback(eval_ds, _collate, args.eval_every))
@@ -937,34 +996,49 @@ def main() -> None:
         )
         custom_optimizers = (optimizer, None)
 
+    kd_loss = (KDLoss.KL_BATCHMEAN if args.kd_loss_type == "kl" else KDLoss.JSD).build(args.kd_temperature)
+    losses = [(1.0, kd_loss)]
+    if args.kd_mode in ("layer", "attention"):
+        losses.append((1.0, HiddenStateLoss()))
+    if args.kd_mode == "attention":
+        losses.append((1.0, AttentionLoss()))
+    if args.on_policy_kd:
+        gas = args.gradient_accumulation_steps
+        on_policy = OnPolicyLoss(
+            kd_loss,
+            student,
+            teacher,
+            every=args.on_policy_every * gas,
+            alpha=args.on_policy_alpha,
+            ramp_calls=int(0.3 * args.max_steps * gas),
+            prompt_len=args.on_policy_prompt_len,
+            max_gen_len=args.on_policy_max_gen_len,
+            gen_temperature=args.on_policy_temperature,
+            pad_token_id=tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id,
+        )
+        losses.append((1.0, on_policy))
+
     trainer = QADTrainer(
         model=student,
+        teacher_model=teacher,
+        loss_fn=SumLoss(*losses),
+        kd_alpha=args.kd_alpha,
         args=targs,
         train_dataset=train_ds,
         eval_dataset=eval_ds,
         data_collator=_collate,
-        **_tok_kw,
-        temperature=args.kd_temperature,
-        kd_mode=args.kd_mode,
-        kd_loss_type=args.kd_loss_type,
-        kd_alpha=args.kd_alpha,
-        log_loss_breakdown=args.log_loss_breakdown,
-        on_policy_kd=args.on_policy_kd,
-        on_policy_every=args.on_policy_every,
-        on_policy_max_gen_len=args.on_policy_max_gen_len,
-        on_policy_prompt_len=args.on_policy_prompt_len,
-        on_policy_temperature=args.on_policy_temperature,
-        on_policy_alpha=args.on_policy_alpha,
-        kd_tokenizer=tokenizer,
+        processing_class=tokenizer,
         callbacks=callbacks,
         optimizers=custom_optimizers,
     )
+    # Sum, not average, the loss over the gradient accumulation steps, as the v6 recipe was trained and logged: the
+    # README loss table, the CI goldens and the gradient clipping at `max_grad_norm` all assume that scale.
+    trainer.model_accepts_loss_kwargs = True
 
+    release_host_memory()
+    _log_host_rss("before E2E training")
     trainer.train()
     logger.info(f"[QAD-2bit] Saving student to {args.output_dir}")
-    # Teacher was attached as a submodule for QADTrainer; do not serialize it.
-    if hasattr(student, "teacher"):
-        delattr(student, "teacher")
     if args.quantize_moe_experts:
         bake_experts_2bit_ste(student)
         logger.info("[QAD-2bit] Baked MoE expert 2-bit fake-quant into expert weights")

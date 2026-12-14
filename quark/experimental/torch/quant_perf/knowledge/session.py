@@ -36,6 +36,8 @@ class SessionKnowledgeProvider:
                         )
             return out
         if context.domain == "kernel_optimization":
+            if context.optimization_kind == "fusion":
+                return list(context.kernel_context.get("fusion_history") or [])
             return [
                 {
                     "kernel": str(row.get("name") or row.get("kernel_id") or ""),

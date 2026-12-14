@@ -3,8 +3,15 @@
 # SPDX-License-Identifier: MIT
 #
 
+from .imatrix_observer import PerBlockMXWeightedObserver, PerGroupWeightedObserver
+from .learned_qparams_observer import (
+    LearnedAffineObserver,
+    LearnedQParamsObserver,
+    get_learnable_qparams,
+)
 from .lsq_observer import LSQObserver
 from .observer import (
+    GgufObserver,
     ObserverBase,
     PerBlock2DMinMaxObserver,
     PerBlockBFPObserver,
@@ -29,7 +36,11 @@ from .tqt_observer import TQTObserver
 
 __all__ = [
     "LSQObserver",
+    "LearnedAffineObserver",
+    "LearnedQParamsObserver",
+    "get_learnable_qparams",
     "PlaceholderObserver",
+    "GgufObserver",
     "PerChannelMinMaxObserver",
     "PerChannelPowOf2MinMaxObserver",
     "PerChannelPowOf2MinMSEObserver",
@@ -46,6 +57,8 @@ __all__ = [
     "PerBlockMXDiffsObserver",
     "PerBlockBFPObserver",
     "PerGroupMinMaxObserver",
+    "PerGroupWeightedObserver",
+    "PerBlockMXWeightedObserver",
     "UniformScalingObserver",
     "ObserverBase",
     "TQTObserver",
@@ -57,6 +70,7 @@ PER_CHANNEL_OBSERVERS = {
     PerChannelPowOf2MinMaxObserver,
     PerChannelPowOf2MinMSEObserver,
     LSQObserver,
+    LearnedAffineObserver,
 }
 PER_TENSOR_OBSERVERS = {
     PerTensorMinMaxObserver,
@@ -68,6 +82,7 @@ PER_TENSOR_OBSERVERS = {
     PerTensorMSEObserver,
     TQTObserver,
     LSQObserver,
+    LearnedAffineObserver,
 }
 
 PER_GROUP_OBSERVERS = {
@@ -77,6 +92,9 @@ PER_GROUP_OBSERVERS = {
     PerBlockBFPObserver,
     PerBlock2DMinMaxObserver,
     PerGroupMinMaxObserver,
+    LearnedAffineObserver,
+    PerGroupWeightedObserver,
+    PerBlockMXWeightedObserver,
 }
 
 OBSERVER_CLASSES = (
@@ -84,7 +102,7 @@ OBSERVER_CLASSES = (
     | PER_CHANNEL_OBSERVERS
     | PER_TENSOR_OBSERVERS
     | PER_GROUP_OBSERVERS
-    | {UniformScalingObserver, ObserverBase}
+    | {UniformScalingObserver, ObserverBase, LearnedQParamsObserver}
 )
 
 OBSERVER_MAP = {observer_cls.__name__: observer_cls for observer_cls in OBSERVER_CLASSES}

@@ -22,6 +22,7 @@ from quark.torch.quantization.config.type import Dtype, QSchemeType
 from quark.torch.quantization.inverse_quantizer import is_compressed_tensors_module, is_prequantized_linear
 from quark.torch.quantization.nn.modules.quantize_linear import QuantLinear
 from quark.torch.utils import create_pack_method
+from quark.torch.utils.numerics import e8m0_scale_bytes, is_e8m0_scale
 
 if TYPE_CHECKING:
     from quark.torch.export.nn.modules.qparamslinear import QParamsLinear
@@ -127,8 +128,12 @@ class QParamsLinearBuilder(ABC):
             "static quantized per channel or per group is not supported. "
             "Please open an issue."
         )
+        # MX6/MX9 recompute their block exponents on the fly, so no static scale needs to be reloaded.
         assert all(
-            tensor_spec.qscheme == QSchemeType.per_tensor or tensor_spec.is_dynamic for tensor_spec in specs_list
+            tensor_spec.qscheme == QSchemeType.per_tensor
+            or tensor_spec.is_dynamic
+            or tensor_spec.dtype in (Dtype.mx6, Dtype.mx9)
+            for tensor_spec in specs_list
         ), error_message
 
         quantizer = get_real_quantizer(
@@ -363,7 +368,7 @@ class ImportBuilder(QParamsLinearBuilder):
 
             quantized_torch_dtype = spec.dtype.to_torch_packed_dtype()
             pack_method = create_pack_method(
-                qscheme=spec.qscheme.value,  # type: ignore[union-attr]
+                qscheme=spec.qscheme.value if spec.qscheme is not None else None,
                 dtype=spec.dtype.value,
             )
 
@@ -618,7 +623,21 @@ class PreserveBuilder(QParamsLinearBuilder):
         if not hasattr(weight_quantizer, "scale"):
             return
 
-        weight_quantizer.scale.data.copy_(weight_scale)
+        if getattr(getattr(weight_quantizer, "qspec", None), "scale_format", None) == "e8m0":
+            # The on-disk e8m0 layout is the biased exponent bytes (see ``maybe_convert_and_transpose_scale``);
+            # copying them into the float buffer would turn byte 115 into the value 115.0.
+            if not is_e8m0_scale(weight_scale):
+                raise ValueError(f"An e8m0 weight config needs UE8M0 scale bytes, got {weight_scale.dtype}.")
+            scale_bytes = e8m0_scale_bytes(weight_scale)
+            if tuple(scale_bytes.shape) != tuple(weight_quantizer.scale.shape):
+                raise ValueError(
+                    f"E8M0 scale shape {tuple(scale_bytes.shape)} does not match {tuple(weight_quantizer.scale.shape)}."
+                )
+            weight_quantizer.scale = scale_bytes.to(weight_quantizer.scale.device).contiguous()
+        else:
+            if is_e8m0_scale(weight_scale):
+                raise ValueError("UE8M0 scale bytes need a weight config with scale_format='e8m0'.")
+            weight_quantizer.scale.data.copy_(weight_scale)
         if weight_zero_point is not None and hasattr(weight_quantizer, "zero_point"):
             weight_quantizer.zero_point.data.copy_(weight_zero_point)
 

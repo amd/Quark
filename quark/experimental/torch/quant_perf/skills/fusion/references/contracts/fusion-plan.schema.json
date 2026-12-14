@@ -1,0 +1,514 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "fusion-plan",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "framework",
+    "baseline",
+    "production_scope",
+    "quality_policy",
+    "candidate",
+    "contract",
+    "implementation",
+    "memory_tradeoff",
+    "ablation_plan",
+    "validation"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "enum": [
+        2,
+        3
+      ]
+    },
+    "experiment_contract": {
+      "$ref": "#/$defs/nonempty_string"
+    },
+    "validation_state": {
+      "$ref": "#/$defs/nonempty_string"
+    },
+    "framework": {
+      "type": "string",
+      "enum": [
+        "vllm",
+        "sglang",
+        "other"
+      ]
+    },
+    "baseline": {
+      "type": "object",
+      "required": [
+        "commit",
+        "trace",
+        "stage",
+        "workload"
+      ],
+      "properties": {
+        "commit": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "trace": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "stage": {
+          "type": "string",
+          "enum": [
+            "prefill",
+            "extend",
+            "decode",
+            "mixed"
+          ]
+        },
+        "workload": {
+          "type": "object"
+        }
+      }
+    },
+    "production_scope": {
+      "type": "object",
+      "required": [
+        "hardware",
+        "topology",
+        "stages",
+        "shape_ranges",
+        "backend",
+        "execution_modes"
+      ],
+      "properties": {
+        "hardware": {
+          "$ref": "#/$defs/string_list"
+        },
+        "topology": {
+          "type": "object"
+        },
+        "stages": {
+          "$ref": "#/$defs/string_list"
+        },
+        "shape_ranges": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object"
+          }
+        },
+        "backend": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "execution_modes": {
+          "$ref": "#/$defs/string_list"
+        }
+      }
+    },
+    "quality_policy": {
+      "type": "object",
+      "required": [
+        "mode",
+        "numeric_requirement"
+      ],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "lossless",
+            "tolerance-bounded",
+            "quality-tiered"
+          ]
+        },
+        "numeric_requirement": {
+          "$ref": "#/$defs/nonempty_string"
+        }
+      }
+    },
+    "candidate": {
+      "type": "object",
+      "required": [
+        "kernel_sequence",
+        "occurrences",
+        "source_path",
+        "dependency_evidence"
+      ],
+      "properties": {
+        "benefit_kind": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "launch",
+              "traffic",
+              "redundant_compute"
+            ]
+          }
+        },
+        "kernel_sequence": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "type": "string"
+          }
+        },
+        "occurrences": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "source_path": {
+          "$ref": "#/$defs/string_list"
+        },
+        "dependency_evidence": {
+          "$ref": "#/$defs/nonempty_string"
+        }
+      }
+    },
+    "memory_tradeoff": {
+      "type": "object",
+      "required": [
+        "extra_persistent_bytes",
+        "extra_peak_bytes",
+        "fallback_layout_retained"
+      ],
+      "properties": {
+        "extra_persistent_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "extra_peak_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fallback_layout_retained": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": "string"
+        }
+      }
+    },
+    "ablation_plan": {
+      "type": "array",
+      "minItems": 2,
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "enabled_changes",
+          "expected_kernel_transition"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/$defs/nonempty_string"
+          },
+          "enabled_changes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "expected_kernel_transition": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    "contract": {
+      "type": "object",
+      "required": [
+        "inputs",
+        "outputs",
+        "side_effects",
+        "strides",
+        "numeric_equivalence"
+      ],
+      "properties": {
+        "inputs": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "outputs": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "side_effects": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "strides": {
+          "type": "string"
+        },
+        "numeric_equivalence": {
+          "type": "string"
+        },
+        "quantization": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "value_dtype",
+              "range_bound",
+              "rounding",
+              "scale_semantics",
+              "consumer",
+              "side_outputs",
+              "dispatch_key",
+              "source"
+            ],
+            "properties": {
+              "value_dtype": {
+                "$ref": "#/$defs/nonempty_string"
+              },
+              "range_bound": {
+                "$ref": "#/$defs/nonempty_string"
+              },
+              "rounding": {
+                "$ref": "#/$defs/nonempty_string"
+              },
+              "scale_semantics": {
+                "$ref": "#/$defs/nonempty_string"
+              },
+              "consumer": {
+                "$ref": "#/$defs/nonempty_string"
+              },
+              "side_outputs": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/nonempty_string"
+                },
+                "uniqueItems": true
+              },
+              "dispatch_key": {
+                "$ref": "#/$defs/nonempty_string"
+              },
+              "source": {
+                "$ref": "#/$defs/nonempty_string"
+              },
+              "side_output_comparisons": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "object",
+                  "required": [
+                    "comparison",
+                    "rationale"
+                  ],
+                  "properties": {
+                    "comparison": {
+                      "$ref": "#/$defs/output_comparison"
+                    },
+                    "rationale": {
+                      "$ref": "#/$defs/nonempty_string"
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              },
+              "native_observations": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "baseline_producer",
+                    "candidate_producer",
+                    "consumer",
+                    "quantized_tensor",
+                    "scale_tensor"
+                  ],
+                  "properties": {
+                    "baseline_producer": {
+                      "$ref": "#/$defs/nonempty_string"
+                    },
+                    "candidate_producer": {
+                      "$ref": "#/$defs/nonempty_string"
+                    },
+                    "consumer": {
+                      "$ref": "#/$defs/nonempty_string"
+                    },
+                    "quantized_tensor": {
+                      "$ref": "#/$defs/nonempty_string"
+                    },
+                    "scale_tensor": {
+                      "$ref": "#/$defs/nonempty_string"
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              },
+              "case_exemptions": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "object",
+                  "required": [
+                    "reason",
+                    "source"
+                  ],
+                  "properties": {
+                    "reason": {
+                      "$ref": "#/$defs/nonempty_string"
+                    },
+                    "source": {
+                      "$ref": "#/$defs/nonempty_string"
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "implementation": {
+      "type": "object",
+      "required": [
+        "pattern",
+        "guards",
+        "fallback",
+        "engagement_signal"
+      ],
+      "properties": {
+        "pattern": {
+          "type": "string",
+          "enum": [
+            "existing-kernel-enablement",
+            "compiler-pattern",
+            "producer-epilogue",
+            "consumer-prologue",
+            "parallel-projection-merge",
+            "collective-compound-op",
+            "new-custom-kernel"
+          ]
+        },
+        "guards": {
+          "$ref": "#/$defs/string_list"
+        },
+        "fallback": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "engagement_signal": {
+          "$ref": "#/$defs/nonempty_string"
+        }
+      }
+    },
+    "validation": {
+      "type": "object",
+      "required": [
+        "unit_shapes",
+        "accuracy",
+        "expected_kernel_transition",
+        "benchmark_matrix"
+      ],
+      "properties": {
+        "unit_shapes": {
+          "$ref": "#/$defs/string_list"
+        },
+        "accuracy": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "expected_kernel_transition": {
+          "type": "object"
+        },
+        "benchmark_matrix": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object"
+          }
+        },
+        "negative_control": {
+          "$ref": "#/$defs/nonempty_string"
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "const": 3
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "experiment_contract",
+          "validation_state"
+        ],
+        "properties": {
+          "candidate": {
+            "required": [
+              "benefit_kind"
+            ]
+          },
+          "contract": {
+            "required": [
+              "quantization"
+            ]
+          },
+          "validation": {
+            "required": [
+              "negative_control"
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "output_comparison": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "mode"
+          ],
+          "properties": {
+            "mode": {
+              "const": "bitwise"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "mode",
+            "rtol",
+            "atol"
+          ],
+          "properties": {
+            "mode": {
+              "const": "tolerance"
+            },
+            "rtol": {
+              "type": "number",
+              "minimum": 0
+            },
+            "atol": {
+              "type": "number",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "nonempty_string": {
+      "type": "string",
+      "minLength": 1
+    },
+    "string_list": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

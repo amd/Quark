@@ -6,7 +6,7 @@ Quantization Configuration Serialization and Deserialization
 Quantization Configuration Serialization
 ----------------------------------------
 
-All AMD Quark ONNX's quantization configs like `QConfig`, `QLayerConfig`, `QTensorConfig` and the algorithm configs (`CLEConfig`, `AdaRoundConfig`, ...) can be serialized to dictionaries. The following code is an example of how to serialize quantization configs.
+All AMD Quark ONNX's quantization configs like `QConfig`, `QLayerConfig`, `QTensorConfig` and `AlgoConfig` can be serialized to dictionaries. The following code is an example of how to serialize quantization configs.
 
 .. code-block:: python
 
@@ -25,7 +25,7 @@ All AMD Quark ONNX's quantization configs like `QConfig`, `QLayerConfig`, `QTens
 
    quant_config_dict = quant_config.to_dict()
 
-The serialized dictionary of the above quantization configuration is shown below. The serialization of `QLayerConfig`, `QTensorConfig` and the algorithm configs (`CLEConfig`, `AdaRoundConfig`, ...) follows the same approach.
+The serialized dictionary of the above quantization configuration is shown below. The serialization of `QLayerConfig`, `QTensorConfig` and `AlgoConfig` follows the same approach.
 
 .. code-block:: python
 
@@ -77,7 +77,7 @@ The serialized dictionary of the above quantization configuration is shown below
 Quantization Configuration Deserialization
 ------------------------------------------
 
-Deserialization is the inverse process of serialization. All AMD Quark ONNX's quantization configs like `QConfig`, `QLayerConfig`, `QTensorConfig` and the algorithm configs (`CLEConfig`, `AdaRoundConfig`, ...) can be deserialized from dictionaries. The following code is an example of how to deserialize quantization configs.
+Deserialization is the inverse process of serialization. All AMD Quark ONNX's quantization configs like `QConfig`, `QLayerConfig`, `QTensorConfig` and `AlgoConfig` can be deserialized from dictionaries. The following code is an example of how to deserialize quantization configs.
 
 .. code-block:: python
 

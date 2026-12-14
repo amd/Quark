@@ -4,6 +4,7 @@
 #
 
 from quark.torch.export.api import (
+    align_gguf_fake_quantization,
     export_gguf,
     export_onnx,
     export_safetensors,
@@ -25,6 +26,7 @@ __all__ = [
     "export_safetensors",
     "export_onnx",
     "export_gguf",
+    "align_gguf_fake_quantization",
     "import_model_from_safetensors",
     # Native inference
     "enable_native_inference",

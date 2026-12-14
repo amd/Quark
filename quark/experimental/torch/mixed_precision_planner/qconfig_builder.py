@@ -7,24 +7,24 @@ from __future__ import annotations
 
 import copy
 import glob
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 from torch import nn
 
-from quark.torch.quantization.config.config import QConfig, QLayerConfig
+from quark.torch.quantization.config.config import QConfig, QLayerConfig, QTensorConfig
 from quark.torch.quantization.model_transformation import setup_config_per_layer
+from quark.torch.quantization.utils import MOE_EXPERT_INPUT_QUANTIZER_PATTERN
 from quark.torch.utils.llm.model_preparation import preprocess_for_quantization
 
 from ._serialization import StrictSchema, sha256_json
-from .backend_capability import apply_deployment_constraints
-from .candidates import Candidate
-from .decision_space import DecisionSpace
+from .candidates import Candidate, validate_assignment
+from .decision_space import DecisionSpace, linear_weight_device_type
+from .deployment_backends import apply_deployment_constraints
 from .errors import SchemaValidationError
-from .hardware_capability import get_scheme_config
-from .plan_checks import validate_assignment
-from .quantizable_modules import enumerate_linear_modules
-
-_DTYPE_NAMES = {"torch.float16": "float16", "torch.bfloat16": "bfloat16"}
+from .hardware_capability import get_scheme_config, static_input_spec
+from .quantizable_modules import SOURCE_DTYPE_NAMES, enumerate_linear_modules
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,8 +39,20 @@ class QConfigAudit(StrictSchema):
             raise SchemaValidationError("QConfig audit hashes must be SHA-256 values.")
 
 
-def build_qconfig(decision_space: DecisionSpace, candidate: Candidate) -> QConfig:
-    """Compile an exact module assignment into a Quark QConfig."""
+def build_qconfig(
+    decision_space: DecisionSpace,
+    candidate: Candidate,
+    *,
+    sync_moe_expert_input_amax: bool,
+) -> QConfig:
+    """Compile an exact module assignment into a Quark QConfig.
+
+    ``sync_moe_expert_input_amax`` (``strategy.calibration.sync_moe_expert_input_amax``) gives the routed experts of one MoE layer one static input scale per projection
+    (the max over the calibrated experts), which is what vLLM's FusedMoE deploys. Without it every expert keeps a
+    scale calibrated on only the tokens routed to it; those scales are too small and clip activations, so the HF
+    evaluator overstates the error of static-activation schemes (``fp8``, ``mxfp4_fp8``). Quark only syncs
+    ``<...>.mlp.experts.<i>.<proj>`` input quantizers, so models without routed experts are unchanged.
+    """
     decision_space.validate_integrity()
     validate_assignment(decision_space, candidate)
     assignment = {entry.module_name: entry.scheme for entry in candidate.assignment}
@@ -58,11 +70,41 @@ def build_qconfig(decision_space: DecisionSpace, candidate: Candidate) -> QConfi
         kv_cache_quant_config={},
         kv_cache_group=[],
         shared_scale_groups=[],
+        sync_moe_expert_input_amax=sync_moe_expert_input_amax,
     )
 
 
-def qconfig_semantic_dict(qconfig: QConfig) -> dict[str, object]:
+# Quark's ``QConfig.to_dict`` / ``from_dict`` do not serialize ``sync_moe_expert_input_amax``. The planner adds it to
+# its own ``qconfig.json`` and QConfig hash, written only when set, so a QConfig without it serializes as Quark's does.
+_SYNC_MOE_EXPERT_INPUT_AMAX = "sync_moe_expert_input_amax"
+
+
+def qconfig_to_dict(qconfig: QConfig) -> dict[str, Any]:
+    """``QConfig.to_dict`` plus ``sync_moe_expert_input_amax`` when it is set; what the planner writes to
+    ``qconfig.json``. :func:`qconfig_from_dict` reads it back."""
     value = qconfig.to_dict()
+    if qconfig.sync_moe_expert_input_amax:
+        value[_SYNC_MOE_EXPERT_INPUT_AMAX] = True
+    return value
+
+
+def qconfig_from_dict(value: Mapping[str, Any]) -> QConfig:
+    """The QConfig of a planner ``qconfig.json`` (:func:`qconfig_to_dict`), ``sync_moe_expert_input_amax`` included.
+
+    Raises:
+        SchemaValidationError: when ``sync_moe_expert_input_amax`` is not a boolean.
+    """
+    data = dict(value)
+    sync = data.pop(_SYNC_MOE_EXPERT_INPUT_AMAX, False)
+    if not isinstance(sync, bool):
+        raise SchemaValidationError(f"QConfig {_SYNC_MOE_EXPERT_INPUT_AMAX} must be a boolean, got {sync!r}.")
+    qconfig = QConfig.from_dict(data)
+    qconfig.sync_moe_expert_input_amax = sync
+    return qconfig
+
+
+def qconfig_semantic_dict(qconfig: QConfig) -> dict[str, object]:
+    value = qconfig_to_dict(qconfig)
     excludes = set(value["exclude"])
     value["exclude"] = sorted(
         pattern for pattern in excludes if not (pattern.endswith(".*") and pattern[:-2] in excludes)
@@ -77,11 +119,10 @@ def qconfig_semantic_hash(qconfig: QConfig) -> str:
 def _validate_model_binding(model: nn.Module, decision_space: DecisionSpace) -> dict[str, nn.Module]:
     preprocess_for_quantization(model)
     named_modules = dict(model.named_modules(remove_duplicate=False))
-    parameter_devices = {str(parameter.device) for parameter in model.parameters()}
-    if parameter_devices != {decision_space.payload.device}:
+    device_type = linear_weight_device_type(model)
+    if device_type != decision_space.payload.device_type:
         raise SchemaValidationError(
-            f"Model device placement changed; expected {decision_space.payload.device!r}, "
-            f"got {sorted(parameter_devices)}."
+            f"Model device placement changed; expected {decision_space.payload.device_type!r}, got {device_type!r}."
         )
     inventory = enumerate_linear_modules(
         model,
@@ -104,10 +145,51 @@ def _validate_model_binding(model: nn.Module, decision_space: DecisionSpace) -> 
     for module_info in decision_space.payload.modules:
         module = named_modules[module_info.name]
         assert isinstance(module, nn.Linear)
-        dtype_name = _DTYPE_NAMES.get(str(module.weight.dtype))
+        dtype_name = SOURCE_DTYPE_NAMES.get(module.weight.dtype)
         if tuple(module.weight.shape) != module_info.weight_shape or dtype_name != module_info.source_dtype:
             raise SchemaValidationError(f"Model binding changed for {module_info.name!r}.")
     return named_modules
+
+
+def _routed_experts_with_static_input(
+    decision_space: DecisionSpace, candidate: Candidate
+) -> tuple[tuple[str, str, QTensorConfig], ...]:
+    """Return ``(member, scheme, input spec)`` of every routed expert the candidate gives a static input scale.
+
+    Routed experts are the members of a ``DecisionUnit.routed_experts`` unit (one MoE layer with ``vllm``).
+    """
+    assignment = {entry.module_name: entry.scheme for entry in candidate.assignment}
+    found: list[tuple[str, str, QTensorConfig]] = []
+    for unit in decision_space.payload.decision_units:
+        if not unit.routed_experts:
+            continue
+        for member in unit.members:
+            scheme = assignment[member]
+            if scheme == "native":
+                continue
+            input_spec = static_input_spec(get_scheme_config(decision_space.payload.model_type, scheme))
+            if input_spec is not None:
+                found.append((member, scheme, input_spec))
+    return tuple(found)
+
+
+def _validate_expert_input_sync(decision_space: DecisionSpace, candidate: Candidate) -> None:
+    """Prove that Quark's input-amax sync covers every routed expert with a static input scale.
+
+    Quark syncs only input quantizers named like ``MOE_EXPERT_INPUT_QUANTIZER_PATTERN`` and skips asymmetric
+    ones without an error. Either case would leave per-expert scales that vLLM's FusedMoE does not deploy.
+    """
+    for member, scheme, input_spec in _routed_experts_with_static_input(decision_space, candidate):
+        if MOE_EXPERT_INPUT_QUANTIZER_PATTERN.match(f"{member}._input_quantizer") is None:
+            raise SchemaValidationError(
+                f"Routed expert {member!r} uses static input scheme {scheme!r}, but Quark's MoE input-amax "
+                "sync does not match its name, so its experts would keep separate input scales."
+            )
+        if input_spec.symmetric is False:
+            raise SchemaValidationError(
+                f"Routed expert {member!r} uses asymmetric static input scheme {scheme!r}, which Quark's MoE "
+                "input-amax sync skips."
+            )
 
 
 def audit_qconfig(
@@ -125,6 +207,8 @@ def audit_qconfig(
         raise SchemaValidationError("Mixed-precision QConfig must not use layer-type or KV-cache fallback.")
     if any(glob.has_magic(name) for name in qconfig.layer_quant_config):
         raise SchemaValidationError("Mixed-precision layer_quant_config keys must be exact names.")
+    if qconfig.sync_moe_expert_input_amax:
+        _validate_expert_input_sync(decision_space, candidate)
 
     named_modules = _validate_model_binding(model, decision_space)
     resolved_config = copy.deepcopy(qconfig)
@@ -166,8 +250,10 @@ def compile_qconfig(
     model: nn.Module,
     decision_space: DecisionSpace,
     candidate: Candidate,
+    *,
+    sync_moe_expert_input_amax: bool,
 ) -> tuple[QConfig, QConfigAudit]:
-    qconfig = build_qconfig(decision_space, candidate)
+    qconfig = build_qconfig(decision_space, candidate, sync_moe_expert_input_amax=sync_moe_expert_input_amax)
     return qconfig, audit_qconfig(model, decision_space, candidate, qconfig)
 
 
@@ -176,6 +262,8 @@ __all__ = [
     "audit_qconfig",
     "build_qconfig",
     "compile_qconfig",
+    "qconfig_from_dict",
     "qconfig_semantic_dict",
+    "qconfig_to_dict",
     "qconfig_semantic_hash",
 ]

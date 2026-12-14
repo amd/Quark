@@ -1,0 +1,32 @@
+# lm-eval against an SGLang server quark-eval starts itself, in a container of ${IMAGE}
+# (runtime.kind: docker): the image's own SGLang serves the model from the shared HF cache. SGLang
+# takes no engine.api_key (it reads its key from --api-key only), so the test sets none.
+api_version: quark-eval/v1
+services:
+  main:
+    engine:
+      type: sglang
+      model: "${MODEL}"
+      startup_timeout: 900
+      # A 21 MB model: a sliver of the GPU, no CUDA graph capture, seeded, as lmeval_docker's vLLM.
+      args: ["--mem-fraction-static", "0.05", "--random-seed", "0", "--cuda-graph-backend-decode=disabled", "--cuda-graph-backend-prefill=disabled"]
+    runtime:
+      kind: docker
+      image: "${IMAGE}"
+      env:
+        ${GPU_VAR}: "${GPUS}"   # HIP_ or CUDA_VISIBLE_DEVICES, the machine's
+      # The test adds QUARK_EVAL_E2E_DOCKER_ARGS here as runtime.args (CI's container labels).
+output_dir: ${OUT}
+workloads:
+  - backend: lm-eval
+    service: main
+    tasks: [gsm8k]
+    args:
+      limit: 2
+      model_args:
+        num_concurrent: 1
+        tokenizer_backend: none   # send text, not token ids
+        tokenized_requests: false
+      gen_kwargs:
+        max_gen_toks: 16
+        temperature: 0.0          # greedy, so reruns match

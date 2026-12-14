@@ -16,6 +16,8 @@ from quark.common.utils.testing_utils import torch_device
 from quark.torch.algorithm.awq.awq import AwqProcessor
 from quark.torch.algorithm.awq.scale import apply_scale, scale_ln_fcs
 from quark.torch.algorithm.utils.utils import get_model_type_norm_constant, get_num_attn_heads_from_model
+from quark.torch.quantization import QLayerConfig
+from quark.torch.quantization.nn.modules.quantize_linear import QuantLinear
 from quark.torch.utils.exceptions import LossError
 
 
@@ -52,6 +54,100 @@ def test_apply_scale_for_fc_fc():
     weight_old.mul_(scale.to(model.fc2.weight.device).view(1, -1))
     apply_scale(model, scales_list, num_attention_heads=2, num_key_value_heads=1)
     assert torch.equal(model.fc2.weight.data, weight_old)
+
+
+@pytest.mark.parametrize("block_dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("offloaded", [False, True])
+def test_awq_apply_releases_prequantized_weights_per_block(block_dtype: torch.dtype, offloaded: bool) -> None:
+    """Release updated weights before the next block, using per-layer or fallback input dtypes."""
+    pytest.importorskip("accelerate")
+    from accelerate.hooks import AlignDevicesHook, add_hook_to_module
+
+    blocks = nn.ModuleList()
+    maps = []
+    for _ in range(2):
+        block = nn.Module()
+        block_maps = {}
+        for name in ("captured", "uncaptured", "ordinary"):
+            linear = QuantLinear(4, 2, device=torch.device("cpu"), bias=False, quant_config=QLayerConfig())
+            if name != "ordinary":
+                linear.weight = nn.Parameter(torch.ones(2, 4, dtype=torch.int8), requires_grad=False)
+                inverse = MagicMock()
+                inverse.dequantize.return_value = torch.full((2, 4), 0.5)
+                linear._weight_quantizer_inv = inverse
+            else:
+                linear.weight = nn.Parameter(torch.ones(2, 4), requires_grad=False)
+            if offloaded:
+                weights_map = {"weight": linear.weight.detach().clone()}
+                add_hook_to_module(
+                    linear, AlignDevicesHook(execution_device="cpu", offload=True, weights_map=weights_map)
+                )
+                block_maps[name] = weights_map
+            setattr(block, name, linear)
+        blocks.append(block)
+        maps.append(block_maps)
+
+    processor = object.__new__(AwqProcessor)
+    processor.using_accelerate = offloaded
+    processor.device = torch.device("cpu")
+    processor.modules = blocks
+    processor.model = nn.Module()
+    processor.model.blocks = blocks
+    processor.model.config = MagicMock()
+    processor.model_decoder_layers = "blocks"
+    processor.device_map = {"blocks.0": torch.device("cpu"), "blocks.1": torch.device("cpu")}
+    processor.module_kwargs = {}
+    processor.scaling_layers = []
+    processor.num_attention_heads = processor.num_key_value_heads = 1
+    processor.recover_attn_implementation = "eager"
+    processor.inps = [torch.ones(1, 4, dtype=block_dtype)]
+    captured_dtype = torch.bfloat16 if block_dtype != torch.bfloat16 else torch.float16
+
+    def capture_features(block, named_linears):
+        if block is blocks[1]:
+            assert blocks[0].captured.weight.dtype == captured_dtype
+            assert blocks[0].uncaptured.weight.dtype == block_dtype
+            assert blocks[0].captured._awq_dequantized_from_prequantized is False
+        # Mimic _get_input_feat replacing inputs with the next block's inputs.
+        processor.inps = [torch.ones(1, 4, dtype=torch.float32)]
+        return {"captured": torch.ones(1, 4, dtype=captured_dtype), "ordinary": torch.ones(1, 4)}
+
+    def quantize_weight(weight, linear_layer, get_scale_zp=False):
+        assert get_scale_zp
+        assert weight.dtype == torch.float32  # Release must occur after quantization.
+        result = torch.full_like(weight, 7.123)
+        linear_layer.weight.data = result
+        return result
+
+    processor._get_input_feat = MagicMock(side_effect=capture_features)
+    processor._search_best_clip = MagicMock(return_value=[])
+    processor.pseudo_quantize_tensor = MagicMock(side_effect=quantize_weight)
+    with (
+        patch("quark.torch.algorithm.awq.awq.get_layers_for_scaling", return_value=[]),
+        patch("quark.torch.algorithm.awq.awq.QUARK_SAVE_ACTIVATION_SCALES", False),
+    ):
+        processor.apply()
+
+    assert processor.pseudo_quantize_tensor.call_count == 6
+    for index, block in enumerate(blocks):
+        fallback_dtype = block_dtype if index == 0 else torch.float32
+        for name, expected_dtype in (
+            ("captured", captured_dtype),
+            ("uncaptured", fallback_dtype),
+            ("ordinary", torch.float32),
+        ):
+            linear = getattr(block, name)
+            expected = torch.full((2, 4), 7.123).to(expected_dtype)
+            torch.testing.assert_close(linear.weight, expected)
+            if name != "ordinary":
+                assert linear._awq_dequantized_from_prequantized is False
+                assert linear._weight_quantizer_inv is None
+            else:
+                assert not hasattr(linear, "_awq_dequantized_from_prequantized")
+            if offloaded:
+                torch.testing.assert_close(maps[index][name]["weight"], expected)
+            inputs = torch.ones(1, 4, dtype=expected_dtype)
+            torch.testing.assert_close(linear(inputs), torch.nn.functional.linear(inputs, expected))
 
 
 def test_awq_save_activation_scales():

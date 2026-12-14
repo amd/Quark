@@ -1,0 +1,28 @@
+# The bfcl backend's own environment. quark-eval builds its venv with `uv sync --frozen`
+# from the uv.lock next to this file; update pins with `uv lock --project <this dir>`.
+[project]
+name = "quark-eval-env-bfcl"
+version = "0"
+requires-python = "==3.12.*"
+dependencies = [
+    "bfcl-eval==2026.3.23",
+    # Pin only what defines the results; uv.lock holds the rest. Not pinned below: neither
+    # changes a score, and a pin would only stop the version following what requires it.
+    # qwen-agent, a bfcl-eval dependency, imports soundfile without declaring it.
+    "soundfile",
+    # bfcl-eval requires torch (through sentence-transformers), but quark-eval always runs it
+    # against a served endpoint (--skip-server-setup), so the small CPU build is enough. Listed
+    # so the index applies; its version is whatever sentence-transformers needs.
+    "torch",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true

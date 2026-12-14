@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "purpose": "pip pins added on top of the pinned vLLM ROCm base image for TorchSpec 076a738",
+  "packages": {
+    "ray": "2.59.0",
+    "omegaconf": "2.4.0",
+    "wandb": "0.28.1",
+    "openai-harmony": "0.0.8",
+    "qwen-vl-utils": "0.0.14",
+    "av": "19.0.1",
+    "platformdirs": "4.13.0"
+  }
+}

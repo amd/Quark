@@ -15,7 +15,17 @@ from quark.onnx.quantization.quant_utils import ExtendedQuantFormat, ExtendedQua
 from .algorithm import AdaQuantConfig, AdaRoundConfig
 from .config import QConfig
 from .legacy import QuantizationConfig
-from .spec import BFloat16Spec, BFP16Spec, Int8Spec, Int16Spec, MXInt8Spec, QLayerConfig, XInt8Spec
+from .spec import (
+    BFloat16Spec,
+    BFP16Spec,
+    FP8E4M3FNSpec,
+    Int8Spec,
+    Int16Spec,
+    MXInt8Spec,
+    QLayerConfig,
+    QuantGranularity,
+    XInt8Spec,
+)
 
 DEFAULT_ADAROUND_PARAMS = {
     "DataSize": 1000,
@@ -97,13 +107,15 @@ XINT8_ADAQUANT_QCONFIG = QConfig(
 # VINT8 mirrors the legacy VINT8_CONFIG (see below) in the new QConfig API. It uses int8
 # symmetric power-of-2 (MinMSE) quantization for both input_tensors and weights, but unlike
 # XINT8 it targets VAIML: NPU CNN is disabled and model optimization is turned off, with a
-# set of graph conversions tailored for that deployment path.
+# set of graph conversions tailored for that deployment path. Scalar Div folding into
+# MatMul/Gemm is on so attention scaling does not stay as a separate Div node.
 VINT8_QCONFIG = QConfig(
     global_config=QLayerConfig(activation=XInt8Spec(), weight=XInt8Spec()),
     extra_options={
         "OptimizeModel": False,
         "EnableNPUCnn": False,
         "UseRandomData": True,
+        "FoldDivIntoMatMul": True,
         "ConvertBNToConv": True,
         "ConvertSigmoidToHardSigmoid": False,
         "ConvertClipToRelu": True,
@@ -179,6 +191,24 @@ BF16_QCONFIG = QConfig(
 
 BFP16_QCONFIG = QConfig(QLayerConfig(activation=BFP16Spec(), weight=BFP16Spec()))
 
+# The QConfig form of FP8_CONFIG (see the long comment beside that definition for what the
+# recipe does and the two side effects of the 'fp8' Shapeshifter template). Settings the
+# legacy config spells out in extra_options are derived from the specs here: MinMax calibration
+# and symmetric activations come from the input spec, and per_channel comes from the weight
+# spec's Channel granularity.
+FP8_QCONFIG = QConfig(
+    global_config=QLayerConfig(
+        input_tensors=FP8E4M3FNSpec(),
+        weight=FP8E4M3FNSpec(quant_granularity=QuantGranularity.Channel),
+    ),
+    OpTypesToQuantize=["Conv", "ConvTranspose", "Gemm", "MatMul", "Relu", "LeakyRelu", "Clip"],
+    ShapeShifterYaml="fp8",
+    QuantizeFP16=True,
+    UseFP32Scale=False,
+    ForceQuantizeNoInputCheck=True,
+    QuantizeBias=False,
+)
+
 
 # configs for pro
 UINT8_DYNAMIC_QUANT_CONFIG = QuantizationConfig(weight_type=QuantType.QUInt8, use_dynamic_quant=True)
@@ -234,6 +264,7 @@ VINT8_CONFIG = QuantizationConfig(
     extra_options={
         "ActivationSymmetric": True,
         "UseRandomData": True,
+        "FoldDivIntoMatMul": True,
         "ConvertBNToConv": True,
         "ConvertSigmoidToHardSigmoid": False,
         "ConvertClipToRelu": True,
@@ -849,6 +880,46 @@ MX9_INT8_CONFIG = QuantizationConfig(
     },
 )
 
+# FP8 E4M3FN on the GEMM-core operators, FP16 everywhere else, with no FP32 tensor left in the
+# output graph. The 'fp8' Shapeshifter template does the preparation the recipe needs -- raise
+# the opset to the FP8 floor, fold BatchNorm while the graph is still FP32, then convert the whole
+# graph to FP16 -- so this config accepts an ordinary FP32 model. See
+# tutorials/onnx/ryzen_ai/fp8_quantization/onnx_ryzen_ai_fp8_fp16_mixed_precision_tutorial.ipynb
+# for the same pipeline built step by step.
+#
+# Two consequences of declaring a Shapeshifter template are worth knowing: it sets SkipPreprocess
+# (the template is the single source of truth for preprocessing), and it writes the preprocessed
+# float model to '<input_model_name>_preprocessed.onnx' beside the input model.
+#
+# quant_format is ONNX Runtime's QuantFormat.QDQ rather than ExtendedQuantFormat.QDQ: the two are
+# different enum classes, and the latter additionally turns on ConvertBNToConv, ConvertSplitToSlice,
+# ConvertReduceMeanToGlobalAvgPool and SplitLargeKernelPool, which this recipe does not want.
+FP8_CONFIG = QuantizationConfig(
+    # Distribution aborts on an FP16 graph ("Too many bins for data range") and Quark retries with
+    # MinMax anyway; asking for it up front skips a wasted calibration pass.
+    calibrate_method=CalibrationMethod.MinMax,
+    quant_format=QuantFormat.QDQ,
+    activation_type=QuantType.QFLOAT8E4M3FN,
+    weight_type=QuantType.QFLOAT8E4M3FN,
+    # Depthwise Conv needs no entry of its own: it is a Conv with group > 1. Relu/LeakyRelu/Clip
+    # are activation-only -- they carry no weight and are quantized through their output tensor.
+    op_types_to_quantize=["Conv", "ConvTranspose", "Gemm", "MatMul", "Relu", "LeakyRelu", "Clip"],
+    per_channel=True,
+    include_cle=False,  # cross-layer equalization divides in FP16 and overflows on an FP16 graph
+    extra_options={
+        "ShapeShifterYaml": "fp8",
+        "ActivationSymmetric": True,
+        # Set by Quark's FP16 auto-detection too, since the template has already converted the
+        # graph; stated explicitly because UseFP32Scale is only honoured when it is on.
+        "QuantizeFP16": True,
+        "UseFP32Scale": False,  # keeps every DequantizeLinear output FP16 rather than FP32
+        # Required for the activation-only targets: ONNX Runtime's pass-through quantizer only
+        # acts when the operator's input is already quantized.
+        "ForceQuantizeNoInputCheck": True,
+        "QuantizeBias": False,  # bias stays FP16; quantizing it would force an FP32 round trip
+    },
+)
+
 # configs for amateurs
 INT8_CNN_DEFAULT_CONFIG = QuantizationConfig(
     calibrate_method=CalibrationMethod.MinMax,
@@ -987,6 +1058,7 @@ DefaultConfigMapping = {
     "BF16_BFP16": BF16_BFP16_CONFIG,
     "BF16_MXINT8": BF16_MXINT8_CONFIG,
     "MX9_INT8": MX9_INT8_CONFIG,
+    "FP8": FP8_CONFIG,
     # configs for amateur
     "INT8_CNN_DEFAULT": INT8_CNN_DEFAULT_CONFIG,
     "INT16_CNN_DEFAULT": INT16_CNN_DEFAULT_CONFIG,

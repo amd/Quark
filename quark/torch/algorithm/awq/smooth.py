@@ -27,6 +27,7 @@ from quark.torch.algorithm.utils.module import (
     resolve_per_layer_kwargs,
 )
 from quark.torch.algorithm.utils.prepare import (
+    build_scaling_selection_plan,
     cache_model_inps,
     get_layers_for_scaling,
     get_model_layers,
@@ -47,6 +48,8 @@ CUDA = torch.device("cuda")
 
 
 class SmoothQuantProcessor(BaseAlgoProcessor):
+    supports_selection_check = True
+
     def __init__(
         self, model: nn.Module, quant_algo_config: SmoothQuantConfig, data_loader: DataLoader[torch.Tensor]
     ) -> None:
@@ -61,6 +64,14 @@ class SmoothQuantProcessor(BaseAlgoProcessor):
         self.model_decoder_layers = quant_algo_config.model_decoder_layers
         self.scaling_layers = quant_algo_config.scaling_layers
         self.device_map = init_device_map(self.model)
+        # Report scaling groups that get_layers_for_scaling would drop, before calibration, not after the run.
+        build_scaling_selection_plan(
+            self.__class__.__name__,
+            self.model,
+            self.model_decoder_layers,
+            self.scaling_layers,
+            get_named_linears,
+        ).validate()
         self.modules, self.module_kwargs, self.inps = self.init_quant()
         self.num_attention_heads, self.num_key_value_heads = get_num_attn_heads_from_model(model)
 

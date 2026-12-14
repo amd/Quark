@@ -1,0 +1,226 @@
+# The lm-eval backend's own environment. quark-eval builds its venv with `uv sync --frozen`
+# from the uv.lock next to this file; update pins with `uv lock --project <this dir>`.
+[project]
+name = "quark-eval-env-lm-eval"
+version = "0"
+requires-python = "==3.12.*"
+dependencies = [
+    # 0.4.14.dev0 (main): the `run` subcommand, --plugins and the entry-point registry.
+    # hf: in-process models; api: served endpoints (local-completions, ...).
+    "lm-eval[hf,api] @ git+https://github.com/EleutherAI/lm-evaluation-harness.git@d6de81643928d653435c431bae19945d41d32520",
+]
+
+# One torch build per accelerator and, for cpu and the CUDA ones, one onnxruntime build, all in the
+# one uv.lock; quark-eval syncs exactly one (`uv sync --extra <accelerator>`), detected from the
+# machine or set by QUARK_EVAL_ACCELERATOR. onnxruntime runs `--model onnxruntime` (lm-eval needs
+# >= 1.23); onnxruntime-genai runs `--model onnxruntime-genai`. ROCm has no onnxruntime build:
+# onnxruntime-genai (0.18 has the amdgpu provider) runs on the GPU through hip-ep, from quark-hip-ep.
+[project.optional-dependencies]
+cpu = ["torch==2.14.1", "onnxruntime==1.31.1", "onnxruntime-genai==0.18.0"]
+cuda = ["torch==2.14.1", "onnxruntime-gpu==1.31.1", "onnxruntime-genai-cuda==0.18.0"]
+# CUDA 12, for the GPUs CUDA 13 dropped (Volta, such as the V100) and drivers too old for CUDA 13:
+# PyTorch's cu126 build, the last with sm_70 kernels, and ONNX Runtime's CUDA 12 build, for the
+# latter (its CUDA builds have no Volta kernels; PyPI's onnxruntime-gpu is CUDA 13);
+# [cuda,cudnn] brings its CUDA 12 libraries on Windows too. 1.27.1, not that feed's newest (1.29.0):
+# ONNX Runtime loads torch's CUDA 12.6 libraries when torch is installed, and 1.28 and later need a
+# newer CUDA 12 ("The specified procedure could not be found", then the CPU). No onnxruntime-genai:
+# its CUDA build has no Volta kernels and no CUDA 12 release.
+cuda12 = ["torch==2.14.1", "onnxruntime-gpu[cuda,cudnn]==1.27.1"]
+# ROCm on Linux is PyTorch's own build. triton-rocm is listed so its source below applies; it is
+# only on the PyTorch ROCm index. Not pinned: ROCm torch requires one exact triton-rocm, so torch's
+# pin already decides it. On Windows ROCm is AMD's: download.pytorch.org has no Windows ROCm build,
+# and AMD builds torch 2.14 only as 2.14.0, here for its ROCm 10.2 (2.14.1 adds nothing that runs on
+# ROCm: Apple MPS fixes, a CUDA build bump and release tooling). Its kernels and the ROCm runtime
+# come as packages, so a machine needs only AMD's driver: one package per AMD GPU AMD builds Windows
+# kernels for (the Instinct gfx942 / gfx950 and gfx1250 ones are Linux-only), pinned to torch's
+# build as torch requires them, since they run the model. They are listed one by one rather than
+# through torch's device-all extra, whose metadata differs between AMD's wheels for different
+# Pythons (one names the Linux-only ones), and because they are only on AMD's index (PyPI holds
+# placeholders under their names), where a source applies only to a listed dependency.
+# rocm-bootstrap, which sets the runtime up, is listed for its source and not pinned: torch requires
+# it. quark-hip-ep is hip-ep built by tools/hip_ep, one wheel per platform of the same version: the
+# Linux one runs on the ROCm torch's wheel bundles (rebuild it when the pytorch-rocm index below
+# moves to another ROCm), the Windows one carries the ROCm it needs.
+rocm = [
+    "torch==2.14.1; sys_platform != 'win32'",
+    "triton-rocm; sys_platform != 'win32'",
+    "onnxruntime-genai==0.18.0",
+    "quark-hip-ep==0.5.2.post65+r4",
+    "torch==2.14.0; sys_platform == 'win32'",
+    "rocm==10.2.0; sys_platform == 'win32'",
+    "rocm-bootstrap; sys_platform == 'win32'",
+    "rocm-sdk-core==10.2.0; sys_platform == 'win32'",
+    "rocm-sdk-libraries==10.2.0; sys_platform == 'win32'",
+    "amd-torch-device-gfx1010==2.14.0+rocm10.2.0; sys_platform == 'win32'",
+    "amd-torch-device-gfx1011==2.14.0+rocm10.2.0; sys_platform == 'win32'",
+    "amd-torch-device-gfx1012==2.14.0+rocm10.2.0; sys_platform == 'win32'",
+    "amd-torch-device-gfx1030==2.14.0+rocm10.2.0; sys_platform == 'win32'",
+    "amd-torch-device-gfx1031==2.14.0+rocm10.2.0; sys_platform == 'win32'",
+    "amd-torch-device-gfx1032==2.14.0+rocm10.2.0; sys_platform == 'win32'",
+    "amd-torch-device-gfx1033==2.14.0+rocm10.2.0; sys_platform == 'win32'",
+    "amd-torch-device-gfx1034==2.14.0+rocm10.2.0; sys_platform == 'win32'",
+    "amd-torch-device-gfx1035==2.14.0+rocm10.2.0; sys_platform == 'win32'",
+    "amd-torch-device-gfx1036==2.14.0+rocm10.2.0; sys_platform == 'win32'",
+    "amd-torch-device-gfx1100==2.14.0+rocm10.2.0; sys_platform == 'win32'",
+    "amd-torch-device-gfx1101==2.14.0+rocm10.2.0; sys_platform == 'win32'",
+    "amd-torch-device-gfx1102==2.14.0+rocm10.2.0; sys_platform == 'win32'",
+    "amd-torch-device-gfx1103==2.14.0+rocm10.2.0; sys_platform == 'win32'",
+    "amd-torch-device-gfx110x==2.14.0+rocm10.2.0; sys_platform == 'win32'",
+    "amd-torch-device-gfx1150==2.14.0+rocm10.2.0; sys_platform == 'win32'",
+    "amd-torch-device-gfx1151==2.14.0+rocm10.2.0; sys_platform == 'win32'",
+    "amd-torch-device-gfx1152==2.14.0+rocm10.2.0; sys_platform == 'win32'",
+    "amd-torch-device-gfx1153==2.14.0+rocm10.2.0; sys_platform == 'win32'",
+    "amd-torch-device-gfx115x==2.14.0+rocm10.2.0; sys_platform == 'win32'",
+    "amd-torch-device-gfx12-0==2.14.0+rocm10.2.0; sys_platform == 'win32'",
+    "amd-torch-device-gfx1200==2.14.0+rocm10.2.0; sys_platform == 'win32'",
+    "amd-torch-device-gfx1201==2.14.0+rocm10.2.0; sys_platform == 'win32'",
+    "amd-torch-device-gfx908==2.14.0+rocm10.2.0; sys_platform == 'win32'",
+    "amd-torch-device-gfx90a==2.14.0+rocm10.2.0; sys_platform == 'win32'",
+    "rocm-sdk-device-gfx1010==10.2.0; sys_platform == 'win32'",
+    "rocm-sdk-device-gfx1011==10.2.0; sys_platform == 'win32'",
+    "rocm-sdk-device-gfx1012==10.2.0; sys_platform == 'win32'",
+    "rocm-sdk-device-gfx1030==10.2.0; sys_platform == 'win32'",
+    "rocm-sdk-device-gfx1031==10.2.0; sys_platform == 'win32'",
+    "rocm-sdk-device-gfx1032==10.2.0; sys_platform == 'win32'",
+    "rocm-sdk-device-gfx1033==10.2.0; sys_platform == 'win32'",
+    "rocm-sdk-device-gfx1034==10.2.0; sys_platform == 'win32'",
+    "rocm-sdk-device-gfx1035==10.2.0; sys_platform == 'win32'",
+    "rocm-sdk-device-gfx1036==10.2.0; sys_platform == 'win32'",
+    "rocm-sdk-device-gfx1100==10.2.0; sys_platform == 'win32'",
+    "rocm-sdk-device-gfx1101==10.2.0; sys_platform == 'win32'",
+    "rocm-sdk-device-gfx1102==10.2.0; sys_platform == 'win32'",
+    "rocm-sdk-device-gfx1103==10.2.0; sys_platform == 'win32'",
+    "rocm-sdk-device-gfx1150==10.2.0; sys_platform == 'win32'",
+    "rocm-sdk-device-gfx1151==10.2.0; sys_platform == 'win32'",
+    "rocm-sdk-device-gfx1152==10.2.0; sys_platform == 'win32'",
+    "rocm-sdk-device-gfx1153==10.2.0; sys_platform == 'win32'",
+    "rocm-sdk-device-gfx1200==10.2.0; sys_platform == 'win32'",
+    "rocm-sdk-device-gfx1201==10.2.0; sys_platform == 'win32'",
+    "rocm-sdk-device-gfx908==10.2.0; sys_platform == 'win32'",
+    "rocm-sdk-device-gfx90a==10.2.0; sys_platform == 'win32'",
+]
+
+[tool.uv]
+package = false
+conflicts = [[{ extra = "cpu" }, { extra = "cuda" }, { extra = "cuda12" }, { extra = "rocm" }]]
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cpu", extra = "cpu" },
+    { index = "pytorch-cu130", extra = "cuda" },
+    { index = "pytorch-cu126", extra = "cuda12" },
+    { index = "pytorch-rocm", extra = "rocm", marker = "sys_platform != 'win32'" },
+    { index = "amd-rocm", extra = "rocm", marker = "sys_platform == 'win32'" },
+]
+triton-rocm = [{ index = "pytorch-rocm", extra = "rocm" }]
+onnxruntime-gpu = [{ index = "onnxruntime-cuda-12", extra = "cuda12" }]
+quark-hip-ep = [{ index = "quark", extra = "rocm" }]
+# Windows ROCm: AMD's ROCm runtime and each AMD GPU's kernels (see the rocm extra).
+rocm = [{ index = "amd-rocm", extra = "rocm" }]
+rocm-bootstrap = [{ index = "amd-rocm", extra = "rocm" }]
+rocm-sdk-core = [{ index = "amd-rocm", extra = "rocm" }]
+rocm-sdk-libraries = [{ index = "amd-rocm", extra = "rocm" }]
+amd-torch-device-gfx1010 = [{ index = "amd-rocm", extra = "rocm" }]
+amd-torch-device-gfx1011 = [{ index = "amd-rocm", extra = "rocm" }]
+amd-torch-device-gfx1012 = [{ index = "amd-rocm", extra = "rocm" }]
+amd-torch-device-gfx1030 = [{ index = "amd-rocm", extra = "rocm" }]
+amd-torch-device-gfx1031 = [{ index = "amd-rocm", extra = "rocm" }]
+amd-torch-device-gfx1032 = [{ index = "amd-rocm", extra = "rocm" }]
+amd-torch-device-gfx1033 = [{ index = "amd-rocm", extra = "rocm" }]
+amd-torch-device-gfx1034 = [{ index = "amd-rocm", extra = "rocm" }]
+amd-torch-device-gfx1035 = [{ index = "amd-rocm", extra = "rocm" }]
+amd-torch-device-gfx1036 = [{ index = "amd-rocm", extra = "rocm" }]
+amd-torch-device-gfx1100 = [{ index = "amd-rocm", extra = "rocm" }]
+amd-torch-device-gfx1101 = [{ index = "amd-rocm", extra = "rocm" }]
+amd-torch-device-gfx1102 = [{ index = "amd-rocm", extra = "rocm" }]
+amd-torch-device-gfx1103 = [{ index = "amd-rocm", extra = "rocm" }]
+amd-torch-device-gfx110x = [{ index = "amd-rocm", extra = "rocm" }]
+amd-torch-device-gfx1150 = [{ index = "amd-rocm", extra = "rocm" }]
+amd-torch-device-gfx1151 = [{ index = "amd-rocm", extra = "rocm" }]
+amd-torch-device-gfx1152 = [{ index = "amd-rocm", extra = "rocm" }]
+amd-torch-device-gfx1153 = [{ index = "amd-rocm", extra = "rocm" }]
+amd-torch-device-gfx115x = [{ index = "amd-rocm", extra = "rocm" }]
+amd-torch-device-gfx12-0 = [{ index = "amd-rocm", extra = "rocm" }]
+amd-torch-device-gfx1200 = [{ index = "amd-rocm", extra = "rocm" }]
+amd-torch-device-gfx1201 = [{ index = "amd-rocm", extra = "rocm" }]
+amd-torch-device-gfx908 = [{ index = "amd-rocm", extra = "rocm" }]
+amd-torch-device-gfx90a = [{ index = "amd-rocm", extra = "rocm" }]
+rocm-sdk-device-gfx1010 = [{ index = "amd-rocm", extra = "rocm" }]
+rocm-sdk-device-gfx1011 = [{ index = "amd-rocm", extra = "rocm" }]
+rocm-sdk-device-gfx1012 = [{ index = "amd-rocm", extra = "rocm" }]
+rocm-sdk-device-gfx1030 = [{ index = "amd-rocm", extra = "rocm" }]
+rocm-sdk-device-gfx1031 = [{ index = "amd-rocm", extra = "rocm" }]
+rocm-sdk-device-gfx1032 = [{ index = "amd-rocm", extra = "rocm" }]
+rocm-sdk-device-gfx1033 = [{ index = "amd-rocm", extra = "rocm" }]
+rocm-sdk-device-gfx1034 = [{ index = "amd-rocm", extra = "rocm" }]
+rocm-sdk-device-gfx1035 = [{ index = "amd-rocm", extra = "rocm" }]
+rocm-sdk-device-gfx1036 = [{ index = "amd-rocm", extra = "rocm" }]
+rocm-sdk-device-gfx1100 = [{ index = "amd-rocm", extra = "rocm" }]
+rocm-sdk-device-gfx1101 = [{ index = "amd-rocm", extra = "rocm" }]
+rocm-sdk-device-gfx1102 = [{ index = "amd-rocm", extra = "rocm" }]
+rocm-sdk-device-gfx1103 = [{ index = "amd-rocm", extra = "rocm" }]
+rocm-sdk-device-gfx1150 = [{ index = "amd-rocm", extra = "rocm" }]
+rocm-sdk-device-gfx1151 = [{ index = "amd-rocm", extra = "rocm" }]
+rocm-sdk-device-gfx1152 = [{ index = "amd-rocm", extra = "rocm" }]
+rocm-sdk-device-gfx1153 = [{ index = "amd-rocm", extra = "rocm" }]
+rocm-sdk-device-gfx1200 = [{ index = "amd-rocm", extra = "rocm" }]
+rocm-sdk-device-gfx1201 = [{ index = "amd-rocm", extra = "rocm" }]
+rocm-sdk-device-gfx908 = [{ index = "amd-rocm", extra = "rocm" }]
+rocm-sdk-device-gfx90a = [{ index = "amd-rocm", extra = "rocm" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
+# ONNX Runtime's own feed of its CUDA 12 builds.
+[[tool.uv.index]]
+name = "onnxruntime-cuda-12"
+url = "https://aiinfra.pkgs.visualstudio.com/PublicPackages/_packaging/onnxruntime-cuda-12/pypi/simple/"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-rocm"
+url = "https://download.pytorch.org/whl/rocm7.2"
+explicit = true
+
+# AMD-NeuralOpt's own index, where quark-eval is published too.
+[[tool.uv.index]]
+name = "quark"
+url = "https://pypi.quark.amd.com/build_bot/stable/+simple/"
+explicit = true
+
+# AMD publishes torch 2.14.0+rocm10.2.0 for Linux and Windows with different requirements (the Linux
+# wheel's include triton and the Instinct kernels), and uv reads one wheel's: these are the Windows
+# wheel's (cp312), the only one quark-eval installs.
+[[tool.uv.dependency-metadata]]
+name = "torch"
+version = "2.14.0+rocm10.2.0"
+requires-python = ">=3.10"
+requires-dist = [
+    "filelock",
+    "typing-extensions>=4.10.0",
+    "setuptools>=77.0.3",
+    "sympy>=1.13.3",
+    "networkx>=2.5.1",
+    "jinja2",
+    "fsspec>=0.8.5",
+    "rocm[libraries]~=10.2.0",
+    "rocm-bootstrap>=0.3.0",
+]
+
+# AMD's index: the only source of Windows ROCm torch and its packages.
+[[tool.uv.index]]
+name = "amd-rocm"
+url = "https://stable.repo.amd.com/rocm/whl-next/"
+explicit = true

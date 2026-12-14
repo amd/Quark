@@ -1,0 +1,191 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
+
+# Cold-start DSpark draft for BF16 Qwen/Qwen3-4B (TorchSpec training, vLLM K=7). Experimental.
+# Usage: run --config recipes/dspark_qwen3_4b.yaml --base_model <local snapshot> \
+#   training.output_dir=<RUN_ROOT> training.n_epoch=2
+
+# Strict resolution (dflash_family/settings.py): every key required, unknown keys are errors,
+# plan-invariant violations are refused; tunable changes are logged and change the recipe identity.
+
+method: dspark
+
+execution:
+  backend: torchspec          # the native backend trains EAGLE-3 drafts only
+  # Pipeline order as listed. Controls run once before training under <RUN_ROOT>/dspark/controls/
+  # and gate the Gate Spec freeze; reruns reuse them (freeze first: execution.phases=data,controls,gate).
+  # Training ends with the final checkpoint saved; export and eval are separate runs on its lineage:
+  # execution.run_dir=<run dir> execution.phases=export, then execution.phases=eval,report.
+  phases: [data, controls, gate, train]
+  # Path of an existing run, <RUN_ROOT>/<method>/lineages/<id>: resume an interrupted train, or pick the run to
+  # export and evaluate.
+  run_dir: null
+  # Software cache (TorchSpec checkout, setup manifests), never the EAGLE-3 one.
+  # QUARK_DFLASH_CACHE overrides it.
+  cache_dir: ~/.cache/amd-quark/dflash-family
+  # Optional directory holding the local snapshot as Qwen3-4B/ (or set
+  # QUARK_DFLASH_MODELS_DIR); otherwise pass --base_model <snapshot dir>.
+  models_dir: null
+  # Optional run-time overrides: execution.serving_backends_evidence=<evidence JSON> (imported
+  # calibration),
+  # execution.approved_gpu_hours=<N> (a run projected above this quota stops first).
+
+model:
+  # Names the target only. The local BF16 snapshot is a run-time input:
+  # --base_model <dir> replaces this value; nothing is downloaded.
+  target_model_path: Qwen/Qwen3-4B
+  revision: 1cfa9a7208912126459214e8b04321603b3df60c
+  trust_remote_code: false
+  # Qwen3-4B ties its embeddings and has no lm_head.weight: the frozen target
+  # LM head is the embedding. All three keys are checked in the safetensors
+  # index before launch.
+  embedding_key: model.embed_tokens.weight
+  lm_head_key: model.embed_tokens.weight
+  norm_key: model.norm.weight
+  # Cold start only. Any value would be a warm start and is refused; public
+  # drafts live under <RUN_ROOT>/dspark/controls/ and never feed training.
+  initial_draft_model_path: null
+
+dspark:
+  # A block is [anchor, MASK x 6]; every slot is supervised, so block 7 serves
+  # 7 proposals: num_speculative_tokens == block_size == 7 (no off-by-one).
+  block_size: 7
+  num_speculative_tokens: 7
+  num_draft_layers: 5
+  # 0-based "output of layer i" of the 36-layer target, strictly ascending;
+  # the extractor captures exactly these (aux_hidden_states_layers).
+  target_layer_ids: [1, 9, 17, 25, 33]
+  mask_token_id: 151669       # first padded embedding row after </think> (151668)
+  markov_rank: 256
+  markov_head_type: vanilla   # the only Markov head TorchSpec trains
+  enable_confidence_head: true
+  confidence_head_with_markov: true
+  num_anchors: 512
+  # Loss = 0.1 CE (Markov-biased logits) + 0.9 L1 to the target distribution
+  # + 1.0 confidence BCE, each position weighted exp(-k / gamma).
+  loss_decay_gamma: 4.0
+  ce_loss_alpha: 0.1
+  l1_loss_alpha: 0.9
+  confidence_head_alpha: 1.0
+
+data:
+  # On-policy data: mlabonne/open-perfectblend pinned to af60f3c1, every user turn regenerated
+  # by the local BF16 target (manifest in dflash_family/common/scripts/data_sources/).
+  source_manifest: dspark_open_perfectblend.yaml
+  # One frozen ranked pool (600k + ~3% reserve) and a disjoint 512-row dev set. An epoch is one pass over every
+  # row the finalized pool keeps; lower pool_size for a cheaper run. Rows that overlap an
+  # evaluation suite are kept and recorded.
+  pool_size: 618000
+  dev_size: 512
+  pool_seed: 0
+  max_seq_length: 4096        # finalized rows hold at most 4095 tokens
+  min_loss_tokens: 32         # >= 2 x block_size; rows below it are dropped at finalize
+  gate_suite_decontamination: record   # overlap with every evaluation suite is recorded, rows kept
+  pilot_size: null            # DFlash2-only pilot subset of an unfrozen mixture
+  generation:
+    # Qwen3 non-thinking sampling, sent explicitly on every request, with no
+    # system prompt and no reasoning parser.
+    temperature: 0.7
+    top_p: 0.8
+    top_k: 20
+    min_p: 0.0
+    presence_penalty: 0.0
+    frequency_penalty: 0.0
+    repetition_penalty: 1.0
+    enable_thinking: false
+    max_model_len: 16384      # generation server context, independent of training length
+    seed_base: 0              # per-request seed = H(seed_base, row id, turn)
+    concurrency: 64           # in-flight requests per generation server
+
+training:
+  # RUN_ROOT, required at run time (absolute after resolution). Outputs land
+  # under <RUN_ROOT>/dspark/ only.
+  output_dir: null
+  # GPU training always uses compiled FlexAttention with a block mask. SDPA is
+  # only an unmasked CPU fallback that leaks across blocks; it is refused.
+  attention_backend: flex_attention
+  learning_rate: 6.0e-4       # AdamW
+  min_lr: 0.0
+  weight_decay: 0.0
+  lr_decay_style: cosine      # one schedule over the whole run, warmup first
+  max_grad_norm: 1.0
+  micro_batch_size: 1
+  # Run seed; a second-seed variance run is a new lineage.
+  seed: 0
+  # Checkpoint about every 45 minutes once throughput is measured, and never
+  # fewer than 8 times per run. TorchSpec rotation stays off; Quark keeps the
+  # newest complete checkpoints and the final one.
+  save_interval_minutes: 45.0
+  min_saves_per_stage: 8
+  # Epochs over the whole finalized data pool (any integer >= 1), one cosine schedule over all of them.
+  n_epoch: 2
+  # `auto`: 128 for 4 trainers, 120 for 5 or 6; an explicit value must be 64-128 and divide by trainers.
+  global_batch_size: auto
+  warmup_ratio: 0.04
+  # TorchSpec reshuffles the training rows every epoch (seed + epoch) before
+  # length grouping.
+  shuffle_dataset: true
+
+topology:
+  # One 8-GPU node: vLLM hidden-state extractors + FSDP trainers. Start at
+  # 4+4; after a measured run, 3+5 or 2+6 if extraction outpaces training.
+  extractors: 4
+  trainers: 4
+
+serving:
+  # vLLM method `dspark` with num_speculative_tokens = 7 (the block size), the
+  # export normalized to model_type qwen3 with top-level sample_from_anchor.
+  vllm_method: dspark
+  max_model_len: 16384
+  draft_attention_backend: TRITON_ATTN
+  enable_prefix_caching: false
+
+gate:
+  # Evaluation suite, a named and pinned prompt set: spec-bench (default; 480 prompts, 6 categories, the
+  # MT-bench conversations evaluated over both turns) or deepspec. Override with gate.suite=<name>; the run
+  # and its checkpoint are not bound to a suite, so the same export can be evaluated on any of them.
+  suite: spec-bench
+  system_prompt: false
+  enable_thinking: false
+  max_tokens: 2048
+  prefix_caching: false
+  quality:
+    # T=0 greedy task-macro pooled acceptance length (AL), reported only: there is no AL pass/fail.
+    temperature: 0.0
+  control_remeasure:
+    # Every evaluation session re-measures the official control on a fixed
+    # 300-row subset of the suite; a deviation above 3% invalidates the session.
+    rows: 300
+    tolerance: 0.03
+  speed:
+    # Paired median speedup over DSpark's own best autoregressive baseline.
+    concurrency: [1, 8, 32]
+    c1_min_speedup: 1.30
+    c8_min_speedup: 1.10
+    c32_min_speedup: 1.00
+    c1_target_speedup: 1.35
+    # C32 may become report-only only after runtime calibration and user
+    # approval; the approval text is then required here.
+    c32_report_only: false
+    c32_report_only_approval: null
+    prompts: 320
+    max_tokens: 1024
+    c1_rounds: 3
+    c8_c32_rounds: 5
+    warmup_requests_per_concurrency: 2
+    temperature: 0.0
+  correctness:
+    # Separate from Q/S; a failure stops the run for diagnosis.
+    temperature: 0.0
+    top_logprobs: 5
+    max_divergence_margin_nats: 1.0
+    margin_warn_p95_nats: 0.25
+    margin_warn_p95_ratio: 2.0
+    gsm8k_rows: 1319
+    # Paired exact McNemar, one-sided: fail only at p < 0.01 AND a drop above
+    # 1.0pp; warn at p < 0.05 OR a drop above 0.5pp.
+    mcnemar_fail_p: 0.01
+    mcnemar_fail_drop_pp: 1.0
+    mcnemar_warn_p: 0.05
+    mcnemar_warn_drop_pp: 0.5

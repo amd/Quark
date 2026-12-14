@@ -608,12 +608,17 @@ Recipe 11 keeps peak memory low by never building the model, which is why it can
 ``--quant_flow per_block`` covers the case Recipe 11 cannot: a model that is too large to hold on GPU, but whose
 quantization scheme still needs **activation calibration**, and therefore real forward passes.
 
-The model is loaded on CPU and weight calibration runs there. A lazy loader is then installed on the decoder
-blocks before activation calibration: each block's weights are pulled onto the GPU right before its forward and
-released right after, so GPU memory holds one decoder block at a time instead of the whole stack. Offloaded
-blocks are held in CPU RAM when there is enough of it, and otherwise streamed from the safetensors shards
-(which requires ``model.safetensors.index.json``). After calibration the loader is finalized and the model
-continues through post-calibration optimization, freeze, and export as usual.
+By default, the model is loaded on CPU. Weight and bias quantizers are calibrated one at a time on the accelerator given by
+``--device``; their state is returned to CPU before a lazy loader is installed on the decoder blocks. During
+activation calibration, each block's weights are pulled onto the GPU right before its forward and released
+right after, so GPU memory holds one decoder block at a time instead of the whole stack. Offloaded
+blocks with materialized weights are cached in CPU RAM; blocks whose weights are on meta are streamed from
+the safetensors shards (which requires ``model.safetensors.index.json``). After calibration the model runs
+post-calibration optimization, then the loader is finalized to CPU before the model continues through freeze
+and export as usual.
+
+Models prepared with experimental functional parameter quantization are not supported by this loader.
+Use the standard flow or preprocess those parameters into quantized modules before using ``per_block``.
 
 .. code-block:: bash
 
@@ -644,9 +649,29 @@ weight transfers when you have headroom:
 For multimodal models the lazy loader targets the language/text decoder stack, so vision encoder layers are
 left alone.
 
+For a model too large for a single GPU, add ``--multi_gpu`` or ``--multi_device`` to load it with HF/Accelerate
+device dispatch. Blocks placed on a GPU stay there; CPU-offloaded blocks are moved to a GPU only while they run.
+
+.. code-block:: bash
+
+   python3 quantize_quark.py --model_dir MiniMaxAI/MiniMax-M3 \
+                             --output_dir [output folder] \
+                             --quant_scheme nvfp4 \
+                             --num_calib_data 128 \
+                             --exclude_layers "*lm_head" "*vision_tower*" "*multi_modal_projector*" "*patch_merge_mlp*" "*block_sparse_moe.gate" "*self_attn*" \
+                             --no_trust_remote_code \
+                             --model_export hf_format \
+                             --quant_flow per_block \
+                             --multi_device \
+                             --batch_size 8 \
+                             --skip_evaluation
+
+``--batch_size`` is used as given and ``--gpu_resident_blocks`` does not apply. Each decoder block must fit on
+one GPU or CPU, and quantized modules outside the decoder must not be offloaded; the command above excludes them.
+
 .. note::
 
-   This flow has three requirements:
+   By default, this flow has three requirements:
 
    - The scheme must have activation qparams to calibrate, in eager mode. Static activations qualify, and
      so do dynamic activations that carry a calibrated per-tensor scale -- ``nvfp4``, used in the commands
@@ -659,9 +684,7 @@ left alone.
    - An accelerator must be available. The model itself is always loaded on CPU, but blocks are streamed
      onto the device given by ``--device``, and ``--device cpu`` is rejected because CPU is the offload
      target. ``--device`` takes ``cuda`` or ``cpu``, so use ``CUDA_VISIBLE_DEVICES`` to choose which GPU
-     the blocks run on; the library API takes any device, including ``cuda:1``. ``--multi_gpu`` /
-     ``--multi_device`` are ignored for this flow -- one block is resident at a time on one device, so
-     sharding the model across devices is redundant.
+     the blocks run on; the library API takes any device, including ``cuda:1``.
 
 Tutorial: Running a Model Not on the Supported List
 ---------------------------------------------------
@@ -800,3 +823,25 @@ To run the script, use the following command:
 
    MODEL_DIR="your_model"
    python awq_auto_config_helper.py --model_dir "${MODEL_DIR}"
+
+
+HF-dispatched per-block quantization
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Models loaded with an HF/Accelerate ``device_map`` can use per-block quantization
+while keeping resident decoder blocks on their mapped GPUs and loading CPU-offloaded
+blocks on their execution GPU. Use ``ModelQuantizer(config, multi_device=True)``
+with ``config.quant_flow = QuantFlow.per_block``. ``quantize_model`` prepares
+the HF block state and preprocesses the model internally; no separate preparation
+call is needed. Do not call ``preprocess_for_quantization`` before ``quantize_model``
+on these models: it would replace offloaded MoE expert weights without CPU backing.
+Calibration keeps each complete input batch; freeze and Safetensors
+export retain the same placement. This path applies to device maps spanning multiple
+devices or using Accelerate CPU offload; single-device models keep the existing
+per-block flow.
+
+Reserve memory for a complete offloaded block, quantizer state, workspace, input
+batch and native model caches. Quantized modules outside the decoder blocks, such
+as ``lm_head`` or vision modules, must stay resident on a device; exclude them or
+keep them out of CPU offload. Decoder blocks split across devices and disk offload
+are unsupported. This path supports eager calibration without advanced algorithms.

@@ -1,0 +1,20 @@
+# lm-eval against the served endpoint (local-completions): generation. The test runs it once per
+# URL form and chat model (test_e2e_backends.py's variants), setting engine.url and api_key.
+api_version: quark-eval/v1
+services:
+  main:
+    engine: { type: api, url: "${URL}", id: "${MODEL}" }
+output_dir: ${OUT}
+workloads:
+  - backend: lm-eval
+    service: main
+    tasks: [gsm8k]
+    args:
+      limit: 2
+      model_args:
+        num_concurrent: 1
+        tokenizer_backend: none   # send text, not token ids
+        tokenized_requests: false
+      gen_kwargs:
+        max_gen_toks: 16
+        temperature: 0.0          # greedy, so reruns match

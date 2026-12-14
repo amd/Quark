@@ -1,0 +1,13 @@
+# lm-eval loading the model itself (--model hf), on the GPU when there is one: loglikelihood.
+api_version: quark-eval/v1
+services:
+  main:
+    engine: { type: pytorch, model: "${MODEL}" }   # in-process: no server, no url
+output_dir: ${OUT}
+workloads:
+  - backend: lm-eval
+    service: main
+    tasks: [lambada_openai]
+    args:
+      device: ${DEVICE}
+      limit: 2

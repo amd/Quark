@@ -5,6 +5,12 @@ import json
 import os
 import sys
 
+from datasets import load_dataset
+
+from quark.common.utils.log import ScreenLogger
+
+logger = ScreenLogger(__name__)
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -14,8 +20,6 @@ def main():
     parser.add_argument("--out", default="data/prompts.jsonl")
     args = parser.parse_args()
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
-
-    from datasets import load_dataset
 
     dataset = load_dataset(args.dataset, split=args.split, streaming=True)
     count = 0
@@ -37,7 +41,7 @@ def main():
             count += 1
             if count >= args.n:
                 break
-    print(f"wrote {count} prompts -> {args.out}")
+    logger.info(f"wrote {count} prompts -> {args.out}")
 
 
 if __name__ == "__main__":

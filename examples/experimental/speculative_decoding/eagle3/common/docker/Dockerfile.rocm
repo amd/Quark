@@ -11,34 +11,42 @@
 ARG VLLM_ROCM_IMAGE=vllm/vllm-openai-rocm:v0.28.0
 FROM ${VLLM_ROCM_IMAGE}
 
-RUN python - > /tmp/constraints.txt <<'PY'
+# `nvidia-cuda-runtime-cu12` only supplies the libcudart.so.12 file required by
+# Mooncake's prebuilt wheel. This image runs on ROCm and uses no NVIDIA hardware.
+# The base image's own package versions are pinned as constraints so the install
+# cannot move them.
+RUN python - <<'PY'
 import importlib.metadata as m
+import subprocess
+import sys
+import tempfile
+
+pins = []
 for p in ["torch","vllm","transformers","numpy","protobuf","datasets","accelerate",
           "pydantic","aiohttp","tokenizers","safetensors","triton","pytorch-triton-rocm",
           "ray","numba","pyzmq"]:
-    try: print(f"{p}=={m.version(p)}")
+    try: pins.append(f"{p}=={m.version(p)}")
     except Exception: pass
+with tempfile.NamedTemporaryFile("w", suffix=".txt") as constraints:
+    constraints.write("\n".join(pins) + "\n")
+    constraints.flush()
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "--no-cache-dir", "-c", constraints.name,
+                           "omegaconf", "ray", "wandb", "mooncake-transfer-engine>=0.3.10.post1",
+                           "nvidia-cuda-runtime-cu12"])
 PY
-
-# `nvidia-cuda-runtime-cu12` only supplies the libcudart.so.12 file required by
-# Mooncake's prebuilt wheel. This image runs on ROCm and uses no NVIDIA hardware.
-RUN pip install --no-cache-dir -c /tmp/constraints.txt \
-        omegaconf ray wandb \
-        "mooncake-transfer-engine>=0.3.10.post1" nvidia-cuda-runtime-cu12
 
 # Mooncake's single-node TCP path does not call the CUDA driver. Provide no-op
 # symbols so its prebuilt extension can load in a ROCm-only container.
 RUN MC=$(python -c "import mooncake,os;print(os.path.dirname(mooncake.__file__))") && \
+    T=$(mktemp -d) && \
     nm -D --undefined-only "$MC"/engine.so "$MC"/store.so 2>/dev/null \
-      | awk '{print $NF}' | sed 's/@.*//' | grep -E '^cu[A-Z]' | sort -u > /tmp/cusyms.txt && \
+      | awk '{print $NF}' | sed 's/@.*//' | grep -E '^cu[A-Z]' | sort -u > "$T/cusyms.txt" && \
     { echo 'int __stub(){return 999;}'; \
-      while read s; do echo "int $s() __attribute__((alias(\"__stub\")));"; done < /tmp/cusyms.txt; } > /tmp/cudastub.c && \
-    gcc -shared -fPIC -Wl,-soname,libcuda.so.1 -o /usr/local/lib/libcuda.so.1 /tmp/cudastub.c && \
+      while read s; do echo "int $s() __attribute__((alias(\"__stub\")));"; done < "$T/cusyms.txt"; } > "$T/cudastub.c" && \
+    gcc -shared -fPIC -Wl,-soname,libcuda.so.1 -o /usr/local/lib/libcuda.so.1 "$T/cudastub.c" && \
+    rm -rf "$T" && \
     ldconfig
 
 ENV LD_LIBRARY_PATH=/usr/local/lib/python3.12/dist-packages/nvidia/cuda_runtime/lib:/usr/local/lib:${LD_LIBRARY_PATH}
-ENV PYTHONPATH=/workspace/TorchSpec:${PYTHONPATH}
 
 RUN python -c "from mooncake.engine import TransferEngine; from mooncake.store import MooncakeDistributedStore; print('mooncake import OK on ROCm')"
-
-WORKDIR /workspace

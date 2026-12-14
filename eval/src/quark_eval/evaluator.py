@@ -1,0 +1,193 @@
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# SPDX-License-Identifier: MIT
+"""``Evaluator``: everything the ``quark-eval`` command does, from Python.
+
+It owns the backend registry (with any plugins), the virtualenv cache and the ``quark_eval``
+logger, and holds no per-run state, so one instance runs any number of requests. The CLI is
+a thin layer over it: it parses flags into the same calls and prints what they return.
+
+==========================================  ===================================================
+``quark-eval run -C f [-O p=v ...]``        ``ev.run(EvalRequest.load(f, overrides={p: v}))``
+``quark-eval <backend> run --tasks a,b``    ``ev.run(EvalRequest.for_backend(backend, ["a", "b"]))``
+``... --dry-run``                           ``ev.plan(request)``
+``--backend-plugin module:Class``           ``Evaluator(plugins=["module:Class"])``
+``quark-eval ls``                           ``ev.backends()``
+``quark-eval <backend> info [--json]``      ``ev.backend(name)`` (``.to_dict()``)
+``quark-eval envs list``                    ``ev.environments()``
+``quark-eval envs clean [names] [--all]``   ``ev.clean_environments(names, everything=...)``
+``quark-eval envs build [names]``           ``ev.prepare(names)``
+``QUARK_EVAL_CACHE=dir``                    ``Evaluator(cache_dir=dir)``
+==========================================  ===================================================
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+from .config import EvalRequest
+from .description import BackendDescription
+from .envs import Accelerator, CachedVenv, EnvStatus, Venv, VenvCache
+from .errors import EnvironmentBuildError, QuarkEvalError
+from .orchestrator import RunOrchestrator, log
+from .planning import Plan
+from .registry import BackendRegistry
+from .result import QuarkResult
+from .servers import EngineServer
+
+
+@dataclass(frozen=True)
+class CleanReport:
+    """What ``clean_environments`` did: the venvs it ``removed``, and those it ``skipped``
+    because a run started building them meanwhile."""
+
+    removed: tuple[CachedVenv, ...] = ()
+    skipped: tuple[CachedVenv, ...] = ()
+
+    @property
+    def size(self) -> int:
+        """Bytes freed."""
+        return sum(venv.size for venv in self.removed)
+
+
+class Evaluator:
+    """Plans and runs evaluation requests, and describes and manages the backends.
+
+    ``plugins`` are backend adapters to load besides the installed ones (``module:Class``,
+    the CLI's ``--backend-plugin``). ``cache_dir`` is where the backends' virtualenvs live
+    (under ``<cache_dir>/envs``); by default ``$QUARK_EVAL_CACHE``, or ``~/.cache/quark-eval``.
+    """
+
+    def __init__(self, *, plugins: Iterable[str] = (), cache_dir: str | Path | None = None) -> None:
+        self.registry = BackendRegistry()
+        self.plugin_backends = tuple(self.registry.register_plugin(spec) for spec in plugins)
+        """The backend name each plugin registered, in order."""
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else None
+        self._orchestrator = RunOrchestrator(self.registry)
+
+    @property
+    def cache(self) -> VenvCache:
+        """The virtualenv cache this evaluator builds into and lists."""
+        return VenvCache.under(self.cache_dir) if self.cache_dir is not None else VenvCache.default()
+
+    # ---- runs --------------------------------------------------------------------------------
+
+    def plan(self, request: EvalRequest) -> Plan:
+        """Check every workload and build every command, running nothing and building no venv:
+        ``quark-eval run --dry-run``. Raises a ``ConfigError`` (or ``UnknownBackendError``,
+        ``UnsupportedError``) for a request that cannot run; warns as a run would."""
+        with self.cache.activate():
+            return self._orchestrator.plan(request)
+
+    def run(self, request: EvalRequest | Plan) -> QuarkResult:
+        """Plan the request (or take a plan) and run it: ``quark-eval run``. A workload whose
+        backend fails is a failed run in the result, and the others still run
+        (``result.raise_for_failures()`` turns that into an error). Writes the effective
+        config and ``quark_eval_result.yaml`` into the request's ``output_dir``."""
+        with self.cache.activate():
+            plan = request if isinstance(request, Plan) else self._orchestrator.plan(request)
+            return self._orchestrator.run(plan)
+
+    # ---- backends ----------------------------------------------------------------------------
+
+    def backends(self) -> list[BackendDescription]:
+        """Every installed backend and loaded plugin, by name: ``quark-eval ls``. One that fails
+        to load is listed with its ``error``."""
+        return [self._describe(name) for name in self.registry.available()]
+
+    def backend(self, name: str) -> BackendDescription:
+        """One backend: ``quark-eval <backend> info``. Raises ``UnknownBackendError`` for a name
+        no backend has, ``PluginError`` for one that fails to load."""
+        with self.cache.activate():
+            return BackendDescription.of(self.registry.resolve(name))
+
+    def _describe(self, name: str) -> BackendDescription:
+        try:
+            return self.backend(name)
+        except Exception as exc:  # a backend that fails to load is still listed
+            return BackendDescription.unloadable(name, exc)
+
+    # ---- environments ------------------------------------------------------------------------
+
+    def environments(self) -> list[CachedVenv]:
+        """Every virtualenv in the cache, with its status and size: ``quark-eval envs list``."""
+        with self.cache.activate():
+            return self.cache.entries(self._current_venvs())
+
+    def removable_environments(
+        self,
+        names: Sequence[str] = (),
+        *,
+        everything: bool = False,
+        environments: Sequence[CachedVenv] | None = None,
+    ) -> list[CachedVenv]:
+        """What ``clean_environments`` would remove: stale and incomplete venvs, with
+        ``everything`` also current ones and those of backends not installed; only ``names``'
+        when given. Never one being built. ``environments`` is a listing the caller already
+        has (``environments()``), so the cache, whose venvs are measured file by file, is not
+        walked again."""
+        statuses = EnvStatus.removable(everything=everything)
+        listed = self.environments() if environments is None else environments
+        return [e for e in listed if e.status in statuses and (not names or e.backend in names)]
+
+    def remove_environments(self, venvs: Iterable[CachedVenv]) -> CleanReport:
+        """Remove these venvs; one a run started building since it was listed is skipped."""
+        removed: list[CachedVenv] = []
+        skipped: list[CachedVenv] = []
+        for venv in venvs:
+            (removed if venv.remove() else skipped).append(venv)
+        return CleanReport(tuple(removed), tuple(skipped))
+
+    def clean_environments(self, names: Sequence[str] = (), *, everything: bool = False) -> CleanReport:
+        """Remove the removable venvs (``removable_environments``) without asking:
+        ``quark-eval envs clean [names] [--all] --force``. Their packages stay in uv's cache."""
+        return self.remove_environments(self.removable_environments(names, everything=everything))
+
+    def prepare(self, names: Sequence[str] = ()) -> dict[str, Path]:
+        """Build the venvs of the backends in ``names`` (every installed one by default) for
+        this machine's accelerator, ahead of a run, as a run would: ``quark-eval envs build``.
+        A name may also be an engine quark-eval launches (``vllm``): its venv is big, so it is
+        built only when named. Returns each one's interpreter. Raises ``EnvironmentBuildError``
+        when a build fails."""
+        built = {}
+        engines = {tag: server for tag, server in EngineServer.registered().items() if server.lock is not None}
+        with self.cache.activate():
+            for name in names or self.registry.available():
+                if name in engines:
+                    log.info("building the %s venv", name)
+                    built[name] = self._ensure_engine(name, engines[name])
+                    continue
+                env = self.registry.resolve(name).native_env()
+                log.info("building the %s venv (%s)", name, env.python)
+                built[name] = env.ensure()
+        return built
+
+    def _ensure_engine(self, tag: str, server: type[EngineServer]) -> Path:
+        """The engine's interpreter, its venv built from its lock if it is not ready."""
+        accelerator = Accelerator.detect()
+        if server.lock is None or accelerator not in server.accelerators:
+            wanted = ", ".join(sorted(server.accelerators))
+            raise EnvironmentBuildError(f"engine {tag!r} has no build for {accelerator}; it has one for: {wanted}.")
+        python = self.cache.interpreter(tag, server.lock, accelerator)
+        return self.cache.ensure(tag, python, server.lock, accelerator, (tag,))
+
+    def _current_venvs(self) -> dict[str, set[Venv]]:
+        """Each installed backend, and each engine quark-eval launches, mapped to the venvs its
+        lock builds today."""
+        current: dict[str, set[Venv]] = {
+            tag: {self.cache.venv(tag, server.lock, a) for a in server.accelerators}
+            for tag, server in EngineServer.registered().items()
+            if server.lock is not None
+        }
+        for name in self.registry.available():
+            try:
+                adapter = self.registry.resolve(name)
+            except QuarkEvalError:  # a plugin that fails to load: its venvs are reported as unknown
+                continue
+            if adapter.lock is None:
+                current[name] = set()
+                continue
+            accelerators: list[Accelerator | None] = list(Accelerator) if adapter.accelerated else [None]
+            current[name] = {self.cache.venv(name, adapter.lock, a) for a in accelerators}
+        return current

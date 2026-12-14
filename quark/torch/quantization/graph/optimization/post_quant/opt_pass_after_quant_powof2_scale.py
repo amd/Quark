@@ -53,8 +53,29 @@ __all__ = [
 ]
 
 
+def _is_subpixel_tail_node(n: Node) -> bool:
+    return n.meta.get("_quark_subpixel_tail", False) is True
+
+
+def _get_single_user(n: Node) -> Node | None:
+    """
+    Return the only user of n, or None if n does not have exactly one user.
+    The pixel shuffle and crop tail of a subpixel conv only moves data, and the output
+    quantizer of the conv (+ activation) sits at its end, so the tail is looked through.
+    """
+    while len(n.users) == 1:
+        user = next(iter(n.users))
+        if not _is_subpixel_tail_node(user):
+            return user
+        n = user
+    return None
+
+
 def _is_has_one_user_and_followed_quantizer(m: GraphModule, n: Node) -> bool:
-    if len(n.users) != 1 or (not is_quantizer_node(m, next(iter(n.users)))):
+    if _is_subpixel_tail_node(n):
+        return False
+    user = _get_single_user(n)
+    if user is None or (not is_quantizer_node(m, user)):
         logger.warning(
             f"node: {n.name} user num != 1 or not followed by quantizer node, \
                         Please check whether meet the quant demand."
@@ -74,9 +95,9 @@ def _get_out_quantizer_node(
     if len(node.users) > 1:
         logger.warning(f"During finding out quantizer, Node: {node.name} have more than one user")
         return None
-    if len(node.users) == 0:
+    next_user = _get_single_user(node)
+    if next_user is None:
         return None
-    next_user = next(iter(node.users))
     return _get_out_quantizer_node(graph_module, next_user, start_depth, threshold_depth)
 
 
@@ -171,7 +192,8 @@ class ApplyConstrain2ConcatQOPass(OptPassBase):
             need_change = False
             cat_node = n
             # Session 1: get the max scale from inputs & outputs quantizer
-            output_node = next(iter(cat_node.users))  # output_node should be quantizer
+            output_node = _get_single_user(cat_node)  # output_node should be quantizer
+            assert output_node is not None
             output_quantizer = getattr(m, output_node.target)
             if output_quantizer.scale.numel() != 1:
                 logger.warning(
@@ -250,7 +272,8 @@ class AlignSingleInOutScaleBase(OptPassBase):
             need_change = False
             target_node = n
             # Session 1: get the max scale from inputs & outputs
-            output_node = next(iter(target_node.users))
+            output_node = _get_single_user(target_node)
+            assert output_node is not None
             input_node = target_node.args[0]
             if not is_quantizer_node(m, input_node):
                 logger.warning(f"Please check Node: {input_node.name} is not quantizer Node")
@@ -767,7 +790,7 @@ class AdjustShiftSwishQOPass(OptPassBase):
         )
         if not _is_has_one_user_and_followed_quantizer(g, sigmoid_node):
             return False
-        sigmoid_quantizer = next(iter(sigmoid_node.users))
+        sigmoid_quantizer = _get_single_user(sigmoid_node)
         if sigmoid_quantizer != node_2:
             return False
         return True
@@ -784,7 +807,8 @@ class AdjustShiftSwishQOPass(OptPassBase):
 
             if not self._is_silu_block(m, input_1, input_2, mul_node):
                 continue
-            output_node = next(iter(mul_node.users))
+            output_node = _get_single_user(mul_node)
+            assert output_node is not None
             input_1_quantizer = getattr(m, input_1.target)
             input_2_quantizer = getattr(m, input_2.target)
             output_quantizer = getattr(m, output_node.target)
@@ -837,7 +861,8 @@ class ConvertHardSigmoidDpuVersionQOPass(OptPassBase):
                 continue
             hardsigmoid_node = n
             input_node = hardsigmoid_node.args[0]
-            output_node = next(iter(hardsigmoid_node.users))
+            output_node = _get_single_user(hardsigmoid_node)
+            assert output_node is not None
             if not is_quantizer_node(m, input_node):
                 logger.warning(f"Node: {hardsigmoid_node.name} input is not all quantizer")
                 continue

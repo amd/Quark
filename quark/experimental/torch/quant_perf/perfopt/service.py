@@ -13,13 +13,18 @@ Design ref: IMPL_SPEC §4.2.
 
 from __future__ import annotations
 
+import json
 import logging
+import math
 import os
+import shutil
+from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from quark.experimental.torch.quant_perf import landing
+from quark.experimental.torch.quant_perf.evaluation.throughput import num_prompts_for
 from quark.experimental.torch.quant_perf.perfopt.bottleneck_analysis import (
     BottleneckAnalysisResult,
     BottleneckMode,
@@ -58,12 +63,15 @@ from quark.experimental.torch.quant_perf.perfopt.kernel_source import (
     generated_kernel_provenance,
     resolve_kernel_source_repo,
 )
+from quark.experimental.torch.quant_perf.perfopt.launch_capture import capture_runtime_env, kernel_key
 from quark.experimental.torch.quant_perf.perfopt.locate import locate_bottlenecks
 from quark.experimental.torch.quant_perf.perfopt.trace_evidence import (
     enrich_bottlenecks_with_eager_launchers,
     enrich_bottlenecks_with_kernel_evidence,
     extract_kernel_evidence,
 )
+from quark.experimental.torch.quant_perf.perfopt.workload_contract import ServingWorkload
+from quark.experimental.torch.quant_perf.runtime.backends import resolve_kv_cache_dtype
 from quark.experimental.torch.quant_perf.session.progress import write_progress
 from quark.experimental.torch.quant_perf.session.spec import Checkpoint, PerfResult, ServerHandle, Spec
 from quark.experimental.torch.quant_perf.workspace.manager import RepoWorkspaceManager
@@ -85,6 +93,75 @@ def _resolve_quant_ckpt_dir(
     return spec.quant_ckpt_dir
 
 
+_ATTENTION_CONFIG_KEYS = (
+    "head_dim",
+    "global_head_dim",
+    "num_attention_heads",
+    "num_key_value_heads",
+    "num_global_key_value_heads",
+    "sliding_window",
+    "attention_k_eq_v",
+    "attn_logit_softcapping",
+    "query_pre_attn_scalar",
+)
+
+
+def _serving_workload(spec: Spec, quant_ckpt_dir: str) -> ServingWorkload:
+    """The end-to-end benchmark a GEAK kernel harness must represent."""
+    try:
+        config = json.loads((Path(quant_ckpt_dir) / "config.json").read_text())
+    except (OSError, ValueError):
+        config = {}
+    config = config if isinstance(config, dict) else {}
+    nested_text_config = config.get("text_config")
+    text_config = nested_text_config if isinstance(nested_text_config, dict) else config
+    model_attention = {key: text_config[key] for key in _ATTENTION_CONFIG_KEYS if text_config.get(key) is not None}
+    layer_types = text_config.get("layer_types")
+    if isinstance(layer_types, list) and layer_types:
+        model_attention["layer_types"] = dict(Counter(str(kind) for kind in layer_types))
+    try:
+        kv_cache_dtype = resolve_kv_cache_dtype(quant_ckpt_dir, spec.requested_vllm_kv_cache_dtype)
+    except ValueError:
+        kv_cache_dtype = "auto"
+    return ServingWorkload(
+        isl=spec.isl,
+        osl=spec.osl,
+        concurrency=spec.bench_concurrency,
+        num_prompts=num_prompts_for(spec.bench_concurrency, spec.isl, spec.osl),
+        kv_cache_dtype=kv_cache_dtype,
+        model_attention=model_attention,
+    )
+
+
+def _input_anchor_tps(ckpt: Checkpoint) -> float | None:
+    """The session's latest throughput on the quantized checkpoint, if it measured one."""
+    for measurement in reversed(ckpt.state.get("performance_measurements") or []):
+        if measurement.get("role") == "quant_only" and measurement.get("quantized_tps"):
+            return float(measurement["quantized_tps"])
+    return None
+
+
+def _sidecar_output_tokens(spec: Spec) -> int:
+    """Output tokens per eager sidecar request.
+
+    Requests that stop before the last one finishes prefill never decode at the serving
+    concurrency; budget the prefill passes (at 8192 or more tokens each) plus 16 decode steps.
+    """
+    concurrency = max(spec.bench_concurrency or 1, 1)
+    return min(spec.osl, 16 + math.ceil(concurrency * spec.isl / 8192))
+
+
+def _launch_capture_kernels(bottlenecks: list[dict[str, Any]]) -> list[str]:
+    """Selected kernels whose names can be Triton functions, for live launch capture."""
+    names = set()
+    for bottleneck in bottlenecks:
+        for name in (bottleneck.get("op_name"), *(bottleneck.get("kernel_names") or ())):
+            stem = kernel_key(str(name or ""))
+            if stem.isidentifier() and not stem.startswith("_Z") and classify_kernel(stem)[0]:
+                names.add(stem)
+    return sorted(names)
+
+
 def _source_context_tags(
     spec: Spec,
     ckpt: Checkpoint | None,
@@ -92,7 +169,7 @@ def _source_context_tags(
     candidate = ckpt.state.get("best_candidate") if ckpt is not None else None
     candidate = candidate or {}
     modes = {str(value).lower() for value in candidate.values() if value}
-    strategy = str(spec.quant_strategy or "").lower()
+    strategy = spec.quantization_intent.lower()
     uses_a4w4 = "mxfp4" in modes or ("mxfp4" in strategy and "mxfp4_fp8" not in strategy and "w4a8" not in strategy)
     uses_w4a8 = "mxfp4_fp8" in modes or "mxfp4_fp8" in strategy or "w4a8" in strategy
     if (uses_a4w4 and spec.mxfp4_gemm_backend == "flydsl") or (uses_w4a8 and spec.w4a8_gemm_backend == "flydsl"):
@@ -150,7 +227,12 @@ class OptimizationService:
         ckpt: Checkpoint,
     ) -> None:
         """Collect one eager trace for selected graph-replayed kernels."""
-        if not bottlenecks or spec.framework != "vllm":
+        if not bottlenecks:
+            return
+        from quark.experimental.torch.quant_perf.runtime.inference import get_backend
+
+        sidecar_spec = get_backend(spec.framework).shape_trace_spec(spec)
+        if sidecar_spec is None:
             return
         from quark.experimental.torch.quant_perf.perfopt.vendor_gemm import (
             extract_gemm_shapes,
@@ -167,7 +249,8 @@ class OptimizationService:
             extract_gemm_shapes([bottleneck]) and bottleneck.get("tunableop_input") for bottleneck in vendor_bottlenecks
         )
         missing_shape_cases = any(not bottleneck.get("shape_cases") for bottleneck in bottlenecks)
-        if not missing_shape_cases and (not vendor_bottlenecks or vendor_evidence_complete):
+        capture_kernels = _launch_capture_kernels(bottlenecks)
+        if not missing_shape_cases and (not vendor_bottlenecks or vendor_evidence_complete) and not capture_kernels:
             return
 
         run_dir = Path(spec.session_dir) / "trace_shape_evidence"
@@ -178,11 +261,19 @@ class OptimizationService:
             for stale in run_dir.glob(f"{untuned.stem}*{untuned.suffix}"):
                 stale.unlink(missing_ok=True)
             selected.unlink(missing_ok=True)
+        capture_dir = run_dir / "launch_capture"
+        shutil.rmtree(capture_dir, ignore_errors=True)
 
-        sidecar_args = list(spec.vllm_extra_args)
-        if "--enforce-eager" not in spec.expanded_vllm_args:
-            sidecar_args.append("--enforce-eager")
         sidecar_env = dict(spec.runtime_env)
+        if capture_kernels:
+            sidecar_env.update(
+                capture_runtime_env(
+                    capture_kernels,
+                    capture_dir,
+                    run_dir / "launch_capture_hook",
+                    pythonpath=sidecar_env.get("PYTHONPATH", os.environ.get("PYTHONPATH", "")),
+                )
+            )
         if vendor_bottlenecks:
             sidecar_env.update(
                 {
@@ -194,8 +285,7 @@ class OptimizationService:
                 }
             )
         sidecar_spec = replace(
-            spec,
-            vllm_extra_args=sidecar_args,
+            sidecar_spec,
             runtime=replace(
                 spec.runtime,
                 runtime_env=sidecar_env,
@@ -217,9 +307,10 @@ class OptimizationService:
                 server.port,
                 profiler_dir=str(run_dir),
                 isl=spec.isl,
-                osl=min(spec.osl, 16),
+                osl=_sidecar_output_tokens(spec),
                 warmup_steps=2,
                 profile_steps=32,
+                profile_concurrency=spec.bench_concurrency,
                 extract_steady_state=False,
             )
         except Exception as exc:
@@ -249,6 +340,9 @@ class OptimizationService:
             source="eager_sidecar",
             trace_path=trace,
         )
+        for name in capture_kernels:
+            recorded = sorted((capture_dir / name).glob("*.json")) if (capture_dir / name).is_dir() else []
+            logger.info("live launch capture: %d signature(s) of %s", len(recorded), name)
         if not vendor_bottlenecks:
             return
 
@@ -300,6 +394,7 @@ class OptimizationService:
                 profiler_dir=profiler_dir,
                 isl=spec.isl,
                 osl=spec.osl,
+                profile_concurrency=spec.bench_concurrency,
             )
         absolute_candidates = locate_bottlenecks(
             trace,
@@ -344,6 +439,7 @@ class OptimizationService:
                             profiler_dir=baseline_dir,
                             isl=spec.isl,
                             osl=spec.osl,
+                            profile_concurrency=spec.bench_concurrency,
                         )
                     finally:
                         baseline_server.stop()
@@ -473,7 +569,9 @@ class OptimizationService:
         ckpt: Checkpoint,
     ) -> list[dict[str, Any]]:
         vendor_result = dict(ckpt.state.get("vendor_gemm_tuning") or {})
-        if not vendor_bottlenecks:
+        # aiter tunes the GEMM shapes an Atom server logs as untuned, so Atom runs
+        # it even when the trace selected no vendor GEMM for Forge.
+        if not vendor_bottlenecks and spec.framework != "atom":
             return list(vendor_result.get("candidates") or [])
 
         from quark.experimental.torch.quant_perf.perfopt.vendor_gemm import (
@@ -484,7 +582,7 @@ class OptimizationService:
         if vendor_result_needs_run(vendor_result):
             write_progress(
                 spec.session_dir,
-                stage_detail=("tuning trace-selected vendor GEMM workloads"),
+                stage_detail="tuning vendor GEMMs: aiter-dispatched shapes with aiter, the rest with Forge",
             )
             prior_attempts = list(vendor_result.get("attempts") or [])
             attempt_count = int(vendor_result.get("attempt_count") or 0) + 1
@@ -533,6 +631,7 @@ class OptimizationService:
                 len(results),
             )
         quant_ckpt_dir = _resolve_quant_ckpt_dir(spec, ckpt)
+        serving = _serving_workload(spec, quant_ckpt_dir)
         total_time_us = sum(bottleneck["kernel_time_us"] for bottleneck in bottlenecks)
         workspace_manager = RepoWorkspaceManager(
             session_dir=spec.session_dir,
@@ -653,6 +752,7 @@ class OptimizationService:
                 candidate_source = str(candidate.path / relative_source)
                 resolution_dict = resolution.to_dict()
                 explicit_patch_files = []
+                candidate_companions = {}
                 for field in (
                     "launcher_source_file",
                     "config_file",
@@ -665,6 +765,7 @@ class OptimizationService:
                     except ValueError:
                         continue
                     explicit_patch_files.append(str(relative).replace(os.sep, "/"))
+                    candidate_companions[field] = str(candidate.path / relative)
                 source_binding = dict(resolution_dict)
                 source_binding.update(
                     {
@@ -674,46 +775,70 @@ class OptimizationService:
                             os.sep,
                             "/",
                         ),
+                        **candidate_companions,
                     }
                 )
+                optimizer = "Claude Code" if spec.kernel_optimizer == "claude" else "GEAK"
                 write_progress(
                     spec.session_dir,
-                    stage_detail=(f"optimizing kernel {index}/{total_candidates} ({bottleneck['op_name']}) via GEAK"),
+                    stage_detail=(
+                        f"optimizing kernel {index}/{total_candidates} ({bottleneck['op_name']}) via {optimizer}"
+                    ),
                 )
                 from quark.experimental.torch.quant_perf.perfopt.knowledge_context import (
-                    build_kernel_knowledge,
+                    build_optimization_knowledge,
                 )
 
-                knowledge_bundle, knowledge_text = build_kernel_knowledge(
+                knowledge_bundle, knowledge_text = build_optimization_knowledge(
                     experience_store=self.experience_store,
                     state=ckpt.state,
                     spec=spec,
-                    bottleneck=bottleneck,
+                    optimization_context=bottleneck,
                 )
                 task = build_geak_task(
                     {
                         **bottleneck,
                         "source_resolution": source_binding,
                     },
-                    spec.quant_strategy,
+                    spec.quantization_intent,
                     quant_ckpt_dir,
                     source_file=candidate_source,
                     gpu_arch=spec.gpu_arch,
                     knowledge_text=knowledge_text,
                 )
-                report = run_geak(
-                    candidate_source,
-                    task,
-                    spec.geak_model,
-                    spec.gpu_id,
-                    run_dir,
-                    session_dir=spec.session_dir,
-                    kernel_name=bottleneck["op_name"],
-                    source_binding=source_binding,
-                    knowledge_ids=list(knowledge_bundle.source_ids),
-                    budget=spec.geak_direction_budget,
-                    timeout_s=spec.geak_timeout_s,
-                )
+                if spec.kernel_optimizer == "claude":
+                    from quark.experimental.torch.quant_perf.perfopt.claude_kernel import run_claude_kernel
+
+                    report = run_claude_kernel(
+                        candidate_source,
+                        task,
+                        spec.kernel_optimizer_model,
+                        spec.gpu_id,
+                        run_dir,
+                        session_dir=spec.session_dir,
+                        kernel_name=bottleneck["op_name"],
+                        source_binding=source_binding,
+                        knowledge_ids=list(knowledge_bundle.source_ids),
+                        timeout_s=spec.geak_timeout_s,
+                        runtime_env=spec.runtime_env,
+                        explicitly_allowed_files=tuple(explicit_patch_files),
+                        serving=serving,
+                    )
+                else:
+                    report = run_geak(
+                        candidate_source,
+                        task,
+                        spec.geak_model,
+                        spec.gpu_id,
+                        run_dir,
+                        session_dir=spec.session_dir,
+                        kernel_name=bottleneck["op_name"],
+                        source_binding=source_binding,
+                        knowledge_ids=list(knowledge_bundle.source_ids),
+                        budget=spec.geak_direction_budget,
+                        timeout_s=spec.geak_timeout_s,
+                        serving=serving,
+                    )
                 if report.get("execution_status") == "skipped":
                     _record_kernel_skip(ckpt, signature, report["error"], resolution_dict)
                     write_progress(spec.session_dir, warning=report["error"])
@@ -729,6 +854,7 @@ class OptimizationService:
                     kernel_src=candidate_source,
                     source_repo=str(candidate.path),
                     explicitly_allowed_files=tuple(explicit_patch_files),
+                    workspace_dir=str(report.get("workspace_dir") or ""),
                 )
                 report["candidate_status"] = self._candidate_status(report)
                 # Preserve evidence from interrupted runs and unfinished validation,
@@ -736,6 +862,7 @@ class OptimizationService:
                 if (
                     report["candidate_status"] != "incomplete"
                     and report.get("execution_status", "completed") == "completed"
+                    and report.get("usage_persisted", True)
                 ):
                     cleanup_kernel_workflow_eval_dir(report.get("eval_dir", ""))
 
@@ -798,6 +925,8 @@ class OptimizationService:
         quant_gain: float = 1.0,
     ) -> PerfResult:
         """Run resumable kernel optimization under checkpoint ownership."""
+        if spec.geak_mode == "e2e":
+            return self._optimize_serving_stack_with_geak(model_server, spec, ckpt)
         analysis, provenance_records = self._collect_and_analyze_bottlenecks(
             model_server,
             spec,
@@ -853,6 +982,73 @@ class OptimizationService:
             gain=aggregate_gain(results) if results else 1.0,
             dominant_bound=dominant,
             runtime_candidates=runtime_candidates,
+        )
+
+    def _optimize_serving_stack_with_geak(
+        self,
+        model_server: ServerHandle,
+        spec: Spec,
+        ckpt: Checkpoint,
+    ) -> PerfResult:
+        """Hand the serving stack to GEAK's e2e_workflow and offer its overlay for retention."""
+        from quark.experimental.torch.quant_perf.perfopt.geak_e2e import (
+            PHASE,
+            run_geak_e2e,
+            runtime_candidate,
+            summarize,
+            validated_kernel_patches,
+        )
+
+        # GEAK launches its own servers on the same devices.
+        model_server.stop()
+        write_progress(spec.session_dir, stage_detail="optimizing the serving stack via GEAK e2e_workflow")
+        try:
+            result, handoff = run_geak_e2e(
+                spec,
+                _resolve_quant_ckpt_dir(spec, ckpt),
+                Path(spec.session_dir) / PHASE,
+                anchor_tps=_input_anchor_tps(ckpt),
+            )
+        except ValueError as exc:
+            result, handoff = {"status": "error", "error_class": "handoff", "error": str(exc)}, {}
+        summary = summarize(result, handoff)
+        validated = validated_kernel_patches(result, spec, Path(spec.session_dir) / PHASE / "validated_patches")
+        summary["validated_kernels"] = [
+            {key: entry[key] for key in ("kernel_name", "verified_speedup", "best_patch", "reason") if key in entry}
+            for entry in validated
+        ]
+        patches = [entry for entry in validated if entry.get("best_patch")]
+        # A resumed stage rebuilds these patches; earlier e2e entries must not linger.
+        ckpt.state["geak_patches"] = [
+            entry for entry in ckpt.state.get("geak_patches") or [] if entry.get("source") != PHASE
+        ] + [
+            {
+                **entry,
+                "kernel_sig": f"{PHASE}:{entry['kernel_name']}",
+                "source": PHASE,
+                "status": "candidate",
+                "micro_speedup_source": "geak_e2e_director",
+            }
+            for entry in patches
+        ]
+        ckpt.state["geak_e2e"] = summary
+        ckpt.record_phase_event(
+            PHASE,
+            str(summary.get("status") or "error"),
+            speedup=summary.get("throughput_speedup"),
+            reason=summary.get("error"),
+        )
+        ckpt.save()
+        if summary.get("status") == "error":
+            write_progress(spec.session_dir, warning=f"GEAK e2e failed: {str(summary.get('error'))[:200]}")
+        candidate = runtime_candidate(result, handoff)
+        return PerfResult(
+            patches=[entry["best_patch"] for entry in patches],
+            patch_srcs=[entry["kernel_src"] for entry in patches],
+            patch_repos=[entry["kernel_repo"] for entry in patches],
+            gain=1.0,
+            dominant_bound="UNKNOWN",
+            runtime_candidates=[candidate] if candidate else [],
         )
 
     @staticmethod

@@ -1,0 +1,443 @@
+{
+  "gguf_architecture": "QWEN35MOE",
+  "architectures": [
+    "Qwen3_5MoeForConditionalGeneration",
+    "Qwen3_5MoeForCausalLM"
+  ],
+  "vocabulary": {
+    "type": "bpe",
+    "pre_tokenizer": "qwen35"
+  },
+  "extra_blocks": "default(mtp_num_hidden_layers, 1)",
+  "extra_block_prefix": "mtp.",
+  "hyperparameters": [
+    {
+      "key": "ssm.conv_kernel",
+      "type": "uint32",
+      "from": [
+        "linear_conv_kernel_dim"
+      ]
+    },
+    {
+      "key": "ssm.state_size",
+      "type": "uint32",
+      "from": [
+        "linear_key_head_dim"
+      ]
+    },
+    {
+      "key": "ssm.group_count",
+      "type": "uint32",
+      "from": [
+        "linear_num_key_heads"
+      ]
+    },
+    {
+      "key": "ssm.time_step_rank",
+      "type": "uint32",
+      "from": [
+        "linear_num_value_heads"
+      ]
+    },
+    {
+      "key": "ssm.inner_size",
+      "type": "uint32",
+      "expression": "linear_value_head_dim * linear_num_value_heads"
+    },
+    {
+      "key": "full_attention_interval",
+      "type": "uint32",
+      "expression": "default(full_attention_interval, 4)"
+    },
+    {
+      "key": "nextn_predict_layers",
+      "type": "uint32",
+      "expression": "default(mtp_num_hidden_layers, 1)"
+    },
+    {
+      "key": "expert_feed_forward_length",
+      "type": "uint32",
+      "from": [
+        "moe_intermediate_size"
+      ]
+    },
+    {
+      "key": "expert_shared_feed_forward_length",
+      "type": "uint32",
+      "from": [
+        "shared_expert_intermediate_size"
+      ]
+    },
+    {
+      "key": "attention.recurrent_layers",
+      "type": "bool_array",
+      "per_layer": {
+        "source": "layer_types",
+        "values": {
+          "linear_attention": true,
+          "full_attention": false
+        },
+        "extra": false
+      }
+    },
+    {
+      "key": "rope.dimension_count",
+      "type": "uint32",
+      "expression": "default(head_dim, hidden_size // num_attention_heads) * default(rope_parameters.partial_rotary_factor, 0.25)"
+    },
+    {
+      "key": "rope.dimension_sections",
+      "type": "uint32_array",
+      "expression": "default(rope_parameters.mrope_section, [11, 11, 10]) + [0]"
+    }
+  ],
+  "tensor_rules": [
+    {
+      "operation": "rename",
+      "pattern": "^mtp\\.fc\\.weight$",
+      "replacement": "model.layers.{num_hidden_layers}.eh_proj.weight"
+    },
+    {
+      "operation": "rename",
+      "pattern": "^mtp\\.pre_fc_norm_embedding\\.weight$",
+      "replacement": "model.layers.{num_hidden_layers}.enorm.weight"
+    },
+    {
+      "operation": "rename",
+      "pattern": "^mtp\\.pre_fc_norm_hidden\\.weight$",
+      "replacement": "model.layers.{num_hidden_layers}.hnorm.weight"
+    },
+    {
+      "operation": "rename",
+      "pattern": "^mtp\\.norm\\.weight$",
+      "replacement": "model.layers.{num_hidden_layers}.shared_head.norm.weight"
+    },
+    {
+      "operation": "rename",
+      "pattern": "^mtp\\.layers\\.0\\.(?P<rest>.+)$",
+      "replacement": "model.layers.{num_hidden_layers}.\\g<rest>"
+    },
+    {
+      "operation": "stack_experts",
+      "pattern": "^(?P<prefix>model\\.layers\\.[0-9]+\\.mlp\\.experts)\\.(?P<expert>[0-9]+)\\.(?P<projection>gate_proj|up_proj|down_proj)\\.weight$",
+      "num_experts": "num_experts"
+    },
+    {
+      "operation": "split",
+      "pattern": "^(?P<prefix>model\\.layers\\.[0-9]+\\.mlp\\.experts)\\.gate_up_proj(?:\\.weight)?$",
+      "axis": 1,
+      "sizes": [
+        "moe_intermediate_size",
+        -1
+      ],
+      "outputs": [
+        "\\g<prefix>.gate_proj.weight",
+        "\\g<prefix>.up_proj.weight"
+      ]
+    },
+    {
+      "operation": "rename",
+      "pattern": "(?P<prefix>model\\.layers\\.\\d+\\.mlp\\.experts\\.down_proj)",
+      "replacement": "\\g<prefix>.weight"
+    },
+    {
+      "operation": "elementwise",
+      "pattern": "^(?P<prefix>model\\.layers\\.[0-9]+\\.linear_attn)\\.A_log$",
+      "function": "neg_exp"
+    },
+    {
+      "operation": "force_float32",
+      "suffix": "linear_attn.A_log"
+    },
+    {
+      "operation": "rename",
+      "pattern": "^(?P<prefix>model\\.layers\\.[0-9]+\\.linear_attn)\\.dt_bias$",
+      "replacement": "\\g<prefix>.dt_proj.bias"
+    },
+    {
+      "operation": "reshape",
+      "pattern": "^model\\.layers\\.[0-9]+\\.linear_attn\\.A_log$",
+      "shape": [
+        "linear_num_key_heads",
+        "(linear_num_value_heads // linear_num_key_heads)",
+        "1"
+      ]
+    },
+    {
+      "operation": "transpose",
+      "pattern": "^model\\.layers\\.[0-9]+\\.linear_attn\\.A_log$",
+      "dims": [
+        1,
+        0,
+        2
+      ]
+    },
+    {
+      "operation": "reshape",
+      "pattern": "^model\\.layers\\.[0-9]+\\.linear_attn\\.A_log$",
+      "shape": [
+        -1
+      ]
+    },
+    {
+      "operation": "reshape",
+      "pattern": "^model\\.layers\\.[0-9]+\\.linear_attn\\.dt_proj\\.bias$",
+      "shape": [
+        "linear_num_key_heads",
+        "(linear_num_value_heads // linear_num_key_heads)",
+        "1"
+      ]
+    },
+    {
+      "operation": "transpose",
+      "pattern": "^model\\.layers\\.[0-9]+\\.linear_attn\\.dt_proj\\.bias$",
+      "dims": [
+        1,
+        0,
+        2
+      ]
+    },
+    {
+      "operation": "reshape",
+      "pattern": "^model\\.layers\\.[0-9]+\\.linear_attn\\.dt_proj\\.bias$",
+      "shape": [
+        -1
+      ]
+    },
+    {
+      "operation": "reshape",
+      "pattern": "^model\\.layers\\.[0-9]+\\.linear_attn\\.in_proj_[ab]\\.weight$",
+      "shape": [
+        "linear_num_key_heads",
+        "(linear_num_value_heads // linear_num_key_heads)",
+        "1",
+        "hidden_size"
+      ]
+    },
+    {
+      "operation": "transpose",
+      "pattern": "^model\\.layers\\.[0-9]+\\.linear_attn\\.in_proj_[ab]\\.weight$",
+      "dims": [
+        1,
+        0,
+        2,
+        3
+      ]
+    },
+    {
+      "operation": "reshape",
+      "pattern": "^model\\.layers\\.[0-9]+\\.linear_attn\\.in_proj_[ab]\\.weight$",
+      "shape": [
+        -1,
+        "hidden_size"
+      ]
+    },
+    {
+      "operation": "reshape",
+      "pattern": "^model\\.layers\\.[0-9]+\\.linear_attn\\.in_proj_z\\.weight$",
+      "shape": [
+        "linear_num_key_heads",
+        "(linear_num_value_heads // linear_num_key_heads)",
+        "linear_value_head_dim",
+        "hidden_size"
+      ]
+    },
+    {
+      "operation": "transpose",
+      "pattern": "^model\\.layers\\.[0-9]+\\.linear_attn\\.in_proj_z\\.weight$",
+      "dims": [
+        1,
+        0,
+        2,
+        3
+      ]
+    },
+    {
+      "operation": "reshape",
+      "pattern": "^model\\.layers\\.[0-9]+\\.linear_attn\\.in_proj_z\\.weight$",
+      "shape": [
+        -1,
+        "hidden_size"
+      ]
+    },
+    {
+      "operation": "split",
+      "pattern": "^(?P<prefix>model\\.layers\\.[0-9]+\\.linear_attn)\\.in_proj_qkv\\.weight$",
+      "axis": 0,
+      "sizes": [
+        "linear_num_key_heads * linear_key_head_dim",
+        "linear_num_key_heads * linear_key_head_dim",
+        -1
+      ],
+      "outputs": [
+        "\\g<prefix>.in_proj_qkv_q.weight",
+        "\\g<prefix>.in_proj_qkv_k.weight",
+        "\\g<prefix>.in_proj_qkv_v.weight"
+      ]
+    },
+    {
+      "operation": "reshape",
+      "pattern": "^model\\.layers\\.[0-9]+\\.linear_attn\\.in_proj_qkv_v\\.weight$",
+      "shape": [
+        "linear_num_key_heads",
+        "(linear_num_value_heads // linear_num_key_heads)",
+        "linear_value_head_dim",
+        "hidden_size"
+      ]
+    },
+    {
+      "operation": "transpose",
+      "pattern": "^model\\.layers\\.[0-9]+\\.linear_attn\\.in_proj_qkv_v\\.weight$",
+      "dims": [
+        1,
+        0,
+        2,
+        3
+      ]
+    },
+    {
+      "operation": "reshape",
+      "pattern": "^model\\.layers\\.[0-9]+\\.linear_attn\\.in_proj_qkv_v\\.weight$",
+      "shape": [
+        -1,
+        "hidden_size"
+      ]
+    },
+    {
+      "operation": "concat",
+      "parts": [
+        "^(?P<prefix>model\\.layers\\.[0-9]+\\.linear_attn)\\.in_proj_qkv_q\\.weight$",
+        "^(?P<prefix>model\\.layers\\.[0-9]+\\.linear_attn)\\.in_proj_qkv_k\\.weight$",
+        "^(?P<prefix>model\\.layers\\.[0-9]+\\.linear_attn)\\.in_proj_qkv_v\\.weight$"
+      ],
+      "replacement": "\\g<prefix>.in_proj_qkv.weight",
+      "axis": 0
+    },
+    {
+      "operation": "squeeze",
+      "pattern": "^(?P<prefix>model\\.layers\\.[0-9]+\\.linear_attn)\\.conv1d\\.weight$"
+    },
+    {
+      "operation": "split",
+      "pattern": "^(?P<prefix>model\\.layers\\.[0-9]+\\.linear_attn)\\.conv1d\\.weight$",
+      "axis": 0,
+      "sizes": [
+        "2 * linear_num_key_heads * linear_key_head_dim",
+        -1
+      ],
+      "outputs": [
+        "\\g<prefix>.conv1d_qk.weight",
+        "\\g<prefix>.conv1d_v.weight"
+      ]
+    },
+    {
+      "operation": "reshape",
+      "pattern": "^model\\.layers\\.[0-9]+\\.linear_attn\\.conv1d_v\\.weight$",
+      "shape": [
+        "linear_num_key_heads",
+        "(linear_num_value_heads // linear_num_key_heads)",
+        "linear_value_head_dim",
+        "linear_conv_kernel_dim"
+      ]
+    },
+    {
+      "operation": "transpose",
+      "pattern": "^model\\.layers\\.[0-9]+\\.linear_attn\\.conv1d_v\\.weight$",
+      "dims": [
+        1,
+        0,
+        2,
+        3
+      ]
+    },
+    {
+      "operation": "reshape",
+      "pattern": "^model\\.layers\\.[0-9]+\\.linear_attn\\.conv1d_v\\.weight$",
+      "shape": [
+        -1,
+        "linear_conv_kernel_dim"
+      ]
+    },
+    {
+      "operation": "concat",
+      "parts": [
+        "^(?P<prefix>model\\.layers\\.[0-9]+\\.linear_attn)\\.conv1d_qk\\.weight$",
+        "^(?P<prefix>model\\.layers\\.[0-9]+\\.linear_attn)\\.conv1d_v\\.weight$"
+      ],
+      "replacement": "\\g<prefix>.conv1d.weight",
+      "axis": 0
+    },
+    {
+      "operation": "force_float32",
+      "suffix": "linear_attn.conv1d.weight"
+    },
+    {
+      "operation": "reshape",
+      "pattern": "^model\\.layers\\.[0-9]+\\.linear_attn\\.out_proj\\.weight$",
+      "shape": [
+        "hidden_size",
+        "linear_num_key_heads",
+        "(linear_num_value_heads // linear_num_key_heads)",
+        "linear_value_head_dim"
+      ]
+    },
+    {
+      "operation": "transpose",
+      "pattern": "^model\\.layers\\.[0-9]+\\.linear_attn\\.out_proj\\.weight$",
+      "dims": [
+        0,
+        2,
+        1,
+        3
+      ]
+    },
+    {
+      "operation": "reshape",
+      "pattern": "^model\\.layers\\.[0-9]+\\.linear_attn\\.out_proj\\.weight$",
+      "shape": [
+        "hidden_size",
+        -1
+      ]
+    },
+    {
+      "operation": "add_constant",
+      "suffix": "input_layernorm.weight",
+      "value": 1.0
+    },
+    {
+      "operation": "add_constant",
+      "suffix": "post_attention_layernorm.weight",
+      "value": 1.0
+    },
+    {
+      "operation": "add_constant",
+      "suffix": "self_attn.q_norm.weight",
+      "value": 1.0
+    },
+    {
+      "operation": "add_constant",
+      "suffix": "self_attn.k_norm.weight",
+      "value": 1.0
+    },
+    {
+      "operation": "add_constant",
+      "suffix": "model.norm.weight",
+      "value": 1.0
+    },
+    {
+      "operation": "add_constant",
+      "suffix": "enorm.weight",
+      "value": 1.0
+    },
+    {
+      "operation": "add_constant",
+      "suffix": "hnorm.weight",
+      "value": 1.0
+    },
+    {
+      "operation": "add_constant",
+      "suffix": "shared_head.norm.weight",
+      "value": 1.0
+    }
+  ]
+}

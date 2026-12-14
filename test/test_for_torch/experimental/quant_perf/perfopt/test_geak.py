@@ -19,6 +19,7 @@ import pytest
 from quark.experimental.torch.quant_perf.perfopt.geak import (
     _match_layer_config,
     build_geak_task,
+    geak_workspace_dir,
     get_quant_detail,
     run_geak,
 )
@@ -47,6 +48,49 @@ def test_geak_checks_kernel_execution_requirements(monkeypatch, tmp_path, symbol
         assert report["execution_status"] == "skipped"
         assert report["verified_speedup"] is None
         assert "multi-GPU" in report["error"]
+
+
+def _attention_sources(tmp_path):
+    repo = tmp_path / "vllm"
+    kernel = repo / "vllm" / "v1" / "attention" / "ops" / "triton_unified_attention.py"
+    launcher = repo / "vllm" / "v1" / "attention" / "backends" / "triton_attn.py"
+    top_level = repo / "setup.py"
+    for path in (kernel, launcher, top_level):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("")
+    return repo, kernel, launcher, top_level
+
+
+def test_geak_workspace_widens_to_the_launcher_directory(tmp_path):
+    repo, kernel, launcher, top_level = _attention_sources(tmp_path)
+    binding = {"source_repo": str(repo)}
+
+    assert geak_workspace_dir(str(kernel), {**binding, "launcher_source_file": str(launcher)}) == str(
+        repo / "vllm" / "v1" / "attention"
+    )
+    assert geak_workspace_dir(str(kernel), binding) == str(kernel.parent)
+    assert geak_workspace_dir(str(kernel), {**binding, "launcher_source_file": str(top_level)}) == str(kernel.parent)
+    other_repo = {"source_repo": str(tmp_path / "other"), "launcher_source_file": str(launcher)}
+    assert geak_workspace_dir(str(kernel), other_repo) == str(kernel.parent)
+
+
+@patch("quark.experimental.torch.quant_perf.perfopt.kernel_workflow.run_kernel_workflow")
+def test_run_geak_hands_geak_the_widened_workspace(mock_run_kw, tmp_path):
+    repo, kernel, launcher, _ = _attention_sources(tmp_path)
+    mock_run_kw.return_value = {"verified_speedup": None}
+
+    out = run_geak(
+        str(kernel),
+        "task",
+        "model",
+        0,
+        str(tmp_path / "run"),
+        source_binding={"source_repo": str(repo), "launcher_source_file": str(launcher)},
+    )
+
+    workspace = str(repo / "vllm" / "v1" / "attention")
+    assert mock_run_kw.call_args.kwargs["kernel_path"] == workspace
+    assert out["workspace_dir"] == workspace
 
 
 @patch("quark.experimental.torch.quant_perf.perfopt.kernel_workflow.run_kernel_workflow")
@@ -108,7 +152,7 @@ def test_run_geak_prefers_eager_shape_evidence(
     run_dir = tmp_path / "run"
     workload = run_dir / "workload.json"
 
-    def generate(trace_dir, _kernel_name, _out_path):
+    def generate(trace_dir, _kernel_name, _out_path, serving=None):
         if trace_dir == str(session_dir / "trace_shape_evidence"):
             workload.parent.mkdir(parents=True, exist_ok=True)
             workload.write_text(
@@ -232,8 +276,7 @@ def test_run_geak_injects_authoritative_workload_and_source_contract(
     assert '"topk": 8' in task
     assert '"token_buckets": [32]' in task
     assert "override source examples and default model dimensions" in task
-    assert "within 25%" in task
-    assert "workload_aligned=false" in task
+    assert "Set workload_aligned from shape, dtype, count and logical semantics" in task
     assert "/managed/aiter/aiter/ops/flydsl/moe_kernels.py" in task
     assert "Do not use another checkout" in task
     contract = mock_run_kw.call_args.kwargs["workload_contract"]
@@ -299,6 +342,25 @@ def test_perfopt_keep_accepts_verified_patch_without_numeric_micro(tmp_path):
             "round_evaluation": {"correctness": {"success": True}},
         }
     )
+
+
+def test_perfopt_keep_validates_only_a_salvaged_round_winner_end_to_end(tmp_path):
+    patch = tmp_path / "current_best.diff"
+    patch.write_text("diff --git a/kernel.py b/kernel.py\n+optimized\n")
+    salvaged = {
+        "best_patch": str(patch),
+        "verified_speedup": None,
+        "micro_speedup_source": "round_winner_salvage",
+        "round_evaluation": {"correctness": {"success": None}},
+    }
+
+    assert OptimizationService._candidate_status(salvaged) == "candidate"
+    assert OptimizationService._candidate_status({**salvaged, "micro_speedup_source": "unverified_patch"}) == (
+        "incomplete"
+    )
+    assert OptimizationService._candidate_status(
+        {**salvaged, "round_evaluation": {"correctness": {"success": False}}}
+    ) == ("rejected")
 
 
 def test_match_layer_config_finds_pattern_by_substring():

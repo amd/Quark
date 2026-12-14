@@ -44,6 +44,7 @@ from quark.torch.utils.llm import (
     maybe_save_preprocessors,
     move_model_to_device_if_it_fits,
     preprocess_for_quantization,
+    quantization_oom_hint,
 )
 
 logger = ScreenLogger(__name__)
@@ -162,6 +163,14 @@ def main(args: argparse.Namespace) -> None:
     else:
         quant_flow = QuantFlow[args.quant_flow]
 
+    if quant_flow is not QuantFlow.file2file and "bf16" in {
+        args.quant_scheme,
+        *(scheme for _, scheme in args.layer_quant_scheme or []),
+    }:
+        raise ValueError(
+            "The `bf16` scheme dequantizes pre-quantized checkpoint weights and requires `--quant_flow file2file`."
+        )
+
     # File-to-file quantization mode: bypass model loading, calibration and quantization,
     # directly quantize safetensors files shard-by-shard and export.
     if quant_flow is QuantFlow.file2file:
@@ -206,15 +215,9 @@ def main(args: argparse.Namespace) -> None:
         # TODO:
         # The current method results in high CPU memory consumption due to multiple copies of the same model.
         # We plan to address this in the future by implementing a more efficient way to dispatch the model to devices.
-        if quant_flow is QuantFlow.per_block:
-            # Per-block lazy loading mirrors the manual flow: CPU load / CPU weight calibration,
-            # then activation calibration on `--device` after the lazy loader is installed.
-            if args.multi_gpu or args.multi_device:
-                logger.info(
-                    "--multi_gpu / --multi_device are ignored with --quant_flow per_block: blocks are "
-                    "streamed one at a time onto the single device given by --device (%s).",
-                    args.device,
-                )
+        if quant_flow is QuantFlow.per_block and not (args.multi_gpu or args.multi_device):
+            # Per-block loads on CPU, calibrates one weight or bias at a time on `--device`,
+            # then streams decoder blocks on that device for activation calibration.
             device = "cpu"
             model_multi_gpu = None
             model_multi_device = False
@@ -318,7 +321,7 @@ def main(args: argparse.Namespace) -> None:
     print("\n[INFO]: Loading dataset ...")
 
     # When the model is small, accelerate will place it on the last device
-    use_model_device = (args.multi_gpu or args.multi_device) and quant_flow is not QuantFlow.per_block
+    use_model_device = bool(args.multi_gpu or args.multi_device)
     main_device = model.device if use_model_device else args.device
     # Per-block streams every decoder block CPU->GPU around each forward, so a larger batch means
     # fewer transfers but more activation memory. Cap the batch by what the device has left once one
@@ -331,6 +334,7 @@ def main(args: argparse.Namespace) -> None:
             device=main_device,
             model=model,
             n_gpu_resident_blocks=args.gpu_resident_blocks,
+            requested_batch_size=args.batch_size,
         )
         if calib_batch_size != args.batch_size:
             logger.info(
@@ -356,7 +360,9 @@ def main(args: argparse.Namespace) -> None:
 
     # 4. Quantization
     if not args.skip_quantization:
-        preprocess_for_quantization(model)
+        # per_block preprocesses inside quantize_model, after preparing any HF device placement.
+        if quant_flow is not QuantFlow.per_block:
+            preprocess_for_quantization(model)
 
         architectures = getattr(model.config, "architectures", None) or []
         model_config_type = (
@@ -382,17 +388,18 @@ def main(args: argparse.Namespace) -> None:
 
         # In-place replacement of model modules with quantized versions
         quantizer = ModelQuantizer(quant_config, args.multi_device)
-        model = quantizer.quantize_model(model, calib_dataloader)
-        args.exclude_layers = quantizer.config.exclude
+        with quantization_oom_hint(args.model_dir, model, args.multi_gpu):
+            model = quantizer.quantize_model(model, calib_dataloader)
+            args.exclude_layers = quantizer.config.exclude
 
-        # After quantization, freeze models - moving from soft weights that are quantized on the fly
-        # to e.g. `QuantLinear.weight` actually holding the fake quantized weights.
-        runtime_options = None
-        if args.enable_native_inference:
-            runtime_options = RuntimeOptions(
-                native_linear_mode=args.native_linear_mode,
-            )
-        model = quantizer.freeze(model, runtime_options=runtime_options)
+            # After quantization, freeze models - moving from soft weights that are quantized on the fly
+            # to e.g. `QuantLinear.weight` actually holding the fake quantized weights.
+            runtime_options = None
+            if args.enable_native_inference:
+                runtime_options = RuntimeOptions(
+                    native_linear_mode=args.native_linear_mode,
+                )
+            model = quantizer.freeze(model, runtime_options=runtime_options)
 
     if args.model_export is not None:
         # Save pre-processors (tokenizer, image processor, etc.).
@@ -438,7 +445,13 @@ def main(args: argparse.Namespace) -> None:
         if "gguf" in args.model_export:
             print("\n[INFO]: Exporting gguf model...")
             with profiler.scope(ProfileStep.EXPORT_GGUF), torch.inference_mode():
-                export_gguf(model, output_dir=args.output_dir, model_type=model_type, tokenizer_path=args.model_dir)
+                export_gguf(
+                    model,
+                    output_dir=args.output_dir,
+                    model_type=model_type,
+                    tokenizer_path=args.model_dir,
+                    architecture_config=args.gguf_architecture_config,
+                )
 
     if args.torch_compile:
         print("\n[INFO]: Calling PyTorch 2 torch.compile...")
@@ -503,8 +516,10 @@ if __name__ == "__main__":
         const="auto",
         default=None,
         choices=["auto", "balanced"],
-        help="Enable multi-GPU mode. 'auto': default accelerate device map. "
-        "'balanced': use auto-adjusted device map for better GPU memory balance.",
+        help="Enable multi-GPU mode. 'auto': default accelerate device map; it can run out of memory on one GPU for models that "
+        "declare `_no_placement_params`. "
+        "'balanced': use auto-adjusted device map for better GPU memory balance. "
+        "With --quant_flow per_block, models split across devices or CPU-offloaded use HF device dispatch.",
     )
     parser.add_argument(
         "--model_attn_implementation",
@@ -538,7 +553,14 @@ if __name__ == "__main__":
         "--data_type", help="Datatype of the model", default="auto", choices=["auto", "float16", "bfloat16", "float32"]
     )
     parser.add_argument("--seq_len", type=int, help="Sequence length of data", default=512)
-    parser.add_argument("--batch_size", help="Batch size for calibration.", type=int, default=1)
+    parser.add_argument(
+        "--batch_size",
+        type=int,
+        default=1,
+        help="Batch size for calibration. HF multi-device per-block calibration keeps this value "
+        "without automatic sizing. Larger batches reduce CPU-offloaded weight transfers but require "
+        "more memory for activations and native model caches.",
+    )
     parser.add_argument("--num_calib_data", help="Number of samples for calibration.", type=int, default=512)
 
     # Argument for quantization
@@ -567,7 +589,8 @@ if __name__ == "__main__":
         type=int,
         default=0,
         metavar="N",
-        help="Only used with --quant_flow per_block. Number of leading decoder blocks kept GPU-resident; "
+        help="Only used with single-device --quant_flow per_block. HF multi-device placement uses its device map. "
+        "Number of leading decoder blocks kept GPU-resident; "
         "the rest are lazy-loaded. Default is 0.",
     )
 
@@ -611,7 +634,7 @@ if __name__ == "__main__":
         default=None,
         type=lambda s: s.split(","),
         metavar="alg1,alg2",
-        help="Comma-separated list of algorithms. Options include awq, gptq, smoothquant, rotation.",
+        help="Comma-separated list of algorithms. Options include awq, gptq, local_hessian, smoothquant, rotation, imatrix, imatrix_apply.",
     )
     parser.add_argument(
         "--quant_algo_config_file",
@@ -661,6 +684,14 @@ if __name__ == "__main__":
         default=None,
         action="append",
         choices=[None, "onnx", "hf_format", "gguf"],
+    )
+    parser.add_argument(
+        "--gguf_architecture_config",
+        help="JSON file, or directory of JSON files, that describes how to write the model to a GGUF file, for "
+        "architectures without a built-in writer; see `examples/torch/language_modeling/llm_ptq/gguf/architectures/`. "
+        "Only used with `--model_export gguf`. Default: None.",
+        default=None,
+        type=str,
     )
     parser.add_argument(
         "--custom_mode",

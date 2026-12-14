@@ -3,33 +3,51 @@
 # SPDX-License-Identifier: MIT
 #
 
-import quark.torch.kernel  # noqa
 from abc import ABC, abstractmethod
+from contextlib import nullcontext
+
 import torch
 import torch.nn as nn
+
+import quark.torch.kernel  # noqa
+from quark.common.data_type import BaseFP8_E5M3
+from quark.common.utils.log import ScreenLogger
 from quark.torch.quantization.config.config import QTensorConfig
-from quark.torch.quantization.config.type import Dtype, QSchemeType
-from quark.torch.quantization.utils import calculate_qmin_qmax
-from quark.torch.quantization.tensor_quantize import FakeQuantizeBase, SequentialQuantize
-from quark.torch.utils import create_pack_method
-from quark.torch.utils.numerics import to_e8m0_uint8
-from quark.torch.quantization.constants import INT_QUANT_DTYPES, PER_GROUP_INT_TRANSPOSE_DTYPES
-from quark.torch.quantization.observer.tqt_observer import TQTObserver
+from quark.torch.quantization.config.type import Dtype, QSchemeType, ZeroPointType
+from quark.torch.quantization.constants import (
+    GGUF_DTYPES,
+    INT_QUANT_DTYPES,
+    PER_GROUP_INT_TRANSPOSE_DTYPES,
+    USING_NON_SCALED_QUANT,
+)
 from quark.torch.quantization.observer.lsq_observer import LSQObserver
 from quark.torch.quantization.observer.observer import (
+    GgufObserver,
     ObserverBase,
     PerBlockMXBufferReuseObserver,
     PerBlockMXObserver,
     PlaceholderObserver,
 )
-from quark.torch.quantization.utils import get_num_bits
-from quark.torch.quantization.config.type import ZeroPointType
-from quark.torch.utils import assert_no_nan
-from torch.distributed._tensor.experimental import implicit_replication  # type: ignore
-from quark.common.utils.log import ScreenLogger
-from quark.common.data_type import BaseFP8_E5M3
+from quark.torch.quantization.observer.tqt_observer import TQTObserver
+from quark.torch.quantization.tensor_quantize import FakeQuantizeBase, SequentialQuantize, as_token_rows
+from quark.torch.quantization.utils import calculate_qmin_qmax, get_num_bits
+from quark.torch.utils import assert_no_nan, create_pack_method
+from quark.torch.utils.numerics import e8m0_scale_to_float, to_e8m0_uint8
+
+try:
+    from torch.distributed._tensor.experimental import implicit_replication  # type: ignore
+except ImportError:
+    implicit_replication = nullcontext
 
 logger = ScreenLogger(__name__)
+
+_MX6_MX9_DTYPES = (Dtype.mx6, Dtype.mx9)
+# Non-scaled formats whose kernels take no element dtype: the whole block layout follows from the dtype.
+_BLOCK_DTYPES = (*_MX6_MX9_DTYPES, *GGUF_DTYPES)
+#: Upper bound on the number of weight elements that one call of a GGUF encoder processes. The encoders are written in
+#: PyTorch: a call with fewer elements is bound by the launch of its many small kernels, and a call with more holds
+#: about ten to twenty float32 copies of its input as intermediates, which for a 400M-element table is 18 GiB.
+GGUF_ENCODING_ELEMENTS_PER_CALL = 2**25
 
 
 class RealQuantizerBase(ABC, nn.Module):
@@ -105,7 +123,7 @@ class StaticRealQuantizer(RealQuantizerBase, ABC):
         if self.qspec.dtype is Dtype.mx:  # pragma: no cover
             assert self.qspec.mx_element_dtype is not None
             self.quant_min, self.quant_max = calculate_qmin_qmax(self.qspec.mx_element_dtype)
-        elif self.qspec.dtype in [Dtype.mx6, Dtype.mx9]:  # pragma: no cover
+        elif self.qspec.dtype in _BLOCK_DTYPES:
             self.quant_min = self.quant_max = 0.0
         else:
             self.quant_min, self.quant_max = calculate_qmin_qmax(self.qspec.dtype)
@@ -140,7 +158,7 @@ class StaticRealQuantizer(RealQuantizerBase, ABC):
             scale = self.scale
 
         if getattr(self.qspec, "scale_format", None) == "e8m0":
-            scale = 2 ** (scale.view(torch.uint8).to(torch.int16) - 127).to(self.float_dtype)
+            scale = e8m0_scale_to_float(scale.view(torch.uint8), self.float_dtype)
         elif getattr(self.qspec, "scale_format", None) == "e5m3":
             # Dequantize E5M3 (uint8) to float32
             scale = quark.torch.kernel.dequantize(  # type: ignore[attr-defined]
@@ -192,7 +210,9 @@ class StaticScaledRealQuantizer(StaticRealQuantizer):
             # TODO: check here
             self.register_buffer("scale", quantizer.scale)
             if self.qspec.dtype in INT_QUANT_DTYPES:
-                self.register_buffer("zero_point", quantizer.zero_point.to(torch.int))
+                zp_is_float = getattr(self.qspec, "zero_point_type", None) == ZeroPointType.float32
+                zero_point = quantizer.zero_point if zp_is_float else quantizer.zero_point.to(torch.int)
+                self.register_buffer("zero_point", zero_point)
             if hasattr(quantizer, "_quantized_block_scale"):
                 self._quantized_block_scale = quantizer._quantized_block_scale
 
@@ -296,6 +316,13 @@ class StaticScaledRealQuantizer(StaticRealQuantizer):
         assert isinstance(res, torch.Tensor), "res must be a torch.Tensor!"
         return res
 
+    def real_quantize_static_weight(self, param: torch.Tensor) -> torch.Tensor:
+        """Quantize a static weight and finalize its export qparams."""
+        quantized_weight = self.to_real_quantize_params(param)
+        self.maybe_convert_and_transpose_scale()
+        self.pack_zero_point()
+        return quantized_weight
+
     # Pack zero point
     def pack_zero_point(self) -> None:
         if getattr(self, "zero_point", None) is not None and self.qspec and hasattr(self.qspec, "dtype"):
@@ -362,24 +389,118 @@ class StaticNonScaledRealQuantizer(StaticRealQuantizer):
         zero_point_shape: tuple[int, ...] | None = None,
     ) -> None:
         super().__init__(qspec, quantizer, reorder, real_quantized, float_dtype, device, scale_shape, zero_point_shape)
+        # The GGUF formats weight their encoding by the importance vector (imatrix) of the fake quantizer's observer.
+        self.importance: torch.Tensor | None = None
+        if quantizer is not None and isinstance(quantizer.observer, GgufObserver):
+            self.importance = quantizer.observer.importance
 
     def forward(self, X: torch.Tensor) -> torch.Tensor:
-        raise NotImplementedError("Forward method for StaticNonScaledRealQuantizer is not supported currently.")
+        if self.qspec.dtype not in _MX6_MX9_DTYPES:
+            raise NotImplementedError("Forward method for StaticNonScaledRealQuantizer is only supported for MX6/MX9.")
+
+        if self.real_quantized:
+            return self._dequantize_mx6_mx9_packed(X)
+
+        return quark.torch.kernel.non_scaled_fake_quantize(  # type: ignore[attr-defined]
+            X,
+            self.qspec.dtype.value,
+            "",
+            self.qspec.ch_axis,
+            self.qspec.group_size,
+            self.qspec.scale_calculation_mode or "even",
+        )
+
+    def _dequantize_mx6_mx9_packed(self, X: torch.Tensor) -> torch.Tensor:
+        unpacked = self.pack_method.unpack(X, self.reorder)
+        dequantized = quark.torch.kernel.dequantize(  # type: ignore[attr-defined]
+            self.qspec.dtype.value,
+            unpacked,
+            torch.empty(0, device=X.device),
+            None,
+            self.qspec.ch_axis,
+            self.qspec.group_size,
+            getattr(self.qspec.qscheme, "value", None),
+        )
+        return dequantized.to(self.float_dtype)
 
     def to_real_quantize_params(self, param: torch.Tensor) -> torch.Tensor:
         """
         Quantize weight and bias on low-bit precision datatypes, and pack them if required.
         """
         dtype = self.qspec.dtype.value
-        assert self.qspec.mx_element_dtype is not None
-        mx_element_dtype = self.qspec.mx_element_dtype.value
+        if self.qspec.dtype in _BLOCK_DTYPES:
+            mx_element_dtype = ""
+        else:
+            assert self.qspec.mx_element_dtype is not None
+            mx_element_dtype = self.qspec.mx_element_dtype.value
         axis = self.qspec.ch_axis
         block_size = self.qspec.group_size
-        w_res = quark.torch.kernel.non_scaled_real_quantize(  # type: ignore[attr-defined]
-            param, dtype, mx_element_dtype, axis, block_size
-        )
+        if self.qspec.dtype in GGUF_DTYPES and param.ndim >= 2 and param.numel() > GGUF_ENCODING_ELEMENTS_PER_CALL:
+            w_res = self._real_quantize_in_row_chunks(param, dtype, axis, block_size)
+        else:
+            w_res = quark.torch.kernel.non_scaled_real_quantize(  # type: ignore[attr-defined]
+                param, dtype, mx_element_dtype, axis, block_size, self.importance
+            )
         w_res = self.pack_method.pack(w_res, self.reorder)
         return w_res
+
+    def _real_quantize_in_row_chunks(self, param: torch.Tensor, dtype: str, axis: int, block_size: int) -> torch.Tensor:
+        """
+        Encode a GGUF weight with at most ``GGUF_ENCODING_ELEMENTS_PER_CALL`` elements per call of the encoder, which
+        bounds the memory of the encoder. GGUF blocks run along the last dimension, so the blocks of a chunk of rows
+        are the rows of the blocks of the weight. The weight is seen as ``M`` matrices of ``(R, K)``: several whole
+        matrices go in one call when they fit, and a matrix with more than the limit is split into chunks of rows.
+        The importance is per input column, so a ``(K,)`` importance applies unchanged to every chunk, and an
+        importance with one vector per matrix gives each chunk the vector of its own matrix.
+
+        :param torch.Tensor param: Weight with at least two dimensions, ``(..., R, K)``.
+        :param str dtype: GGUF dtype, e.g. ``"gguf_q4_k"``.
+        :param int axis: Blocking axis, the last dimension.
+        :param int block_size: Number of weights per block.
+        :return: The blocks of ``param``.
+        :rtype: torch.Tensor
+        """
+        leading_shape, rows, columns = param.shape[:-2], param.shape[-2], param.shape[-1]
+        matrices = param.reshape(-1, rows, columns)
+        importance = self.importance
+        per_matrix_importance = None
+        if importance is not None and importance.ndim > 1:
+            per_matrix_importance = importance.reshape(matrices.shape[0], columns)
+        matrix_elements = rows * columns
+        matrices_per_call = max(1, GGUF_ENCODING_ELEMENTS_PER_CALL // matrix_elements)
+        rows_per_call = max(1, GGUF_ENCODING_ELEMENTS_PER_CALL // columns)
+
+        blocks: torch.Tensor | None = None
+
+        def encode(
+            chunk: torch.Tensor, chunk_importance: torch.Tensor | None, destination: tuple[slice | int, ...]
+        ) -> None:
+            nonlocal blocks
+            chunk_blocks = quark.torch.kernel.non_scaled_real_quantize(  # type: ignore[attr-defined]
+                chunk, dtype, "", axis, block_size, chunk_importance
+            )
+            if blocks is None:
+                blocks = torch.empty(
+                    (matrices.shape[0], rows, chunk_blocks.shape[-1]),
+                    dtype=chunk_blocks.dtype,
+                    device=chunk_blocks.device,
+                )
+            # Copy into the final storage instead of keeping the chunks and concatenating them.
+            blocks[destination].copy_(chunk_blocks)
+
+        if matrix_elements <= GGUF_ENCODING_ELEMENTS_PER_CALL:
+            for first_matrix in range(0, matrices.shape[0], matrices_per_call):
+                chosen = slice(first_matrix, first_matrix + matrices_per_call)
+                chunk_importance = importance if per_matrix_importance is None else per_matrix_importance[chosen]
+                encode(matrices[chosen], chunk_importance, (chosen,))
+        else:
+            for matrix in range(matrices.shape[0]):
+                chunk_importance = importance if per_matrix_importance is None else per_matrix_importance[matrix]
+                for first_row in range(0, rows, rows_per_call):
+                    chosen_rows = slice(first_row, first_row + rows_per_call)
+                    encode(matrices[matrix, chosen_rows], chunk_importance, (matrix, chosen_rows))
+        assert blocks is not None
+        return blocks.reshape(*leading_shape, rows, blocks.shape[-1])
 
     def pack_zero_point(self) -> None:
         pass
@@ -446,6 +567,12 @@ class DynamicScaledQuantizer(RealQuantizerBase):
         return scale, zero_point
 
     def forward(self, X: torch.Tensor) -> torch.Tensor:
+        if self.qspec.per_token:
+            # As ``DynamicScaledFakeQuantize`` does: one scale per row of the last axis (``ptpc_fp8``).
+            return self._quantize_dequantize(as_token_rows(X)).reshape(X.shape)
+        return self._quantize_dequantize(X)
+
+    def _quantize_dequantize(self, X: torch.Tensor) -> torch.Tensor:
         assert_no_nan(X, "input tensor X contains NaN!")
         self.update_dynamic_params(X)
         # Do fake quantize
@@ -549,6 +676,13 @@ class SequentialRealQuantizer(nn.Sequential):
                             module.scale = next_module.to_fake_quantize_params(module.scale)
                 param = module.to_real_quantize_params(param)
         return param
+
+    def real_quantize_static_weight(self, param: torch.Tensor) -> torch.Tensor:
+        """Quantize a static weight and finalize its export qparams."""
+        quantized_weight = self.to_real_quantize_params(param)
+        self.maybe_convert_and_transpose_scale()
+        self.pack_zero_point()
+        return quantized_weight
 
     def pack_zero_point(self) -> None:
         for module in self:
@@ -691,7 +825,7 @@ def get_real_quantizer(
         )
         assert not isinstance(scale_shape, list), "scale_shape must be a int tuple for single real quantizer!"
         assert not isinstance(zero_point_shape, list), "zero_point_shape must be a int tuple for single real quantizer!"
-        qspec.is_dynamic = False if qspec.dtype in [Dtype.mx, Dtype.mx6, Dtype.mx9, Dtype.bfp16] else qspec.is_dynamic
+        qspec.is_dynamic = False if qspec.dtype in USING_NON_SCALED_QUANT else qspec.is_dynamic
 
         if qspec.is_dynamic:
             assert qspec.dtype not in [Dtype.mx, Dtype.mx6, Dtype.mx9, Dtype.bfp16, Dtype.bfloat16, Dtype.float16], (
@@ -705,12 +839,13 @@ def get_real_quantizer(
 
         assert reorder is not None, "reorder must be provided for static real quantizer!"
         assert float_dtype is not None, "float_dtype must be provided for static real quantizer!"
-        if qspec.dtype in [Dtype.mx, Dtype.mx6, Dtype.mx9, Dtype.bfp16]:
+        if qspec.dtype in USING_NON_SCALED_QUANT:
+            assert real_quantized is not None, "real_quantized must be provided for static real non-scaled quantizer!"
             return StaticNonScaledRealQuantizer(
                 qspec=qspec,
                 quantizer=quantizer,
                 reorder=reorder,
-                real_quantized=False,
+                real_quantized=real_quantized,
                 device=device,
                 float_dtype=float_dtype,
             )

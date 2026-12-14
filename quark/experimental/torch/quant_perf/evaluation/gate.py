@@ -7,16 +7,26 @@ gate.
 
 Design ref: IMPL_SPEC §4.7.
 
-Offline-first design: all real accuracy evaluation goes through the same frozen
-EvalProfile and gsm8k_eval_offline() (lm_eval's in-process vLLM backend). No
-HTTP server is needed at any point in the accuracy gate.
+Every evaluation goes through the selected inference backend with the same
+frozen EvalProfile. lm_eval's offline vLLM backend is the default; Atom
+perfopt-only runs (--skip-quantization) query Atom's OpenAI-compatible server
+so that validation exercises the patched Atom/AITER code.
 """
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
+from typing import Any
 
 from quark.experimental.torch.quant_perf.session.spec import AccuracyResult, Spec
+
+
+def has_finite_measurements(*values: Any) -> bool:
+    """Require actual numeric measurements; booleans and missing/nonfinite values are not scores."""
+    return bool(values) and all(
+        isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value) for value in values
+    )
 
 
 class AccuracyGate:
@@ -27,6 +37,7 @@ class AccuracyGate:
         self._source_cache: float | None = None
         self._baseline_artifact: str = ""
         self._artifact_attempts: dict[str, int] = {}
+        self.baseline_diagnostics: dict[str, Any] = {}
 
     def _next_artifact_dir(self, role: str) -> Path:
         attempt = self._artifact_attempts.get(role, 0) + 1
@@ -55,25 +66,19 @@ class AccuracyGate:
         """
         if self._source_cache is not None:
             return
-        from quark.experimental.torch.quant_perf.evaluation.gsm8k import gsm8k_eval_offline
+        from quark.experimental.torch.quant_perf.runtime.inference import get_backend
 
         output_dir = Path(output_dir) if output_dir is not None else self._next_artifact_dir("baseline")
         self._baseline_artifact = str(output_dir)
-        self._source_cache = gsm8k_eval_offline(
-            model_dir=self.spec.base_model,
-            gpu_id=self.spec.gpu_id,
-            num_questions=self.spec.gsm8k_num_samples,
-            tp=self.spec.tp,
-            gpu_memory_utilization=self.spec.vllm_gpu_memory_utilization,
-            moe_backend=self.spec.vllm_moe_backend,
-            profile=self.spec.eval_profile,
-            trust_remote_code=self.spec.vllm_trust_remote_code,
-            max_num_seqs=self.spec.vllm_max_num_seqs,
-            runtime_python=self.spec.runtime_python,
-            runtime_env=self.spec.runtime_env,
-            kv_cache_dtype=self.spec.vllm_kv_cache_dtype,
+        score = get_backend(self.spec.framework).evaluate(
+            self.spec,
+            self.spec.base_model,
             output_dir=output_dir,
+            request_cache_dir=Path(self.spec.session_dir) / "evaluation" / "requests",
         )
+        if not has_finite_measurements(score):
+            raise RuntimeError("baseline GSM8K score is not finite")
+        self._source_cache = score
 
     def check_baseline_health(self) -> tuple[bool, str, float]:
         """Verify the framework can run the BASE (unquantized) model before any
@@ -87,13 +92,27 @@ class AccuracyGate:
             self.warm_baseline()
         except Exception as e:  # a crash in the full eval is itself a framework failure
             return False, f"baseline GSM8K eval failed: {e}", 0.0
+        if not has_finite_measurements(self._source_cache):
+            return False, "baseline GSM8K score is not finite", 0.0
         base = self._source_cache or 0.0
+        from .health import diagnose_baseline
+
+        self.baseline_diagnostics = diagnose_baseline(base, self.spec.eval_profile, self._baseline_artifact)
+        if self._baseline_artifact:
+            import json
+
+            Path(self._baseline_artifact).mkdir(parents=True, exist_ok=True)
+            (Path(self._baseline_artifact) / "baseline_diagnosis.json").write_text(
+                json.dumps(self.baseline_diagnostics, indent=2)
+            )
+        if self.baseline_diagnostics["faults"]:
+            return False, "baseline evaluation fault: " + ", ".join(self.baseline_diagnostics["faults"]), base
         if base < self.spec.baseline_floor:
             return (
                 False,
                 f"baseline GSM8K {base:.4f} is below the health floor "
-                f"{self.spec.baseline_floor:.4f} -- the base model is broken in "
-                f"{self.spec.framework}, not a quantization issue",
+                f"{self.spec.baseline_floor:.4f}; insufficient reference for an accuracy comparison, "
+                "without evidence of a runtime fault",
                 base,
             )
         return True, "", base
@@ -112,30 +131,21 @@ class AccuracyGate:
         """
         if self._source_cache is None:
             self.warm_baseline()
-        from quark.experimental.torch.quant_perf.evaluation.gsm8k import gsm8k_eval_offline
+        from quark.experimental.torch.quant_perf.runtime.inference import get_backend
 
         output_dir = Path(output_dir) if output_dir is not None else self._next_artifact_dir("quantized")
-        score = gsm8k_eval_offline(
-            model_dir=quant_ckpt_dir,
-            gpu_id=self.spec.gpu_id,
-            num_questions=self.spec.gsm8k_num_samples,
-            tp=self.spec.tp,
-            gpu_memory_utilization=(
-                self.spec.vllm_gpu_memory_utilization if gpu_memory_utilization is None else gpu_memory_utilization
-            ),
-            moe_backend=self.spec.vllm_moe_backend,
-            profile=self.spec.eval_profile,
-            trust_remote_code=self.spec.vllm_trust_remote_code,
-            max_num_seqs=self.spec.vllm_max_num_seqs,
-            runtime_python=self.spec.runtime_python,
-            runtime_env=self.spec.runtime_env,
-            kv_cache_dtype=self.spec.vllm_kv_cache_dtype,
+        score = get_backend(self.spec.framework).evaluate(
+            self.spec,
+            quant_ckpt_dir,
+            gpu_memory_utilization=gpu_memory_utilization,
             output_dir=output_dir,
+            request_cache_dir=Path(self.spec.session_dir) / "evaluation" / "requests",
         )
 
         source_score = self._source_cache
-        if source_score is None:
-            raise RuntimeError("baseline score is unavailable after evaluation")
+        if not has_finite_measurements(source_score, score):
+            raise RuntimeError("baseline or quantized GSM8K score is not finite")
+        assert source_score is not None
         gap = max(0.0, (source_score - score) / max(source_score, 1e-9))
         return AccuracyResult(
             gap=gap,

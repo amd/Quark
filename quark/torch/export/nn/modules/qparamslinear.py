@@ -7,13 +7,12 @@ from typing import Any
 
 import torch
 from torch import nn
-from torch.distributed._tensor import DTensor, Replicate, distribute_tensor  # type: ignore[attr-defined]
 from torch.nn import functional as F
 from torch.nn.parameter import Parameter
 
 from quark.torch.algorithm.rotation.hadamard import _get_hadamard_K
 from quark.torch.algorithm.rotation.rotation_utils import HadamardTransform, OrthogonalTransform
-from quark.torch.export.constants import SCALED_MM_AVAILABLE_DEV
+from quark.torch.export.constants import get_scaled_mm_fp8_format
 from quark.torch.export.nn.modules.qparamslinear_builder import create_builder
 from quark.torch.export.nn.modules.quark_linear_base import QuarkLinearBase
 from quark.torch.export.nn.modules.realquantizer import RealQuantizerBase, SequentialRealQuantizer
@@ -21,6 +20,17 @@ from quark.torch.quantization.config.config import AlgoConfig, QLayerConfig, Rot
 from quark.torch.quantization.config.type import Dtype, QSchemeType
 from quark.torch.quantization.nn.modules.quantize_linear import QuantLinear
 from quark.torch.utils import e4m3fn_to_e4m3fnuz
+
+try:
+    from torch.distributed._tensor import DTensor, Replicate, distribute_tensor  # type: ignore[attr-defined]
+except ImportError:
+    DTensor = None  # type: ignore[assignment,misc]
+    Replicate = None  # type: ignore[assignment,misc]
+    distribute_tensor = None  # type: ignore[assignment]
+
+
+def _is_dtensor(tensor: torch.Tensor) -> bool:
+    return DTensor is not None and isinstance(tensor, DTensor)
 
 
 def normalize_e4m3fn_to_e4m3fnuz(
@@ -83,12 +93,9 @@ class QParamsLinear(torch.nn.Linear, QparamsOperator, QuarkLinearBase):
     def reset_parameters(self) -> None:
         pass
 
-    def can_use_fp8_kernel(self) -> bool:
+    def can_use_fp8_kernel(self, input_tensor: torch.Tensor) -> bool:
         """check use_fp8_kernel or not"""
         # pertensor only now, w and inp should be quantized
-        if SCALED_MM_AVAILABLE_DEV != "hip":
-            return False
-
         if not (self.input_quantizer and self.weight_quantizer):
             return False
 
@@ -107,9 +114,13 @@ class QParamsLinear(torch.nn.Linear, QparamsOperator, QuarkLinearBase):
             not weight_qspec.is_dynamic,
             input_qspec.qscheme == QSchemeType.per_tensor,
             weight_qspec.qscheme == QSchemeType.per_tensor,
+            input_tensor.shape[-1] % 16 == 0,
+            self.out_features % 16 == 0,
+            self.bias is None or input_tensor.dtype != torch.float32,
+            isinstance(input_tensor, DTensor) or self.weight.device == input_tensor.device,
         ]
 
-        return all(conditions)
+        return all(conditions) and get_scaled_mm_fp8_format(input_tensor.device) is not None
 
     def forward(self, *args: Any, **kwargs: Any) -> torch.Tensor:
         """
@@ -118,14 +129,14 @@ class QParamsLinear(torch.nn.Linear, QparamsOperator, QuarkLinearBase):
         input_tensor = args[0]
         dtype = input_tensor.dtype
 
-        if self.can_use_fp8_kernel():
+        if self.can_use_fp8_kernel(input_tensor):
             return self._forward_fp8(input_tensor, dtype)
         return self._forward_generic(input_tensor, dtype)
 
     def _forward_fp8(self, input_tensor: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
         """FP8 scaled_mm forward path (dispatches Tensor vs DTensor)."""
         bias = self._prepare_fp8_bias(input_tensor, dtype)
-        if isinstance(input_tensor, DTensor):
+        if _is_dtensor(input_tensor):
             output, output_shape = self._forward_fp8_dtensor(input_tensor, bias, dtype)
         else:
             output, output_shape = self._forward_fp8_tensor(input_tensor, bias, dtype)
@@ -160,7 +171,7 @@ class QParamsLinear(torch.nn.Linear, QparamsOperator, QuarkLinearBase):
         input_scale = self.input_quantizer.scale
         weight_scale = self.weight_quantizer.scale
 
-        if SCALED_MM_AVAILABLE_DEV == "hip":
+        if get_scaled_mm_fp8_format(input_tensor.device) == "e4m3fnuz":
             transposed_weight, quantized_input, weight_scale, input_scale = normalize_e4m3fn_to_e4m3fnuz(
                 weight=transposed_weight,
                 qinput=quantized_input,
@@ -183,7 +194,7 @@ class QParamsLinear(torch.nn.Linear, QparamsOperator, QuarkLinearBase):
         return output, output_shape
 
     def _forward_fp8_dtensor(
-        self, input_tensor: DTensor, bias: torch.Tensor | None, dtype: torch.dtype
+        self, input_tensor: torch.Tensor, bias: torch.Tensor | None, dtype: torch.dtype
     ) -> tuple[torch.Tensor, list[int]]:
         """FP8 forward for DTensor inputs (tensor parallel)."""
         assert self._quant_dict is not None
@@ -219,7 +230,7 @@ class QParamsLinear(torch.nn.Linear, QparamsOperator, QuarkLinearBase):
         transposed_weight = self.weight.permute(1, 0)
         output_shape = [*input_tensor.shape[:-1], transposed_weight.shape[1]]
 
-        if SCALED_MM_AVAILABLE_DEV == "hip":
+        if get_scaled_mm_fp8_format(input_tensor.device) == "e4m3fnuz":
             quantized_input, input_scale = e4m3fn_to_e4m3fnuz(tensor=quantized_input, tensor_scale=input_scale)
 
         output = torch._scaled_mm(

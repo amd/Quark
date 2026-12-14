@@ -157,8 +157,8 @@ def synthesize(
 
 
 def wait_for_endpoint(target_endpoint: str, served_model_name: str, timeout_s: float = 1800.0) -> bool:
-    """Block until the target serve answers ``/models`` (used by the example)."""
-    url = target_endpoint.rstrip("/") + "/models"
+    """Block until the target serve answers its models endpoint (used by the example)."""
+    url = f"{target_endpoint.rstrip('/')}/models"
     deadline = time.time() + timeout_s
     while time.time() < deadline:
         try:

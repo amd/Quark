@@ -6,12 +6,8 @@
 from typing import Any
 
 import onnx
-from onnxruntime.quantization.calibrate import CalibrationDataReader, CalibrationMethod, TensorsData
-from onnxruntime.quantization.quant_utils import QuantType
 
-from quark.common.profiler import ProfileStep, profile_scope
 from quark.common.utils.log import ScreenLogger, log_errors
-from quark.onnx.algorithm import apply_post_quant_algorithms
 from quark.onnx.calibration import CachedDataReader
 from quark.onnx.optimizations import optimize_model
 from quark.onnx.quantization.quant_utils import convert_fp16_scale_to_fp32
@@ -21,7 +17,7 @@ from quark.onnx.tools.remove_bf16_cast import remove_bf16_cast
 from quark.onnx.tools.remove_qdq_between_ops import remove_qdq_between_ops
 from quark.onnx.tools.remove_qdq_mul_add import remove_qdq_mul_add
 from quark.onnx.tools.replace_bfloat16_qdq_cast import replace_bfloat16_qdq_cast
-from quark.onnx.utils.model_utils import fill_all_tensors_value_info
+from quark.onnx.utils.model_utils import fill_all_tensors_value_info, refine_bf16_rounding_mode, remove_qdq_conv_silu
 
 logger = ScreenLogger(__name__)
 
@@ -53,6 +49,9 @@ def apply_post_optimization_before_algo(
 
     if extra_options.get("RemoveQDQMulAdd", False):
         remove_qdq_mul_add(quant_model)
+
+    if extra_options.get("RemoveQDQConvSilu", False):
+        quant_model = remove_qdq_conv_silu(quant_model)
 
     if "RemoveQDQBetweenOps" in extra_options:
         between_ops = extra_options.get("RemoveQDQBetweenOps")
@@ -113,88 +112,6 @@ def apply_post_optimization_before_algo(
             fold_batch_norm_after_concat=False,
             dedicate_dq_node=False,
         )
-
-    return quant_model
-
-
-@log_errors
-def apply_post_quantization_algorithms(
-    float_model: onnx.ModelProto,
-    quant_model: onnx.ModelProto,
-    data_reader: CachedDataReader,
-    tensors_range: TensorsData | None = None,
-    calibrate_method: CalibrationMethod = CalibrationMethod.MinMax,
-    activation_type: QuantType = QuantType.QInt8,
-    weight_type: QuantType = QuantType.QInt8,
-    use_external_data_format: bool = False,
-    include_auto_mp: bool = False,
-    include_fast_ft: bool = False,
-    extra_options: dict[str, Any] = {},
-) -> onnx.ModelProto:
-    """
-    This is an interface function used for applying post-quant algorithms on the quantized model.
-
-    :param onnx.ModelProto float_model: The float model for reference.
-    :param onnx.ModelProto quant_model: The quantized model to be optimized.
-    :param CachedDataReader data_reader: Data reader for the algorithm.
-    :param TensorsData tensors_range: Tensors range for the algorithm.
-    :param CalibrationMethod calibrate_method: Calibration method, the default is CalibrationMethod.MinMax.
-    :param QuantType activation_type: The quantization type to mix in activation tensors.
-    :param QuantType weight_type: The quantization type to mix in weight tensors.
-    :param bool use_external_data_format: Option used for large size (>2GB) model.
-    :param bool include_auto_mp: Option for enabling auto mixed precision.
-    :param bool include_fast_ft: Option for enabling fast fine-tuningg.
-    :param Dict[str, Any] extra_options: Options for the algorithm.
-
-    :return: The tuned quantized model.
-    """
-
-    if extra_options.get("UseGPTQ", False):
-        quant_model = apply_post_quant_algorithms(
-            float_model,
-            quant_model,
-            data_reader,
-            use_external_data_format=use_external_data_format,
-            extra_options=extra_options,
-            algorithm="GPTQ",
-        )
-        data_reader.reset_iter()
-
-    if extra_options.get("BiasCorrection", False):
-        quant_model = apply_post_quant_algorithms(
-            float_model,
-            quant_model,
-            data_reader,
-            calibrate_method=calibrate_method,
-            activation_type=activation_type,
-            use_external_data_format=use_external_data_format,
-            extra_options=extra_options,
-            algorithm="BiasCorrection",
-        )
-        data_reader.reset_iter()
-
-    if include_auto_mp:
-        quant_model = apply_post_quant_algorithms(
-            float_model,
-            quant_model,
-            data_reader,
-            tensors_range=tensors_range,
-            use_external_data_format=use_external_data_format,
-            extra_options=extra_options,
-            algorithm="AutoMixprecision",
-        )
-        data_reader.reset_iter()
-
-    if include_fast_ft:
-        quant_model = apply_post_quant_algorithms(
-            float_model,
-            quant_model,
-            data_reader,
-            use_external_data_format=use_external_data_format,
-            extra_options=extra_options,
-            algorithm="FastFinetune",
-        )
-        data_reader.reset_iter()
 
     return quant_model
 
@@ -267,77 +184,7 @@ def apply_post_optimization_after_algo(
         except Exception as e:  # pragma: no cover - requires ORT shape-inference failure
             logger.warning(f"Fail to fill value info for all tensors beacuse of {e}.")
 
-    return quant_model
-
-
-@log_errors
-@profile_scope(ProfileStep.POST_PROCESS)
-def apply_post_process(
-    float_model: onnx.ModelProto,
-    quant_model: onnx.ModelProto,
-    data_reader: CalibrationDataReader,
-    tensors_range: TensorsData | None = None,
-    calibrate_method: CalibrationMethod = CalibrationMethod.MinMax,
-    activation_type: QuantType = QuantType.QInt8,
-    weight_type: QuantType = QuantType.QInt8,
-    nodes_to_quantize: list[str] = [],
-    nodes_to_exclude: list[str] = [],
-    op_types_to_quantize: list[str] | None = None,
-    use_external_data_format: bool = False,
-    include_auto_mp: bool = False,
-    include_fast_ft: bool = False,
-    extra_options: dict[str, Any] = {},
-) -> onnx.ModelProto:
-    """
-    This is an interface function used for applying post-process on the quantized model.
-
-    :param onnx.ModelProto float_model: The float model for reference.
-    :param onnx.ModelProto quant_model: The quantized model to be optimized.
-    :param CalibrationDataReader data_reader: Data reader for the algorithm.
-    :param TensorsData tensors_range: Tensors range for the algorithm.
-    :param CalibrationMethod calibrate_method: Calibration method, the default is CalibrationMethod.MinMax.
-    :param QuantType activation_type: The quantization type to mix in activation tensors.
-    :param QuantType weight_type: The quantization type to mix in weight tensors.
-    :param list[str] nodes_to_quantize: List of nodes names to quantize. When this list is not None only the nodes in this list.
-    :param list[str] nodes_to_exclude: List of nodes names to exclude. The nodes in this list will be excluded from quantization when it is not None.
-    :param Optional[List[str]] op_types_to_quantize: Specify the types of operators to quantize. It quantizes all supported operators by default.
-    :param bool use_external_data_format: Option used for large size (>2GB) model.
-    :param bool include_auto_mp: Option for enabling auto mixed precision.
-    :param bool include_fast_ft: Option for enabling fast fine-tuningg.
-    :param Dict[str, Any] extra_options: Options for the algorithm.
-
-    :return: The quantized model that has been processed.
-    """
-
-    quant_model = apply_post_optimization_before_algo(
-        quant_model,
-        nodes_to_quantize,
-        nodes_to_exclude,
-        op_types_to_quantize,
-        extra_options,
-    )
-
-    quant_model = apply_post_quantization_algorithms(
-        float_model,
-        quant_model,
-        data_reader,
-        tensors_range,
-        calibrate_method,
-        activation_type,
-        weight_type,
-        use_external_data_format,
-        include_auto_mp,
-        include_fast_ft,
-        extra_options,
-    )
-
-    quant_model = apply_post_optimization_after_algo(
-        quant_model,
-        data_reader,
-        nodes_to_quantize,
-        nodes_to_exclude,
-        op_types_to_quantize,
-        extra_options,
-    )
+    if extra_options.get("RefineBF16RoundingMode", False):
+        quant_model = refine_bf16_rounding_mode(quant_model)
 
     return quant_model

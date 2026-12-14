@@ -9,12 +9,57 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from .algorithm import AlgoConfig
+from quark.common.algorithm import ALGORITHM_REGISTRY, Backend, UnknownAlgorithmError
+from quark.common.config import BaseAlgoConfig
+
+from .algorithm import LegacyAlgoConfig
 from .algorithm import from_dict as dict_to_algo
 from .data_type import DataType
 from .legacy import QuantizationConfig
 from .spec import Int8Spec, QLayerConfig
 from .utils import config_to_dict
+
+
+def _algo_from_dict(d: dict[str, Any]) -> LegacyAlgoConfig | BaseAlgoConfig:
+    """Deserialize one entry of ``algo_config``, by the ``name`` it was written under.
+
+    One public list holds both kinds of algorithm, so the name is what decides which path builds
+    the config — a user writing ``{"name": ...}`` does not have to know whether the algorithm is a
+    built-in or a registered one.
+
+    The registry is consulted first, the same precedence the torch backend uses, so a
+    ``QuarkAlgorithm`` can take over a name core also knows.
+
+    :param dict[str, Any] d: The parsed JSON for one algorithm.
+    :return: The deserialized config.
+    :rtype: LegacyAlgoConfig | BaseAlgoConfig
+    :raises ValueError: If neither the registry nor ``ALGO_NAME_TO_CLASS`` claims the name.
+    """
+    name = str(d.get("name", ""))
+    try:
+        algorithm = ALGORITHM_REGISTRY.get(Backend.ONNX, name)
+    except UnknownAlgorithmError as registry_miss:
+        try:
+            return dict_to_algo(d)
+        except ValueError as builtin_miss:
+            if not name:
+                # There was no name to look up. Core already says exactly that, and dressing it up
+                # as an unknown algorithm would bury the one line that identifies the mistake.
+                raise
+
+            # Both lookups failed, so this is the end of the line and the message has to carry
+            # everything needed to act on it. `registry_miss` already names the algorithm and the
+            # backend, says whether the name belongs to the other backend, and reminds the reader
+            # to import the registration module; core's lookup adds what it knows.
+            raise ValueError(
+                f"{str(registry_miss).rstrip('.')}. "
+                f"Core's built-in algorithms reported: {str(builtin_miss).rstrip('.')}."
+            ) from registry_miss
+
+    # Outside the `try`: `from_dict` raises `ValueError` when a registered algorithm's config rejects
+    # one of its own fields, and falling back to core's table would report that as an unknown name.
+    # Copied, since the caller is not done with the dict.
+    return algorithm.config_class.from_dict(dict(d))
 
 
 @dataclass(eq=True)
@@ -42,8 +87,12 @@ class QConfig:
     :param Dict[Optional[DataType], List[str]] layer_type_config: Dictionary mapping layer types (e.g., Conv, Gemm) to
         quantization configurations. Overrides ``global_config`` for those operation types. Default is ``None``.
     :param List[Union[str, List[Tuple[List[str]]]]] exclude: List of nodes or subgraphs excluded from quantization. Default is ``None``.
-    :param List[AlgoConfig] algo_config: Algorithm configuration(s), such as CLE, SmoothQuant,
-        or AdaRound. Can be a list of algorithm configurations. Default is ``None``.
+    :param List[Union[LegacyAlgoConfig, BaseAlgoConfig]] algo_config: Algorithm configuration(s), such as
+        CLE, SmoothQuant or AdaRound. One list for every algorithm the user wants to run, whether it
+        is one of core's built-ins or registered in
+        ``quark.common.algorithm.ALGORITHM_REGISTRY`` — the pipeline routes each entry to the
+        path that implements it, so which internal API an algorithm uses is not the user's problem.
+        Default is ``None``.
     :param bool use_external_data_format: Whether to use ONNX external data format when saving the quantized model.
         Default is ``False``.
         advanced customization and extension.
@@ -54,7 +103,7 @@ class QConfig:
     specific_layer_config: dict[DataType, list[str]] | None
     layer_type_config: dict[DataType | None, list[str]] | None
     exclude: list[str | list[tuple[list[str]]]] | None
-    algo_config: list[AlgoConfig] | None
+    algo_config: list[LegacyAlgoConfig | BaseAlgoConfig] | None
     use_external_data_format: bool
 
     def __init__(
@@ -63,7 +112,7 @@ class QConfig:
         specific_layer_config: dict[DataType, list[str]] | None = None,
         layer_type_config: dict[DataType | None, list[str]] | None = None,
         exclude: list[str | list[tuple[list[str]]]] | None = None,
-        algo_config: list[AlgoConfig] | None = None,
+        algo_config: list[LegacyAlgoConfig | BaseAlgoConfig] | None = None,
         use_external_data_format: bool = False,
         **kwargs: dict[str, Any],
     ):
@@ -71,7 +120,7 @@ class QConfig:
         self.specific_layer_config = specific_layer_config or {}
         self.layer_type_config = layer_type_config or {}
         self.exclude = exclude or []
-        self.algo_config = algo_config or []  # type: ignore
+        self.algo_config = algo_config or []
         self.use_external_data_format = use_external_data_format
         self.extra_options = kwargs
 
@@ -104,7 +153,7 @@ class QConfig:
             for batch in d.get("layer_type_config", [])
         }
 
-        algo_cfgs = [dict_to_algo(x) for x in d.get("algo_config", [])]
+        algo_cfgs = [_algo_from_dict(x) for x in d.get("algo_config", [])]
 
         extra = d.get("extra_options", {})
 
@@ -138,7 +187,7 @@ class QConfig:
 
         Raises:
             ValueError: If the provided `config_name` is not found
-            in `DefaultConfigMapping`.
+                in `DefaultConfigMapping`.
         """
         from . import DefaultConfigMapping
 

@@ -117,6 +117,11 @@ def replace_conv2d_qtconv2d(m: GraphModule) -> GraphModule:
             if conv2d_bias is not None:
                 assert quantized_conv2d.bias is not None
                 quantized_conv2d.bias.data = conv2d_bias.data.clone()
+            if conv2d_node.meta.get("_quark_subpixel_conv", False):
+                # Retain the trainability of the optional reparameterization.
+                quantized_conv2d.weight.requires_grad_(conv2d_weight.requires_grad)
+                if conv2d_bias is not None:
+                    quantized_conv2d.bias.requires_grad_(conv2d_bias.requires_grad)
 
             quant_conv2d_name = conv2d_node.name + replace_ops_module_name_suffix[QuantConv2d]
             setattr(m, quant_conv2d_name, quantized_conv2d)

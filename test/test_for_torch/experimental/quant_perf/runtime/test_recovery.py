@@ -8,9 +8,11 @@ import json
 from dataclasses import replace
 
 import pytest
+from test_for_torch.experimental.quant_perf.testing import mock_vllm_parser as _mock_vllm_parser  # noqa: F401
 
 from quark.experimental.torch.quant_perf.evaluation.gsm8k import EvaluationFailure
 from quark.experimental.torch.quant_perf.evaluation.throughput import BenchmarkFailure
+from quark.experimental.torch.quant_perf.runtime.inference import get_backend
 from quark.experimental.torch.quant_perf.runtime.recovery import (
     build_accuracy_fingerprint,
     build_runtime_fingerprint,
@@ -51,7 +53,13 @@ def _spec(tmp_path, **overrides):
     return Spec(**defaults)
 
 
-def test_inference_fingerprints_ignore_search_backend_but_track_inference(tmp_path):
+def test_inference_fingerprints_ignore_search_backend_but_track_inference(tmp_path, mock_vllm_parser):
+    mock_vllm_parser(
+        (
+            ["--tensor-parallel-size=4", "--gpu-memory-utilization=0.8"],
+            {"tensor_parallel_size": 4, "gpu_memory_utilization": 0.8},
+        ),
+    )
     spec = _spec(tmp_path)
 
     def fingerprints(value):
@@ -63,6 +71,104 @@ def test_inference_fingerprints_ignore_search_backend_but_track_inference(tmp_pa
     assert fingerprints(spec) == fingerprints(replace(spec, search_moe_backend="aiter"))
     assert fingerprints(spec) != fingerprints(replace(spec, inference_moe_backend="triton"))
     assert fingerprints(spec) != fingerprints(replace(spec, kv_cache_scheme="fp8"))
+
+
+@pytest.mark.parametrize(
+    "env_key",
+    ["VLLM_ROCM_USE_AITER_CUSTOM_AR", "VLLM_ROCM_USE_AITER_LINEAR", "VLLM_ROCM_USE_AITER_FP8BMM"],
+)
+def test_fingerprints_invalidate_saved_accuracy_when_aiter_runtime_path_changes(tmp_path, mock_vllm_parser, env_key):
+    mock_vllm_parser(
+        (
+            ["--tensor-parallel-size=4", "--gpu-memory-utilization=0.8"],
+            {"tensor_parallel_size": 4, "gpu_memory_utilization": 0.8},
+        ),
+    )
+    spec = _spec(tmp_path)
+
+    def fingerprints(environment):
+        return (
+            build_accuracy_fingerprint(
+                spec, str(tmp_path), framework_commit="v", kernel_commit="a", runtime_env=environment
+            ),
+            build_runtime_fingerprint(spec, framework_commit="v", runtime_env=environment, stage="baseline"),
+        )
+
+    implicit = fingerprints({})
+    enabled = fingerprints({env_key: "1"})
+    disabled = fingerprints({env_key: "0"})
+    assert enabled[0] != disabled[0]
+    assert enabled[1] != disabled[1]
+    assert implicit != disabled
+    assert enabled == fingerprints({env_key: "1", "DIAGNOSTIC_LABEL": "unrelated"})
+
+
+def test_inference_fingerprint_tracks_checkpoint_fp8_kv_cache_dtype(tmp_path, mock_vllm_parser):
+    mock_vllm_parser(
+        (
+            ["--tensor-parallel-size=4", "--gpu-memory-utilization=0.8"],
+            {"tensor_parallel_size": 4, "gpu_memory_utilization": 0.8},
+        ),
+    )
+    spec = _spec(tmp_path)
+    plain_ckpt = tmp_path / "plain"
+    fp8_kv_ckpt = tmp_path / "fp8_kv"
+    plain_ckpt.mkdir()
+    fp8_kv_ckpt.mkdir()
+    (plain_ckpt / "config.json").write_text("{}")
+    kv_entry = {"output_tensors": {"dtype": "fp8_e4m3"}}
+    (fp8_kv_ckpt / "config.json").write_text(
+        json.dumps({"quantization_config": {"kv_cache_quant_config": {"*k_proj": kv_entry}}})
+    )
+
+    backend = get_backend(spec.framework)
+    assert backend.fingerprint(spec, str(plain_ckpt), {})["kv_cache_dtype"] == "auto"
+    assert backend.fingerprint(spec, str(fp8_kv_ckpt), {})["kv_cache_dtype"] == "fp8"
+
+
+def test_atom_perfopt_only_fingerprints_track_online_quant_config(tmp_path, mock_vllm_parser):
+    mock_vllm_parser(
+        (
+            ["--tensor-parallel-size=4", "--gpu-memory-utilization=0.8"],
+            {"tensor_parallel_size": 4, "gpu_memory_utilization": 0.8},
+        ),
+    )
+    spec = _spec(
+        tmp_path,
+        framework="atom",
+        quant_strategy=None,
+        skip_quantization=True,
+        performance_mode="optimize",
+        target_gain=1.01,
+        server_extra_args=[
+            '--online_quant_config \'{"global_quant_config":"ptpc_fp8"}\'',
+        ],
+    )
+    changed = replace(
+        spec,
+        server_extra_args=[
+            '--online_quant_config \'{"global_quant_config":"mxfp4"}\'',
+        ],
+    )
+
+    def fingerprints(value):
+        return (
+            build_accuracy_fingerprint(
+                value,
+                str(tmp_path),
+                framework_commit="atom",
+                kernel_commit="aiter",
+                runtime_env={},
+            ),
+            build_runtime_fingerprint(
+                value,
+                framework_commit="atom",
+                runtime_env={},
+                stage="baseline_health",
+            ),
+        )
+
+    assert fingerprints(spec) != fingerprints(changed)
 
 
 @pytest.mark.parametrize(
@@ -247,7 +353,18 @@ def test_failure_classification(error, repos, expected, has_evidence):
 
 def test_runtime_fingerprint_is_stable_and_changes_with_tp_env_and_profile(
     tmp_path,
+    mock_vllm_parser,
 ):
+    mock_vllm_parser(
+        (
+            ["--tensor-parallel-size=4", "--gpu-memory-utilization=0.8"],
+            {"tensor_parallel_size": 4, "gpu_memory_utilization": 0.8},
+        ),
+        (
+            ["--tensor-parallel-size=8", "--gpu-memory-utilization=0.8"],
+            {"tensor_parallel_size": 8, "gpu_memory_utilization": 0.8},
+        ),
+    )
     (tmp_path / "config.json").write_text('{"model_type":"qwen3_5_moe"}')
     (tmp_path / "model.safetensors.index.json").write_text('{"weight_map":{"a":"model-1.safetensors"}}')
     spec = _spec(tmp_path)
@@ -355,7 +472,15 @@ def test_runtime_fingerprint_is_stable_and_changes_with_tp_env_and_profile(
 
 def test_accuracy_fingerprint_binds_checkpoint_tp_profile_and_repos(
     tmp_path,
+    mock_vllm_parser,
 ):
+    mock_vllm_parser(
+        (
+            ["--tensor-parallel-size=4", "--gpu-memory-utilization=0.8"],
+            {"tensor_parallel_size": 4, "gpu_memory_utilization": 0.8},
+        ),
+        (["--tensor-parallel-size=8"], {"tensor_parallel_size": 8}),
+    )
     base = tmp_path / "base"
     quant = tmp_path / "quant"
     base.mkdir()

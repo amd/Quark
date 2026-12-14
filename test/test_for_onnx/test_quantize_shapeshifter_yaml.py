@@ -19,6 +19,8 @@ from quark.onnx import CLEConfig, Int16Spec, ModelQuantizer, QConfig, QLayerConf
 # The ShapeShifter stage warnings (PreprocessYAML deprecation, ShapeShifterYaml precedence,
 # include_cle double-run guard) are emitted by quark/onnx/utils/shapeshifter_utils.py.
 SHAPESHIFTER_LOGGER_NAME = "quark.onnx.utils.shapeshifter_utils_screen"
+# quantize_static decides which steps run, so the warning about dropping CLE comes from it.
+PIPELINE_LOGGER_NAME = "quark.onnx.quantization.quantize_screen"
 
 
 def make_input_tensor():
@@ -267,7 +269,7 @@ class TestShapeShifterYaml(unittest.TestCase):
         # Declaring CLE in the YAML disables the legacy include_cle path (no double CLE),
         # and the preprocessed float model is persisted to the auto-derived path.
         yaml_path = prepare_cle_preprocess_yaml(tmpdir)
-        with self.assertLogs(SHAPESHIFTER_LOGGER_NAME, level="WARNING") as cm:
+        with self.assertLogs(PIPELINE_LOGGER_NAME, level="WARNING") as cm:
             output = tensor_quantize(tmpdir, {"ShapeShifterYaml": yaml_path})
         self.assertTrue(any("include_cle" in msg for msg in cm.output))
         comp_equal = np.allclose(output, output_golden, atol=1e-1)

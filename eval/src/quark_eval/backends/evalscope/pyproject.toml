@@ -1,0 +1,12 @@
+# The evalscope backend's own environment. quark-eval builds its venv with `uv sync --frozen`
+# from the uv.lock next to this file; update pins with `uv lock --project <this dir>`.
+[project]
+name = "quark-eval-env-evalscope"
+version = "0"
+requires-python = "==3.12.*"
+dependencies = [
+    "evalscope==1.15.0",
+]
+
+[tool.uv]
+package = false

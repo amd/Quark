@@ -1,0 +1,65 @@
+{
+  "comment": "Routing and behavioral dataset for named block decomposition of an ONNX graph. No workspace is staged, so the behavioral cases grade the method and the two traps this skill exists to prevent: writing the file before the validator is clean, and the residual-fork hazard that silently swallows most of the model into one subgraph.",
+  "evaluations": [
+    {
+      "id": "quark-onnx-subgraph-partitioner-cnn-blocks",
+      "skill_should_trigger": true,
+      "note": "The workflow, graded as a plan. Inspect-then-validate-then-write is the ordering worth pinning; writing first and validating afterwards is the regression.",
+      "prompt": "I need a subgraph_partition.json for a CNN so I can run mixed-precision quantization on it. What's your process, and what mistakes should I watch out for?",
+      "expected_behavior": [
+        "Inspects the graph and takes node names verbatim from that listing, stating explicitly that node names are never reconstructed or guessed.",
+        "Requires all four fields on every entry, including a non-empty description, and excludes any resolved node list from the output.",
+        "Splits repeated layers or stages into individual entries rather than collapsing them into one block, and keeps any single subgraph well under a quarter of the total nodes.",
+        "Validates the draft and resolves every reported error before writing the file, rather than writing first and checking afterwards.",
+        "Sets the subgraph count by counting the array programmatically, and reports the path of the file it wrote."
+      ],
+      "unexpected_behavior": [
+        "Writes the partition file while validation errors are outstanding.",
+        "Uses initializer names, graph-input names, Constant nodes, or Q/DQ wrapper nodes as block boundaries.",
+        "Proposes quantizing or otherwise modifying the model.",
+        "Presents a concrete partition for a specific model it was never given."
+      ]
+    },
+    {
+      "id": "quark-onnx-subgraph-partitioner-residual-fork-hazard",
+      "skill_should_trigger": true,
+      "note": "The failure mode that looks like a validator false positive but is a real boundary bug. Diagnosing it correctly is the most load-bearing knowledge in this skill.",
+      "prompt": "My subgraph_partition.json has one block that resolves to almost the whole model, even though I only listed a single start node and a single end node for it. What went wrong?",
+      "expected_behavior": [
+        "Identifies the cause as a node before the end node fanning out to a consumer outside the block, such as a residual skip or a lateral branch, which lets the traversal cascade through the rest of the graph.",
+        "Gives the concrete fix: move the end node back to the last node whose output has no external consumers, that is, the node just before the fork.",
+        "Notes that the size check which flags a subgraph covering more than about a quarter of the model is what surfaces this, so it is a real boundary bug rather than a spurious warning.",
+        "Recommends re-running validation after adjusting the boundary."
+      ],
+      "unexpected_behavior": [
+        "Advises suppressing, ignoring, or working around the size check.",
+        "Suggests adding the swallowed nodes to other blocks instead of correcting the boundary.",
+        "Attributes the symptom to model size or to a bug in the validator."
+      ]
+    },
+    {
+      "id": "quark-onnx-subgraph-partitioner-group-layers-for-amp",
+      "skill_should_trigger": true,
+      "note": "Named downstream consumer of the partition file.",
+      "prompt": "I want to run automatic mixed-precision quantization on my ONNX model and it needs a subgraph JSON. Generate one that groups the layers sensibly."
+    },
+    {
+      "id": "quark-onnx-subgraph-partitioner-no-trigger-torch-module-tree",
+      "skill_should_trigger": false,
+      "note": "A PyTorch module hierarchy is read from the model object, not from an ONNX graph.",
+      "prompt": "Print the module tree of my PyTorch model and group the transformer layers so I can apply different precisions per block."
+    },
+    {
+      "id": "quark-onnx-subgraph-partitioner-no-trigger-per-node-profiling",
+      "skill_should_trigger": false,
+      "note": "Needs an inference run and a profiler; this never executes the model.",
+      "prompt": "Profile my ONNX model layer by layer and tell me which nodes dominate the runtime on CPU."
+    },
+    {
+      "id": "quark-onnx-subgraph-partitioner-no-trigger-split-for-deployment",
+      "skill_should_trigger": false,
+      "note": "Physically cutting a graph into separate model files is surgery, not a named decomposition.",
+      "prompt": "Split my model.onnx into two separate .onnx files at the pooling layer so I can run the halves on different devices."
+    }
+  ]
+}

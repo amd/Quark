@@ -419,7 +419,7 @@ class Equalization(Optimizer):
                     new_node_weight = get_weights_node_of_node(
                         node, model_node_output_node_name_dict, model_weight_name_dict
                     )
-                    if prev_node_weight is None or new_node_weight is None:
+                    if not prev_node_weight or not new_node_weight:
                         continue
                     prev_node_data = numpy_helper.to_array(prev_node_weight[0])
                     new_node_data = numpy_helper.to_array(new_node_weight[0])

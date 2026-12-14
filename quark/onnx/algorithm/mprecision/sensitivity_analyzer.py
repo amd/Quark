@@ -19,9 +19,9 @@ from onnxruntime.quantization.calibrate import TensorsData
 from onnxruntime.quantization.onnx_model import ONNXModel
 from tqdm import tqdm
 
+from quark import __version__ as version
 from quark.common.utils.log import ScreenLogger
 from quark.onnx.algorithm.finetuning.onnx_evaluate import inference_model
-from quark.version import __version__ as version
 
 from .metric_funcs import MetricFn
 from .mixing_strategy import MixingStrategy

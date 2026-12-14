@@ -21,6 +21,7 @@ from typing import Any
 
 import torch
 
+from quark.common.torch_windows_rocm_jit import WindowsRocmJitEnvironment
 from quark.common.utils.log import ScreenLogger
 
 logger = ScreenLogger(__name__)
@@ -235,15 +236,16 @@ def jit_compile_nonabi_library(
     flavour = "GPU" if use_cuda else "CPU"
     try:
         logger.info(f"Start compiling {flavour} version of {label} library (JIT fallback).")
-        load(
-            name=name,
-            sources=list(sources),
-            build_directory=build_directory,
-            extra_cuda_cflags=extra_cuda_cflags,
-            extra_cflags=extra_cflags,
-            extra_include_paths=list(include_paths),
-            verbose=False,
-        )
+        with WindowsRocmJitEnvironment(sdk_clang_cl=True):
+            load(
+                name=name,
+                sources=list(sources),
+                build_directory=build_directory,
+                extra_cuda_cflags=extra_cuda_cflags,
+                extra_cflags=WindowsRocmJitEnvironment.host_flags(extra_cflags),
+                extra_include_paths=list(include_paths),
+                verbose=False,
+            )
         logger.info(f"{flavour} version of {label} library compiled successfully (JIT fallback).")
     except Exception as e:
         if import_error_is_success and isinstance(e, ImportError):
@@ -338,14 +340,14 @@ def jit_compile_stable_abi_library(
 
     arch_ctx: Any = set_rocm_user_architecture() if pin_rocm_arch else contextlib.nullcontext()
     try:
-        with arch_ctx:
+        with arch_ctx, WindowsRocmJitEnvironment():
             logger.info(
                 f"Compiling stable ABI {label} extension via JIT. First-time compilation may take a few minutes..."
             )
             load(
                 name=name,
                 sources=list(sources),
-                extra_cflags=extra_cflags,
+                extra_cflags=WindowsRocmJitEnvironment.host_flags(extra_cflags),
                 extra_cuda_cflags=extra_cuda_cflags,
                 extra_include_paths=list(include_paths),
                 is_python_module=False,

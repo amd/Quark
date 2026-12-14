@@ -30,6 +30,12 @@ class PerformanceMeasurement(TypedDict, total=False):
     final_measurements: list[dict[str, Any]]
     anchor_measurements: list[dict[str, Any]]
     candidate_measurements: list[dict[str, Any]]
+    anchor_config: dict[str, Any]
+    fusion_multiplier: float
+    cumulative_fusion_multiplier: float | None
+    attribution: str
+    aggregate_gain_is_product: bool
+    policy: dict[str, Any]
 
 
 class EvalProfileHistoryEntry(TypedDict, total=False):
@@ -44,10 +50,17 @@ class EvalProfileHistoryEntry(TypedDict, total=False):
 
 
 class SessionState(TypedDict, total=False):
+    ptq_source_stamp: list[list[str | int]]
+    checkpoint_adaptation: dict[str, Any]
+    dependency_recovery: list[dict[str, Any]]
     schema_version: Required[int]
     session_id: Required[str]
     stage: Required[StageName]
     path: Required[str]
+    day0: dict[str, Any]
+    baseline_measurements: list[dict[str, Any]]
+    last_execution_failure: dict[str, Any]
+    quantization_artifacts: list[dict[str, Any]]
     run_spec: Required[dict[str, Any]]
     runtime_context: Required[dict[str, Any]]
     invocation: Required[dict[str, Any]]
@@ -80,13 +93,21 @@ class SessionState(TypedDict, total=False):
     kernel_provenance_artifact: str | None
     kernel_source_resolution_artifact: str | None
     geak_patches: list[dict[str, Any]]
+    kernel_fusion: dict[str, Any]
+    fusion_pipeline_context: dict[str, Any]
+    fusion_patches: list[dict[str, Any]]
     vendor_gemm_tuning: dict[str, Any]
     vendor_shape_evidence: dict[str, Any]
+    geak_e2e: dict[str, Any]
     perfopt_history: list[dict[str, Any]]
     retained_runtime_env: dict[str, str]
+    launch_env: dict[str, str]
+    launch_env_history: list[dict[str, str]]
     retention_stack: list[dict[str, Any]]
     retention_base: dict[str, Any]
     final_retention: dict[str, Any]
+    final_fusion_gate: dict[str, Any]
+    source_save_recoveries: list[dict[str, Any]]
     retain_trials: list[dict[str, Any]]
     repair_journey: list[dict[str, Any]]
     recovery_attempts: list[dict[str, Any]]

@@ -115,6 +115,7 @@ Level2_config_keys = [
     "RemoveQDQConvPRelu",
     "RemoveQDQInstanceNorm",
     "FoldBatchNorm",
+    "FoldDivIntoMatMul",
     "FixShapes",
     "MixedPrecisionTensor",
     "AutoMixprecision",

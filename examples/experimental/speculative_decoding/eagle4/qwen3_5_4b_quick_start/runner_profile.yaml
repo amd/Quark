@@ -1,0 +1,25 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
+# Runner profile: EAGLE-4 stage-1 (dense draft) training for Qwen3.5-4B through TorchSpec.
+#
+# Unlike the shared pin used by the EAGLE-3 profiles, this profile pins the first TorchSpec revision that
+# builds the EAGLE-4 draft (`LlamaForCausalLMEagle4`: sliding-window attention, per-hidden-state `fc_norm`,
+# three auxiliary hidden states). A pinned revision needs its own cache directory; see README.rst.
+schema_version: 1
+runner_profile: qwen3_5_4b_quick_start
+model_adapter: qwen3_5_4b_quick_start_adapter.yaml
+torchspec_commit: a4e5c1085bfc5990ddcae6cf5832bb26380b38d3
+
+assets:
+  config_dir: configs
+  train_config: configs/qwen3_5_4b_eagle4.yaml
+  # The EAGLE-4 draft is not derivable from the target (128-dim heads against the target's 256, 20 KV heads
+  # against 4), so the shipped config is used as is.
+  draft_config: configs/qwen3_5_4b_eagle4_draft.json
+
+topology:
+  world_size: 8
+  target_tp_size: 1
+  inference_num_gpus: 4
+  training_num_gpus: 4

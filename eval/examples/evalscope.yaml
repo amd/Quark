@@ -1,0 +1,28 @@
+# GSM8K on Qwen3-0.6B, scored by EvalScope against a model server you already run.
+# See docs/source/evalscope.md.
+api_version: quark-eval/v1
+
+services:
+  model:
+    engine:
+      type: api              # an already-running OpenAI-compatible server
+      url: http://localhost:8000/v1
+      id: Qwen3-0.6B         # the served model name; sent as evalscope --model
+      # api_key: ...         # omit for --api-key EMPTY
+
+output_dir: ./results/evalscope_gsm8k
+
+workloads:
+  - backend: evalscope
+    service: model
+    tasks: [gsm8k]           # evalscope --datasets names, all run in one evalscope eval
+    args:                    # evalscope's own option names
+      eval-batch-size: 32    # requests in flight
+      dataset-args:
+        gsm8k: { few_shot_num: 0 }
+      generation-config:     # keep at least one key: an empty one makes EvalScope greedy
+        temperature: 0.6     # Qwen3 thinking-mode sampling
+        top_p: 0.95
+        max_tokens: 8192
+        seed: 42             # per-request seed
+      # limit: 10            # per subset; handy for a smoke run

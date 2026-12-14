@@ -1,0 +1,19 @@
+# BFCL generate then evaluate against the served endpoint (/v1/completions). Two cases: with
+# one, `bfcl evaluate` fails computing a latency standard deviation.
+api_version: quark-eval/v1
+services:
+  main:
+    engine: { type: api, url: "${URL}", id: "${MODEL}" }
+output_dir: ${OUT}
+workloads:
+  - backend: bfcl
+    service: main
+    tasks: [simple_python]
+    args:
+      model: Qwen/Qwen3-8B-FC     # the BFCL handler; with local-model-path it sends ${MODEL} as the model
+      local-model-path: ${MODEL}
+      temperature: 0.0            # greedy, so reruns match
+      num-threads: 1
+      allow-overwrite: true
+      test_case_ids_to_generate:
+        simple_python: [simple_python_0, simple_python_1]

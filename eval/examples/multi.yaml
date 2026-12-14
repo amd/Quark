@@ -1,0 +1,22 @@
+api_version: quark-eval/v1
+services:
+  main:
+    engine:
+      type: api
+      id: meta-llama/Llama-3.1-8B
+      url: http://localhost:8000/v1
+      source: local-completions
+output_dir: ./out/multi
+ext: ./quark_ext
+workloads:
+  - backend: echo
+    service: main
+    tasks: [hellaswag]
+  - backend: lm-eval
+    service: main
+    tasks: [hellaswag, mmlu]
+    args:
+      apply_chat_template: true
+      model_args: { dtype: bfloat16 }
+      limit: 100                                            # lm-eval's native cap
+      gen_kwargs: { temperature: 0.0, max_gen_toks: 256 }   # lm-eval's native sampling

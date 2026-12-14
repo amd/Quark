@@ -673,6 +673,18 @@ def test_convert_to_gguf():
         )
 
 
+def test_convert_to_gguf_q4_1_clamps_codes_below_the_group_offset():
+    """Regression: an element below its group's offset (a scale search that clips the group, e.g. with an imatrix)
+    must land on code 0, not wrap through the uint8 cast to code 15."""
+    inpt = torch.full((1, 32), 3.0)
+    inpt[0, 0], inpt[0, 1] = -1.0, 16.0
+    result = convert_to_gguf(
+        inpt=inpt, scale=torch.ones(1, 1), zero_point=torch.zeros(1, 1), gguf_type=GGMLQuantizationType.Q4_1
+    )
+    dequantized, _, _ = convert_from_gguf(inpt=result, gguf_type=GGMLQuantizationType.Q4_1)
+    assert dequantized[0, :3].tolist() == [0.0, 15.0, 3.0]
+
+
 def test_convert_from_gguf():
     test_data = generate_test_data()
     inpt = test_data["inpt"]

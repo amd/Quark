@@ -10,7 +10,6 @@ import argparse
 import dataclasses
 import json
 import os
-import subprocess
 import sys
 from pathlib import Path
 
@@ -29,55 +28,6 @@ from quark.experimental.torch.quant_perf.session.spec import (
 from quark.experimental.torch.quant_perf.session.state import SessionState
 
 
-def _resolved_config_summary(spec: Spec) -> dict[str, object]:
-    """Return the user-facing choices that materially affect a run."""
-    return {
-        "model": spec.model_dir,
-        "base_model": spec.base_model,
-        "framework": spec.framework,
-        "gpu": {
-            "type": spec.gpu_type,
-            "first_device": spec.gpu_id,
-            "tensor_parallel_size": spec.tp,
-        },
-        "workload": {
-            "input_tokens": spec.isl,
-            "output_tokens": spec.osl,
-            "benchmark_concurrency": spec.bench_concurrency,
-        },
-        "quantization": {
-            "path": "direct_ptq" if spec.quant_strategy else "mixed_precision_search",
-            "strategy": spec.quant_strategy,
-            "layer_precision_candidates": spec.layer_precision_candidates or "auto",
-            "kv_cache_precision_candidates": spec.kv_cache_precision_candidates,
-            "max_search_candidates": spec.max_search_candidates,
-            "search_timeout_s": spec.search_timeout_s,
-            "search_gpu_memory_utilization_override": spec.search_gpu_memory_utilization,
-            "search_moe_backend": spec.effective_search_moe_backend,
-        },
-        "evaluation": {
-            "search_gsm8k_num_samples": spec.effective_search_gsm8k_num_samples,
-            "accuracy_gsm8k_num_samples": spec.gsm8k_num_samples,
-            "accuracy_gap": spec.accuracy_gap,
-            "inference_moe_backend": spec.effective_inference_moe_backend,
-            "kv_cache_dtype": spec.vllm_kv_cache_dtype,
-        },
-        "optimization": {
-            "performance_mode": spec.effective_performance_mode,
-            "target_gain": spec.target_gain,
-            "geak_direction_budget": spec.geak_direction_budget,
-            "workspace_source": spec.workspace_source,
-            "tracelens_gpu_arch_json": spec.tracelens_gpu_arch_json or None,
-        },
-        "session_dir": spec.session_dir,
-    }
-
-
-def _print_resolved_config(spec: Spec) -> None:
-    print("[Quark Quant-Perf] Resolved configuration:", file=sys.stderr)
-    print(json.dumps(_resolved_config_summary(spec), indent=2), file=sys.stderr)
-
-
 def _prepend_pythonpath(repo: str) -> None:
     if not repo:
         return
@@ -89,60 +39,6 @@ def _prepend_pythonpath(repo: str) -> None:
         resolved,
         *[p for p in sys.path if str(Path(p or ".").resolve()) != resolved],
     ]
-
-
-def _probe_python_import(
-    root: str,
-    module: str,
-    *,
-    label: str,
-) -> subprocess.CompletedProcess[str]:
-    if not root:
-        print(
-            f"\n[Quark Quant-Perf preflight] FAILED: {label} root is not configured.\n",
-            file=sys.stderr,
-        )
-        raise SystemExit(1)
-    resolved = str(Path(root).resolve())
-    if not Path(resolved).is_dir():
-        print(
-            f"\n[Quark Quant-Perf preflight] FAILED: {label} root does not exist: {resolved}\n",
-            file=sys.stderr,
-        )
-        raise SystemExit(1)
-    existing = os.environ.get("PYTHONPATH", "")
-    env = {
-        **os.environ,
-        "PYTHONPATH": (f"{resolved}{os.pathsep}{existing}" if existing else resolved),
-    }
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            f"import {module} as imported; print(imported.__file__)",
-        ],
-        cwd=resolved,
-        capture_output=True,
-        text=True,
-        timeout=60,
-        env=env,
-    )
-    if result.returncode != 0:
-        print(
-            f"\n[Quark Quant-Perf preflight] FAILED: cannot import {module} from {resolved}:\n{result.stderr[-800:]}\n",
-            file=sys.stderr,
-        )
-        raise SystemExit(1)
-    return result
-
-
-def _preflight_atom() -> None:
-    root = config.atom_root()
-    _probe_python_import(
-        root,
-        "atom.entrypoints.openai_server",
-        label="Atom (experimental; set ATOM_ROOT)",
-    )
 
 
 def _preflight_framework_imports(framework_repo: str) -> None:
@@ -243,7 +139,65 @@ def build_parser() -> argparse.ArgumentParser:
             "the concrete configuration. Omit for mix_precision_search automatic search."
         ),
     )
+    p.add_argument(
+        "--quantize-only",
+        action="store_true",
+        help="export one fixed PTQ recipe and validate its artifacts without inference or accuracy/performance evaluation",
+    )
+    p.add_argument(
+        "--skip-quantization",
+        action="store_true",
+        help=(
+            "skip Quark PTQ/search and optimize the kernels serving --model directly, "
+            "measured on the selected --framework (vllm or atom)"
+        ),
+    )
     p.add_argument("--accuracy-gap", type=float, default=0.02)
+    p.add_argument(
+        "--kernel-fusion",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="enable small-kernel fusion when large-kernel optimization misses the target (default: disabled)",
+    )
+    p.add_argument(
+        "--fusion-skill-dir",
+        default="",
+        help="override the Quant-Perf fusion instruction directory (or set QUARK_QUANT_PERF_FUSION_SKILL_DIR)",
+    )
+    p.add_argument(
+        "--fusion-context-dir", default="", help="previous fusion analysis directory; reuse no acceptance gates"
+    )
+    p.add_argument(
+        "--fusion-max-repair-rounds",
+        type=int,
+        default=5,
+        help="in-place repairs per fusion attempt; failures and version history are preserved",
+    )
+    p.add_argument("--fusion-max-turns", type=int, default=32, help="per-phase agent turns; 0 is unlimited")
+    p.add_argument(
+        "--fusion-max-delivery-retries",
+        type=int,
+        default=2,
+        help="resume an interrupted agent delivery before consuming an implementation repair; 0 disables retries",
+    )
+    p.add_argument(
+        "--fusion-max-candidates",
+        type=int,
+        default=3,
+        help="distinct fusion mechanisms; in-place repairs do not consume slots; 0 tries until none remain",
+    )
+    p.add_argument(
+        "--fusion-aa-max-absolute-difference",
+        type=float,
+        default=0.01,
+        help="maximum absolute baseline A/A GSM8K score difference",
+    )
+    p.add_argument(
+        "--fusion-max-absolute-accuracy-drop",
+        type=float,
+        default=0.005,
+        help="maximum absolute full-suite fusion accuracy drop from the fixed pre-fusion stack (0.005 = 0.5 percentage points)",
+    )
     p.add_argument(
         "--performance-mode",
         choices=["off", "measure", "optimize"],
@@ -266,7 +220,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--file2file-export",
         action="store_true",
         help="export mixed-precision candidates shard by shard through Quark's file2file API; "
-        "skips calibration-dependent candidates and preserves compatible completed search results. "
+        "filters incompatible recipes before search and requires the selected recipe to support file2file export. "
         "Enabled automatically for packed MXFP4 source weights unsupported by standard export "
         "or models exceeding the estimated GPU memory budget",
     )
@@ -275,7 +229,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=20,
         help="maximum mixed-precision candidates to evaluate; "
-        "set 0 to exhaust the generated search space without early stopping",
+        "set 0 for no candidate limit; search prioritizes higher Roofline scores after finding a valid candidate",
     )
     p.add_argument(
         "--search-timeout",
@@ -292,10 +246,17 @@ def build_parser() -> argparse.ArgumentParser:
         "with base_unhealthy. Set 0 to disable.",
     )
     p.add_argument(
+        "--day0-support",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="allow bounded new-model discovery, release exploration, managed repair "
+        "and compatibility export fallback (default off)",
+    )
+    p.add_argument(
         "--fix-base-framework",
         action="store_true",
         help="opt-in: allow bounded runtime recovery and framework repair for an "
-        "unhealthy BASE model before aborting (default: fail fast).",
+        "unhealthy BASE model before aborting (enabled by --day0-support; otherwise default: fail fast).",
     )
     p.add_argument(
         "--recheck-baseline",
@@ -310,10 +271,19 @@ def build_parser() -> argparse.ArgumentParser:
         "search winner without repeating mixed-precision search",
     )
     p.add_argument(
+        "--retry-compatibility", action="store_true", help="retry model support using the saved original request"
+    )
+    p.add_argument(
         "--retry-perfopt",
         action="store_true",
         help="reopen a terminal perf_failed session at bottleneck discovery; "
         "requires reusable accuracy and quant-only throughput evidence",
+    )
+    p.add_argument(
+        "--roofline-method",
+        choices=["op_roofline", "profile_roofline"],
+        default="op_roofline",
+        help="Mixed-precision candidate scoring method (default: op_roofline).",
     )
     p.add_argument(
         "--layer-precision-candidates",
@@ -359,7 +329,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="GSM8K samples for the baseline and exported-checkpoint accuracy gate",
     )
     add_eval_profile_args(p)
-    p.add_argument("--vllm-extra-arg", dest="vllm_extra_args", action="append", default=[])
+    p.add_argument(
+        "--vllm-extra-arg",
+        dest="vllm_extra_args",
+        action="append",
+        default=[],
+        help="Native vLLM engine option shared by search and vLLM inference (repeatable). "
+        "Server options are not supported; set the profiling server port with --server-port. "
+        "For model-repository code, use --vllm-extra-arg=--trust-remote-code (default: disabled).",
+    )
+    p.add_argument(
+        "--hf-trust-remote-code",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Allow model-repository code in Quark's Transformers loading (default: enabled). "
+        "vLLM is controlled independently through --vllm-extra-arg=--trust-remote-code.",
+    )
+    p.add_argument(
+        "--server-extra-arg",
+        dest="server_extra_args",
+        action="append",
+        default=[],
+        help="Native Atom server option (repeatable), shell-split before launch; "
+        'set the tensor-parallel size here, e.g. --server-extra-arg="-tp 8"',
+    )
     p.add_argument(
         "--search-moe-backend",
         choices=["auto", "triton", "triton_unfused", "aiter", "aiter_mxfp4_bf16", "emulation"],
@@ -373,7 +366,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["auto", "triton", "aiter", "aiter_mxfp4_bf16", "emulation"],
         default=None,
         help="MoE backend for real accuracy, throughput, and serving (default: auto). "
-        "Auto enables AITER for MXFP4 MoE and architectures requiring it. "
+        "Auto enables AITER for MoE models and architectures requiring it, original and exported model alike. "
         "Legacy --moe-backend passthrough applies when omitted.",
     )
     p.add_argument(
@@ -464,7 +457,34 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=5400.0,
         help="per-kernel wall-clock budget (s): run kernel_workflow to completion "
-        "within this, else salvage the best result so far",
+        "within this, else validate its last committed round winner end to end",
+    )
+    p.add_argument(
+        "--geak-mode",
+        choices=("kernel", "e2e"),
+        default="kernel",
+        help="kernel: optimize the selected bottleneck kernels one at a time with --kernel-optimizer; "
+        "e2e: hand the whole vLLM serving stack to GEAK's e2e_workflow and validate its deliverable "
+        "with Quant-Perf's own accuracy and throughput retention",
+    )
+    p.add_argument(
+        "--geak-e2e-timeout",
+        type=float,
+        default=43200.0,
+        help="wall-clock budget (s) of the GEAK e2e_workflow run when --geak-mode e2e",
+    )
+    p.add_argument(
+        "--kernel-optimizer",
+        choices=["geak", "claude"],
+        default="geak",
+        help="optimizer for each ranked kernel with --geak-mode kernel: GEAK's kernel_workflow, or one Claude "
+        "Code session that writes its own harness against a pristine copy of the kernel; --geak-timeout bounds "
+        "either",
+    )
+    p.add_argument(
+        "--kernel-optimizer-model",
+        default=None,
+        help="Claude model for --kernel-optimizer claude; defaults to config.kernel_optimizer_model()",
     )
     p.add_argument("--gpu-id", type=int, default=0)
     p.add_argument(
@@ -481,6 +501,54 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 build_spec = build_spec_from_args
+
+
+def _explicit_options(parser: argparse.ArgumentParser, argv: list[str]) -> set[str]:
+    supplied = set()
+    for token in argv:
+        if not token.startswith("--"):
+            continue
+        parsed = parser._parse_optional(token)
+        if isinstance(parsed, list):
+            parsed = parsed[0] if len(parsed) == 1 else None
+        if parsed is not None and parsed[0] is not None:
+            supplied.add(parsed[0].dest)
+    return supplied
+
+
+def _restore_compatibility_request(parser: argparse.ArgumentParser, argv: list[str], spec: Spec) -> Spec:
+    from quark.experimental.torch.quant_perf.quantize.search import restore_search_budget
+
+    checkpoint = Checkpoint.load(Path(spec.session_dir))
+    supplied = _explicit_options(parser, argv)
+    if checkpoint and "day0_support" not in supplied:
+        spec = dataclasses.replace(
+            spec, day0_support=bool((checkpoint.state.get("run_spec") or {}).get("day0_support", False))
+        )
+    if checkpoint and "kernel_fusion" not in supplied:
+        spec = dataclasses.replace(
+            spec, kernel_fusion=bool((checkpoint.state.get("run_spec") or {}).get("kernel_fusion", False))
+        )
+    if not spec.retry_compatibility:
+        return (
+            restore_search_budget(spec, checkpoint.state, explicit="max_search_candidates" in supplied)
+            if checkpoint
+            else spec
+        )
+    if checkpoint is None:
+        raise ValueError("--retry-compatibility requires an existing session")
+    saved = dict((checkpoint.state.get("invocation") or {}).get("spec") or checkpoint.state["run_spec"])
+    current = spec.to_dict()
+    aliases = {"search_timeout": "search_timeout_s", "geak_timeout": "geak_timeout_s", "eval_no_llm": "eval_allow_llm"}
+    for action in parser._actions:
+        if action.dest in supplied:
+            name = aliases.get(action.dest, action.dest)
+            if name in current:
+                if name in {"model_dir", "base_model"} and saved.get(name) != current[name]:
+                    raise ValueError("a different model requires a new session")
+                saved[name] = current[name]
+    restored = Spec.from_dict(saved, runtime_context=dict(checkpoint.state.get("runtime_context") or {}))
+    return restore_search_budget(restored, checkpoint.state, explicit="max_search_candidates" in supplied)
 
 
 def _status(argv: list[str]) -> int:
@@ -703,6 +771,10 @@ def main(argv: list[str] | None = None) -> int:
         return _report(argv[1:])
     if argv and argv[0] == "bottlenecks":
         return _bottlenecks(argv[1:])
+    if argv and argv[0] == "kv-cache-analysis":
+        from quark.experimental.torch.quant_perf.evaluation.kv_cache_analysis import run_kv_cache_analysis_command
+
+        return run_kv_cache_analysis_command(argv[1:])
     if argv and argv[0] == "gc":
         from quark.experimental.torch.quant_perf.workspace.cli import run_gc_command
 
@@ -728,17 +800,41 @@ def main(argv: list[str] | None = None) -> int:
     # Deferred: intake, orchestration, experience, and optimization modules
     # transitively import CLI helpers, so importing them above would cycle.
     from quark.experimental.torch.quant_perf.knowledge.store import ExperienceStore
-    from quark.experimental.torch.quant_perf.orchestration import intake
     from quark.experimental.torch.quant_perf.orchestration.orchestrator import Orchestrator
     from quark.experimental.torch.quant_perf.perfopt.service import OptimizationService
 
     config.load_env()
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.framework == "atom":
-        _preflight_atom()
     try:
-        spec = intake.build_spec(args)
+        if args.quantize_only:
+            supplied = _explicit_options(parser, argv)
+            incompatible = supplied & {
+                "base_model",
+                "accuracy_gap",
+                "gsm8k_num_samples",
+                "vllm_extra_args",
+                "server_extra_args",
+                "file2file_export",
+                "fix_base_framework",
+                "recheck_baseline",
+                "retry_compatibility",
+                "framework_repo",
+                "kernel_repo",
+                "tracelens_gpu_arch_json",
+                "isl",
+                "osl",
+                "bench_concurrency",
+                *(action.dest for action in parser._actions if action.dest.startswith(("search_", "eval_"))),
+                "max_search_candidates",
+                "layer_precision_candidates",
+                "kv_cache_precision_candidates",
+            }
+            if incompatible:
+                raise ValueError(
+                    f"--quantize-only cannot use inference/search options: {', '.join(sorted(incompatible))}"
+                )
+        spec = _restore_compatibility_request(parser, argv, build_spec(args))
     except ValueError as exc:
         parser.error(str(exc))
     spec = dataclasses.replace(
@@ -747,15 +843,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     Path(spec.session_dir).mkdir(parents=True, exist_ok=True)
 
-    _configure_runtime_env(spec)
-    _prepend_pythonpath(spec.kernel_repo)
-    _print_resolved_config(spec)
+    if not spec.quantize_only:
+        _configure_runtime_env(spec)
+        _prepend_pythonpath(spec.kernel_repo)
 
     optimization_enabled = spec.effective_performance_mode == "optimize" and (
         spec.workspace_source == "auto" or bool(spec.framework_repo or spec.kernel_repo)
     )
-    if spec.framework_repo:
-        _preflight_framework_imports(spec.framework_repo)
 
     with ExperienceStore(config.experience_store_path()) as experience_store:
         perfopt = OptimizationService(experience_store) if optimization_enabled else None

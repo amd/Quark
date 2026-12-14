@@ -7,7 +7,8 @@ import pytest
 import torch
 
 import quark.torch.kernel  # noqa
-from quark.torch.quantization.config.type import QSchemeType
+from quark.torch.quantization.config.config import MX6Spec, MX9Spec
+from quark.torch.quantization.config.type import Dtype, QSchemeType
 from quark.torch.utils import create_pack_method
 
 torch.manual_seed(42)
@@ -137,6 +138,93 @@ def test_pack_unpack_mxfp(mx_element_dtype):
     packed_tensor = pack_method.pack(w_res, reorder=False)
     unpacked_tensor = pack_method.unpack(packed_tensor, reorder=False)
     assert torch.equal(w_res, unpacked_tensor)
+
+
+@pytest.mark.parametrize("dtype", ["mx6", "mx9"])
+def test_pack_mx6_mx9_layout(dtype: str):
+    if dtype == "mx6":
+        intermediate = torch.tensor(
+            [[3, 0b10101010, -15, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15]],
+            dtype=torch.float32,
+        )
+        expected = torch.tensor(
+            [[3, 0b10101010, 0xF1, 0x83, 0x20, 0x06, 0x29, 0xE6, 0xA0, 0xA4, 0x16, 0x7B]],
+            dtype=torch.uint8,
+        )
+    else:
+        intermediate = torch.tensor(
+            [[-3, 0b00000101, -127, -1, *range(13), 127]],
+            dtype=torch.float32,
+        )
+        expected = torch.tensor(
+            [[0xFD, 0b00000101, 0x81, 0xFF, *range(13), 0x7F]],
+            dtype=torch.uint8,
+        )
+
+    pack_method = create_pack_method(qscheme=None, dtype=dtype)
+    packed_tensor = pack_method.pack(intermediate, reorder=False)
+    unpacked_tensor = pack_method.unpack(packed_tensor, reorder=False)
+
+    assert torch.equal(packed_tensor, expected)
+    assert torch.equal(unpacked_tensor, intermediate)
+
+
+@pytest.mark.parametrize(
+    "dtype,bad_code",
+    [
+        pytest.param("mx6", -16, id="mx6-low"),
+        pytest.param("mx6", 16, id="mx6-high"),
+        pytest.param("mx9", -128, id="mx9-low"),
+        pytest.param("mx9", 128, id="mx9-high"),
+    ],
+)
+def test_pack_mx6_mx9_rejects_out_of_range_codes(dtype: str, bad_code: int):
+    intermediate = torch.zeros(1, 18, dtype=torch.float32)
+    intermediate[0, 2] = bad_code
+
+    pack_method = create_pack_method(qscheme=None, dtype=dtype)
+
+    with pytest.raises(ValueError, match=f"{dtype} packing expects codes"):
+        pack_method.pack(intermediate, reorder=False)
+
+
+@pytest.mark.parametrize(
+    "dtype,expected_shape",
+    [
+        pytest.param("mx6", (2, 24), id="mx6"),
+        pytest.param("mx9", (2, 36), id="mx9"),
+    ],
+)
+def test_pack_unpack_mx6_mx9_real_quantize(dtype: str, expected_shape: tuple[int, int]):
+    param = torch.arange(64, dtype=torch.float32).reshape(2, 32)
+    w_res = quark.torch.kernel.non_scaled_real_quantize(param, dtype, "", -1, 16)  # type: ignore[attr-defined]
+
+    pack_method = create_pack_method(qscheme=None, dtype=dtype)
+    packed_tensor = pack_method.pack(w_res, reorder=False)
+    unpacked_tensor = pack_method.unpack(packed_tensor, reorder=False)
+
+    assert packed_tensor.dtype == torch.uint8
+    assert tuple(packed_tensor.shape) == expected_shape
+    assert torch.equal(unpacked_tensor, w_res)
+
+
+@pytest.mark.parametrize(
+    "spec_cls,dtype,expected_shape",
+    [
+        pytest.param(MX6Spec, Dtype.mx6, (8, 48), id="mx6"),
+        pytest.param(MX9Spec, Dtype.mx9, (8, 72), id="mx9"),
+    ],
+)
+def test_infer_packed_shape_mx6_mx9(spec_cls, dtype: Dtype, expected_shape: tuple[int, int]):
+    qspec = spec_cls(ch_axis=-1, block_size=16).to_quantization_spec()
+    pack_method = create_pack_method(qscheme=None, dtype=dtype.value)
+
+    packed_shape, scale_shape, zero_point_shape = pack_method.infer_packed_shape((8, 64), qspec)
+
+    assert packed_shape == expected_shape
+    assert scale_shape == ()
+    assert zero_point_shape == ()
+    assert dtype.to_torch_packed_dtype() == torch.uint8
 
 
 def test_pack_int4_tensor_of_non_integer_size():

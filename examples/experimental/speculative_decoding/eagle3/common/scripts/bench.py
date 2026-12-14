@@ -7,6 +7,10 @@ import statistics
 import time
 import urllib.request
 
+from quark.common.utils.log import ScreenLogger
+
+logger = ScreenLogger(__name__)
+
 
 def post(url, payload, timeout=600):
     r = urllib.request.Request(
@@ -88,7 +92,7 @@ def main():
     if args.rounds < 1:
         raise SystemExit("--rounds must be >= 1")
 
-    print(
+    logger.info(
         f"Benchmarking {len(prompts)} prompts, {args.rounds} rounds, "
         f"concurrency=1, max_tokens={args.max_tokens}, temp=0"
     )
@@ -110,7 +114,9 @@ def main():
                 indent=2,
             )
             f.write("\n")
-        print(f"baseline median: {statistics.median(row['tokens_per_second'] for row in baseline_rounds):.1f} tok/s")
+        logger.info(
+            f"baseline median: {statistics.median(row['tokens_per_second'] for row in baseline_rounds):.1f} tok/s"
+        )
         return
 
     results = []
@@ -141,7 +147,7 @@ def main():
             results.append({"round": index + 1, "baseline": baseline, "speculative": speculative, "speedup": speedup})
 
     for row in results:
-        print(
+        logger.info(
             f"round {row['round']}: baseline={row['baseline']['tokens_per_second']:.1f} tok/s "
             f"eagle3={row['speculative']['tokens_per_second']:.1f} tok/s speedup={row['speedup']:.3f}x"
         )
@@ -172,13 +178,13 @@ def main():
         json.dump(report, f, indent=2)
         f.write("\n")
 
-    print(f"baseline median: {baseline_tps:.1f} tok/s")
-    print(
+    logger.info(f"baseline median: {baseline_tps:.1f} tok/s")
+    logger.info(
         f"eagle3 median  : {speculative_tps:.1f} tok/s"
         + (f"  (served AL={served_al:.3f})" if served_al is not None else "")
     )
-    print(f"MEDIAN SPEEDUP : {speedup:.3f}x")
-    print(
+    logger.info(f"MEDIAN SPEEDUP : {speedup:.3f}x")
+    logger.info(
         f"GATE            : {'PASS' if passed else 'FAIL'} "
         f"(requires speedup >= {args.min_speedup:.2f}x and served AL >= {args.min_served_al:.2f})"
     )
@@ -191,12 +197,12 @@ def main():
         if speedup < args.min_speedup:
             hints.append(f"median speedup {speedup:.3f}x < {args.min_speedup:.2f}x")
         if hints:
-            print("GATE HINT       : " + "; ".join(hints))
-            print(
+            logger.info("GATE HINT       : " + "; ".join(hints))
+            logger.info(
                 "GATE HINT       : the runner already exports TorchSpec's best marked checkpoint; "
                 "use more on-policy data or training epochs if higher quality is required"
             )
-        print("GATE ACTION     : report recorded with status=failed; continuing without a process error")
+        logger.info("GATE ACTION     : report recorded with status=failed; continuing without a process error")
 
 
 if __name__ == "__main__":

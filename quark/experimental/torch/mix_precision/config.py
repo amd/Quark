@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Literal
+from typing import Any, Literal
 
 from quark.torch.quantization.config.config import QLayerConfig
 from quark.torch.quantization.config.template import (
@@ -368,10 +368,13 @@ class MixPrecisionConfig:
         min_kv_scale: Minimum allowed kv-cache scale (forwarded to QConfig)
 
         max_configs: Maximum configs to evaluate after scoring the complete search
-            space (None = all)
+            space (None = no candidate limit). Lower-score candidates may remain
+            untested once the search has switched to higher scores.
         early_stop: Stop when the accuracy frontier is reached. Defaults to False.
         file2file_quantization: Restrict search to calibration-free configurations
             that can be exported with file-to-file quantization.
+        use_model_weight_name_mapper: Use the adapter's declared checkpoint mapping
+            and validate runtime coverage for Day 0 models. Defaults to False.
 
     Example:
         # Default module search
@@ -419,6 +422,18 @@ class MixPrecisionConfig:
     search_modes: list[str] | None = None
     kv_cache_quant: bool = False
     file2file_quantization: bool = False
+    hf_trust_remote_code: bool = True
+    checkpoint_adapter_path: str = ""
+    use_model_weight_name_mapper: bool = False
+    # Analytical scoring remains the default; profile scoring uses one exact workload.
+    roofline_method: str = "op_roofline"
+    roofline_scenario: dict[str, Any] | None = None
+    roofline_profile_dir: str | None = None
+    roofline_runtime_args: list[str] | None = None
+    roofline_runtime_env: dict[str, str | None] | None = None
+    # Optional source-analysis provider, resolved only after a validated baseline.
+    roofline_kv_analysis_provider: str | None = None
+    roofline_kv_analysis_options: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         """Normalize user-facing string values to the internal enums."""
@@ -426,6 +441,23 @@ class MixPrecisionConfig:
             self.granularity = SearchGranularity(self.granularity.lower())
         if isinstance(self.hardware, str):
             self.hardware = HardwareTarget(self.hardware.lower())
+        if self.roofline_method not in ("op_roofline", "profile_roofline"):
+            raise ValueError("roofline_method must be op_roofline or profile_roofline")
+        if self.roofline_kv_analysis_provider is not None:
+            if not isinstance(self.roofline_kv_analysis_provider, str) or ":" not in self.roofline_kv_analysis_provider:
+                raise ValueError("roofline_kv_analysis_provider must be module:function")
+        if self.roofline_kv_analysis_options is not None and not isinstance(self.roofline_kv_analysis_options, dict):
+            raise ValueError("roofline_kv_analysis_options must be a dictionary")
+        if (
+            self.roofline_method == "profile_roofline"
+            and self.kv_cache_quant
+            and not self.roofline_kv_analysis_provider
+        ):
+            raise ValueError("profile_roofline KV search requires a source-analysis provider")
+        if self.roofline_scenario is not None:
+            from quark.experimental.torch.roofline import RooflineScenario
+
+            RooflineScenario(**self.roofline_scenario)
 
     @property
     def hardware_target(self) -> HardwareTarget:
@@ -494,6 +526,23 @@ class MixPrecisionConfig:
 
 
 @dataclass
+class RooflineMetrics:
+    """Theoretical throughput relative to the original model in one workload.
+
+    ``theoretical_speedup`` uses the decode batch recorded in
+    :attr:`SearchResult.roofline_context`, never a normalized search score.
+    """
+
+    decode_tok_per_sec: dict[int, float]
+    theoretical_speedup: float | None
+    prefill_tok_per_sec: float | None = None
+    prefill_theoretical_speedup: float | None = None
+    source: str = "op_roofline"
+    predicted_speedup: float | None = None
+    profile_prediction: dict[str, Any] | None = None
+
+
+@dataclass
 class ConfigEvalResult:
     """
     Evaluation result for a single configuration.
@@ -509,6 +558,7 @@ class ConfigEvalResult:
     relative_change: dict[str, float]  # {"ppl": 0.02, "gsm8k": -0.01}
     is_valid: bool  # Within threshold
     rank: int  # Position in search order
+    roofline: RooflineMetrics | None = None
 
 
 @dataclass
@@ -527,6 +577,9 @@ class SearchResult:
     search_time_seconds: float
     granularity: SearchGranularity
     hardware: HardwareTarget | None
+    resolved_hf_trust_remote_code: bool | None = None
+    baseline_roofline: RooflineMetrics | None = None
+    roofline_context: dict[str, str | int] = field(default_factory=dict)
 
 
 # =============================================================================

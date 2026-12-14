@@ -62,6 +62,257 @@ def test_operator_rule_maps_anonymous_w4a8_flydsl_kernel(tmp_path):
     assert resolution.resolver_version == SOURCE_RESOLVER_VERSION
 
 
+@pytest.mark.parametrize(
+    "kernel_name",
+    [
+        "gemm2_a16w4_port_ne896_h3584_i384_bm32_tn128",
+        "gemm2_a16w4_int4_port_ne896_h3584_i384_bm32_tn128_reduce_tk8",
+    ],
+)
+def test_operator_rule_maps_a16w4_moe_stage2_kernel(tmp_path, kernel_name):
+    framework_repo = tmp_path / "vllm"
+    kernel_repo = tmp_path / "aiter"
+    framework_repo.mkdir()
+    expected = _write(
+        kernel_repo / "aiter" / "ops" / "flydsl" / "kernels" / "moe_2stage_a16wmix" / "gemm2.py",
+        "def compile_gemm2_a16w4_port():\n"
+        "    @flyc.kernel(name=_name)\n"
+        "    def gemm2_kernel():\n        pass\n"
+        "    return gemm2_kernel\n",
+    )
+    launcher = _write(
+        kernel_repo / "aiter" / "ops" / "flydsl" / "moe_kernels.py",
+        "def compile_flydsl_moe_stage2():\n    pass\n",
+    )
+
+    resolution = resolve_kernel_source_repo(
+        {"op_name": kernel_name, "kernel_names": [kernel_name]},
+        str(framework_repo),
+        str(kernel_repo),
+    )
+
+    assert resolution.source_file == str(expected)
+    assert resolution.source_symbol == "gemm2_kernel"
+    assert resolution.builder_symbol == "compile_gemm2_a16w4_port"
+    assert resolution.launcher_source_file == str(launcher)
+    assert resolution.confidence is ResolutionConfidence.OPERATOR_RULE
+
+
+@pytest.mark.parametrize("context_tags", [(), ("flydsl_dense_mxfp4",)])
+def test_operator_rule_maps_fp8_preshuffle_by_parent_op(tmp_path, context_tags):
+    kernel_repo = tmp_path / "aiter"
+    source = _write(
+        kernel_repo / "aiter" / "ops" / "flydsl" / "kernels" / "preshuffle_gemm.py",
+        "def compile_preshuffle_gemm():\n"
+        "    @flyc.kernel\n"
+        "    def kernel_gemm():\n        pass\n"
+        "    return kernel_gemm\n",
+    )
+    _write(
+        kernel_repo / "aiter" / "ops" / "gemm_op_a8w8.py",
+        "def gemm_a8w8_bpreshuffle():\n    pass\n",
+    )
+    _write(
+        kernel_repo / "aiter" / "ops" / "flydsl" / "kernels" / "mxfp4_preshuffle.py",
+        "@flyc.kernel\ndef kernel_gemm(x):\n    pass\n",
+    )
+    _write(
+        kernel_repo / "aiter" / "ops" / "flydsl" / "batched_gemm_mxfp4.py",
+        "from .kernels.mxfp4_preshuffle import launch_gemm\n",
+    )
+
+    resolution = resolve_kernel_source_repo(
+        {
+            "op_name": "kernel_gemm_0",
+            "kernel_names": ["kernel_gemm_0"],
+            "parent_op_name": "aiter::gemm_a8w8_bpreshuffle",
+        },
+        "",
+        str(kernel_repo),
+        context_tags=context_tags,
+    )
+
+    assert resolution.source_file == str(source)
+    assert resolution.source_symbol == "kernel_gemm"
+    assert resolution.builder_symbol == "compile_preshuffle_gemm"
+
+
+def test_operator_rule_maps_mxfp4_gemm_to_default_triton_backend(tmp_path):
+    kernel_repo = tmp_path / "aiter"
+    triton_kernels = kernel_repo / "aiter" / "ops" / "triton"
+    expected = _write(
+        triton_kernels / "_triton_kernels" / "gemm" / "basic" / "gemm_afp4wfp4.py",
+        "@triton.jit\ndef _gemm_afp4wfp4_kernel():\n    pass\n"
+        "@triton.jit\ndef _gemm_afp4wfp4_kernel_preshuffle_scales():\n    pass\n",
+    )
+    _write(
+        triton_kernels / "_gluon_kernels" / "gfx950" / "gemm" / "basic" / "gemm_afp4wfp4.py",
+        "@gluon.jit\ndef _gemm_afp4wfp4_kernel():\n    pass\n",
+    )
+    launcher = _write(
+        triton_kernels / "gemm" / "basic" / "gemm_afp4wfp4.py",
+        "def _get_config():\n    pass\n",
+    )
+
+    resolution = resolve_kernel_source_repo(
+        {"op_name": "_gemm_afp4wfp4_kernel_BLOCK_SIZE_M_32_BLOCK_SIZE_N_32_BLOCK_SIZE_K_512_GROUP_SIZE_M_1"},
+        "",
+        str(kernel_repo),
+    )
+
+    assert resolution.source_file == str(expected)
+    assert resolution.source_symbol == "_gemm_afp4wfp4_kernel"
+    assert resolution.launcher_source_file == str(launcher)
+    assert resolution.compiler == "triton"
+    assert resolution.confidence is ResolutionConfidence.OPERATOR_RULE
+
+
+def test_mxfp4_gemm_rule_ignores_preshuffle_scale_variant(tmp_path):
+    kernel_repo = tmp_path / "aiter"
+    _write(
+        kernel_repo / "aiter" / "ops" / "triton" / "_triton_kernels" / "gemm" / "basic" / "gemm_afp4wfp4.py",
+        "@triton.jit\ndef _gemm_afp4wfp4_kernel():\n    pass\n"
+        "@triton.jit\ndef _gemm_afp4wfp4_kernel_preshuffle_scales():\n    pass\n",
+    )
+
+    resolution = resolve_kernel_source_repo(
+        {"op_name": "_gemm_afp4wfp4_kernel_preshuffle_scales_BLOCK_SIZE_M_32"},
+        "",
+        str(kernel_repo),
+    )
+
+    assert resolution.source_symbol != "_gemm_afp4wfp4_kernel"
+
+
+@pytest.mark.parametrize(
+    ("kernel_name", "symbol"),
+    [
+        ("hgemm_bf16_t64x64x64x8_ksd_w4x2x1_gm0_bias0_lnt_pft_0", "gemm_a16w16_gfx950_kernel"),
+        ("hgemm_bf16_t64x32x64x5_ks1_w4x1x1_gm0_bias1_lnt_pft", "gemm_a16w16_gfx950_kernel"),
+        ("hgemm_bf16_t256x256x64x2_ks1_w2x2x1_gm8_bias0_lnt_phti_0", "gemm_a16w16_hti_gfx950_kernel"),
+    ],
+)
+def test_operator_rule_maps_renamed_hgemm_to_gfx950_kernel(tmp_path, kernel_name, symbol):
+    kernel_repo = tmp_path / "aiter"
+    flydsl = kernel_repo / "aiter" / "ops" / "flydsl"
+    _write(
+        flydsl / "kernels" / "splitk_hgemm.py",
+        "@flyc.kernel\ndef hgemm_kernel(x):\n    pass\n",
+    )
+    expected = _write(
+        flydsl / "kernels" / "gemm_a16w16_gfx950.py",
+        "@flyc.kernel\ndef gemm_a16w16_gfx950_kernel(x):\n    pass\n"
+        "@flyc.kernel\ndef gemm_a16w16_hti_gfx950_kernel(x):\n    pass\n",
+    )
+    launcher = _write(flydsl / "gemm_kernels.py", "def flydsl_hgemm():\n    pass\n")
+
+    resolution = resolve_kernel_source_repo({"op_name": kernel_name}, "", str(kernel_repo))
+
+    assert resolution.source_file == str(expected)
+    assert resolution.source_symbol == symbol
+    assert resolution.launcher_source_file == str(launcher)
+    assert resolution.compiler == "flydsl"
+    assert resolution.confidence is ResolutionConfidence.OPERATOR_RULE
+
+
+@pytest.mark.parametrize(
+    ("kernel_name", "framework_source", "kernel_source"),
+    [
+        (
+            "fused_sigmoid_gating_delta_rule_update_kernel",
+            "atom/model_ops/fla_ops/fused_sigmoid_gating.py",
+            "aiter/ops/triton/_triton_kernels/gated_delta_net/decode/fused_sigmoid_gating_recurrent.py",
+        ),
+        (
+            "_causal_conv1d_update_kernel",
+            "atom/model_ops/mamba_ops/causal_conv1d.py",
+            "aiter/ops/triton/_triton_kernels/conv/causal_conv1d.py",
+        ),
+    ],
+)
+def test_operator_rule_prefers_atom_copy_of_gdn_decode_kernel(tmp_path, kernel_name, framework_source, kernel_source):
+    framework_repo = tmp_path / "ATOM"
+    kernel_repo = tmp_path / "aiter"
+    definition = f"@triton.jit()\ndef {kernel_name}(x):\n    pass\n"
+    expected = _write(framework_repo / framework_source, definition)
+    _write(kernel_repo / kernel_source, definition)
+
+    resolution = resolve_kernel_source_repo({"op_name": kernel_name}, str(framework_repo), str(kernel_repo))
+
+    assert resolution.source_file == str(expected)
+    assert resolution.source_repo_role == "framework"
+    assert resolution.source_symbol == kernel_name
+    assert resolution.compiler == "triton"
+    assert resolution.confidence is ResolutionConfidence.OPERATOR_RULE
+
+
+@pytest.mark.parametrize("kernel_name", ["kernel_unified_attention", "reduce_segments"])
+def test_operator_rule_binds_vllm_triton_attention_to_its_backend_launcher(tmp_path, kernel_name):
+    framework_repo = tmp_path / "vllm"
+    expected = _write(
+        framework_repo / "vllm" / "v1" / "attention" / "ops" / "triton_unified_attention.py",
+        "@triton.jit\ndef kernel_unified_attention(x):\n    pass\n\n"
+        "@triton.jit\ndef reduce_segments(x):\n    pass\n\n"
+        "def unified_attention(x):\n    pass\n",
+    )
+    launcher = _write(
+        framework_repo / "vllm" / "v1" / "attention" / "backends" / "triton_attn.py",
+        "from vllm.v1.attention.ops.triton_unified_attention import unified_attention\n",
+    )
+    kernel_repo = tmp_path / "aiter"
+    kernel_repo.mkdir()
+
+    resolution = resolve_kernel_source_repo(
+        {"op_name": f"{kernel_name}.kd", "kernel_names": [f"{kernel_name}.kd"]},
+        str(framework_repo),
+        str(kernel_repo),
+    )
+
+    assert resolution.source_file == str(expected)
+    assert resolution.source_repo_role == "framework"
+    assert resolution.source_symbol == kernel_name
+    assert resolution.builder_symbol == "unified_attention"
+    assert resolution.launcher_source_file == str(launcher)
+    assert resolution.compiler == "triton"
+    assert resolution.confidence is ResolutionConfidence.OPERATOR_RULE
+
+
+def test_atom_gdn_rule_needs_the_atom_source(tmp_path):
+    framework_repo = tmp_path / "vllm"
+    framework_repo.mkdir()
+    kernel_repo = tmp_path / "aiter"
+    aiter_copy = _write(
+        kernel_repo / "aiter" / "ops" / "triton" / "_triton_kernels" / "conv" / "causal_conv1d.py",
+        "@triton.jit\ndef _causal_conv1d_update_kernel(x):\n    pass\n",
+    )
+
+    resolution = resolve_kernel_source_repo(
+        {"op_name": "_causal_conv1d_update_kernel"},
+        str(framework_repo),
+        str(kernel_repo),
+    )
+
+    assert resolution.confidence is not ResolutionConfidence.OPERATOR_RULE
+    assert resolution.source_file == str(aiter_copy)
+
+
+def test_vendor_bf16_kernel_is_not_redirected_to_inactive_triton(tmp_path):
+    kernel_repo = tmp_path / "aiter"
+    _write(
+        kernel_repo / "aiter" / "ops" / "triton" / "_triton_kernels" / "gemm" / "basic" / "gemm_a16w16.py",
+        "@triton.jit\ndef _gemm_a16_w16_kernel():\n    pass\n",
+    )
+
+    resolution = resolve_kernel_source_repo(
+        {"op_name": "Cijk_Alik_Bljk_MT32x32x512"},
+        "",
+        str(kernel_repo),
+    )
+
+    assert resolution.source_file is None
+    assert resolution.to_dict()["mapping_kind"] == "precompiled_binary"
+
+
 def test_operator_rule_maps_anonymous_a4w4_flydsl_kernel(tmp_path):
     framework_repo = tmp_path / "vllm"
     kernel_repo = tmp_path / "aiter"
@@ -391,6 +642,10 @@ def test_compiler_provenance_maps_graph_only_anonymous_kernel(tmp_path):
         kernel_repo / "aiter" / "ops" / "flydsl" / "kernels" / "mxfp4_preshuffle.py",
         "@flyc.kernel\ndef kernel_gemm(x):\n    pass\n",
     )
+    launcher = _write(
+        kernel_repo / "aiter" / "ops" / "flydsl" / "batched_gemm_mxfp4.py",
+        "from .kernels.mxfp4_preshuffle import launch_gemm\n",
+    )
     records = [
         {
             "runtime_kernel_name": "kernel_gemm_0.kd",
@@ -425,6 +680,7 @@ def test_compiler_provenance_maps_graph_only_anonymous_kernel(tmp_path):
     assert resolution.method == "compiler_manifest"
     assert resolution.confidence is ResolutionConfidence.EXACT
     assert resolution.to_dict()["cache_key_hash"] == "abc123"
+    assert resolution.launcher_source_file == str(launcher)
 
 
 @pytest.mark.parametrize("packaged_layout", [False, True])

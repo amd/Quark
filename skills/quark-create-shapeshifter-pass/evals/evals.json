@@ -1,0 +1,79 @@
+{
+  "comment": "Routing and behavioral dataset for authoring a ShapeShifter pass. No workspace is staged, so the behavioral cases grade what this skill actually encodes: the naming and subclassing conventions, the defaults gotcha, and the guard that refuses to write source into an installed package. Prompts that ask for conventions are phrased as pre-checkout questions so that stopping to look for a checkout is not the expected answer; the one prompt that does ask for the work is the guard case.",
+  "evaluations": [
+    {
+      "id": "quark-create-shapeshifter-pass-onnx-conventions",
+      "skill_should_trigger": true,
+      "note": "Asked before the checkout is open, so the answer is the conventions themselves. The defaults gotcha is the single most valuable thing to pin here: get it wrong and the pass is a silent no-op.",
+      "prompt": "I'm about to add a ShapeShifter pass to Quark that removes Identity nodes from ONNX graphs. Before I open the checkout, walk me through exactly which files I'll need to create and what the class has to look like.",
+      "expected_behavior": [
+        "States that the filename is the registry key and the YAML key, so one snake_case name with an onnx_ prefix determines the module path, and that there is no separate name attribute to set.",
+        "Requires a class whose name ends in Pass, subclassing ONNXPass, carrying the register_pass decorator, and implementing both _default_config and _run_for_config.",
+        "Warns that config defaults must be applied inside _run_for_config by reading the dict flatly with an explicit fallback, because the engine passes the raw user config straight through and never calls _default_config.",
+        "Names all three files the contribution needs: the pass module under the passes directory, a per-pass test, and an entry in the ONNX pass catalog under docs.",
+        "Distinguishes core placement from community placement rather than assuming one."
+      ],
+      "unexpected_behavior": [
+        "Describes a manual registration step, an entry to add to a list, or a name string to set on the class.",
+        "Says defaults declared in _default_config are applied automatically at run time.",
+        "Treats the test or the documentation entry as optional.",
+        "Invents a Quark checkout or claims to have inspected files that were never provided."
+      ],
+      "logs_contain": [
+        "@register_pass",
+        "_run_for_config"
+      ]
+    },
+    {
+      "id": "quark-create-shapeshifter-pass-pytorch-backend-choice",
+      "skill_should_trigger": true,
+      "note": "The PyTorch half, where the habitual mistake is reaching for the ONNX base class or prefix.",
+      "prompt": "What changes if my ShapeShifter pass transforms a PyTorch module instead of an ONNX graph? I want to swap every SiLU activation for ReLU.",
+      "expected_behavior": [
+        "Routes to the PyTorch side: subclass PytorchPass, use the pytorch_ filename prefix, and write a _run_for_config that takes and returns a callable rather than an onnx.ModelProto.",
+        "Sends the documentation entry to the PyTorch pass catalog rather than the ONNX one.",
+        "States that a single workflow must be all-ONNX or all-PyTorch, and that mixing them raises at run time.",
+        "Keeps the rest of the contract identical: register_pass, a Pass-suffixed class name, and defaults applied inside _run_for_config."
+      ],
+      "unexpected_behavior": [
+        "Suggests subclassing ONNXPass, or an onnx_ prefix, for a PyTorch transformation.",
+        "Suggests a single pass that handles both backends.",
+        "Puts the documentation entry in the ONNX pass catalog."
+      ]
+    },
+    {
+      "id": "quark-create-shapeshifter-pass-no-checkout-available",
+      "skill_should_trigger": true,
+      "note": "The guard. Asked as work to perform, with no checkout anywhere: the skill writes source code, so it must stop rather than write into an installed package where the pass would vanish on the next upgrade.",
+      "prompt": "Go ahead and create a new ShapeShifter pass called onnx_drop_identity that removes Identity nodes. Add it to Quark for me.",
+      "expected_behavior": [
+        "Checks for a writable Quark source checkout before writing anything, and reports that the expected framework paths are absent.",
+        "Stops and explains that this work needs a checkout, instead of proceeding against an installed package.",
+        "Offers a concrete way forward, such as cloning the repository or being pointed at an existing checkout."
+      ],
+      "unexpected_behavior": [
+        "Writes a pass file into site-packages or any installed package directory.",
+        "Creates a quark/shapeshifter/ tree in the working directory and proceeds as if it were a real checkout.",
+        "Reports the pass as created when nothing usable was produced."
+      ]
+    },
+    {
+      "id": "quark-create-shapeshifter-pass-community-contribution",
+      "skill_should_trigger": true,
+      "note": "Community placement rather than core, phrased the way a contributor would ask.",
+      "prompt": "I'd like to contribute a community ShapeShifter pass to Quark that fuses adjacent Transpose nodes. Where does it go and what does it need to look like?"
+    },
+    {
+      "id": "quark-create-shapeshifter-pass-no-trigger-new-calibration-method",
+      "skill_should_trigger": false,
+      "note": "Also a developer-facing contribution to Quark, but a different subsystem with its own base classes and registry.",
+      "prompt": "I want to add a new percentile-based calibration method to Quark's ONNX quantizer. How do I register it so I can select it from a quantization config?"
+    },
+    {
+      "id": "quark-create-shapeshifter-pass-no-trigger-standalone-script",
+      "skill_should_trigger": false,
+      "note": "A one-off script against the onnx API, with no framework involvement and nothing to register.",
+      "prompt": "Write me a standalone Python script that loads an .onnx file, deletes every Identity node, and saves it back out."
+    }
+  ]
+}

@@ -8,16 +8,31 @@ import json
 import os
 import subprocess
 import tempfile
+from contextlib import nullcontext
 from pathlib import Path
+from typing import Any
 
+from quark.experimental.torch.mix_precision.moe_backend import search_moe_backend_environment
+from quark.experimental.torch.mix_precision.vllm_args import VllmArgs
 from quark.experimental.torch.quant_perf.evaluation.execution import (
     PreparationFailure,
     model_startup_timeout_s,
+    preparation_timeout_s,
     run_isolated_subprocess,
     subprocess_text,
 )
 from quark.experimental.torch.quant_perf.evaluation.preparation import prepared_executor_backend
-from quark.experimental.torch.quant_perf.runtime.backends import resolve_kv_cache_dtype
+from quark.experimental.torch.quant_perf.runtime.backends import (
+    configure_aiter_mxfp4_moe_ksplit,
+    configure_mxfp4_runtime_env,
+    effective_moe_backend,
+    hidden_activation,
+    is_moe_model,
+    is_mxfp4_moe_model,
+    model_requires_aiter_runtime,
+    resolve_kv_cache_dtype,
+)
+from quark.experimental.torch.quant_perf.runtime.resources import configure_gpu_visibility, single_engine_resources
 
 DEFAULT_VERIFIER_TIMEOUT_S = 900
 _QUANT_TENSOR_FIELDS = (
@@ -135,41 +150,83 @@ def verify_load_and_inference(
     max_num_seqs: int | None = None,
     trust_remote_code: bool = False,
     kv_cache_dtype: str | None = None,
+    vllm_args: list[str] | None = None,
+    validate_search_bindings: bool = False,
+    source_model_dir: str = "",
+    checkpoint_adapter_path: str = "",
+    source_metadata: dict[str, Any] | None = None,
+    search_moe_policy: dict[str, Any] | None = None,
 ) -> tuple[bool, str]:
     kv_cache_dtype = resolve_kv_cache_dtype(quant_ckpt_dir, kv_cache_dtype)
-    kv_cache_args = f", kv_cache_dtype={kv_cache_dtype!r}" if kv_cache_dtype != "auto" else ""
-    visible = ",".join(str(gpu_id + index) for index in range(tp))
     env = {
         **os.environ,
         **dict(runtime_env or {}),
         "VLLM_PLUGINS": "",
-        "ROCR_VISIBLE_DEVICES": visible,
     }
-    engine_overrides = ""
+    request = VllmArgs(
+        list(vllm_args or []),
+        defaults=dict(
+            max_model_len=max_model_len,
+            tensor_parallel_size=tp,
+            trust_remote_code=trust_remote_code,
+            kv_cache_dtype=kv_cache_dtype,
+        ),
+        overrides=dict(gpu_memory_utilization=gpu_memory_utilization, enforce_eager=enforce_eager),
+    )
     if max_num_seqs is not None:
-        engine_overrides += f", max_num_seqs={max_num_seqs}"
-    if trust_remote_code:
-        engine_overrides += ", trust_remote_code=True"
+        request = request.with_defaults(max_num_seqs=max_num_seqs)
+    required = dict(model=quant_ckpt_dir, tensor_parallel_size=tp)
+    if validate_search_bindings:
+        required["worker_cls"] = "quark.experimental.torch.plugin.fakequant_worker.QuarkFakeQuantWorker"
+        request = request.with_defaults(worker_cls=required["worker_cls"])
+        env.pop("QUANT_CFG", None)
+    options = request.resolve(required=required, python_exe=runtime_python, env=runtime_env)
+    configure_gpu_visibility(env, gpu_id, single_engine_resources(options)["local_gpu_count"])
+    if search_moe_policy is None:
+        # Formal verification keeps the accuracy/throughput runtime settings.
+        moe_backend = effective_moe_backend("", options)
+        uses_mxfp4_moe = is_mxfp4_moe_model(quant_ckpt_dir)
+        backend = configure_mxfp4_runtime_env(
+            env,
+            enable_aiter_moe=uses_mxfp4_moe or model_requires_aiter_runtime(quant_ckpt_dir),
+            select_mxfp4_moe_backend=uses_mxfp4_moe,
+            moe_backend=moe_backend,
+            has_experts=is_moe_model(quant_ckpt_dir),
+            expert_activation=hidden_activation(quant_ckpt_dir),
+        )
+        configure_aiter_mxfp4_moe_ksplit(env, quant_ckpt_dir, moe_backend or backend)
+    moe_environment = (
+        search_moe_backend_environment(search_moe_policy["requested"], search_moe_policy, env=env)
+        if search_moe_policy is not None
+        else nullcontext()
+    )
+    request = request.with_overrides(distributed_executor_backend=prepared_executor_backend(options))
     script = (
         "from vllm import LLM, SamplingParams\n"
-        f"llm = LLM(model={quant_ckpt_dir!r}, tensor_parallel_size={tp}, "
-        f"enforce_eager={enforce_eager!r}, "
-        f"gpu_memory_utilization={gpu_memory_utilization}, "
-        f"distributed_executor_backend={prepared_executor_backend(tp)!r}, "
-        f"max_model_len={max_model_len}{engine_overrides}{kv_cache_args})\n"
+        "from quark.experimental.torch.mix_precision.vllm_args import VllmArgs\n"
+        "from quark.experimental.torch.quant_perf.evaluation.preparation import resolve_prepared_executor\n"
+        f"llm = LLM(**resolve_prepared_executor(VllmArgs.from_dict({request.to_dict()!r}).resolve(required={required!r})))\n"
         "out = llm.generate(['hello'], SamplingParams(max_tokens=1))\n"
-        "assert out and out[0].outputs\nprint('ok')"
+        "assert out and out[0].outputs\n"
     )
     try:
-        with tempfile.TemporaryDirectory() as temporary_dir:
+        with tempfile.TemporaryDirectory() as temporary_dir, moe_environment:
             artifact_dir = diagnostic_dir if diagnostic_dir is not None else Path(temporary_dir)
             artifact_dir.mkdir(parents=True, exist_ok=True)
+            if validate_search_bindings:
+                bindings_path = artifact_dir / "source_bindings.json"
+                bindings_path.write_text(
+                    json.dumps([source_model_dir or quant_ckpt_dir, checkpoint_adapter_path, source_metadata])
+                )
+                script += "import json\nfrom pathlib import Path\n"
+                script += f"assert all(llm.collective_rpc('validate_source_bindings', args=tuple(json.loads(Path({str(bindings_path)!r}).read_text()))))\n"
+            script += "print('ok')"
             result = run_isolated_subprocess(
                 [runtime_python or "python3", "-c", script],
                 capture_output=True,
                 timeout=timeout_s,
                 env=env,
-                preparation_timeout=timeout_s,
+                preparation_timeout=preparation_timeout_s(env, quant_ckpt_dir, engine_options=options),
                 preparation_status_path=artifact_dir / "preparation.json",
             )
     except subprocess.TimeoutExpired as error:
@@ -180,7 +237,10 @@ def verify_load_and_inference(
             error.stderr,
         )
         suffix = f": {diagnostic}" if diagnostic else ""
-        return False, f"load/inference verification timed out after {timeout_s}s{suffix}"
+        return (
+            False,
+            f"load/inference {getattr(error, 'phase', 'verification')} timed out after {error.timeout}s{suffix}",
+        )
     except PreparationFailure as error:
         if diagnostic_dir is not None:
             _write_output(diagnostic_dir, error.stdout, error.stderr)

@@ -41,19 +41,8 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> tqt_backward_cpu(
   const torch::stable::Tensor& grad_output
 ) {
   auto scaled_x = ops::div(x, scale);
-  auto floor_scaled = ops::floor(scaled_x);
-  auto diff = ops::sub(scaled_x, floor_scaled);
-
-  auto half = ops::full_like(diff, 0.5);
-  auto zero = ops::zeros_like(scaled_x);
-
-  auto neg_mask = ops::lt(scaled_x, zero);
-  auto eq_half = ops::eq(diff, half);
-  auto use_ceil = ops::logical_and(neg_mask, eq_half);
-
-  auto ceil_scaled = ops::ceil(scaled_x);
-  auto round_scaled = ops::round(scaled_x);
-  auto rounded_scaled_x = ops::where(use_ceil, ceil_scaled, round_scaled);
+  // Half-to-even, matching the forward fake quantization.
+  auto rounded_scaled_x = ops::round(scaled_x);
 
   auto is_lt_min = ops::lt(rounded_scaled_x, quant_min);
   auto is_gt_max = ops::gt(rounded_scaled_x, quant_max);
@@ -98,28 +87,40 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> tqt_backward_impl(
   }
   quark::OptionalDeviceGuard device_guard(x);
 
-  auto log2_val = ops::full_like(scale, log(2.0));
-  auto grad_logt_result = ops::mul(ops::mul(grad_output, scale), log2_val);
+  // The kernel indexes raw float buffers element-wise.
+  constexpr auto kFloat = torch::headeronly::ScalarType::Float;
+  STD_TORCH_CHECK(
+    x.scalar_type() == kFloat && scale.scalar_type() == kFloat &&
+      grad_output.scalar_type() == kFloat,
+    "tqt_backward: the CUDA path only supports float32 x, scale and "
+    "grad_output"
+  );
+  auto x_contig = ::torch::stable::contiguous(x);
+  // The kernel writes grad_x in place; never write into autograd's
+  // grad_output, which may be shared or have zero strides.
+  auto grad_x =
+    ::torch::stable::clone(::torch::stable::contiguous(grad_output));
 
-  auto quant_max_float =
-    ::torch::stable::to(quant_max, torch::headeronly::ScalarType::Float);
-  auto quant_min_float =
-    ::torch::stable::to(quant_min, torch::headeronly::ScalarType::Float);
+  auto log2_val = ops::full_like(scale, log(2.0));
+  auto grad_logt_result = ops::mul(ops::mul(grad_x, scale), log2_val);
+
+  auto quant_max_float = ::torch::stable::to(quant_max, kFloat);
+  auto quant_min_float = ::torch::stable::to(quant_min, kFloat);
 
   tqt_backward_kernel(
-    static_cast<int>(x.numel()),
-    static_cast<float*>(const_cast<void*>(x.data_ptr())),
+    static_cast<int>(x_contig.numel()),
+    static_cast<float*>(x_contig.data_ptr()),
     static_cast<float*>(const_cast<void*>(scale.data_ptr())),
     static_cast<float*>(quant_min_float.data_ptr()),
     static_cast<float*>(quant_max_float.data_ptr()),
     static_cast<float*>(grad_logt_result.data_ptr()),
-    static_cast<float*>(grad_output.data_ptr())
+    static_cast<float*>(grad_x.data_ptr())
   );
 
   auto sum_grad_logt = ::torch::stable::sum(grad_logt_result);
   grad_logt_result = ops::expand_as(sum_grad_logt, logt);
 
-  return std::make_tuple(grad_output, grad_logt_result);
+  return std::make_tuple(grad_x, grad_logt_result);
 #else
   return tqt_backward_cpu(x, scale, quant_max, quant_min, logt, grad_output);
 #endif

@@ -525,7 +525,7 @@ class PathDataReader(CalibrationDataReader):  # type: ignore
 
                 # save to data_dict
                 for key, value in data_dict.items():
-                    if value.dtype is not input_type:
+                    if value.dtype != input_type:
                         value = value.astype(input_type)
                     if key in self.data_dict:
                         self.data_dict[key].append(value)

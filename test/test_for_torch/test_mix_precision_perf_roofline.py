@@ -389,6 +389,147 @@ class TestEndToEndRoofline35B:
         assert fp8.peak_tok_per_sec > native.peak_tok_per_sec
 
 
+class TestOriginalModelRoofline:
+    @pytest.mark.parametrize("missing", [None, 0.0, -1.0, float("nan"), float("inf")])
+    def test_unavailable_ceilings_do_not_produce_speedups(self, missing):
+        assert pr.theoretical_speedup(100.0, missing) is None
+        assert pr.theoretical_speedup(missing, 100.0) is None
+
+    def test_ratio_can_show_a_slowdown(self):
+        assert pr.theoretical_speedup(80.0, 100.0) == pytest.approx(0.8)
+
+    def test_original_row_does_not_change_candidate_normalization(self, monkeypatch, caplog):
+        from quark.experimental.torch.mix_precision import run_helpers
+
+        model = _ToyMoEModel(hidden=64, inter=128).to(device="meta", dtype=torch.bfloat16)
+        meta = pr.load_model_perf_meta_from_model(model)
+        configs = [
+            {"self_attn_mode": mode, "dense_mlp_mode": mode, "shared_expert_mode": mode} for mode in ("fp8", "mxfp4")
+        ]
+        retained = {}
+        with caplog.at_level("INFO", logger=run_helpers.__name__):
+            scores = run_helpers.compute_and_display_roofline(
+                configs,
+                model=model,
+                gpu_type="mi355x",
+                num_gpus=2,
+                exclude_patterns=None,
+                batch_sizes=(4, 16),
+                score_batch=128,
+                roofline_results=retained,
+            )
+        assert scores == [0.0, 1.0]
+        assert set(retained) == {0, 1, 2}
+        assert retained[0].theoretical_speedup == 1.0
+        assert retained[0].prefill_theoretical_speedup == 1.0
+        baseline = pr.compute_perf_score(meta, {}, gpu_type="mi355x", num_gpus=2, batch=128)
+        for rank in (1, 2):
+            candidate = pr.compute_perf_score(meta, configs[rank - 1], gpu_type="mi355x", num_gpus=2, batch=128)
+            assert retained[rank].theoretical_speedup == pytest.approx(
+                candidate.peak_tok_per_sec / baseline.peak_tok_per_sec
+            )
+            assert set(retained[rank].decode_tok_per_sec) == {4, 16, 128}
+        # Decode sweep, prefill and the normalized-score table all start with rank 0.
+        reference_rows = [record.message for record in caplog.records if record.message.split()[:1] == ["0"]]
+        assert len(reference_rows) == 3
+        assert "reference" in reference_rows[-1]
+
+    @pytest.mark.parametrize("metadata_source", ["model", "checkpoint", "checkpoint_without_roofline"])
+    def test_final_accuracy_table_retains_baseline_and_scenario(self, monkeypatch, caplog, metadata_source):
+        from quark.experimental.torch.mix_precision import run_helpers
+        from quark.experimental.torch.mix_precision.checkpoint_metadata import CheckpointMetadata
+        from quark.experimental.torch.mix_precision.config import ConfigEvalResult, SearchGranularity, SearchResult
+        from quark.experimental.torch.quant_perf.quantize.search import _serialize_search_result
+
+        model = _ToyMoEModel().to(device="meta", dtype=torch.bfloat16)
+        if metadata_source != "model":
+            model = CheckpointMetadata(
+                source_path="checkpoint",
+                config=model.config.to_dict(),
+                partition_layers=run_helpers.categorize_layers(model),
+                excluded_layers=(),
+                roofline_meta=pr.load_model_perf_meta_from_model(model) if metadata_source == "checkpoint" else None,
+                supports_fp8_kv=False,
+            )
+        config = {"self_attn_mode": "mxfp4", "kv_cache_mode": "native"}
+        result = SearchResult(
+            best_config=config,
+            all_results=[ConfigEvalResult(config, {"gsm8k": 0.9}, {"gsm8k": 0.0}, True, 7)],
+            baseline_metrics={"gsm8k": 0.9},
+            total_configs_evaluated=1,
+            total_configs_available=10,
+            search_time_seconds=1.0,
+            granularity=SearchGranularity.MODULE,
+            hardware=None,
+        )
+        with caplog.at_level("INFO", logger=run_helpers.__name__):
+            run_helpers.display_results(
+                result,
+                "gsm8k",
+                model=model,
+                gpu_type="mi355x",
+                num_gpus=2,
+                batch_sizes=(4, 8),
+                score_batch=32,
+                isl=2048,
+                osl=256,
+            )
+        assert result.total_configs_evaluated == len(result.all_results) == 1
+        assert result.best_config == config
+        assert result.all_results[0].rank == 7
+        if metadata_source == "checkpoint_without_roofline":
+            assert result.baseline_roofline is None
+            assert result.all_results[0].roofline is None
+            assert "0.9000" in caplog.text
+            return
+        assert result.roofline_context == {
+            "gpu_type": "mi355x",
+            "num_gpus": 2,
+            "score_batch": 32,
+            "isl": 2048,
+            "osl": 256,
+        }
+        assert result.baseline_roofline.theoretical_speedup == 1.0
+        assert result.all_results[0].roofline.theoretical_speedup > 1.0
+        assert "Theo speedup@bs32" in caplog.text
+        assert "0.9000" in caplog.text
+        persisted = _serialize_search_result(result)
+        assert persisted["baseline_roofline"]["theoretical_speedup"] == 1.0
+        assert persisted["all_results"][0]["roofline"]["theoretical_speedup"] > 1.0
+        assert persisted["roofline_context"]["score_batch"] == 32
+
+    def test_rank_table_never_uses_fastest_candidate_as_baseline(self):
+        meta = _qwen35b_a3b_meta()
+        configs = [{"routed_moe_mode": "fp8"}, {"routed_moe_mode": "mxfp4"}]
+        scored = pr.rank_configs_by_perf(meta, configs, gpu_type="mi355x", batch=128)
+        baseline = pr.compute_perf_score(meta, {}, gpu_type="mi355x", batch=128)
+        table = pr.format_perf_rank_table(scored, baseline=baseline)
+        assert table.splitlines()[3].split()[0] == "0"
+        assert table.splitlines()[3].split()[2] == "1.000x"
+        expected = scored[0].peak_tok_per_sec / baseline.peak_tok_per_sec
+        assert table.splitlines()[4].split()[2] == f"{expected:.3f}x"
+        assert "x" not in pr.format_perf_rank_table(scored).splitlines()[3].split()[2]
+
+    def test_missing_metadata_clears_ratios_from_a_previous_workload(self, monkeypatch):
+        from quark.experimental.torch.mix_precision import run_helpers
+        from quark.experimental.torch.mix_precision.config import ConfigEvalResult, RooflineMetrics
+
+        row = ConfigEvalResult({}, {}, {}, True, 1, roofline=RooflineMetrics({128: 200.0}, 2.0))
+        assert run_helpers._attach_roofline_metrics([row], {}, {}, score_batch=32) == {}
+        assert row.roofline is None
+        retained = {0: RooflineMetrics({128: 100.0}, 1.0)}
+        monkeypatch.setattr(pr, "load_model_perf_meta_from_model", lambda *_args, **_kwargs: None)
+        assert run_helpers.compute_and_display_roofline(
+            [{}],
+            model=object(),
+            gpu_type="mi355x",
+            num_gpus=1,
+            exclude_patterns=None,
+            roofline_results=retained,
+        ) == [0.0]
+        assert retained == {}
+
+
 # =============================================================================
 # Shared experts get their own partition so the op roofline honours
 # ``shared_expert_mode``; otherwise FP8 and native collapse to the same score.
@@ -515,6 +656,90 @@ class TestSharedExpertExclusion:
         _, br_fp8 = pr.compute_effective_weight_bytes(meta, {"shared_expert_mode": "fp8"})
         assert br_fp8["shared_expert"] < br_native["shared_expert"]
         assert br_fp8["other"] == br_native["other"]
+
+
+class TestPrequantizedOriginalRoofline:
+    @pytest.mark.skipif(
+        not is_transformers_version_higher_or_equal("5.2.0"), reason="Qwen3.5 requires Transformers >= 5.2"
+    )
+    @pytest.mark.parametrize("entrypoint", ["mix_precision", "roofline"])
+    def test_nested_bf16_config_does_not_create_fp32_roofline_weights(self, tmp_path, entrypoint):
+        from transformers import Qwen3_5MoeConfig
+
+        from quark.experimental.torch.mix_precision.run_helpers import load_transformers_model
+        from quark.experimental.torch.roofline import RooflineCalculator
+
+        config = Qwen3_5MoeConfig(
+            architectures=["Qwen3_5MoeForConditionalGeneration"],
+            text_config={
+                "dtype": "bfloat16",
+                "vocab_size": 32,
+                "hidden_size": 16,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "head_dim": 8,
+                "num_experts": 2,
+                "num_experts_per_tok": 1,
+                "moe_intermediate_size": 8,
+                "shared_expert_intermediate_size": 8,
+                "layer_types": ["full_attention"],
+            },
+            vision_config={
+                "depth": 1,
+                "hidden_size": 16,
+                "intermediate_size": 32,
+                "num_heads": 2,
+                "out_hidden_size": 16,
+                "num_position_embeddings": 16,
+                "patch_size": 2,
+                "temporal_patch_size": 1,
+                "spatial_merge_size": 1,
+            },
+        )
+        config.save_pretrained(tmp_path)
+        if entrypoint == "mix_precision":
+            model = load_transformers_model(str(tmp_path), device_map="meta")
+            assert all(parameter.is_meta for parameter in model.parameters())
+            meta = pr.load_model_perf_meta_from_model(model)
+        else:
+            meta = RooflineCalculator.from_model_path(str(tmp_path)).metadata
+        assert meta is not None
+        assert meta.self_attn_bytes_native == 2 * meta.self_attn_numel
+        assert meta.moe_expert_bytes_native == 2 * meta.moe_expert_numel
+        assert all(op.native_weight_bpe == 2.0 for op in meta.linear_ops)
+
+    def test_fp8_source_meta_keeps_original_payload_and_compute(self):
+        model = _ToyMoEModel(hidden=8, inter=16, layers=2).to(device="meta", dtype=torch.bfloat16)
+        raw = model.config.to_dict()
+        raw["quantization_config"] = {
+            "quant_method": "fp8",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [128, 128],
+            "modules_to_not_convert": ["layers.0.mlp.shared_expert"],
+        }
+        model.config.to_dict = lambda: raw
+        meta = pr.load_model_perf_meta_from_model(model, exclude_patterns=["*shared_expert*"])
+        assert meta is not None
+        shared = [op for op in meta.linear_ops if op.name in {"gate_proj", "up_proj", "down_proj"}]
+        assert {op.native_quant_mode for op in shared} == {"native", "fp8"}
+        assert {op.native_weight_bpe for op in shared} == {1.0, 2.0}
+        # A user-excluded source FP8 op remains FP8 in the rank-0 reference.
+        source = pr.compute_perf_score(meta, {}, gpu_type="mi355x", batch=128, include_prefill=True)
+        source_fp8_ops = [op for op in source.ops if op.partition == "other" and op.mode == "fp8"]
+        assert source_fp8_ops
+        assert all(op.weight_bpe == 1.0 and op.input_compute_bpe == 1.0 for op in source_fp8_ops)
+        assert all(op.input_bpe == 2.0 and op.output_bpe == 2.0 for op in source_fp8_ops)
+
+    def test_materialized_dequantized_weights_keep_runtime_precision(self):
+        model = _ToyMoEModel(hidden=8, inter=16, layers=1).to(dtype=torch.bfloat16)
+        raw = model.config.to_dict()
+        raw["quantization_config"] = {"quant_method": "fp8"}
+        model.config.to_dict = lambda: raw
+        meta = pr.load_model_perf_meta_from_model(model)
+        assert meta is not None
+        assert all(op.native_quant_mode == "native" for op in meta.linear_ops)
+        assert all(op.native_weight_bpe == 2.0 for op in meta.linear_ops)
 
 
 class TestCompressedLinearStorageAccounting:

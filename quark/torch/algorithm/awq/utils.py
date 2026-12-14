@@ -10,6 +10,18 @@ import torch
 from torch import nn
 
 
+def _resolve_split_rope(module: nn.Module, kwargs: dict[str, Any], filtered_kwargs: dict[str, Any]) -> None:
+    """Fill the single ``position_embeddings`` that pre-transformers-5 Gemma3 splits across
+    ``position_embeddings_{global,local}``; left missing unless ``is_sliding`` says which to use.
+    """
+    local, global_ = kwargs.get("position_embeddings_local"), kwargs.get("position_embeddings_global")
+    if local is None or global_ is None:
+        return
+    is_sliding = getattr(module, "is_sliding", None)
+    if is_sliding is not None:
+        filtered_kwargs["position_embeddings"] = local if is_sliding else global_
+
+
 def align_attention_mask_with_input(
     module: nn.Module, kwargs: dict[str, Any], inp: torch.Tensor | None = None
 ) -> dict[str, Any]:
@@ -17,6 +29,9 @@ def align_attention_mask_with_input(
     forward_params = inspect.signature(module.forward).parameters
     # Filter kwargs to only include those accepted by the forward method
     filtered_kwargs = {k: v for k, v in kwargs.items() if k in forward_params}
+
+    if "position_embeddings" in forward_params and "position_embeddings" not in filtered_kwargs:
+        _resolve_split_rope(module, kwargs, filtered_kwargs)
 
     if inp is not None:
         attn_mask = filtered_kwargs.get("attention_mask")

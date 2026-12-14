@@ -1,0 +1,29 @@
+# NeMo Evaluator config mode against a vLLM server quark-eval starts itself, in a container of
+# ${IMAGE} (runtime.kind: docker). The test sets engine.api_key: the server refuses any request
+# without it, so the run proves NeMo sends it.
+api_version: quark-eval/v1
+services:
+  main:
+    engine:
+      type: vllm
+      model: "${MODEL}"
+      startup_timeout: 900
+      # A 21 MB model: a sliver of the GPU, no graph capture, seeded, as the served cases' server.
+      args: ["--max-model-len", "8192", "--seed", "0", "--gpu-memory-utilization", "0.05", "--enforce-eager"]
+    runtime:
+      kind: docker
+      image: "${IMAGE}"
+      env:
+        ${GPU_VAR}: "${GPUS}"   # HIP_ or CUDA_VISIBLE_DEVICES, the machine's
+      # The test adds QUARK_EVAL_E2E_DOCKER_ARGS here as runtime.args (CI's container labels).
+output_dir: ${OUT}
+workloads:
+  - backend: nemo
+    service: main
+    tasks: [gsm8k]
+    args:                                   # NeMo's own config sections
+      services:
+        model: { generation: { temperature: 0.0, max_tokens: 16 } }
+      benchmarks:
+        - { name: gsm8k, max_problems: 4 }
+      override: ["benchmarks.0.max_problems=2"]

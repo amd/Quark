@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.metadata
 import importlib.util
 import json
@@ -13,6 +14,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -22,7 +24,7 @@ from quark.experimental.torch.quant_perf.session.spec import Spec
 from quark.experimental.torch.quant_perf.workspace.git import find_git_root
 from quark.experimental.torch.quant_perf.workspace.source_tree import (
     is_compiled_runtime_asset,
-    is_generated_workspace_path,
+    source_tree_ignore,
 )
 
 
@@ -105,12 +107,13 @@ def activate_runtime(spec: Spec) -> SessionRuntime:
         for path in (
             spec.active_framework_repo,
             spec.active_kernel_repo,
+            *spec.runtime.package_worktrees.values(),
         )
         if path
     ]
     existing = [
         path
-        for path in os.environ.get("PYTHONPATH", "").split(os.pathsep)
+        for path in spec.runtime_env.get("PYTHONPATH", os.environ.get("PYTHONPATH", "")).split(os.pathsep)
         if path
         and path
         not in {
@@ -140,18 +143,29 @@ def activate_runtime(spec: Spec) -> SessionRuntime:
                 "FLYDSL_RUNTIME_CACHE_DIR": str(cache_root / "flydsl"),
             }
         )
+    cache_env = {key: spec.runtime_env.get(key) or value for key, value in cache_env.items()}
     kernel_root = Path(spec.active_kernel_repo).resolve() if spec.active_kernel_repo else None
     if kernel_root is not None and (kernel_root / "aiter").is_dir():
         cache_env["AITER_ROOT_DIR"] = str(kernel_root)
         meta_root = kernel_root / "aiter_meta"
         if meta_root.is_dir():
             cache_env["AITER_META_DIR"] = str(meta_root)
-    spec.runtime.runtime_python = sys.executable
+    spec.runtime.runtime_python = spec.runtime_python or sys.executable
     spec.runtime.runtime_env = {
+        **spec.runtime_env,
+        # AITER codegen scripts import sibling modules. Keep safe-path isolation
+        # scoped to origin probes, and clear it when resuming an older runtime.
+        "PYTHONSAFEPATH": "",
         **({"PYTHONPATH": pythonpath} if pythonpath else {}),
         **cache_env,
+        "QUARK_QUANT_PERF_GPU_ARCH": spec.gpu_arch,
+        "QUARK_QUANT_PERF_CHECKPOINT_ADAPTER_HASH": hashlib.sha256(
+            Path(spec.runtime.checkpoint_adapter_path).read_bytes()
+        ).hexdigest()
+        if spec.runtime.checkpoint_adapter_path
+        else "",
     }
-    expected_origins: dict[str, str] = {}
+    expected_origins: dict[str, str] = dict(spec.runtime_origins)
     packages = {
         "framework": ("vllm",) if spec.framework == "vllm" else ("atom",),
         "kernel": ("aiter", "aiter_meta"),
@@ -160,6 +174,9 @@ def activate_runtime(spec: Spec) -> SessionRuntime:
         "framework": spec.active_framework_repo,
         "kernel": spec.active_kernel_repo,
     }
+    for package, root in spec.runtime.package_worktrees.items():
+        packages[package] = (package,)
+        roots[package] = root
     for role, names in packages.items():
         root = roots[role]
         if not root:
@@ -171,7 +188,7 @@ def activate_runtime(spec: Spec) -> SessionRuntime:
     runtime = SessionRuntime(
         python_exe=spec.runtime_python,
         pythonpath_prefixes=tuple(preferred),
-        env=cache_env,
+        env=dict(spec.runtime_env),
         expected_origins=dict(expected_origins),
     )
     os.environ["PYTHONPATH"] = pythonpath
@@ -320,22 +337,30 @@ def resolve_source(
 
 def _validate_package_tree(root: Path) -> None:
     resolved_root = root.resolve()
+    repository = find_git_root(resolved_root)
     for path in root.rglob("*"):
         if not path.is_symlink():
             continue
         try:
             target = path.resolve(strict=True)
-            target.relative_to(resolved_root)
+            if target.is_relative_to(resolved_root):
+                continue
+            # Our overlays record native references as immutable Git symlinks.
+            # Reusing them must not authorize arbitrary external source links.
+            if repository is not None and is_compiled_runtime_asset(path) and target.is_file():
+                relative = path.relative_to(repository).as_posix()
+                recorded = _git(repository, "ls-tree", "HEAD", "--", relative, check=False)
+                if recorded.startswith("120000 ") and _git(
+                    repository, "show", f"HEAD:{relative}", check=False
+                ) == os.readlink(path):
+                    continue
+            raise ValueError("unrecorded external asset")
         except (OSError, ValueError) as error:
             raise SourceResolutionError(f"package symlink escapes source root: {path}") from error
 
 
 def _copy_package(source: Path, target: Path) -> None:
     _validate_package_tree(source)
-
-    def _ignore_generated(directory: str, names: list[str]) -> list[str]:
-        current = Path(directory)
-        return [name for name in names if is_generated_workspace_path((current / name).relative_to(source))]
 
     def _copy_or_reference(source_file: str, target_file: str) -> str:
         if is_compiled_runtime_asset(source_file):
@@ -347,7 +372,7 @@ def _copy_package(source: Path, target: Path) -> None:
         source,
         target,
         symlinks=True,
-        ignore=_ignore_generated,
+        ignore=source_tree_ignore(source),
         copy_function=_copy_or_reference,
     )
 
@@ -372,7 +397,7 @@ def materialize_source(
     if source.kind != "installed_package":
         raise SourceResolutionError(f"unsupported source kind: {source.kind}")
     overlay = Path(session_dir).resolve() / "workspaces" / f"{source.role}-overlay" / "source"
-    if (overlay / ".git").exists():
+    if (overlay / ".git").exists() and _git(overlay, "rev-parse", "--verify", "HEAD", check=False):
         _validate_materialized_overlay(overlay)
         return ResolvedSource(
             **{
@@ -383,7 +408,7 @@ def materialize_source(
             }
         )
     if overlay.exists():
-        shutil.rmtree(overlay)
+        overlay.replace(overlay.with_name(f"source.incomplete-{time.time_ns()}"))
     overlay.mkdir(parents=True)
     for name, raw_root in zip(
         source.package_names,
@@ -432,7 +457,7 @@ def verify_runtime_origins(
         capture_output=True,
         text=True,
         timeout=60,
-        env=runtime.subprocess_env(),
+        env={**runtime.subprocess_env(), "PYTHONSAFEPATH": "1"},
     )
     if result.returncode != 0:
         raise RuntimeOriginMismatch(

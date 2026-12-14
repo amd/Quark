@@ -9,6 +9,7 @@
 # --------------------------------------------------------------------------
 
 import os
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +24,18 @@ from onnxruntime.quantization.quant_utils import (
 )
 
 from quark import __version__
+from quark.common.algorithm import ALGORITHM_REGISTRY, AlgorithmStage, Backend
+from quark.common.config import BaseAlgoConfig
+from quark.common.profiler import GlobalProfiler, ProfileStep
 from quark.common.utils.log import ScreenLogger, log_errors
+from quark.onnx.algorithm import (
+    LEGACY_ALGORITHM_FLAGS,
+    apply_algorithms,
+    check_config_class,
+    copy_options,
+    legacy_algorithm_configs,
+    merge_legacy_options,
+)
 from quark.onnx.calibration import (
     CachedDataReader,
     Int16Method,
@@ -34,8 +46,8 @@ from quark.onnx.calibration import (
     run_calibration,
     update_tensors_range_with_dependencies,
 )
-from quark.onnx.postprocess import apply_post_process
-from quark.onnx.preprocess import apply_pre_process
+from quark.onnx.postprocess import apply_post_optimization_after_algo, apply_post_optimization_before_algo
+from quark.onnx.preprocess import apply_pre_optimization_after_algo, apply_pre_optimization_before_algo
 from quark.onnx.quantization.input_check import (
     check_crypto_mode_arguments,
     check_fast_fintune_arguments,
@@ -44,6 +56,7 @@ from quark.onnx.quantization.input_check import (
     check_static_quant_arguments,
 )
 from quark.onnx.quantization.output_eval import eval_metrics
+from quark.onnx.quantization.pipeline_model import NodeSelection, OnnxPipelineModel, StopPipeline
 from quark.onnx.quantization.quant_utils import FP8_MIN_OPSET
 from quark.onnx.quantizers import (
     get_dynamic_op_types,
@@ -68,13 +81,15 @@ from quark.onnx.utils.model_utils import (
 from quark.onnx.utils.print_utils import (
     print_effective_quantization_summary,
     print_fp32_nodes,
-    print_quantize_dynamic_info,
-    print_quantize_static_info,
+    print_quantize_info,
     print_quantized_info,
 )
 from quark.onnx.utils.shapeshifter_utils import (
-    apply_shapeshifter_preprocess,
+    default_preprocessed_model_path,
+    load_shapeshifter_pass_groups,
+    resolve_shapeshifter_spec,
     run_shapeshifter_stage,
+    save_shapeshifter_preprocessed_model,
 )
 from quark.onnx.utils.system_utils import (
     create_tmp_dir,
@@ -160,7 +175,7 @@ def apply_align_eltwise_quant_type(
     ``TensorQuantOverrides`` quant_type to ``activation_type`` (updating any
     existing user-supplied override or inserting a new entry).
 
-    Must be called AFTER ``apply_pre_process`` so that ``get_eltwise_op``
+    Must be called AFTER the graph pre-processing so that ``get_eltwise_op``
     reflects the final tensor names; otherwise tensors that get folded away
     during pre-process would be injected as dangling override keys.
 
@@ -235,19 +250,25 @@ def quantize_static(
     include_fast_ft: bool = False,
     include_auto_mp: bool = False,
     print_summary: bool = True,
-    # Private kwargs used by ModelQuantizer to feed print_effective_quantization_summary.
-    # Not part of the public quantize_static() contract; do not rely on them externally.
+    # Private kwargs used by ModelQuantizer. Not part of the public quantize_static()
+    # contract; do not rely on them externally.
+    #   _registered_algo_config:  QConfig.algo_config, as ModelQuantizer resolved it:
+    #                             every config names a registered algorithm, the
+    #                             built-in ones converted to LegacyAlgorithmConfig.
+    #                             The supported way to request an algorithm is
+    #                             QConfig(algo_config=[...]).
     #   _print_effective_summary: True  -> categorized 11-section summary printed
     #                                      after run_static_quantization (on both
     #                                      success and failure), used by the
     #                                      QConfig path.
-    #                             False -> flat legacy print_quantize_static_info
+    #                             False -> flat legacy print_quantize_info
     #                                      dump printed before calibration (legacy
     #                                      Config / direct-call path, matches main).
     #   _user_extra_snapshot:     deepcopy of extra_options taken before algorithm
     #                             mutation, so the effective summary can show the
     #                             original user input alongside the normalized
     #                             effective values.
+    _registered_algo_config: list[BaseAlgoConfig] | None = None,
     _print_effective_summary: bool = False,
     _user_extra_snapshot: dict[str, Any] | None = None,
     extra_options: dict[str, Any] | None = {},
@@ -270,27 +291,60 @@ def quantize_static(
     update_tmp_dir(extra_options.get("TmpDir"))
     update_user_custom_op_lib_paths(extra_options.get("UserCustomOpLibPath"))
 
-    float_model: onnx.ModelProto = model_input if isinstance(model_input, onnx.ModelProto) else onnx.load(model_input)
-    quant_model: onnx.ModelProto = onnx.ModelProto()  # the quantized model
-
     skip_pre_process_graph_optimization = extra_options.get("SkipPreprocess", False)
 
-    # ShapeShifter preprocessing stage: resolve the 'ShapeShifterYaml' spec (or the
-    # deprecated 'PreprocessYAML' alias), run its 'preprocess_passes' group on the float
-    # model and persist the result. Must run before the size/opset checks below, since
-    # the passes can change both. The returned 'postprocess_passes' group is applied to
-    # the quantized model further down.
-    shapeshifter = apply_shapeshifter_preprocess(
-        float_model,
-        model_input,
+    # Every algorithm requested the legacy way -- an include_* argument, or the UseGPTQ /
+    # BiasCorrection keys -- becomes an algorithm config.
+    algo_configs = legacy_algorithm_configs(
+        {
+            "include_cle": include_cle,
+            "include_sq": include_sq,
+            "include_rotation": include_rotation,
+            "include_auto_mp": include_auto_mp,
+            "include_fast_ft": include_fast_ft,
+        },
         extra_options,
-        include_cle=include_cle,
-        skip_pre_process_graph_optimization=skip_pre_process_graph_optimization,
-        use_external_data_format=use_external_data_format,
+        _registered_algo_config or [],
     )
-    float_model = shapeshifter.model
-    include_cle = shapeshifter.include_cle
-    skip_pre_process_graph_optimization = shapeshifter.skip_pre_process_graph_optimization
+    # Normalized in place from here on; the caller's dict, and the dicts and lists in it, are left alone.
+    extra_options = copy_options(extra_options)
+    # The built-ins read their settings from these options, so what their configs carry joins them
+    # before the checks below normalize them.
+    merge_legacy_options(algo_configs, extra_options)
+
+    # ShapeShifter: the 'ShapeShifterYaml' spec (or the deprecated 'PreprocessYAML' alias) runs its
+    # 'preprocess_passes' on the float model first thing, and its 'postprocess_passes' on the
+    # quantized model. It takes over graph preprocessing.
+    pre_passes: dict[str, Any] = {}
+    post_passes: dict[str, Any] = {}
+    spec = resolve_shapeshifter_spec(extra_options)
+    if spec is not None:
+        skip_pre_process_graph_optimization = True
+        pre_passes, post_passes, preprocessed_model_path = load_shapeshifter_pass_groups(spec)
+        # Names are compared as the registry looks them up: stripped and lower-cased.
+        without_cle = [config for config in algo_configs if config.name.strip().lower() != "legacy_cle"]
+        if "onnx_cross_layer_equalization" in pre_passes and len(without_cle) != len(algo_configs):
+            logger.warning("CLE is declared in ShapeShifterYaml; ignoring include_cle to avoid running it twice.")
+            algo_configs = without_cle
+
+    # A typo, a name from the other backend or a config of the wrong class fails here, before the model is read.
+    for config in algo_configs:
+        check_config_class(ALGORITHM_REGISTRY.get(Backend.ONNX, config.name), config)
+    pre_quant_configs = ALGORITHM_REGISTRY.in_dependency_order(Backend.ONNX, algo_configs, AlgorithmStage.PRE_QUANT)
+    post_quant_configs = ALGORITHM_REGISTRY.in_dependency_order(Backend.ONNX, algo_configs, AlgorithmStage.POST_QUANT)
+    # The checks and the summary below still speak in flags.
+    requested = {config.name.strip().lower() for config in algo_configs}
+    include_cle, include_sq, include_rotation, include_fast_ft, include_auto_mp = (
+        LEGACY_ALGORITHM_FLAGS[flag] in requested
+        for flag in ("include_cle", "include_sq", "include_rotation", "include_fast_ft", "include_auto_mp")
+    )
+
+    float_model: onnx.ModelProto = model_input if isinstance(model_input, onnx.ModelProto) else onnx.load(model_input)
+
+    if pre_passes:
+        float_model = run_shapeshifter_stage(float_model, pre_passes)
+        save_path = preprocessed_model_path or default_preprocessed_model_path(model_input)
+        save_shapeshifter_preprocessed_model(float_model, save_path, use_external_data_format)
 
     if not use_external_data_format and model_size_exceeds(
         float_model
@@ -376,39 +430,39 @@ def quantize_static(
     # path opts into the categorized effective-config summary instead (printed
     # after normalization, just before run_static_quantization).
     if not _print_effective_summary:
-        print_quantize_static_info(
-            model_input,
-            model_output,
-            calibration_data_reader,
-            calibration_data_path,
-            quant_format,
-            input_nodes,
-            output_nodes,
-            op_types_to_quantize,
-            extra_op_types_to_quantize,
-            per_channel,
-            reduce_range,
-            activation_type,
-            weight_type,
-            nodes_to_quantize,
-            nodes_to_exclude,
-            subgraphs_to_exclude,
-            optimize_model,
-            use_external_data_format,
-            calibrate_method,
-            execution_providers,
-            enable_npu_cnn,
-            enable_npu_transformer,
-            specific_tensor_precision,
-            debug_mode,
+        print_quantize_info(
             crypto_mode,
-            convert_fp16_to_fp32,
-            convert_nchw_to_nhwc,
-            include_cle,
-            include_sq,
-            include_rotation,
-            include_fast_ft,
-            extra_options,
+            model_input=model_input,
+            model_output=model_output,
+            calibration_data_reader=calibration_data_reader,
+            calibration_data_path=calibration_data_path,
+            quant_format=quant_format,
+            input_nodes=input_nodes,
+            output_nodes=output_nodes,
+            op_types_to_quantize=op_types_to_quantize,
+            extra_op_types_to_quantize=extra_op_types_to_quantize,
+            per_channel=per_channel,
+            reduce_range=reduce_range,
+            activation_type=activation_type,
+            weight_type=weight_type,
+            nodes_to_quantize=nodes_to_quantize,
+            nodes_to_exclude=nodes_to_exclude,
+            subgraphs_to_exclude=subgraphs_to_exclude,
+            optimize_model=optimize_model,
+            use_external_data_format=use_external_data_format,
+            calibrate_method=calibrate_method,
+            execution_providers=execution_providers,
+            enable_npu_cnn=enable_npu_cnn,
+            enable_npu_transformer=enable_npu_transformer,
+            specific_tensor_precision=specific_tensor_precision,
+            debug_mode=debug_mode,
+            convert_fp16_to_fp32=convert_fp16_to_fp32,
+            convert_nchw_to_nhwc=convert_nchw_to_nhwc,
+            include_cle=include_cle,
+            include_sq=include_sq,
+            include_rotation=include_rotation,
+            include_fast_ft=include_fast_ft,
+            extra_options=extra_options,
         )
 
     check_onnx_model(float_model, use_external_data_format)
@@ -479,30 +533,39 @@ def quantize_static(
     data_reader = get_data_reader(float_model, calibration_data_reader, calibration_data_path, extra_options)
     cached_data_reader = CachedDataReader(data_reader, None, convert_nchw_to_nhwc, quantize_fp16)
 
-    float_model = apply_pre_process(
-        float_model,
-        Path(cache_path),
-        cached_data_reader,
-        calibrate_method=calibrate_method,
-        activation_type=activation_type,
-        weight_type=weight_type,
-        nodes_to_quantize=nodes_to_quantize,
-        nodes_to_exclude=nodes_to_exclude,
-        op_types_to_quantize=op_types_to_quantize,
-        skip_pre_process_graph_optimization=skip_pre_process_graph_optimization,
-        use_external_data_format=use_external_data_format,
-        convert_fp16_to_fp32=convert_fp16_to_fp32,
-        convert_nchw_to_nhwc=convert_nchw_to_nhwc,
-        optimize_model_flag=optimize_model and not crypto_mode,
-        include_cle=include_cle,
-        include_sq=include_sq,
-        include_rotation=include_rotation,
-        extra_options=extra_options,
+    # From here on the model, and what the run learns about it, travel together: every algorithm, and
+    # the quantizer, is handed this one object.
+    pipeline_model = OnnxPipelineModel(
+        float_model, use_external_data_format=use_external_data_format, extra_options=extra_options
     )
+    pipeline_model.node_selection = NodeSelection(nodes_to_quantize, nodes_to_exclude, op_types_to_quantize)
+
+    with GlobalProfiler().scope(ProfileStep.PRE_PROCESS):
+        if not skip_pre_process_graph_optimization:
+            pipeline_model.model = apply_pre_optimization_before_algo(
+                pipeline_model.model,
+                Path(cache_path),
+                calibrate_method,
+                activation_type,
+                weight_type,
+                *pipeline_model.node_selection,
+                use_external_data_format,
+                convert_fp16_to_fp32,
+                convert_nchw_to_nhwc,
+                optimize_model and not crypto_mode,
+                extra_options,
+            )
+
+        apply_algorithms(pipeline_model, pre_quant_configs, cached_data_reader)
+
+        if not skip_pre_process_graph_optimization:
+            pipeline_model.model = apply_pre_optimization_after_algo(
+                pipeline_model.model, *pipeline_model.node_selection, extra_options
+            )
 
     cached_data_reader.reset_iter()
 
-    topo_model = ONNXModel(float_model)
+    topo_model = ONNXModel(pipeline_model.model)
     topo_model.topological_sort()
     float_model = cache_onnx_model_and_infer_shapes(
         topo_model.model, cache_path, use_external_data_format, encrypt_algo, secret_key
@@ -525,6 +588,105 @@ def quantize_static(
         quant_format=quant_format,
         activation_type=activation_type,
     )
+
+    # The quantizer quantizes the cached copy in place; the post-quant algorithms compare against the sorted float model.
+    pipeline_model.model, pipeline_model.float_model = float_model, topo_model.model
+
+    quant_config = QuantizeConfig(
+        quant_format=quant_format,
+        calibrate_method=calibrate_method,
+        activation_type=activation_type,
+        weight_type=weight_type,
+        per_channel=per_channel,
+        reduce_range=reduce_range,
+        enable_npu_cnn=enable_npu_cnn,
+        enable_npu_transformer=enable_npu_transformer,
+        legacy_options=extra_options,
+        execution_providers=execution_providers,
+        crypto_mode=crypto_mode,
+        print_effective_summary=_print_effective_summary,
+        user_extra_snapshot=_user_extra_snapshot,
+    )
+    try:
+        pipeline_model.model = _quantize_static_model(pipeline_model, quant_config, cached_data_reader)
+    except StopPipeline as stop:
+        return stop.result
+    cached_data_reader.reset_iter()
+
+    with GlobalProfiler().scope(ProfileStep.POST_PROCESS):
+        pipeline_model.model = apply_post_optimization_before_algo(
+            pipeline_model.model, *pipeline_model.node_selection, extra_options
+        )
+
+        apply_algorithms(pipeline_model, post_quant_configs, cached_data_reader)
+
+        pipeline_model.model = apply_post_optimization_after_algo(
+            pipeline_model.model, cached_data_reader, *pipeline_model.node_selection, extra_options
+        )
+
+    # ShapeShifter postprocessing stage: run the 'postprocess_passes' group (if any)
+    # on the quantized model through the Shapeshifter engine, in addition to the
+    # flag-driven postprocessing already applied above.
+    quant_model = run_shapeshifter_stage(pipeline_model.model, post_passes)
+
+    cached_data_reader.reset_iter()
+
+    if print_summary and fp32_nodes_dict and not crypto_mode:
+        shared_init_optypes = extra_options.get("CopySharedInit")
+        print_fp32_nodes(fp32_nodes_dict, model_output)
+        print_quantized_info(quant_model, debug_mode, shared_init_optypes)
+
+    if "EvalMetrics" in extra_options:
+        if "EvalDataReader" in extra_options:
+            eval_data_reader = extra_options["EvalDataReader"]
+        else:
+            eval_data_reader = cached_data_reader
+
+        eval_metrics(model_input, quant_model, eval_data_reader, execution_providers, use_external_data_format)
+
+    if model_output is None or crypto_mode:
+        quant_model = onnx.shape_inference.infer_shapes(quant_model)
+        return quant_model
+
+    quant_model = save_and_reload_model_with_shape_infer(quant_model)
+    save_onnx_model_with_external_data(quant_model, model_output, save_as_external_data=use_external_data_format)
+    return None
+
+
+@dataclass
+class QuantizeConfig:
+    """The settings the quantizer runs with, as ``quantize_static`` normalized them on the way to it."""
+
+    quant_format: Any = QuantFormat.QDQ
+    calibrate_method: Any = CalibrationMethod.MinMax
+    activation_type: Any = QuantType.QInt8
+    weight_type: Any = QuantType.QInt8
+    per_channel: bool = False
+    reduce_range: bool = False
+    enable_npu_cnn: bool = False
+    enable_npu_transformer: bool = False
+    #: The run's copy of the user's extra_options, as normalized so far.
+    legacy_options: dict[str, Any] = field(default_factory=dict, repr=False)
+    execution_providers: list[str] | None = None
+    crypto_mode: bool = False
+    print_effective_summary: bool = False
+    user_extra_snapshot: dict[str, Any] | None = field(default=None, repr=False)
+
+
+def _quantize_static_model(
+    pipeline_model: OnnxPipelineModel, quant_config: QuantizeConfig, cached_data_reader: Any
+) -> onnx.ModelProto:
+    """Calibrate and quantize ``pipeline_model.model``, and leave what was applied on ``pipeline_model``."""
+    float_model, use_external_data_format = pipeline_model.model, pipeline_model.use_external_data_format
+    nodes_to_quantize, nodes_to_exclude, op_types_to_quantize = pipeline_model.node_selection
+    extra_options, crypto_mode = quant_config.legacy_options, quant_config.crypto_mode
+    execution_providers = quant_config.execution_providers
+    quant_format, calibrate_method = quant_config.quant_format, quant_config.calibrate_method
+    activation_type, weight_type = quant_config.activation_type, quant_config.weight_type
+    per_channel, reduce_range = quant_config.per_channel, quant_config.reduce_range
+    enable_npu_cnn, enable_npu_transformer = quant_config.enable_npu_cnn, quant_config.enable_npu_transformer
+    _print_effective_summary = quant_config.print_effective_summary
+    _user_extra_snapshot = quant_config.user_extra_snapshot
 
     save_and_restore = extra_options.get("SaveAndRestore")
     if save_and_restore is None:
@@ -550,7 +712,7 @@ def quantize_static(
             cached_data_reader.reset_iter()
         except Exception as e:  # pragma: no cover - requires real ORT inference failure
             logger.error(f"Run the float model failed due to an error: {e}, please check your model and data reader.")
-            return None
+            raise StopPipeline(None) from e
 
     if not skip_calibration:
         calib_passthrough_op_types = extra_options.get("CalibPassthroughOpTypes", [])
@@ -612,6 +774,10 @@ def quantize_static(
             else:
                 calibrate_method = Int16Method.MinMax
 
+        if extra_options.get("DedicatedQDQPair") is None and extra_options.get("RefineBF16RoundingMode", False):
+            extra_options["DedicatedQDQPair"] = True
+            logger.warning("Enabled the option DedicatedQDQPair because RefineBF16RoundingMode is True")
+
         # Run quantization wrapped in try/finally so the 11-category effective
         # extra_options summary is printed on BOTH success and failure paths.
         # The failure-path print is tagged with the exception class name so a
@@ -660,51 +826,9 @@ def quantize_static(
                     exception_context=_effective_print_exc,
                 )
 
-    float_model = topo_model.model
-    quant_model = apply_post_process(
-        float_model,
-        quant_model,
-        cached_data_reader,
-        tensors_range=tensors_range,
-        calibrate_method=calibrate_method,
-        activation_type=activation_type,
-        weight_type=weight_type,
-        nodes_to_quantize=nodes_to_quantize,
-        nodes_to_exclude=nodes_to_exclude,
-        op_types_to_quantize=op_types_to_quantize,
-        use_external_data_format=use_external_data_format,
-        include_auto_mp=include_auto_mp,
-        include_fast_ft=include_fast_ft,
-        extra_options=extra_options,
-    )
-
-    # ShapeShifter postprocessing stage: run the 'postprocess_passes' group (if any)
-    # on the quantized model through the Shapeshifter engine, in addition to the
-    # flag-driven postprocessing already applied by apply_post_process.
-    quant_model = run_shapeshifter_stage(quant_model, shapeshifter.postprocess_passes)
-
-    cached_data_reader.reset_iter()
-
-    if print_summary and fp32_nodes_dict and not crypto_mode:
-        shared_init_optypes = extra_options.get("CopySharedInit")
-        print_fp32_nodes(fp32_nodes_dict, model_output)
-        print_quantized_info(quant_model, debug_mode, shared_init_optypes)
-
-    if "EvalMetrics" in extra_options:
-        if "EvalDataReader" in extra_options:
-            eval_data_reader = extra_options["EvalDataReader"]
-        else:
-            eval_data_reader = cached_data_reader
-
-        eval_metrics(model_input, quant_model, eval_data_reader, execution_providers, use_external_data_format)
-
-    if model_output is None or crypto_mode:
-        quant_model = onnx.shape_inference.infer_shapes(quant_model)
-        return quant_model
-
-    quant_model = save_and_reload_model_with_shape_infer(quant_model)
-    save_onnx_model_with_external_data(quant_model, model_output, save_as_external_data=use_external_data_format)
-    return None
+    pipeline_model.tensors_range, quant_config.calibrate_method = tensors_range, calibrate_method
+    pipeline_model.applied = quant_config
+    return quant_model
 
 
 def quantize_dynamic(
@@ -800,20 +924,20 @@ def quantize_dynamic(
 
     op_types_to_quantize = get_dynamic_op_types(op_types_to_quantize)
 
-    print_quantize_dynamic_info(
-        model_input,
-        model_output,
-        op_types_to_quantize,
-        per_channel,
-        reduce_range,
-        weight_type,
-        nodes_to_quantize,
-        nodes_to_exclude,
-        subgraphs_to_exclude,
-        use_external_data_format,
-        debug_mode,
+    print_quantize_info(
         crypto_mode,
-        extra_options,
+        model_input=model_input,
+        model_output=model_output,
+        op_types_to_quantize=op_types_to_quantize,
+        per_channel=per_channel,
+        reduce_range=reduce_range,
+        weight_type=weight_type,
+        nodes_to_quantize=nodes_to_quantize,
+        nodes_to_exclude=nodes_to_exclude,
+        subgraphs_to_exclude=subgraphs_to_exclude,
+        use_external_data_format=use_external_data_format,
+        debug_mode=debug_mode,
+        extra_options=extra_options,
     )
 
     nodes_to_exclude = get_all_target_nodes(float_model, nodes_to_exclude + subgraphs_to_exclude)

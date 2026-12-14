@@ -7,6 +7,8 @@ import os
 import random
 import sys
 from collections import defaultdict
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -14,6 +16,7 @@ import numpy as np
 from tqdm import tqdm
 
 from quark.common.utils.import_utils import (
+    is_accelerate_available,
     is_psutil_available,
     is_safetensors_available,
     is_torch_available,
@@ -26,6 +29,7 @@ from quark.torch.integrations.compressed_tensors.loading import (
     _is_meta_device_map,
     _load_from_compressed_tensors,
 )
+from quark.torch.utils.constants import QUARK_FUSED_MOE_ALGO
 from quark.torch.utils.llm.preprocessing import maybe_save_preprocessors
 
 if is_psutil_available():
@@ -38,6 +42,8 @@ if is_torch_available():
     import torch
     import torch.nn as nn
 
+    from quark.torch.quantization.inverse_quantizer import restore_non_fp8_block_quantized_linears
+
 if is_transformers_available():
     from transformers import (
         AutoConfig,
@@ -47,7 +53,14 @@ if is_transformers_available():
         AutoTokenizer,
         MllamaForConditionalGeneration,
     )
+    from transformers.models.auto.modeling_auto import MODEL_FOR_CAUSAL_LM_MAPPING_NAMES
     from transformers.models.dbrx.modeling_dbrx import DbrxExperts
+
+    try:
+        # Stores the hashed n-gram table of Qwen4-Exp FP8 checkpoints; older transformers releases do not define it.
+        from transformers.integrations.finegrained_fp8 import FP8Embedding
+    except ImportError:  # pragma: no cover
+        FP8Embedding = None
 
 if is_transformers_available() and is_transformers_version_higher_or_equal("4.51.0"):
     from transformers import Llama4ForConditionalGeneration
@@ -60,7 +73,7 @@ elif is_transformers_available():  # pragma: no cover
     _hf_loader_module = None  # type: ignore[assignment]
 
 if is_transformers_available() and is_transformers_version_higher_or_equal("4.55.1"):
-    from transformers import Mxfp4Config  # type: ignore[attr-defined]
+    from transformers import FineGrainedFP8Config, Mxfp4Config  # type: ignore[attr-defined]
     from transformers.models.gpt_oss.modeling_gpt_oss import GptOssExperts, GptOssMLP
     from transformers.models.granitemoehybrid.modeling_granitemoehybrid import GraniteMoeHybridMoE
 
@@ -81,6 +94,7 @@ if TYPE_CHECKING:
     from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
 from quark.common.utils.log import ScreenLogger
+from quark.torch.utils.constants import QUARK_ENABLE_FUNCTIONAL_QUANTIZATION
 
 from ..torch_utils import setattr_recursive
 from .device_mapping import build_skeleton_from_config, create_auto_adjusted_device_map
@@ -101,6 +115,8 @@ logger = ScreenLogger(__name__)
 # linears than this. Calibrated so GLM-5 / GLM-4.7 / Qwen3.5-397B trigger,
 # Qwen3-30B / Mixtral-8x7B do not.
 _HUGE_MOE_LINEAR_THRESHOLD = 30000
+# Rows of an FP8 embedding table dequantized at once, which bounds the temporary memory of the conversion.
+_FP8_EMBEDDING_CHUNK_ROWS = 1 << 20
 _VM_MAX_MAP_COUNT_SAFE = 1048576
 _VM_MAX_MAP_COUNT_RECOMMENDED = 4194304
 
@@ -111,10 +127,79 @@ _KIB = 1024
 # resident decoder layer. That layer is ~50 GiB on Qwen3.8-2.4T-A95B (5 TB of weights / 92 layers);
 # the 2x reserve covers the fake-quantized weight copies built during the forward, and fragmentation.
 _CALIB_RESERVED_GIB = 150
+# Reserve space for allocator fragmentation, quantizer buffers created after sizing, and
+# model-specific intermediates that are not represented by the activation/cache estimates.
+_CALIB_BUDGET_PERCENT = 70
 # bf16 activations alive per token inside one decoder layer: 2*(3h + 2*top_k*h + 3*top_k*i) bytes,
 # i.e. residual/norm/combine, the MoE gather buffer, and the expert intermediates. ~400 KiB at
 # h=8192, moe_intermediate=2048, top_k=8, the largest MoE shape we target; dense models are ~20x under.
+# This term does not depend on seq_len; the attention term below does.
 _ACT_PER_TOKEN_KIB = 400
+
+# Eager attention keeps [batch, heads, seq, seq] tensors alive. For bf16 inputs, a
+# float32 softmax can simultaneously hold the input (2 B), its float32 conversion (4 B),
+# and the float32 result (4 B). Reserve another 2 B for a dense additive attention mask,
+# as used by sparse-attention models that expand selected blocks before eager attention.
+_EAGER_ATTENTION_BYTES_PER_SCORE = 12
+
+
+def _num_attention_heads(config: object | None) -> int | None:
+    """``num_attention_heads`` from *config*, unwrapping one level of ``text_config`` for VLMs.
+
+    Returns ``None`` if *config* is ``None`` or doesn't expose a positive head count, in which
+    case the caller falls back to the attention-free estimate.
+    """
+    if config is None:
+        return None
+    text_config = getattr(config, "text_config", None) or config
+    num_heads = getattr(text_config, "num_attention_heads", None)
+    return num_heads if type(num_heads) is int and num_heads > 0 else None
+
+
+def _kv_cache_bytes_per_token(config: object | None) -> int:
+    """Estimate bf16 K/V tensors retained across all decoder layers during a forward.
+
+    Ordinary calibration can use the model's default cache setting. Streaming weights does
+    not offload that cache, so it grows with the number of layers, not just the active block.
+    Missing or invalid dimensions leave this term out of the heuristic.
+    """
+    text_config = getattr(config, "text_config", None) or config
+    if getattr(text_config, "use_cache", False) is not True:
+        return 0
+    num_heads = _num_attention_heads(text_config)
+    kv_heads = getattr(text_config, "num_key_value_heads", num_heads)
+    num_layers = getattr(text_config, "num_hidden_layers", None)
+    head_dim = getattr(text_config, "head_dim", None)
+    if head_dim is None:
+        hidden_size = getattr(text_config, "hidden_size", None)
+        if type(hidden_size) is not int or hidden_size <= 0 or num_heads is None or hidden_size % num_heads:
+            return 0
+        head_dim = hidden_size // num_heads
+    if (
+        type(kv_heads) is not int
+        or kv_heads <= 0
+        or type(num_layers) is not int
+        or num_layers <= 0
+        or type(head_dim) is not int
+        or head_dim <= 0
+    ):
+        return 0
+    # Two tensors (K and V), each with two bytes per element.
+    return 4 * kv_heads * head_dim * num_layers
+
+
+def _act_bytes_per_token(model: nn.Module | None, seq_len: int) -> int:
+    """Estimate one token's decoder activations, eager attention, and retained KV cache.
+
+    The attention term grows with sequence length. Cache storage spans all layers when
+    enabled. Each term falls back independently when its configuration is unavailable.
+    """
+    config = getattr(model, "config", None)
+    per_token = _ACT_PER_TOKEN_KIB * _KIB + _kv_cache_bytes_per_token(config)
+    num_heads = _num_attention_heads(config)
+    if num_heads is not None:
+        per_token += _EAGER_ATTENTION_BYTES_PER_SCORE * num_heads * seq_len
+    return per_token
 
 
 def _num_hidden_layers(config: object | None) -> int | None:
@@ -304,16 +389,110 @@ def _prepare_for_moe_quant(model: nn.Module, reload: bool = False) -> None:
             raise
 
 
-def preprocess_for_quantization(model: nn.Module, reload: bool = False) -> None:
+def requires_hf_per_block(model: nn.Module) -> bool:
+    """Whether *model* needs HF per-block state: spread over several devices or using Accelerate CPU offload.
+
+    Single-device models keep the existing per-block flow. Always False without Accelerate.
+
+    :param nn.Module model: Model that may have been loaded with an HF ``device_map``.
+    :return: True when ``QuantFlow.per_block`` must drive the model through its HF device placement.
+    """
+    if not is_accelerate_available():
+        return False
+    # hf_per_block raises ImportError at import time without Accelerate.
+    from quark.torch.utils.hf_per_block import _requires_hf_per_block
+
+    return _requires_hf_per_block(model)
+
+
+def _dequantize_fp8_embeddings(model: nn.Module) -> None:
+    """
+    Replace the ``FP8Embedding`` modules of transformers (an FP8 table with one per-tensor ``weight_scale``, used for
+    the hashed n-gram table of Qwen4-Exp FP8 checkpoints) by an ``nn.Embedding`` holding the dequantized table.
+
+    Quark replaces embeddings by their exact ``nn.Embedding`` type, so an ``FP8Embedding`` would otherwise be left
+    unquantized, and its FP8 codes exported without their scale. The dequantized table equals what
+    ``FP8Embedding.forward`` returns: the codes cast to the dtype of ``weight_scale``, times ``weight_scale``.
+
+    An embedding managed by accelerate (``_hf_hook``) is rejected: its weights, the FP8 codes included, live in the
+    hook's offload weight map, so the replacement would be reloaded from FP8 codes that no longer carry their scale.
+
+    :param nn.Module model: Model whose FP8 embeddings are replaced in place.
+    """
+    if FP8Embedding is None:  # pragma: no cover
+        return
+    # `named_modules()` skips a module registered under several names, which would leave its other names pointing at
+    # the FP8 layer, so every name is visited and the names of one module are grouped.
+    fp8_embedding_names: dict[int, list[str]] = {}
+    for module_name, module in model.named_modules(remove_duplicate=False):
+        if isinstance(module, FP8Embedding):
+            fp8_embedding_names.setdefault(id(module), []).append(module_name)
+
+    # Check every embedding before replacing any of them, so that a rejected model is left untouched.
+    for module_names in fp8_embedding_names.values():
+        if hasattr(model.get_submodule(module_names[0]), "_hf_hook"):
+            raise NotImplementedError(
+                f"The FP8 embedding `{module_names[0]}` is managed by accelerate, whose offload weight map stores its "
+                "FP8 codes and scale separately, so dequantization is not supported. Load the model without "
+                "`device_map` offloading, or exclude this embedding from quantization."
+            )
+
+    for module_names in fp8_embedding_names.values():
+        fp8_embedding = model.get_submodule(module_names[0])
+        scale = fp8_embedding.weight_scale
+        table = torch.empty(fp8_embedding.weight.shape, dtype=scale.dtype, device=fp8_embedding.weight.device)
+        for start in range(0, table.shape[0], _FP8_EMBEDDING_CHUNK_ROWS):
+            stop = start + _FP8_EMBEDDING_CHUNK_ROWS
+            table[start:stop] = fp8_embedding.weight[start:stop].to(scale.dtype) * scale
+        embedding = nn.Embedding.from_pretrained(table, freeze=True, padding_idx=fp8_embedding.padding_idx)
+        # All the names of the module get the one new embedding, so a shared module stays shared.
+        for module_name in module_names:
+            model.set_submodule(module_name, embedding)
+        logger.info(f"Dequantized the FP8 embedding `{', '.join(module_names)}` to {table.dtype} for quantization.")
+
+
+def preprocess_for_quantization(
+    model: nn.Module, reload: bool = False, *, dequantize_fp8_embeddings: bool = False
+) -> None:
     """
     Transform modules in-place for quantization (fused params → per-expert nn.Linear).
     High-level entry point; users should call this.
+    FP8 embeddings are preserved unless their dequantization is explicitly enabled.
 
     Args:
         model: The model to preprocess.
-        moe_quant: If True, run MoE prepare logic (unsupported check + registry handlers).
-                   If False, no-op.
+        reload: Whether preprocessing is being reapplied while loading a quantized model.
+        dequantize_fp8_embeddings: Whether to replace FP8 embeddings with dequantized ``nn.Embedding`` modules
+            for subsequent quantization. Defaults to ``False`` to preserve existing preprocessing behavior.
     """
+    _preprocess_for_quantization(model, reload, dequantize_fp8_embeddings)
+    # Lets ``ModelQuantizer.quantize_model`` skip its own preprocessing for ``QuantFlow.per_block``.
+    model._quark_preprocessed = True
+
+
+def _preprocess_for_quantization(model: nn.Module, reload: bool, dequantize_fp8_embeddings: bool) -> None:
+    adapter = getattr(model, "_quark_hf_per_block", None)
+    if adapter is not None:
+        adapter.apply(
+            lambda view: preprocess_for_quantization(
+                view, reload=reload, dequantize_fp8_embeddings=dequantize_fp8_embeddings
+            )
+        )
+        return
+    if dequantize_fp8_embeddings:
+        _dequantize_fp8_embeddings(model)
+
+    if QUARK_FUSED_MOE_ALGO:
+        logger.info("Keeping packed MoE experts as QUARK_FUSED_MOE_ALGO=1.")
+        return
+
+    if QUARK_ENABLE_FUNCTIONAL_QUANTIZATION:
+        # TODO: Relax this `set_experts_implementation` once `FunctionalBatchedMMExpertsTarget`
+        # and `FunctionalGroupedMMExpertsTarget` are supported.
+        if hasattr(model, "set_experts_implementation"):
+            model.set_experts_implementation("eager")
+        return
+
     if is_transformers_available() and is_transformers_version_higher_or_equal("5.0.0"):
         _prepare_for_moe_quant(model, reload)
     else:
@@ -380,8 +559,9 @@ def get_per_block_calib_batch_size(
     device: torch.device | str | None = None,
     model: nn.Module | None = None,
     n_gpu_resident_blocks: int = 0,
+    requested_batch_size: int | None = None,
 ) -> int:
-    """Return the largest per_block calibration batch whose activations fit in the reserved budget.
+    """Estimate a per_block calibration batch with headroom for unmodelled memory use.
 
     per_block streams every decoder block CPU->GPU around each forward, so a larger batch means
     fewer transfers but more activation memory. Pinning the batch to *num_calib_data* ignores
@@ -393,16 +573,21 @@ def get_per_block_calib_batch_size(
     final norm, lm_head), the ``--gpu_resident_blocks`` permanently resident decoder blocks, and
     headroom for the one block streamed in during the forward -- instead of the static MI350-shaped
     estimate, so it scales with the card and with whatever else is already using it. Falls back to
-    the static estimate otherwise, so behavior is unchanged for non-CUDA runs or callers that don't
-    pass *model*.
+    the static estimate otherwise. In both cases only 70% of the remaining budget is used, leaving
+    headroom for allocator fragmentation, quantizer buffers created later, and estimation error.
+    This is a heuristic, not a guarantee that even a single sample fits on every model/device.
 
     :param int num_calib_data: Total number of calibration samples; the batch cannot exceed it.
     :param int seq_len: Sequence length of each calibration sample.
     :param device: Device per_block calibration streams decoder blocks onto.
     :param model: Model being calibrated; used to estimate what stays resident on *device*.
     :param int n_gpu_resident_blocks: Decoder blocks kept permanently resident on *device*.
-    :return: Batch size in ``[1, num_calib_data]``.
+    :param requested_batch_size: Caller's batch size. An HF-dispatched *model* keeps it as is, because
+        its blocks are placed by the device map and are not streamed onto a single device.
+    :return: Batch size in ``[1, num_calib_data]``, or *requested_batch_size* for an HF-dispatched model.
     """
+    if requested_batch_size is not None and model is not None and requires_hf_per_block(model):
+        return requested_batch_size
     reserved_bytes = _CALIB_RESERVED_GIB * _GIB
     torch_device = torch.device(device) if device is not None else None
     resident = _per_block_resident_bytes(model) if model is not None else None
@@ -413,7 +598,8 @@ def get_per_block_calib_batch_size(
         # The block streamed in for the current forward is also resident; double it for the
         # fake-quantized weight copy and fragmentation, the same margin the static estimate used.
         reserved_bytes = max(0, free_bytes - resident_bytes - 2 * block_bytes)
-    max_tokens = reserved_bytes // (_ACT_PER_TOKEN_KIB * _KIB)
+    reserved_bytes = reserved_bytes * _CALIB_BUDGET_PERCENT // 100
+    max_tokens = reserved_bytes // _act_bytes_per_token(model, seq_len)
     return max(1, min(num_calib_data, max_tokens // seq_len))
 
 
@@ -424,10 +610,14 @@ def move_model_to_device_if_it_fits(model: nn.Module, device: torch.device) -> n
     model has to be resident. That is only possible when it fits: weights are fake-quantized in the
     original dtype unless native inference is enabled, so quantization does not shrink them.
 
+    An HF-dispatched model keeps its device map and is returned as is.
+
     :param nn.Module model: Model to move.
     :param torch.device device: Target device.
     :return: The model, moved only if the weights fit in the device's free memory.
     """
+    if requires_hf_per_block(model):
+        return model
     current_device = getattr(model, "device", None)
     if current_device is not None and current_device.type == device.type:
         if device.index is None or current_device.index == device.index:
@@ -448,6 +638,37 @@ def move_model_to_device_if_it_fits(model: nn.Module, device: torch.device) -> n
         return model
     logger.info(f"Moving model to {device}.")
     return model.to(device)
+
+
+def get_quantization_oom_hint(model_dir: str, model: nn.Module, multi_gpu: str | None) -> str | None:
+    """Return a hint for an out-of-memory error raised while quantizing, or ``None`` if there is no specific advice.
+
+    A model class that declares ``_no_placement_params`` has parameters that transformers does not place with the
+    rest of the layer, and that can be much larger than any decoder layer. ``--multi_gpu auto`` sizes the per-GPU
+    weight budget from the largest layer, so it can give GPU 0 most of the weights and leave too little room for
+    calibration. ``--multi_gpu balanced`` is recommended instead.
+    """
+    no_placement_params = getattr(type(model), "_no_placement_params", None)
+    if multi_gpu == "auto" and no_placement_params:
+        return (
+            f"Out of memory error when quantizing {model_dir} with `--multi_gpu auto`. This model declares "
+            f"parameters that are not placed with the rest of their layer ({', '.join(no_placement_params)}), which "
+            "can make `auto` put most of the weights on one GPU and leave too little room for calibration. "
+            "Use `--multi_gpu balanced` instead."
+        )
+    return None
+
+
+@contextmanager
+def quantization_oom_hint(model_dir: str, model: nn.Module, multi_gpu: str | None) -> Iterator[None]:
+    """Re-raise a ``torch.OutOfMemoryError`` with the hint from :func:`get_quantization_oom_hint`, if there is one."""
+    try:
+        yield
+    except torch.OutOfMemoryError as exception:
+        hint = get_quantization_oom_hint(model_dir, model, multi_gpu)
+        if hint is None:
+            raise
+        raise torch.OutOfMemoryError(hint) from exception
 
 
 def get_model(
@@ -483,13 +704,6 @@ def get_model(
             device_map = create_auto_adjusted_device_map(config)
         else:
             device_map = "auto"
-            if max_memory is None:
-                # Leave real headroom per device (get_device_max_memory reserves
-                # ~50% of GPU0, ~87.5% of others) so accelerate cannot greedily
-                # cram the whole model onto one device when every visible GPU
-                # reports similar free memory (no naturally-constrained device
-                # to force a split).
-                max_memory = get_device_max_memory()
 
     # TODO: Remove `_load_from_compressed_tensors` once native Transformers/compressed-tensors/Kimi compatibility is stable and fast.
     # TODO: Remove all `  # pragma: no cover` in this file once once test/test_for_torch/test_inverse_quantizer.py's test_kimi_k25_quantize_export and test_kimi_k25_nvfp4_quantization_and_export are adapted to support transformers>=5.0 which is used in PR CIs.
@@ -543,6 +757,25 @@ def get_model(
         elif config.model_type == "muse_glimmer":
             # VLM wrapper, not registered under AutoModelForCausalLM.
             model = AutoModelForImageTextToText.from_pretrained(ckpt_path, **load_kwargs)  # type: ignore[no-untyped-call]
+        elif config.model_type == "glm5_next":
+            fp8_kwargs = {}
+            checkpoint_quant_config = getattr(config, "quantization_config", None) or {}
+            if not isinstance(checkpoint_quant_config, dict):
+                checkpoint_quant_config = checkpoint_quant_config.to_dict()
+            # Fused QuantFusedExperts.from_float reads gate_up_proj/down_proj as plain weights and
+            # ignores *_scale_inv, so FP8 must be dequantized first. The unfused path keeps FP8
+            # (QuarkFP8Experts) so we do not inflate resident memory or rewrite dense FP8 MLPs.
+            if QUARK_FUSED_MOE_ALGO and checkpoint_quant_config.get("quant_method") == "fp8":
+                fp8_kwargs["quantization_config"] = FineGrainedFP8Config(
+                    dequantize=True,
+                    weight_block_size=tuple(checkpoint_quant_config.get("weight_block_size") or (128, 128)),
+                )
+            model = AutoModelForImageTextToText.from_pretrained(
+                ckpt_path,
+                experts_implementation="eager",
+                **fp8_kwargs,
+                **load_kwargs,
+            )  # type: ignore[no-untyped-call]
         elif config.model_type == "qwen3_vl_moe":
             model = Qwen3VLMoeForConditionalGeneration.from_pretrained(  # type: ignore[misc]
                 ckpt_path, **load_kwargs
@@ -573,15 +806,27 @@ def get_model(
             config = DeepseekV4Config.from_pretrained(ckpt_path)
             model = AutoModelForCausalLM.from_pretrained(ckpt_path, config=config, **load_kwargs)
         else:
+            model_class = AutoModelForCausalLM
+            if config.model_type not in MODEL_FOR_CAUSAL_LM_MAPPING_NAMES and "AutoModelForCausalLM" not in (
+                getattr(config, "auto_map", None) or {}
+            ):
+                from quark.torch.utils.llm.device_mapping import _resolve_model_class
+
+                try:
+                    if _resolve_model_class(config) is AutoModelForImageTextToText:  # type: ignore[no-untyped-call]
+                        model_class = AutoModelForImageTextToText
+                except ValueError:
+                    pass
             try:
-                model = AutoModelForCausalLM.from_pretrained(ckpt_path, **load_kwargs)  # type: ignore[no-untyped-call]
+                model = model_class.from_pretrained(ckpt_path, **load_kwargs)  # type: ignore[no-untyped-call]
             except Exception:
                 # Some models / transformers versions do not accept attn_implementation.
                 logger.exception(
-                    "AutoModelForCausalLM.from_pretrained failed with attn_implementation=%s, retrying without it.",
+                    "%s.from_pretrained failed with attn_implementation=%s, retrying without it.",
+                    model_class.__name__,
                     attn_implementation,
                 )
-                model = AutoModelForCausalLM.from_pretrained(
+                model = model_class.from_pretrained(
                     ckpt_path,
                     device_map=device_map,
                     torch_dtype=model_dtype,
@@ -614,6 +859,7 @@ def get_model(
         raise
     finally:
         _restore_hf_loader_workers(_hf_loader_saved)
+    restore_non_fp8_block_quantized_linears(model)
     if multi_device and hasattr(model, "hf_device_map"):
         logger.info(f"hf_device_map: {model.hf_device_map}")
     # For certain models, the attribute model.config._name_or_path is an empty string; enforce the setting here.

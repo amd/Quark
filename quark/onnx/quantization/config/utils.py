@@ -7,6 +7,8 @@ import inspect
 from enum import Enum
 from typing import Any
 
+from quark.common.config import BaseAlgoConfig
+
 from .data_type import dt_name_map
 
 
@@ -65,7 +67,7 @@ def get_explicit_params(obj: object) -> dict[str, Any]:
     Parameters whose values differ from their constructor defaults
     are collected and returned.
 
-    :param AlgoConfig obj: Algorithm configuration instance.
+    :param LegacyAlgoConfig obj: Algorithm configuration instance.
     :return: Dictionary of explicitly set parameter names and values.
     """
     sig = inspect.signature(obj.__init__)
@@ -91,7 +93,7 @@ def dump_algo_config(obj: object) -> dict[str, Any]:
     Only parameters explicitly set by the user are included in the
     output, along with the algorithm name.
 
-    :param AlgoConfig obj: Algorithm configuration instance.
+    :param LegacyAlgoConfig obj: Algorithm configuration instance.
     :return: Dictionary representation of the algorithm configuration.
     """
     d = {"name": obj.name}  # type: ignore
@@ -129,6 +131,14 @@ def config_to_dict(obj: Any) -> Any:
 
     if is_algo_config(obj):
         return dump_algo_config(obj)
+
+    # A registered algorithm's config, which `QConfig.algo_config` holds alongside the legacy ones.
+    # It carries its own serializer, and this has to run before the two branches below: the generic
+    # one drops fields whose value is None, and `is_qtensor_config` claims anything with a
+    # `data_type` attribute -- a plausible field name on an algorithm config, and not the tensor
+    # spec that branch would rewrite it as. Either one changes settings across a save/load.
+    if isinstance(obj, BaseAlgoConfig):
+        return obj.to_dict()
 
     if is_qtensor_config(obj):
         res = {}

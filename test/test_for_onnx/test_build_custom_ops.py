@@ -533,3 +533,27 @@ class TestResolveOps:
         cpu, gpu = _get("_resolve_ops", _F)()
         assert cpu is FakeOps
         assert gpu is FakeOps
+
+
+class TestStableAbiCustomOpsPath:
+    """Without a precompiled ``_C``, the stable-ABI custom ops are found in the JIT cache under the
+    suffix torch's JIT gives its builds: ``.so``, but ``.pyd`` on Windows, not ``.dll`` (QUARK-1722)."""
+
+    @pytest.mark.parametrize("lib_ext", [".so", ".pyd"])
+    def test_finds_the_jit_build_by_torchs_suffix(self, tmp_path, lib_ext):
+        jit_build = tmp_path / f"{_get('ONNX_CUSTOM_OPS_JIT_BASENAME')}{lib_ext}"
+        jit_build.touch()
+        with (
+            patch(f"{_B}.find_setuptools_extension", return_value=None),
+            patch(f"{_B}._get_build_directory", return_value=str(tmp_path)),
+            patch(f"{_B}.LIB_EXT", lib_ext),
+        ):
+            assert _get("_get_stable_abi_custom_ops_path")() == str(jit_build)
+
+    def test_raises_without_a_jit_build(self, tmp_path):
+        with (
+            patch(f"{_B}.find_setuptools_extension", return_value=None),
+            patch(f"{_B}._get_build_directory", return_value=str(tmp_path)),
+            pytest.raises(RuntimeError, match="not found as a precompiled setuptools extension or in the JIT cache"),
+        ):
+            _get("_get_stable_abi_custom_ops_path")()

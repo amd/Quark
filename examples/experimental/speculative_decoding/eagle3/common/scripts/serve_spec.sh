@@ -6,7 +6,7 @@ export ASSET_DIR
 source "$ASSET_DIR/scripts/_common.sh"
 NAME="${1:?name}"; PORT="${2:?port}"; DRAFT="${3:?draft dir (host path under run root)}"
 TP="${4:-$TARGET_TP_SIZE}"; NST="${5:-3}"
-DRAFT_CONTAINER="/workspace/${DRAFT#"$EX_DIR/"}"
+case "$DRAFT" in /*) DRAFT_CONTAINER="$DRAFT" ;; *) DRAFT_CONTAINER="$EX_DIR/$DRAFT" ;; esac
 read -r -a PROFILE_SERVE_ARGS <<< "$SERVE_EXTRA_ARGS"
 if [ "${ENABLE_RESPONSE_PARSERS:-0}" = "1" ] && [ -n "$SERVE_PARSER_ARGS" ]; then
   read -r -a PROFILE_PARSER_ARGS <<< "$SERVE_PARSER_ARGS"
@@ -24,9 +24,9 @@ fi
 docker rm -f "$NAME" >/dev/null 2>&1 || true
 docker run -d --name "$NAME" \
   --network=host --ipc=host --shm-size 16G \
-  --device=/dev/kfd --device=/dev/dri --group-add video --group-add render \
+  "${GPU_ARGS[@]}" \
   --cap-add=SYS_PTRACE --security-opt seccomp=unconfined \
-  -v "$MODELS":/models -v "$EX_DIR":/workspace \
+  -v "$MODELS":"$MODELS" -v "$EX_DIR":"$EX_DIR" \
   ${GPUS:+-e CUDA_VISIBLE_DEVICES=$GPUS} \
   "${RUNTIME_ENV_ARGS[@]}" \
   --entrypoint vllm "$IMG" \

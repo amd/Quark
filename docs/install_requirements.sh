@@ -13,9 +13,9 @@
 # pulling the CUDA torch wheel and its nvidia-* dependencies, which only the GPU runtime needs.
 
 # Keep in sync with the defaults in .github/workflows/ci_doc.yml
-TORCH_VERSION="2.13.0"
-ONNXRUNTIME_VERSION="1.28.0"
-TRANSFORMERS_VERSION="5.15.0"
+TORCH_VERSION="2.15.0"
+ONNXRUNTIME_VERSION="1.31.1"
+TRANSFORMERS_VERSION="5.22.2"
 
 include_torch=0
 include_onnxruntime=0

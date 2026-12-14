@@ -1,0 +1,225 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Managed fusion handoff",
+  "type": "object",
+  "required": [
+    "status",
+    "reason",
+    "source_evidence_files"
+  ],
+  "properties": {
+    "status": {
+      "enum": [
+        "candidate",
+        "no_candidate"
+      ]
+    },
+    "reason": {
+      "$ref": "#/$defs/nonempty_string"
+    },
+    "source_evidence_files": {
+      "$ref": "#/$defs/unique_names"
+    },
+    "candidate_id": {
+      "$ref": "#/$defs/nonempty_string"
+    },
+    "changed_files": {
+      "$ref": "#/$defs/unique_names"
+    },
+    "verifier": {
+      "type": "string",
+      "pattern": "\\.py$"
+    },
+    "verifier_contract_version": {
+      "const": 2
+    },
+    "cases": {
+      "type": "array",
+      "minItems": 8,
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "kind",
+          "rows",
+          "layout",
+          "expected_path",
+          "stateful",
+          "steps",
+          "outputs",
+          "tensor_roles"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/$defs/nonempty_string"
+          },
+          "kind": {
+            "enum": [
+              "projection",
+              "fallback",
+              "zero_rows",
+              "single_row",
+              "odd_rows",
+              "noncontiguous",
+              "full_forward",
+              "production_graph"
+            ]
+          },
+          "rows": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "layout": {
+            "enum": [
+              "contiguous",
+              "noncontiguous"
+            ]
+          },
+          "expected_path": {
+            "enum": [
+              "fused",
+              "fallback"
+            ]
+          },
+          "stateful": {
+            "type": "boolean"
+          },
+          "steps": {
+            "$ref": "#/$defs/unique_names"
+          },
+          "outputs": {
+            "type": "array",
+            "minItems": 2,
+            "uniqueItems": true,
+            "items": {
+              "$ref": "#/$defs/nonempty_string"
+            }
+          },
+          "tensor_roles": {
+            "type": "object",
+            "additionalProperties": {
+              "enum": [
+                "input",
+                "output",
+                "scale",
+                "state_input",
+                "state_output"
+              ]
+            }
+          },
+          "comparison": {
+            "type": "object",
+            "properties": {
+              "rtol": {
+                "type": "number",
+                "minimum": 0
+              },
+              "atol": {
+                "type": "number",
+                "minimum": 0
+              }
+            },
+            "additionalProperties": false
+          },
+          "expected_error_parity": {
+            "type": "boolean"
+          },
+          "expected_error": {
+            "type": "object",
+            "required": [
+              "error_type",
+              "error_message"
+            ],
+            "properties": {
+              "error_type": {
+                "$ref": "#/$defs/nonempty_string"
+              },
+              "error_message": {
+                "$ref": "#/$defs/nonempty_string"
+              }
+            }
+          },
+          "output_comparisons": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/$defs/output_comparison"
+            }
+          }
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "candidate"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "candidate_id",
+          "changed_files",
+          "verifier",
+          "verifier_contract_version",
+          "cases"
+        ]
+      }
+    }
+  ],
+  "$defs": {
+    "output_comparison": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "mode"
+          ],
+          "properties": {
+            "mode": {
+              "const": "bitwise"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "mode",
+            "rtol",
+            "atol"
+          ],
+          "properties": {
+            "mode": {
+              "const": "tolerance"
+            },
+            "rtol": {
+              "type": "number",
+              "minimum": 0
+            },
+            "atol": {
+              "type": "number",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "nonempty_string": {
+      "type": "string",
+      "minLength": 1
+    },
+    "unique_names": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    }
+  }
+}

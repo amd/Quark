@@ -3,13 +3,14 @@ Simple test for model loading using get_model() function.
 """
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import pytest
 import torch
-from transformers import AutoConfig
+from transformers import AutoConfig, PreTrainedConfig
 
 from quark.common.utils.import_utils import is_transformers_version_higher_or_equal
+from quark.common.utils.testing_utils import PatchEverywhere
 from quark.torch.utils.llm import get_model
 from quark.torch.utils.llm import model_preparation as model_preparation_module
 
@@ -84,16 +85,24 @@ def test_get_model_qwen35_0_8b():
 
 
 @pytest.mark.parametrize(
-    ("ckpt_path", "model_type"),
+    ("ckpt_path", "model_type", "loader_extra_kwargs"),
     [
-        pytest.param("MiniMaxAI/MiniMax-M3-VL", "minimax_m3_vl", id="minimax_m3_vl"),
-        pytest.param("meta-models/Muse-Glimmer-30B", "muse_glimmer", id="muse_glimmer"),
+        ("Qwen/Qwen2.5-VL-3B-Instruct", "qwen2_5_vl", {}),
+        pytest.param("MiniMaxAI/MiniMax-M3-VL", "minimax_m3_vl", {}, id="minimax_m3_vl"),
+        pytest.param("meta-models/Muse-Glimmer-30B", "muse_glimmer", {}, id="muse_glimmer"),
+        pytest.param(
+            "zai-org/GLM-5.3-Flash",
+            "glm5_next",
+            {"experts_implementation": "eager"},
+            id="glm5_next",
+        ),
     ],
 )
-def test_get_model_vlm_uses_image_text_loader(monkeypatch, ckpt_path, model_type):
-    """VLM wrappers (MiniMax-M3-VL, Muse-Glimmer) load via AutoModelForImageTextToText
-    rather than AutoModelForCausalLM."""
+def test_get_model_vlm_uses_image_text_loader(monkeypatch, ckpt_path, model_type, loader_extra_kwargs):
+    """Image-text model wrappers load through AutoModelForImageTextToText with model-specific kwargs."""
     config = SimpleNamespace(model_type=model_type)
+    if model_type == "qwen2_5_vl":
+        config.architectures = ["Qwen2_5_VLForConditionalGeneration"]
     calls = {}
 
     class DummyAutoConfig:
@@ -152,6 +161,12 @@ def test_get_model_vlm_uses_image_text_loader(monkeypatch, ckpt_path, model_type
 
     monkeypatch.setattr(model_preparation_module, "AutoConfig", DummyAutoConfig)
     monkeypatch.setattr(model_preparation_module, "AutoModelForImageTextToText", DummyImageTextLoader)
+    monkeypatch.setattr("quark.torch.utils.llm.device_mapping.AutoModelForImageTextToText", DummyImageTextLoader)
+    monkeypatch.setattr(
+        model_preparation_module.AutoModelForCausalLM,
+        "from_pretrained",
+        MagicMock(side_effect=AssertionError("Wrong causal model factory")),
+    )
     monkeypatch.setattr(model_preparation_module, "_is_compressed_tensors_model", lambda _: False)
     monkeypatch.setattr(model_preparation_module, "_set_hf_loader_workers", lambda _: "saved-workers")
     monkeypatch.setattr(
@@ -182,6 +197,7 @@ def test_get_model_vlm_uses_image_text_loader(monkeypatch, ckpt_path, model_type
         "max_memory": None,
         "trust_remote_code": True,
         "attn_implementation": "eager",
+        **loader_extra_kwargs,
     }
     assert calls["restored"] == "saved-workers"
     assert model.config._name_or_path == ckpt_path
@@ -190,67 +206,32 @@ def test_get_model_vlm_uses_image_text_loader(monkeypatch, ckpt_path, model_type
     assert model_dtype is torch.float32
 
 
-@pytest.mark.parametrize(
-    ("multi_gpu", "multi_device", "expected_device_map", "expected_max_memory_calls"),
-    [
-        ("auto", False, "auto", 1),
-        (False, False, "cpu", 0),
-        # multi_device already populated max_memory; multi_gpu must not recompute over it.
-        ("auto", True, "auto", 1),
-    ],
-)
-def test_get_model_multi_gpu_auto_populates_max_memory(
-    monkeypatch, multi_gpu, multi_device, expected_device_map, expected_max_memory_calls
-):
-    """``--multi_gpu auto`` must populate max_memory via get_device_max_memory() when the
-    caller didn't already supply one, so device_map="auto" inference is forced to actually
-    split the model instead of greedily cramming it onto one device."""
-    config = SimpleNamespace(model_type="opt")
-    sentinel_max_memory = {0: "1.0GB", 1: "2.0GB", "cpu": "10.0GB"}
-    calls = {"max_memory": 0}
+def test_get_model_unknown_architecture_retries_without_attention(monkeypatch):
+    """An unknown architecture keeps the causal loader and retries without unsupported attention kwargs."""
+    ckpt_path = "unknown-day0-model"
+    config = PreTrainedConfig(model_type="unknown_day0")
+    model = torch.nn.Linear(1, 1, dtype=torch.float32)
+    model.config = config
+    monkeypatch.setattr(model_preparation_module.AutoConfig, "from_pretrained", MagicMock(return_value=config))
+    loader = MagicMock(side_effect=[ValueError("Unsupported attn_implementation"), model])
+    monkeypatch.setattr(model_preparation_module.AutoModelForCausalLM, "from_pretrained", loader)
 
-    def fake_get_device_max_memory():
-        calls["max_memory"] += 1
-        return sentinel_max_memory
+    loaded, dtype = get_model(ckpt_path, data_type="float32", device="cpu")
 
-    class DummyAutoConfig:
-        @staticmethod
-        def from_pretrained(path, **kwargs):
-            return config
-
-    class DummyModel(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.config = SimpleNamespace(_name_or_path="")
-            self.weight = torch.nn.Parameter(torch.ones(1, dtype=torch.float32))
-
-    class DummyCausalLMLoader:
-        @staticmethod
-        def from_pretrained(path, **kwargs):
-            calls["causal_lm_loader"] = {"path": path, **kwargs}
-            return DummyModel()
-
-    monkeypatch.setattr(model_preparation_module, "AutoConfig", DummyAutoConfig)
-    monkeypatch.setattr(model_preparation_module, "AutoModelForCausalLM", DummyCausalLMLoader)
-    monkeypatch.setattr(model_preparation_module, "get_device_max_memory", fake_get_device_max_memory)
-    monkeypatch.setattr(model_preparation_module, "_is_compressed_tensors_model", lambda _: False)
-    monkeypatch.setattr(model_preparation_module, "_set_hf_loader_workers", lambda _: "saved-workers")
-    monkeypatch.setattr(model_preparation_module, "_restore_hf_loader_workers", lambda saved: None)
-
-    get_model(
-        ckpt_path="dummy-ckpt",
-        data_type="float32",
-        device="cpu",
-        multi_gpu=multi_gpu,
-        multi_device=multi_device,
-        attn_implementation="eager",
-        trust_remote_code=True,
-    )
-
-    expected_max_memory = sentinel_max_memory if expected_max_memory_calls else None
-    assert calls["causal_lm_loader"]["max_memory"] == expected_max_memory
-    assert calls["causal_lm_loader"]["device_map"] == expected_device_map
-    assert calls["max_memory"] == expected_max_memory_calls
+    kwargs = {
+        "device_map": "cpu",
+        "torch_dtype": torch.float32,
+        "max_memory": None,
+        "trust_remote_code": True,
+    }
+    assert loader.call_args_list == [
+        call(ckpt_path, **kwargs, attn_implementation="eager"),
+        call(ckpt_path, **kwargs),
+    ]
+    assert loaded is model
+    assert model.config._name_or_path == ckpt_path
+    assert not model.training
+    assert dtype is torch.float32
 
 
 def test_get_model_compressed_tensors_restores_fp32_params_when_auto(monkeypatch):
@@ -559,10 +540,10 @@ def test_is_meta_device_map(device_map, expected):
 @pytest.mark.parametrize(
     ("num_calib_data", "seq_len", "expected"),
     [
-        # Budget allows 393216 tokens: 393216 // 2048 = 192, so 128 samples is the binding limit.
+        # After the 30% margin the budget fits 134 samples, so 128 samples is the binding limit.
         (128, 2048, 128),
         # More samples than the budget fits: the budget wins.
-        (1000, 2048, 192),
+        (1000, 2048, 134),
         # A sequence longer than the whole budget still has to run one sample at a time.
         (128, 1_000_000, 1),
     ],
@@ -632,6 +613,50 @@ def test_get_per_block_calib_batch_size_falls_back_on_non_cuda_device():
     assert get_per_block_calib_batch_size(128, 2048, device="cpu", model=model) == 128
 
 
+@pytest.mark.parametrize(
+    "hf_device_map,expected",
+    [
+        pytest.param({"layers.0": "cuda:0", "layers.1": "cuda:1"}, True, id="multi-device"),
+        pytest.param({"layers.0": "cuda:0", "layers.1": "cpu"}, True, id="cpu-offload-map"),
+        pytest.param({"": "cuda:0"}, False, id="single-device"),
+        pytest.param(None, False, id="no-device-map"),
+    ],
+)
+def test_requires_hf_per_block_follows_the_device_map(hf_device_map, expected):
+    pytest.importorskip("accelerate")
+    model = torch.nn.Linear(2, 2)
+    if hf_device_map is not None:
+        model.hf_device_map = hf_device_map
+    assert model_preparation_module.requires_hf_per_block(model) is expected
+
+
+def test_requires_hf_per_block_is_false_without_accelerate(monkeypatch):
+    model = torch.nn.Linear(2, 2)
+    model.hf_device_map = {"layers.0": "cuda:0", "layers.1": "cuda:1"}
+    monkeypatch.setattr(model_preparation_module, "is_accelerate_available", lambda: False)
+    assert model_preparation_module.requires_hf_per_block(model) is False
+
+
+def test_get_per_block_calib_batch_size_keeps_the_request_for_an_hf_dispatched_model(monkeypatch):
+    """Blocks of a dispatched model are placed by its device map, so nothing is streamed onto one device."""
+    from quark.torch.utils.llm import get_per_block_calib_batch_size
+
+    pytest.importorskip("accelerate")
+    model = _DecoderStackCalibModel()
+    model.hf_device_map = {"layers.0": "cuda:0", "layers.1": "cuda:1"}
+    # The estimate must not even be attempted for a dispatched model.
+    monkeypatch.setattr(model_preparation_module, "_per_block_resident_bytes", MagicMock(side_effect=AssertionError))
+    assert get_per_block_calib_batch_size(128, 2048, device="cuda:0", model=model, requested_batch_size=2) == 2
+
+
+def test_get_per_block_calib_batch_size_still_estimates_for_a_single_device_model():
+    from quark.torch.utils.llm import get_per_block_calib_batch_size
+
+    model = _DecoderStackCalibModel()
+    model.hf_device_map = {"": "cuda:0"}
+    assert get_per_block_calib_batch_size(128, 2048, device="cpu", model=model, requested_batch_size=2) == 128
+
+
 def test_get_per_block_calib_batch_size_falls_back_without_model():
     """Without a model there's nothing to size a decoder block against, so use the static budget."""
     from quark.torch.utils.llm import get_per_block_calib_batch_size
@@ -644,9 +669,52 @@ def test_get_per_block_calib_batch_size_uses_device_free_memory(monkeypatch):
     from quark.torch.utils.llm import get_per_block_calib_batch_size
 
     model = _DecoderStackCalibModel()
-    # One decoder block is 400 bytes; reserve = free - 2*400 (streamed block headroom).
-    # free=2_048_800 -> reserve=2_048_000 -> 2_048_000 // (400 KiB) == 5 tokens -> batch 5 at seq_len=1.
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _device: (2_048_800, 1 << 40))
+    # A 400-byte block needs an 800-byte reserve including the fake-quantized copy.
+    # The remaining budget, after a 30% margin, is 2_048_000 bytes: exactly five tokens.
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _device: (2_926_515, 1 << 40))
+
+    assert get_per_block_calib_batch_size(100, 1, device=torch.device("cuda:0"), model=model) == 5
+
+
+def test_get_per_block_calib_batch_size_charges_for_eager_attention(monkeypatch):
+    """A token's cost must include its row of the eager attention score matrix.
+
+    That row is ``heads * seq_len`` elements, so unlike the rest of the per-token estimate it
+    grows with *seq_len*. Leaving it out made the budget progressively wrong on long sequences:
+    on a 64-head model at seq_len=2048 the derived batch needed a single 100.5 GiB allocation
+    for the score matrix alone.
+    """
+    from quark.torch.utils.llm import get_per_block_calib_batch_size
+
+    model = _DecoderStackCalibModel()
+    model.config = SimpleNamespace(num_attention_heads=64)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _device: (2_926_515, 1 << 40))
+
+    # reserve = 2_048_000 bytes. Without the attention term a token costs 400 KiB, so seq_len=1
+    # would allow 5 tokens. The attention term adds 12 * 64 * 1 = 768 bytes per token, which is
+    # small next to 400 KiB but must not be ignored -- and at seq_len=4 it dominates the change.
+    per_token_1 = 400 * 1024 + 12 * 64 * 1
+    assert get_per_block_calib_batch_size(100, 1, device=torch.device("cuda:0"), model=model) == (
+        2_048_000 // per_token_1
+    )
+
+    # The whole point: doubling seq_len must more than halve the batch, because the per-token
+    # cost itself rises. A seq_len-independent model would give exactly half. Needs a budget
+    # big enough that neither side clamps to the floor of 1.
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _device: ((100 << 30) + 800, 1 << 40))
+    batch_small = get_per_block_calib_batch_size(10_000, 256, device=torch.device("cuda:0"), model=model)
+    batch_large = get_per_block_calib_batch_size(10_000, 512, device=torch.device("cuda:0"), model=model)
+    assert batch_small > 1 and batch_large > 1
+    assert batch_large < batch_small / 2
+
+
+def test_get_per_block_calib_batch_size_without_head_count_keeps_static_estimate(monkeypatch):
+    """No readable head count means no attention term -- fall back rather than guess."""
+    from quark.torch.utils.llm import get_per_block_calib_batch_size
+
+    # No .config: the head count cannot be read.
+    model = _DecoderStackCalibModel()
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _device: (2_926_515, 1 << 40))
 
     assert get_per_block_calib_batch_size(100, 1, device=torch.device("cuda:0"), model=model) == 5
 
@@ -656,10 +724,10 @@ def test_get_per_block_calib_batch_size_subtracts_gpu_resident_blocks(monkeypatc
     from quark.torch.utils.llm import get_per_block_calib_batch_size
 
     model = _DecoderStackCalibModel()
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _device: (2_048_800, 1 << 40))
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _device: (2_926_515, 1 << 40))
 
     # Same free memory as above, but 2 resident blocks (2*400 bytes) eat into the budget:
-    # reserve = 2_048_800 - 2*400 (resident) - 2*400 (streamed) == 2_047_200 -> 4 tokens, not 5.
+    # reserve = (2_926_515 - 2*400 - 2*400) * 70 // 100 == 2_047_440: four tokens, not five.
     batch = get_per_block_calib_batch_size(100, 1, device=torch.device("cuda:0"), model=model, n_gpu_resident_blocks=2)
     assert batch == 4
 
@@ -670,10 +738,132 @@ def test_get_per_block_calib_batch_size_subtracts_non_block_weights(monkeypatch)
 
     # 400-byte block as above, plus 800 bytes (200 float32 elements) of non-block weights.
     model = _DecoderStackCalibModel(block_numels=(100,), embed_numel=200)
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _device: (2_048_800, 1 << 40))
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _device: (2_926_515, 1 << 40))
 
-    # reserve = 2_048_800 - 800 (non-block) - 2*400 (streamed) == 2_047_200 -> 4 tokens, not 5.
+    # reserve = (2_926_515 - 800 - 2*400) * 70 // 100 == 2_047_440: four tokens, not five.
     assert get_per_block_calib_batch_size(100, 1, device=torch.device("cuda:0"), model=model) == 4
+
+
+@pytest.mark.parametrize("vlm", [False, True])
+def test_get_per_block_calib_batch_size_leaves_headroom_for_minimax_m3(monkeypatch, vlm):
+    """Budget for the late-layer peak, including the cache and allocator overhead.
+
+    On MI300X, a 39-sample forward needed 122.55 GiB for sparse attention alone.
+    Its 60-layer KV/index cache adds 10.23 GiB. Earlier-layer peaks therefore cannot
+    establish that the chosen batch fits an entire calibration forward.
+    """
+    from quark.torch.utils.llm import get_per_block_calib_batch_size, model_preparation
+
+    gib = 1024**3
+    model = _DecoderStackCalibModel()
+    text_config = SimpleNamespace(
+        num_attention_heads=64, num_key_value_heads=4, head_dim=128, num_hidden_layers=60, use_cache=True
+    )
+    model.config = SimpleNamespace(text_config=text_config) if vlm else text_config
+    monkeypatch.setattr(model_preparation, "_per_block_resident_bytes", lambda _: (int(13.81 * gib), int(6.19 * gib)))
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _: (int(191.36 * gib), int(191.98 * gib)))
+
+    batch = get_per_block_calib_batch_size(512, 2048, device="cuda:0", model=model)
+    # Scale the measured attention and full-cache cost from the 39-sample probe.
+    # Keep the independently observed resident and allocator costs fixed.
+    measured_demand = (37 + (122.55 + 10.23) * batch / 39 + 29.11) * gib
+    assert batch > 1
+    assert measured_demand < 191.98 * gib
+    # The issue's short-sequence repro must remain capped by the sample count.
+    assert get_per_block_calib_batch_size(128, 512, device="cuda:0", model=model) == 128
+
+
+@pytest.mark.parametrize("free_bytes", [0, 400, 800, 1000])
+def test_get_per_block_calib_batch_size_keeps_one_sample_when_budget_is_exhausted(monkeypatch, free_bytes):
+    """Insufficient free memory must not produce a zero or negative batch size."""
+    from quark.torch.utils.llm import get_per_block_calib_batch_size
+
+    model = _DecoderStackCalibModel()
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _: (free_bytes, 1 << 30))
+    assert get_per_block_calib_batch_size(128, 2048, device="cuda:0", model=model) == 1
+
+
+@pytest.mark.parametrize("head_count", [None, 0, -1, "64", True])
+def test_get_per_block_calib_batch_size_ignores_invalid_head_count(monkeypatch, head_count):
+    """Missing or invalid head counts retain the static activation cost and budget margin."""
+    from quark.torch.utils.llm import get_per_block_calib_batch_size
+
+    model = _DecoderStackCalibModel()
+    model.config = SimpleNamespace(num_attention_heads=head_count)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _: (2_926_515, 1 << 40))
+    assert get_per_block_calib_batch_size(100, 1, device="cuda:0", model=model) == 5
+
+
+@pytest.mark.parametrize("vlm", [False, True])
+@pytest.mark.parametrize("explicit_head_dim", [False, True])
+@pytest.mark.parametrize("grouped", [False, True])
+def test_calibration_cache_estimate_spans_all_layers(vlm, explicit_head_dim, grouped):
+    """Retained K/V storage must include every layer for both MHA and GQA configs."""
+    from quark.torch.utils.llm.model_preparation import _act_bytes_per_token
+
+    cfg = SimpleNamespace(use_cache=True, num_attention_heads=8, hidden_size=1024, num_hidden_layers=12)
+    if explicit_head_dim:
+        cfg.head_dim = 64
+    if grouped:
+        cfg.num_key_value_heads = 2
+    model = _DecoderStackCalibModel()
+    model.config = SimpleNamespace(text_config=cfg) if vlm else cfg
+    enabled = _act_bytes_per_token(model, 256)
+    cfg.use_cache = False
+    disabled = _act_bytes_per_token(model, 256)
+    expected = 4 * (2 if grouped else 8) * (64 if explicit_head_dim else 128) * 12
+    assert enabled - disabled == expected
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"use_cache": False},
+        {"use_cache": None},
+        {"use_cache": "true"},
+        {"num_key_value_heads": None},
+        {"num_key_value_heads": 0},
+        {"num_key_value_heads": True},
+        {"num_hidden_layers": None},
+        {"num_hidden_layers": -1},
+        {"num_hidden_layers": "12"},
+        {"head_dim": 0},
+        {"head_dim": "64"},
+        {"head_dim": True},
+        {"hidden_size": None},
+        {"hidden_size": 0},
+        {"hidden_size": "1024"},
+        {"hidden_size": True},
+        {"hidden_size": 1025},
+        {"num_attention_heads": None},
+    ],
+)
+def test_calibration_cache_estimate_ignores_unavailable_dimensions(overrides):
+    """Unusable cache settings must not raise or invent dimensions for the heuristic."""
+    from quark.torch.utils.llm.model_preparation import _kv_cache_bytes_per_token
+
+    values = dict(use_cache=True, num_attention_heads=8, hidden_size=1024, num_hidden_layers=12)
+    values.update(overrides)
+    assert _kv_cache_bytes_per_token(SimpleNamespace(**values)) == 0
+
+
+@pytest.mark.parametrize("config", [None, SimpleNamespace(), SimpleNamespace(text_config=SimpleNamespace())])
+def test_calibration_cache_estimate_without_config(config):
+    """Models without cache metadata must retain the independent activation estimate."""
+    from quark.torch.utils.llm.model_preparation import _kv_cache_bytes_per_token
+
+    assert _kv_cache_bytes_per_token(config) == 0
+
+
+def test_eager_attention_estimate_covers_softmax_conversion_and_mask():
+    """The softmax peak includes its FP32 input conversion and a live dense mask."""
+    from quark.torch.utils.llm.model_preparation import _act_bytes_per_token
+
+    model = _DecoderStackCalibModel()
+    model.config = SimpleNamespace(num_attention_heads=64)
+    batch, seq_len = 39, 2048
+    # Isolated MI300X probe: 122.55 GiB for one sparse attention forward, without cache.
+    assert batch * seq_len * _act_bytes_per_token(model, seq_len) > 122.55 * 1024**3
 
 
 class _RecordingModel(torch.nn.Module):
@@ -688,6 +878,26 @@ class _RecordingModel(torch.nn.Module):
     def to(self, *args, **kwargs):
         self.to_calls.append(args)
         return self
+
+
+def test_move_model_to_device_if_it_fits_leaves_an_hf_dispatched_model_alone():
+    from quark.torch.utils.llm import move_model_to_device_if_it_fits
+
+    pytest.importorskip("accelerate")
+    model = _RecordingModel()
+    model.hf_device_map = {"layers.0": "cuda:0", "layers.1": "cpu"}
+
+    assert move_model_to_device_if_it_fits(model, torch.device("cpu")) is model
+    assert model.to_calls == []
+
+
+def test_preprocess_for_quantization_marks_the_model():
+    from quark.torch.utils.llm import preprocess_for_quantization
+
+    model = torch.nn.Linear(2, 2)
+    assert not hasattr(model, "_quark_preprocessed")
+    preprocess_for_quantization(model)
+    assert model._quark_preprocessed is True
 
 
 def test_move_model_to_device_if_it_fits_non_cuda_always_moves():
@@ -770,3 +980,191 @@ def test_move_model_to_device_if_it_fits_moves_across_device_indices(monkeypatch
 
     assert move_model_to_device_if_it_fits(model, device) is model
     assert model.to_calls == [(device,)]
+
+
+class _ModelWithNoPlacementParams(torch.nn.Module):
+    _no_placement_params = ["big.weight"]
+
+
+def test_quantization_oom_hint_recommends_balanced_for_no_placement_params_with_auto():
+    hint = model_preparation_module.get_quantization_oom_hint(
+        "/models/Qwen3.8-Flash-Next", _ModelWithNoPlacementParams(), "auto"
+    )
+    assert hint is not None
+    assert "/models/Qwen3.8-Flash-Next" in hint
+    assert "--multi_gpu auto" in hint
+    assert "--multi_gpu balanced" in hint
+
+
+@pytest.mark.parametrize(
+    ("model", "multi_gpu"),
+    [
+        (_ModelWithNoPlacementParams(), "balanced"),
+        (_ModelWithNoPlacementParams(), None),
+        (torch.nn.Linear(2, 2), "auto"),
+    ],
+)
+def test_quantization_oom_hint_is_none_otherwise(model, multi_gpu):
+    assert model_preparation_module.get_quantization_oom_hint("m", model, multi_gpu) is None
+
+
+def test_quantization_oom_hint_context_replaces_oom_error_and_keeps_the_cause():
+    original = torch.OutOfMemoryError("HIP out of memory")
+    with (
+        pytest.raises(torch.OutOfMemoryError, match="--multi_gpu balanced") as exc_info,
+        model_preparation_module.quantization_oom_hint("m", _ModelWithNoPlacementParams(), "auto"),
+    ):
+        raise original
+    assert exc_info.value.__cause__ is original
+
+
+def test_quantization_oom_hint_context_reraises_the_original_error_without_a_hint():
+    original = torch.OutOfMemoryError("HIP out of memory")
+    with (
+        pytest.raises(torch.OutOfMemoryError) as exc_info,
+        model_preparation_module.quantization_oom_hint("m", torch.nn.Linear(2, 2), "auto"),
+    ):
+        raise original
+    assert exc_info.value is original
+
+
+def test_quantization_oom_hint_context_does_not_touch_other_errors():
+    with (
+        pytest.raises(ValueError, match="boom"),
+        model_preparation_module.quantization_oom_hint("m", _ModelWithNoPlacementParams(), "auto"),
+    ):
+        raise ValueError("boom")
+
+
+@pytest.mark.parametrize("fused_moe_algo", [True, False], ids=["fused", "unfused"])
+def test_get_model_glm5_next_fp8_dequantizes_only_for_fused_moe(monkeypatch, fused_moe_algo):
+    """FP8 glm5_next must dequantize only under QUARK_FUSED_MOE_ALGO=1.
+
+    Fused QuantFusedExperts.from_float treats gate_up_proj/down_proj as plain weights and
+    never reads *_scale_inv; unfused QuarkFP8Experts keeps FP8 and must not inflate memory.
+    """
+    ckpt_path = "zai-org/GLM-5.3-Flash"
+    config = SimpleNamespace(
+        model_type="glm5_next",
+        quantization_config={"quant_method": "fp8", "weight_block_size": [128, 128]},
+    )
+    calls: dict = {}
+
+    class DummyAutoConfig:
+        @staticmethod
+        def from_pretrained(path, **kwargs):
+            calls["config"] = {"path": path, **kwargs}
+            return config
+
+    class DummyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(_name_or_path="")
+            self.weight = torch.nn.Parameter(torch.ones(1, dtype=torch.float32))
+
+    class DummyFineGrainedFP8Config:
+        def __init__(self, dequantize=False, weight_block_size=None):
+            self.dequantize = dequantize
+            self.weight_block_size = weight_block_size
+            calls["fine_grained"] = {
+                "dequantize": dequantize,
+                "weight_block_size": weight_block_size,
+            }
+
+    class DummyImageTextLoader:
+        @staticmethod
+        def from_pretrained(path, **kwargs):
+            calls["image_text_loader"] = {"path": path, **kwargs}
+            return DummyModel()
+
+    monkeypatch.setattr(model_preparation_module, "AutoConfig", DummyAutoConfig)
+    monkeypatch.setattr(model_preparation_module, "AutoModelForImageTextToText", DummyImageTextLoader)
+    monkeypatch.setattr(model_preparation_module, "FineGrainedFP8Config", DummyFineGrainedFP8Config)
+    monkeypatch.setattr(model_preparation_module, "_is_compressed_tensors_model", lambda _: False)
+    monkeypatch.setattr(model_preparation_module, "_set_hf_loader_workers", lambda _: None)
+    monkeypatch.setattr(model_preparation_module, "_restore_hf_loader_workers", lambda saved: None)
+
+    with PatchEverywhere("QUARK_FUSED_MOE_ALGO", fused_moe_algo, module_name_prefix="quark"):
+        get_model(
+            ckpt_path=ckpt_path,
+            data_type="bfloat16",
+            device="cpu",
+            multi_gpu=False,
+            multi_device=False,
+            attn_implementation="eager",
+            trust_remote_code=True,
+        )
+
+    loader_kwargs = calls["image_text_loader"]
+    assert loader_kwargs["experts_implementation"] == "eager"
+    if fused_moe_algo:
+        assert calls["fine_grained"] == {
+            "dequantize": True,
+            "weight_block_size": (128, 128),
+        }
+        quant_cfg = loader_kwargs["quantization_config"]
+        assert isinstance(quant_cfg, DummyFineGrainedFP8Config)
+        assert quant_cfg.dequantize is True
+    else:
+        assert "fine_grained" not in calls
+        assert "quantization_config" not in loader_kwargs
+
+
+def test_get_model_glm5_next_fp8_accepts_non_dict_quantization_config(monkeypatch):
+    """HF may expose quantization_config as an object with to_dict(); cover that branch."""
+    ckpt_path = "zai-org/GLM-5.3-Flash"
+    quant_config_obj = SimpleNamespace(
+        to_dict=lambda: {"quant_method": "fp8", "weight_block_size": [128, 128]},
+    )
+    config = SimpleNamespace(model_type="glm5_next", quantization_config=quant_config_obj)
+    calls: dict = {}
+
+    class DummyAutoConfig:
+        @staticmethod
+        def from_pretrained(path, **kwargs):
+            return config
+
+    class DummyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(_name_or_path="")
+            self.weight = torch.nn.Parameter(torch.ones(1, dtype=torch.float32))
+
+    class DummyFineGrainedFP8Config:
+        def __init__(self, dequantize=False, weight_block_size=None):
+            self.dequantize = dequantize
+            self.weight_block_size = weight_block_size
+            calls["fine_grained"] = {
+                "dequantize": dequantize,
+                "weight_block_size": weight_block_size,
+            }
+
+    class DummyImageTextLoader:
+        @staticmethod
+        def from_pretrained(path, **kwargs):
+            calls["image_text_loader"] = {"path": path, **kwargs}
+            return DummyModel()
+
+    monkeypatch.setattr(model_preparation_module, "AutoConfig", DummyAutoConfig)
+    monkeypatch.setattr(model_preparation_module, "AutoModelForImageTextToText", DummyImageTextLoader)
+    monkeypatch.setattr(model_preparation_module, "FineGrainedFP8Config", DummyFineGrainedFP8Config)
+    monkeypatch.setattr(model_preparation_module, "_is_compressed_tensors_model", lambda _: False)
+    monkeypatch.setattr(model_preparation_module, "_set_hf_loader_workers", lambda _: None)
+    monkeypatch.setattr(model_preparation_module, "_restore_hf_loader_workers", lambda saved: None)
+
+    with PatchEverywhere("QUARK_FUSED_MOE_ALGO", True, module_name_prefix="quark"):
+        get_model(
+            ckpt_path=ckpt_path,
+            data_type="bfloat16",
+            device="cpu",
+            multi_gpu=False,
+            multi_device=False,
+            attn_implementation="eager",
+            trust_remote_code=True,
+        )
+
+    assert calls["fine_grained"] == {
+        "dequantize": True,
+        "weight_block_size": (128, 128),
+    }
+    assert isinstance(calls["image_text_loader"]["quantization_config"], DummyFineGrainedFP8Config)

@@ -42,6 +42,7 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
 from quark.experimental.speculative_decoding.eagle.config import Eagle3Config
 
@@ -72,11 +73,44 @@ def _apply_rope(
     return (q * cos) + (_rotate_half(q) * sin), (k * cos) + (_rotate_half(k) * sin)
 
 
+_QUERY_BLOCK = 512  # queries per block of the cached attention (bounds its score matrix)
+
+
+class TTTKVCache:
+    """Per-depth keys/values of one TTT unroll (post-RoPE, KV heads already expanded).
+
+    Entry 0 holds the step-0 keys, which every depth attends to causally. Entry ``i >= 1`` holds depth
+    ``i``'s own keys, which a depth-``k`` query reads only at its own position (the draft token it
+    produced at that depth), as in serving.
+    """
+
+    def __init__(self) -> None:
+        self.keys: list[torch.Tensor] = []
+        self.values: list[torch.Tensor] = []
+
+    def __len__(self) -> int:
+        return len(self.keys)
+
+    def append(self, k: torch.Tensor, v: torch.Tensor) -> None:
+        self.keys.append(k)
+        self.values.append(v)
+
+
+def _allowed_mask(t: int, window: int | None, device: torch.device) -> torch.Tensor:
+    """``[t, t]`` bool mask, True where query ``j`` may read key ``i``: ``i <= j`` and ``i > j - window``."""
+    idx = torch.arange(t, device=device)
+    allowed = idx[None, :] <= idx[:, None]
+    if window is not None:
+        allowed &= idx[None, :] > idx[:, None] - window
+    return allowed
+
+
 class Eagle3Attention(nn.Module):
     """Llama-style GQA attention; first layer consumes 2*hidden (embeds|hidden)."""
 
     def __init__(self, cfg: Eagle3Config, in_features: int) -> None:
         super().__init__()
+        self.window = cfg.sliding_window
         self.n_heads = cfg.num_attention_heads
         self.n_kv = cfg.num_key_value_heads
         self.head_dim = cfg.head_dim
@@ -86,7 +120,9 @@ class Eagle3Attention(nn.Module):
         self.v_proj = nn.Linear(in_features, self.n_kv * self.head_dim, bias=bias)
         self.o_proj = nn.Linear(self.n_heads * self.head_dim, cfg.hidden_size, bias=False)
 
-    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, cache: TTTKVCache | None = None
+    ) -> torch.Tensor:
         b, t, _ = x.shape
         q = self.q_proj(x).view(b, t, self.n_heads, self.head_dim).transpose(1, 2)
         k = self.k_proj(x).view(b, t, self.n_kv, self.head_dim).transpose(1, 2)
@@ -96,9 +132,55 @@ class Eagle3Attention(nn.Module):
             rep = self.n_heads // self.n_kv
             k = k.repeat_interleave(rep, dim=1)
             v = v.repeat_interleave(rep, dim=1)
-        o = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        if cache is not None:
+            cache.append(k, v)
+        if cache is None or len(cache) == 1:
+            if self.window is None:
+                o = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            else:
+                mask = _allowed_mask(t, self.window, x.device)
+                o = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        else:
+            o = self._attend_with_cache(q, cache, t)
         o = o.transpose(1, 2).contiguous().view(b, t, -1)
         return self.o_proj(o)
+
+    def _attend_with_cache(self, q: torch.Tensor, cache: TTTKVCache, t: int) -> torch.Tensor:
+        """Depth >= 1: step-0 keys under the causal (windowed) mask, plus one diagonal key per earlier depth.
+
+        The ``[B, H, T, T]`` scores are built one block of queries at a time and recomputed in the backward pass,
+        so the peak is ``[B, H, _QUERY_BLOCK, T]`` rather than the full square.
+        """
+        allowed = _allowed_mask(t, self.window, q.device)
+        diag_k = torch.stack(cache.keys[1:], dim=-2)  # [B, H, T, depth, D]
+        diag_v = torch.stack(cache.values[1:], dim=-2)
+        k0, v0 = cache.keys[0], cache.values[0]
+        outs = []
+        for start in range(0, t, _QUERY_BLOCK):
+            blk = slice(start, start + _QUERY_BLOCK)
+            args = (q[:, :, blk], diag_k[:, :, blk], diag_v[:, :, blk], allowed[blk], k0, v0)
+            if torch.is_grad_enabled() and q.requires_grad:
+                outs.append(torch_checkpoint(self._attend_block, *args, use_reentrant=False))
+            else:
+                outs.append(self._attend_block(*args))
+        return torch.cat(outs, dim=2)
+
+    def _attend_block(
+        self,
+        q: torch.Tensor,
+        diag_k: torch.Tensor,
+        diag_v: torch.Tensor,
+        allowed: torch.Tensor,
+        k0: torch.Tensor,
+        v0: torch.Tensor,
+    ) -> torch.Tensor:
+        scale = self.head_dim**-0.5
+        scores0 = (q @ k0.transpose(-1, -2)) * scale
+        scores0 = scores0.masked_fill(~allowed, float("-inf"))
+        diag = (q.unsqueeze(-2) * diag_k).sum(-1) * scale  # [B, H, block, depth]
+        probs = torch.softmax(torch.cat([scores0, diag], dim=-1), dim=-1, dtype=torch.float32).to(q.dtype)
+        o = probs[..., : k0.shape[-2]] @ v0
+        return o + (probs[..., k0.shape[-2] :, None] * diag_v).sum(-2)
 
 
 class Eagle3MLP(nn.Module):
@@ -125,13 +207,18 @@ class Eagle3DecoderLayer(nn.Module):
         self.mlp = Eagle3MLP(cfg)
 
     def forward(
-        self, embeds: torch.Tensor, feature: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+        self,
+        embeds: torch.Tensor,
+        feature: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        cache: TTTKVCache | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         embeds = self.input_layernorm(embeds)
         residual = feature
         h = self.hidden_norm(feature)
         x = torch.cat([embeds, h], dim=-1)  # [B, T, 2*hidden]
-        attn = self.self_attn(x, cos, sin)
+        attn = self.self_attn(x, cos, sin, cache)
         residual = attn + residual
         h = self.post_attention_layernorm(residual)
         h = self.mlp(h)
@@ -240,12 +327,19 @@ class Eagle3DraftModel(nn.Module):
         return self.fc(aux_hidden)
 
     def step(
-        self, input_ids: torch.Tensor, feature: torch.Tensor, position_ids: torch.Tensor
+        self,
+        input_ids: torch.Tensor,
+        feature: torch.Tensor,
+        position_ids: torch.Tensor,
+        cache: TTTKVCache | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """One draft step. Returns (draft_logits, next_feature)."""
+        """One draft step. Returns (draft_logits, next_feature).
+
+        Pass the same ``cache`` to every depth of a TTT unroll to get the official cached attention.
+        """
         cos, sin = self._rope(position_ids, feature.dtype)
         embeds = self.embed_tokens(input_ids)
-        h, residual = self.layers[0](embeds, feature, cos, sin)
+        h, residual = self.layers[0](embeds, feature, cos, sin, cache)
         residual = h + residual
         out = self.norm(residual)
         aux_output = out if self.config.norm_output else residual

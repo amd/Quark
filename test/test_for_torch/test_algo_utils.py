@@ -6,11 +6,12 @@
 import os
 import tempfile
 
+import pytest
+
 from quark.torch.quantization.config.config import (
     RotationConfig,
     _load_pre_optimization_config_from_dict,
     _load_quant_algo_config_from_dict,
-    _migrate_deprecated_rotation_fields,
     load_pre_optimization_config_from_file,
     load_quant_algo_config_from_file,
 )
@@ -71,116 +72,51 @@ def test_load_rotation_config_from_dict():
         "model_decoder_layers": "model.decoder.layers",
     }
     loaded_config = _load_quant_algo_config_from_dict(config_dict)
+    assert isinstance(loaded_config, RotationConfig)
     assert loaded_config.model_decoder_layers == "model.decoder.layers"
 
 
-def test_load_quarot_config_from_dict():
+@pytest.mark.parametrize("load", [_load_quant_algo_config_from_dict, _load_pre_optimization_config_from_dict])
+def test_the_removed_quarot_name_is_rejected(load):
+    """``quarot`` was an alias that rewrote the config to ``rotation`` with r1-r4 all enabled.
+
+    It has been removed, so both loaders now reject it outright rather than migrating it. Users
+    replace it with ``"rotation"`` and the rotations they actually want.
+    """
     config_dict = {
         "name": "quarot",
         "scaling_layers": [{"prev_op": "self_attn_layer_norm"}],
         "model_decoder_layers": "model.decoder.layers",
     }
-    loaded_config = _load_quant_algo_config_from_dict(config_dict)
-    assert isinstance(loaded_config, RotationConfig)
-    assert loaded_config.name == "rotation"
-    assert loaded_config.r1 is True
-    assert loaded_config.r2 is True
-    assert loaded_config.r3 is True
-    assert loaded_config.r4 is True
-    assert loaded_config.model_decoder_layers == "model.decoder.layers"
+    with pytest.raises(ValueError, match="Unknown algorithm name quarot"):
+        load(config_dict)
 
 
-def test_load_quarot_config_preserves_explicit_overrides():
-    """quarot migration should not overwrite explicitly set r1-r4 values."""
-    config_dict = {
-        "name": "quarot",
-        "r1": False,
-        "r3": False,
-        "scaling_layers": [],
-        "model_decoder_layers": "model.layers",
-    }
-    loaded_config = _load_quant_algo_config_from_dict(config_dict)
-    assert loaded_config.name == "rotation"
-    assert loaded_config.r1 is False
-    assert loaded_config.r2 is True
-    assert loaded_config.r3 is False
-    assert loaded_config.r4 is True
-
-
-def test_load_quarot_config_strips_optimized_rotation_path():
-    """quarot migration should remove the obsolete optimized_rotation_path field."""
-    config_dict = {
-        "name": "quarot",
-        "optimized_rotation_path": "/some/path",
-        "scaling_layers": [],
-        "model_decoder_layers": "model.layers",
-    }
-    loaded_config = _load_quant_algo_config_from_dict(config_dict)
-    assert loaded_config.name == "rotation"
-    assert (
-        not hasattr(loaded_config, "optimized_rotation_path")
-        or getattr(loaded_config, "optimized_rotation_path", None) is None
-    )
-
-
-def test_migrate_random_field():
-    """Deprecated 'random' field should be split into random_r1 and random_r2."""
+def test_the_removed_random_field_is_rejected():
+    """``random`` was auto-converted to ``random_r1``/``random_r2`` with a warning. That shim has
+    been removed, so a config still using it fails rather than being silently migrated."""
     config_dict = {
         "name": "rotation",
         "random": True,
         "scaling_layers": [],
         "model_decoder_layers": "model.layers",
     }
-    loaded_config = _load_quant_algo_config_from_dict(config_dict)
-    assert loaded_config.random_r1 is True
-    assert loaded_config.random_r2 is True
+    with pytest.raises(TypeError, match="random"):
+        _load_quant_algo_config_from_dict(config_dict)
 
 
-def test_migrate_random_field_does_not_overwrite_explicit():
-    """If random_r1/random_r2 are already set, 'random' should not overwrite them."""
+def test_random_r1_and_random_r2_are_set_directly():
+    """The replacement spelling, which is all that is accepted now."""
     config_dict = {
         "name": "rotation",
-        "random": True,
         "random_r1": False,
-        "scaling_layers": [],
-        "model_decoder_layers": "model.layers",
-    }
-    _migrate_deprecated_rotation_fields(config_dict)
-    assert config_dict["random_r1"] is False
-    assert config_dict["random_r2"] is True
-    assert "random" not in config_dict
-
-
-def test_migrate_quarot_with_random():
-    """Both quarot and random migrations should compose correctly."""
-    config_dict = {
-        "name": "quarot",
-        "random": True,
+        "random_r2": True,
         "scaling_layers": [],
         "model_decoder_layers": "model.layers",
     }
     loaded_config = _load_quant_algo_config_from_dict(config_dict)
-    assert loaded_config.name == "rotation"
-    assert loaded_config.r1 is True
-    assert loaded_config.r2 is True
-    assert loaded_config.r3 is True
-    assert loaded_config.r4 is True
-    assert loaded_config.random_r1 is True
+    assert loaded_config.random_r1 is False
     assert loaded_config.random_r2 is True
-
-
-def test_quarot_migration_via_pre_optimization_path():
-    """quarot deserialization should also work via _load_pre_optimization_config_from_dict."""
-    config_dict = {
-        "name": "quarot",
-        "scaling_layers": [{"prev_op": "self_attn_layer_norm"}],
-        "model_decoder_layers": "model.decoder.layers",
-    }
-    loaded_config = _load_pre_optimization_config_from_dict(config_dict)
-    assert isinstance(loaded_config, RotationConfig)
-    assert loaded_config.name == "rotation"
-    assert loaded_config.r1 is True
-    assert loaded_config.r2 is True
 
 
 def test_load_smoothquant_config_from_dict():

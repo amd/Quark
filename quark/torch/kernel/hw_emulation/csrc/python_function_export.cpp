@@ -87,6 +87,54 @@ void qdq_mxfp4_inplace_impl(torch::stable::Tensor& a, int64_t group_size) {
 }
 #endif
 
+#ifdef USE_CUDA
+// Defined in gguf/gguf_encode.cu
+torch::stable::Tensor gguf_encode_kquant_impl(
+  const torch::stable::Tensor& x, const torch::stable::Tensor& importance,
+  int64_t rows, int64_t level_max, double ref_rmin, int64_t ref_nstep,
+  int64_t clamp_impl, int64_t is_q5
+);
+torch::stable::Tensor gguf_encode_q5_1_impl(
+  const torch::stable::Tensor& x, const torch::stable::Tensor& importance,
+  int64_t rows
+);
+torch::stable::Tensor gguf_encode_iq4_nl_impl(
+  const torch::stable::Tensor& x, const torch::stable::Tensor& importance,
+  int64_t rows
+);
+torch::stable::Tensor gguf_encode_q8_0_impl(const torch::stable::Tensor& x);
+#endif
+
+#ifdef USE_CUDA
+torch::stable::Tensor gguf_encode_kquant(
+  const torch::stable::Tensor& x, const torch::stable::Tensor& importance,
+  int64_t rows, int64_t level_max, double ref_rmin, int64_t ref_nstep,
+  int64_t clamp_impl, int64_t is_q5
+) {
+  return gguf_encode_kquant_impl(
+    x, importance, rows, level_max, ref_rmin, ref_nstep, clamp_impl, is_q5
+  );
+}
+
+torch::stable::Tensor gguf_encode_q5_1(
+  const torch::stable::Tensor& x, const torch::stable::Tensor& importance,
+  int64_t rows
+) {
+  return gguf_encode_q5_1_impl(x, importance, rows);
+}
+
+torch::stable::Tensor gguf_encode_iq4_nl(
+  const torch::stable::Tensor& x, const torch::stable::Tensor& importance,
+  int64_t rows
+) {
+  return gguf_encode_iq4_nl_impl(x, importance, rows);
+}
+
+torch::stable::Tensor gguf_encode_q8_0(const torch::stable::Tensor& x) {
+  return gguf_encode_q8_0_impl(x);
+}
+#endif
+
 torch::stable::Tensor fake_quantize_per_tensor_affine(
   const torch::stable::Tensor& input, const torch::stable::Tensor& scale,
   const torch::stable::Tensor& zero_point, int64_t quant_min, int64_t quant_max,
@@ -182,6 +230,25 @@ STABLE_TORCH_LIBRARY(quark_hw_emulation, m) {
   );
   SAFE_DEF(m, "qdq_mxfp4(Tensor a, int group_size) -> Tensor");
   SAFE_DEF(m, "qdq_mxfp4_(Tensor(a!) a, int group_size) -> ()");
+  // GGUF block encoders (llama.cpp byte layout). `importance` is the compact
+  // (mats, K) vector or an empty tensor. They are registered in GPU builds
+  // only, so that a CPU-only build does not advertise ops whose body throws:
+  // the Python side takes their absence as "use the PyTorch reference
+  // encoders".
+#ifdef USE_CUDA
+  SAFE_DEF(
+    m,
+    "gguf_encode_kquant(Tensor x, Tensor importance, int rows, int level_max, "
+    "float ref_rmin, int ref_nstep, int clamp_impl, int is_q5) -> Tensor"
+  );
+  SAFE_DEF(
+    m, "gguf_encode_q5_1(Tensor x, Tensor importance, int rows) -> Tensor"
+  );
+  SAFE_DEF(
+    m, "gguf_encode_iq4_nl(Tensor x, Tensor importance, int rows) -> Tensor"
+  );
+  SAFE_DEF(m, "gguf_encode_q8_0(Tensor x) -> Tensor");
+#endif
 }
 
 STABLE_TORCH_LIBRARY_IMPL(quark_hw_emulation, CompositeExplicitAutograd, m) {
@@ -200,4 +267,18 @@ STABLE_TORCH_LIBRARY_IMPL(quark_hw_emulation, CompositeExplicitAutograd, m) {
   );
   SAFE_IMPL(m, "qdq_mxfp4", TORCH_BOX(&quark::hw_emulation::qdq_mxfp4));
   SAFE_IMPL(m, "qdq_mxfp4_", TORCH_BOX(&quark::hw_emulation::qdq_mxfp4_));
+#ifdef USE_CUDA
+  SAFE_IMPL(
+    m, "gguf_encode_kquant", TORCH_BOX(&quark::hw_emulation::gguf_encode_kquant)
+  );
+  SAFE_IMPL(
+    m, "gguf_encode_q5_1", TORCH_BOX(&quark::hw_emulation::gguf_encode_q5_1)
+  );
+  SAFE_IMPL(
+    m, "gguf_encode_iq4_nl", TORCH_BOX(&quark::hw_emulation::gguf_encode_iq4_nl)
+  );
+  SAFE_IMPL(
+    m, "gguf_encode_q8_0", TORCH_BOX(&quark::hw_emulation::gguf_encode_q8_0)
+  );
+#endif
 }

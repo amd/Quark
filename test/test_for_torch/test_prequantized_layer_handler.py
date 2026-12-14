@@ -362,6 +362,76 @@ def test_preserve_prequantized_layers_injects_configs_and_drops_exclude():
     assert any(cfg is fake_layer_cfg for cfg in qc.layer_quant_config.values())
 
 
+@pytest.mark.parametrize("class_name", ["FP8Linear", "FP8ExpertLinear"])
+def test_preserve_prequantized_layers_skips_dequantized_fp8linear(class_name):
+    """FP8Linear wrappers whose weight is already bf16 are not preservable FP8 storage."""
+
+    class FP8LinearBase(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.zeros(8, 8, dtype=torch.bfloat16), requires_grad=False)
+
+    FP8Like = type(class_name, (FP8LinearBase,), {})
+
+    model = nn.Module()
+    fake_module = FP8Like()
+    model.add_module("layers", nn.Module())
+    model.layers.add_module("0", fake_module)
+
+    qc = _make_qconfig(exclude=["layers.0"])
+
+    with (
+        patch.object(handler, "find_prequantized_linears", return_value=[("layers.0", fake_module)]),
+        patch("quark.torch.export.nn.modules.qparamslinear.QParamsLinear.from_module") as from_module,
+    ):
+        preserve_prequantized_layers(model, custom_mode="fp8", pack_method=None, quantization_config=qc)
+
+    from_module.assert_not_called()
+    assert qc.layer_quant_config == {}
+    assert qc.exclude == ["layers.0"]
+
+
+def test_preserve_prequantized_layers_keeps_skipped_siblings_excluded():
+    """A shared wildcard must not expose skipped bf16 wrappers or absorb them into preserved configs."""
+
+    class FP8Linear(nn.Module):
+        def __init__(self, dtype):
+            super().__init__()
+            self.weight = nn.Parameter(torch.empty(8, 8, dtype=dtype), requires_grad=False)
+
+    model = nn.Module()
+    model.add_module("layers", nn.Module())
+    modules = {}
+    for index, dtype in enumerate((torch.float8_e4m3fn, torch.float8_e4m3fn, torch.bfloat16)):
+        layer = nn.Module()
+        module = FP8Linear(dtype)
+        layer.add_module("q_proj", module)
+        model.layers.add_module(str(index), layer)
+        modules[f"layers.{index}.q_proj"] = module
+    layer = nn.Module()
+    layer.add_module("q_proj", nn.Linear(8, 8))
+    model.layers.add_module("3", layer)
+
+    qc = _make_qconfig(exclude=["layers.*"])
+    fake_layer_cfg = Mock(spec=QLayerConfig)
+    fake_layer_cfg.to_dict.return_value = {"k": "v"}
+
+    def make_qparams_linear(*args, **kwargs):
+        replacement = nn.Linear(8, 8)
+        replacement._quant_config = fake_layer_cfg
+        return replacement
+
+    with (
+        patch.object(handler, "find_prequantized_linears", return_value=list(modules.items())),
+        patch("quark.torch.export.nn.modules.qparamslinear.QParamsLinear.from_module", side_effect=make_qparams_linear),
+    ):
+        preserve_prequantized_layers(model, custom_mode="fp8", pack_method=None, quantization_config=qc)
+
+    assert set(qc.layer_quant_config) == {"layers.0.q_proj", "layers.1.q_proj"}
+    assert set(qc.exclude) == {"layers.2.q_proj", "layers.3.q_proj"}
+    assert getattr(model.layers, "2").q_proj is modules["layers.2.q_proj"]
+
+
 # ============================================================================
 #  dequantize_prequantized_linears
 # ============================================================================

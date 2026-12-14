@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
-from torch.utils.cpp_extension import _get_build_directory
+from torch.utils.cpp_extension import LIB_EXT, _get_build_directory
 
 from quark.common.torch_cpp_build_specs import (
     ONNX_CUSTOM_OPS_JIT_BASENAME,
@@ -46,7 +46,6 @@ from quark.common.torch_cpp_build_specs.onnx_ops import (
 )
 from quark.common.torch_cpp_ext import (
     find_setuptools_extension,
-    get_platform_lib_suffix,
     jit_compile_nonabi_library,
     jit_compile_stable_abi_library,
     load_or_jit_stable_abi,
@@ -169,7 +168,7 @@ def get_library_path(device: str = "CPU", lib: str = ORT_LIBRARY_NAME) -> str:
     torch < 2.10: legacy ``libcustom_ops{,_gpu}``; ``device`` / ``lib`` pick the variant.
     """
     if torch_supports_stable_abi() and lib == ORT_LIBRARY_NAME:
-        if torch.cuda.is_available() and device.lower() == "cpu":
+        if (torch.version.hip is not None or torch.version.cuda is not None) and device.lower() == "cpu":
             return _get_cpu_ort_lib_path()
         return _get_stable_abi_custom_ops_path()
 
@@ -219,9 +218,9 @@ def _get_stable_abi_custom_ops_path() -> str:
         return str(precompiled)
 
     jit_dir = _get_build_directory(ONNX_CUSTOM_OPS_JIT_BASENAME, verbose=False)
-    # JIT artifact name varies by torch internals; glob for any platform-suffixed file.
-    suffix = get_platform_lib_suffix()
-    for candidate in glob.iglob(os.path.join(jit_dir, f"{ONNX_CUSTOM_OPS_JIT_BASENAME}*{suffix}")):
+    # JIT artifact name varies by torch internals; glob for any file with the suffix torch's JIT
+    # gives its builds: LIB_EXT, ``.so``, but ``.pyd`` (not ``.dll``) on Windows (QUARK-1722).
+    for candidate in glob.iglob(os.path.join(jit_dir, f"{ONNX_CUSTOM_OPS_JIT_BASENAME}*{LIB_EXT}")):
         return candidate
 
     raise RuntimeError(

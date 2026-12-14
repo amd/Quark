@@ -1,0 +1,139 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "optimization-ledger",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "workload",
+    "candidates"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "workload": {
+      "type": "object",
+      "required": [
+        "model",
+        "hardware",
+        "stage",
+        "topology",
+        "shapes"
+      ],
+      "properties": {
+        "model": {
+          "type": "string",
+          "minLength": 1
+        },
+        "hardware": {
+          "type": "string",
+          "minLength": 1
+        },
+        "stage": {
+          "type": "string",
+          "enum": [
+            "prefill",
+            "extend",
+            "decode",
+            "mixed"
+          ]
+        },
+        "topology": {
+          "type": "object"
+        },
+        "shapes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object"
+          }
+        },
+        "quality_policy": {
+          "type": "string"
+        }
+      }
+    },
+    "candidates": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "track",
+          "opportunity",
+          "trace_evidence",
+          "expected_effect",
+          "status"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "track": {
+            "type": "string",
+            "enum": [
+              "model-graph",
+              "kernel"
+            ]
+          },
+          "opportunity": {
+            "type": "string",
+            "enum": [
+              "fusion",
+              "redundant-work-elimination",
+              "consumer-layout",
+              "load-time-prepacking",
+              "projection-merge",
+              "communication-overlap",
+              "platform-enablement",
+              "kernel-tuning"
+            ]
+          },
+          "trace_evidence": {
+            "type": "object"
+          },
+          "source_evidence": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "expected_effect": {
+            "type": "object"
+          },
+          "blockers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "identified",
+              "shortlisted",
+              "rejected",
+              "implemented",
+              "validated",
+              "inconclusive"
+            ]
+          },
+          "decision_reason": {
+            "type": "string"
+          },
+          "artifacts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "results": {
+            "type": "object"
+          }
+        }
+      }
+    }
+  }
+}

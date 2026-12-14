@@ -2,10 +2,9 @@
 # Copyright (C) 2023 - 2026 Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
 #
-"""Completion-masked KD and CE losses.
+"""Completion mask and masked CE loss.
 
-Used when ``completion_loss_only=True`` in QADTrainer. These functions restrict
-the loss computation to only the "answer" portion of each sequence (tokens after
+These restrict the loss computation to only the "answer" portion of each sequence (tokens after
 a marker like "Answer:"). This is useful for task-formatted data where the prompt
 portion is identical between teacher and student and loss on it is wasted.
 """
@@ -51,45 +50,6 @@ def build_completion_mask(input_ids: torch.Tensor, tokenizer: Any, marker_text: 
     cutoff = torch.where(last_match >= 0, last_match + marker_len, torch.zeros_like(last_match))  # [B]
     positions = torch.arange(seq_len, device=input_ids.device)
     return (positions.unsqueeze(0) >= cutoff.unsqueeze(1)).to(mask.dtype)
-
-
-def masked_kd_loss(
-    student_logits: torch.Tensor, teacher_logits: torch.Tensor, mask: torch.Tensor, temperature: float, loss_fn: str
-) -> torch.Tensor:
-    """Compute KD loss only on masked (completion) tokens.
-
-    Args:
-        student_logits: (B, T, V)
-        teacher_logits: (B, T, V)
-        mask: (B, T) binary mask, 1 = compute loss here
-        temperature: KD temperature
-        loss_fn: 'jsd' or 'kl'
-    """
-    B, T, V = student_logits.shape
-    flat_mask = mask[:, :T].reshape(-1)
-    active_idx = flat_mask.nonzero(as_tuple=True)[0]
-
-    if active_idx.numel() == 0:
-        return (student_logits * 0.0).sum()
-
-    s_flat = student_logits.reshape(-1, V)[active_idx]
-    t_flat = teacher_logits.reshape(-1, V)[active_idx]
-
-    s_scaled = s_flat / temperature
-    t_scaled = t_flat / temperature
-
-    if loss_fn == "jsd":
-        p_t = F.softmax(t_scaled, dim=-1)
-        p_s = F.softmax(s_scaled, dim=-1)
-        p_m = 0.5 * p_t + 0.5 * p_s
-        log_m = torch.log(p_m + 1e-8)
-        jsd = 0.5 * F.kl_div(log_m, p_t, reduction="sum") + 0.5 * F.kl_div(log_m, p_s, reduction="sum")
-        return (jsd / active_idx.numel()) * (temperature**2)
-    else:
-        log_s = F.log_softmax(s_scaled, dim=-1)
-        prob_t = F.softmax(t_scaled, dim=-1)
-        kl = F.kl_div(log_s, prob_t, reduction="sum") / active_idx.numel()
-        return kl * (temperature**2)
 
 
 def masked_ce_loss(logits: torch.Tensor, labels: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:

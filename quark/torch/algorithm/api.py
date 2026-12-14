@@ -11,6 +11,7 @@ import torch.nn as nn
 from packaging import version
 from torch.utils.data import DataLoader
 
+from quark.common.algorithm import Backend
 from quark.common.utils.import_utils import is_transformers_available
 from quark.common.utils.log import ScreenLogger
 from quark.experimental.torch.twobitscalar.twobitscalar import TwoBitScalarProcessor
@@ -25,13 +26,13 @@ from quark.torch.algorithm.gptaq.gptaq import GptaqProcessor
 from quark.torch.algorithm.gptq.gptq import GptqProcessor
 from quark.torch.algorithm.osscar.osscar import OsscarProcessor
 from quark.torch.algorithm.qronos.qronos import QronosProcessor
-from quark.torch.algorithm.rotation.rotation import RotationProcessor
 from quark.torch.algorithm.svdquant.svdquant import SVDQuantProcessor
 from quark.torch.algorithm.utils.auto_config import add_auto_config, is_auto_config_needed
 from quark.torch.algorithm.utils.utils import get_device_map, set_device_map
 from quark.torch.pruning.config import PConfig as Pruning_Config
 from quark.torch.quantization.config.config import QConfig
 from quark.torch.quantization.tensor_quantize import NonScaledFakeQuantize, ScaledFakeQuantize
+from quark.torch.utils import FUSED_MOE_ALGORITHMS
 
 if is_transformers_available():
     from transformers.feature_extraction_utils import BatchFeature
@@ -43,8 +44,6 @@ __all__ = ["apply_advanced_quant_algo", "apply_advanced_pruning_algo", "blockwis
 # `type[Any]` rather than `type[BaseAlgoProcessor]`: the entries share the processor protocol but
 # not all of them subclass the ABC, and the blockwise ones take a fourth constructor argument.
 PROCESSOR_MAP: dict[str, type[Any]] = {
-    "rotation": RotationProcessor,
-    "quarot": RotationProcessor,
     "smooth": SmoothQuantProcessor,
     "autosmoothquant": AutoSmoothQuantProcessor,
     "awq": AwqProcessor,
@@ -63,7 +62,7 @@ PROCESSOR_MAP: dict[str, type[Any]] = {
 def get_processor(name: str) -> type[Any]:
     """Return the processor class that runs the algorithm called ``name``.
 
-    The registry is consulted before ``PROCESSOR_MAP``, so a ``QuarkAlgorithm`` claiming a core
+    The registry is consulted before ``PROCESSOR_MAP``, so a registered processor claiming a core
     algorithm's name takes over dispatch for it — the same precedence the config loader uses.
 
     :param str name: The algorithm name, as it appears in the config's ``name`` field.
@@ -75,11 +74,20 @@ def get_processor(name: str) -> type[Any]:
     # module-level import here risks a cycle.
     from quark.torch.algorithm.registry import ALGORITHM_REGISTRY
 
-    algorithm = ALGORITHM_REGISTRY.get(name)
-    if algorithm is not None:
-        return algorithm.algo_processor
+    # A registered algorithm *is* its processor class, so there is nothing to unwrap here. Looked up
+    # under the torch backend only: an ONNX algorithm of the same name would be handed an
+    # `nn.Module` it cannot read.
+    if ALGORITHM_REGISTRY.resolve(Backend.TORCH, name):
+        return ALGORITHM_REGISTRY.get(Backend.TORCH, name)
 
     return PROCESSOR_MAP[name]
+
+
+def _selection_check_algorithms() -> list[str]:
+    from quark.torch.algorithm.registry import ALGORITHM_REGISTRY
+
+    names = set(PROCESSOR_MAP) | set(ALGORITHM_REGISTRY.get_names(Backend.TORCH))
+    return sorted(name for name in names if getattr(get_processor(name), "supports_selection_check", False))
 
 
 @torch.no_grad()
@@ -95,6 +103,9 @@ def apply_advanced_quant_algo(
 ) -> nn.Module:
     # apply algorithms sequentially
     if config.algo_config is not None and len(config.algo_config) > 0:
+        for index, algo_config in enumerate(config.algo_config):
+            algo_config.validate_composition(config.algo_config, index, config)
+
         for module in model.modules():
             if isinstance(module, ScaledFakeQuantize | NonScaledFakeQuantize):
                 module.disable_fake_quant()
@@ -103,10 +114,32 @@ def apply_advanced_quant_algo(
         logger.info("Advanced algorithm start.")
 
         for i in range(len(config.algo_config)):
+            algo_name = config.algo_config[i].name
+            if algo_name.lower() not in FUSED_MOE_ALGORITHMS:
+                from quark.torch.quantization.nn.modules.quantize_fused_experts import (
+                    QuantBatchedExpertLinear,
+                    QuantFusedExperts,
+                )
+
+                for name, module in model.named_modules():
+                    if isinstance(module, QuantFusedExperts | QuantBatchedExpertLinear):
+                        raise NotImplementedError(
+                            f"Algorithm '{algo_name}' does not support fused MoE experts (found "
+                            f"{type(module).__name__} at '{name}'). Fused experts are only supported by "
+                            f"{sorted(FUSED_MOE_ALGORITHMS)}. Use one of those algorithms, or run this "
+                            f"model through the unfused expert path."
+                        )
             device_map = get_device_map(model, is_accelerate)
 
-            logger.info(f"Applying {config.algo_config[i].name} processing/algorithm...")
-            processor = get_processor(config.algo_config[i].name)(model, config.algo_config[i], dataloader)
+            logger.info(f"Applying {algo_name} processing/algorithm...")
+            processor_cls = get_processor(algo_name)
+            if not getattr(processor_cls, "supports_selection_check", False):
+                logger.warning(
+                    f"{algo_name}: no check is done that its config selects any module, so a pattern or group "
+                    f"that matches nothing is skipped silently. Algorithms with this check: "
+                    f"{_selection_check_algorithms()}."
+                )
+            processor = processor_cls(model, config.algo_config[i], dataloader)
             processor.apply()
 
             model = set_device_map(model, device_map)
@@ -162,6 +195,11 @@ def apply_advanced_pruning_algo(
 
         pruner = get_processor(config.algo_config.name)(model, config.algo_config, dataloader)
         pruner.apply()
+
+        if is_accelerate:
+            # The algorithm may have removed or renumbered modules (e.g. depth pruning), so the map
+            # captured before it ran can point to the wrong devices.
+            device_map = get_device_map(model, is_accelerate)
 
         model = set_device_map(model, device_map)
 

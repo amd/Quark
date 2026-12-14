@@ -21,6 +21,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from quark.common.utils.import_utils import is_transformers_version_higher_or_equal
 from quark.torch.export import safetensors as safetensors_module
 from quark.torch.export import utils as export_utils_module
 from quark.torch.export.safetensors import (
@@ -32,6 +33,11 @@ from quark.torch.export.safetensors import (
     _merge_layer_quant_config_for_restored_quantized_layers,
     _resolve_source_model_dir,
     export_hf_model,
+)
+
+_requires_qwen35_moe = pytest.mark.skipif(
+    not is_transformers_version_higher_or_equal("5.0.0"),
+    reason="requires transformers>=5.0.0 (transformers.models.qwen3_5_moe)",
 )
 
 # ---------------------------------------------------------------------------
@@ -535,6 +541,7 @@ def _export_and_load_with_config(model, tmp_path: Path) -> tuple[dict[str, torch
     return weights, written_config
 
 
+@_requires_qwen35_moe
 def test_export_describes_fp8_mtp_layers_from_a_real_source_config(tmp_path):
     """Restored FP8 MTP layers are described in the ``config.json`` that lands on disk.
 
@@ -556,6 +563,7 @@ def test_export_describes_fp8_mtp_layers_from_a_real_source_config(tmp_path):
     assert "mtp.fc" in written_config["exclude"]
 
 
+@_requires_qwen35_moe
 def test_export_overwrites_an_existing_layer_quant_config_entry_from_source(tmp_path):
     """A restored layer uses its source checkpoint's description.
 
@@ -575,6 +583,7 @@ def test_export_overwrites_an_existing_layer_quant_config_entry_from_source(tmp_
     assert entry["weight"]["qscheme"] == "per_block"
 
 
+@_requires_qwen35_moe
 def test_export_describes_mtp_layers_when_layer_quant_config_is_null(tmp_path):
     """A ``layer_quant_config`` of ``None`` is treated as empty rather than crashing the export.
 
@@ -603,6 +612,7 @@ def test_export_describes_mtp_layers_when_layer_quant_config_is_null(tmp_path):
         pytest.param({"quant_method": "awq", "bits": 4}, id="not-fp8-at-all"),
     ],
 )
+@_requires_qwen35_moe
 def test_export_survives_a_source_the_config_builder_cannot_describe(source_quantization_config, tmp_path):
     """A source shape the builder rejects must cost the description, not the whole export.
 
@@ -629,6 +639,7 @@ def test_export_survives_a_source_the_config_builder_cannot_describe(source_quan
         pytest.param("", id="empty-file"),
     ],
 )
+@_requires_qwen35_moe
 def test_export_survives_an_unreadable_source_config(source_config_text, tmp_path):
     """A source ``config.json`` we cannot parse costs the description, not the export.
 
@@ -648,6 +659,7 @@ def test_export_survives_an_unreadable_source_config(source_config_text, tmp_pat
     assert not written_config["layer_quant_config"]
 
 
+@_requires_qwen35_moe
 def test_export_excludes_a_restored_layer_the_source_leaves_undescribed(tmp_path):
     """A source offering no scheme for a restored layer still gets that layer into ``exclude``.
 
@@ -671,6 +683,7 @@ def test_export_excludes_a_restored_layer_the_source_leaves_undescribed(tmp_path
     assert not written_config["layer_quant_config"]
 
 
+@_requires_qwen35_moe
 def test_export_excludes_a_restored_layer_the_source_itself_excludes(tmp_path):
     """A layer the source already lists as excluded is carried over rather than dropped."""
     model = _tiny_qwen3_5_moe()
@@ -688,6 +701,7 @@ def test_export_excludes_a_restored_layer_the_source_itself_excludes(tmp_path):
     assert "mtp.layers.0.mlp.experts.0.gate_proj" in written_config["exclude"]
 
 
+@_requires_qwen35_moe
 def test_export_survives_a_source_directory_without_a_config(tmp_path):
     """A source checkpoint holding weights but no ``config.json`` still exports those weights.
 
@@ -706,6 +720,7 @@ def test_export_survives_a_source_directory_without_a_config(tmp_path):
     assert not written_config["layer_quant_config"]
 
 
+@_requires_qwen35_moe
 def test_export_survives_a_source_lookup_that_fails_unexpectedly(tmp_path):
     """A cache lookup that fails in an unforeseen way costs the description, not the export.
 
@@ -734,6 +749,7 @@ def test_export_survives_a_source_lookup_that_fails_unexpectedly(tmp_path):
     assert not written_config["layer_quant_config"]
 
 
+@_requires_qwen35_moe
 def test_export_leaves_a_layer_quant_config_that_is_not_a_mapping(tmp_path):
     """A ``layer_quant_config`` of the wrong type is reported, not merged into and not overwritten.
 
@@ -764,6 +780,7 @@ def test_module_named_after_a_scale_is_still_a_module(tmp_path):
     assert not _is_module_parameter_key("mtp.layers.0.mlp.rescale_proj.weight_scale_inv")
 
 
+@_requires_qwen35_moe
 def test_export_restores_mtp_weights_for_fp8_pretrained_model(tmp_path):
     """MTP weights must reach the safetensors file when the source is an FP8 pre-quantized model.
 
@@ -786,6 +803,7 @@ def test_export_restores_mtp_weights_for_fp8_pretrained_model(tmp_path):
     assert model.hf_quantizer is quantizer, "the quantizer must be re-attached after the save"
 
 
+@_requires_qwen35_moe
 def test_export_rejects_restored_packed_compressed_tensors_module(tmp_path):
     """An unsupported packed module aborts the export instead of producing an incomplete checkpoint."""
     model = _tiny_qwen3_5_moe()
@@ -816,6 +834,7 @@ def test_export_rejects_restored_packed_compressed_tensors_module(tmp_path):
     assert not any(export_dir.iterdir())
 
 
+@_requires_qwen35_moe
 def test_export_reattaches_the_quantizer_when_the_save_fails(tmp_path):
     """A failed save must not leave the model without its quantizer.
 
@@ -838,6 +857,7 @@ def test_export_reattaches_the_quantizer_when_the_save_fails(tmp_path):
     assert model.hf_quantizer is quantizer
 
 
+@_requires_qwen35_moe
 def test_export_restores_mtp_weights_without_quantizer(tmp_path):
     """The same restore must keep working for BF16 sources, which have no quantizer attached."""
     model = _tiny_qwen3_5_moe()
@@ -876,6 +896,7 @@ def _write_source_with_fp4_mtp(model, source_dir: Path, scheme: str) -> dict[str
 
 
 @pytest.mark.parametrize("scheme", ["nvfp4", "mxfp4"])
+@_requires_qwen35_moe
 def test_export_restores_mtp_weights_for_fp4_pretrained_model(scheme, tmp_path):
     """An MTP block that is already FP4 in the source must reach the export untouched.
 
@@ -914,6 +935,7 @@ def _quark_source_quantization_config(scheme: str) -> dict:
 
 
 @pytest.mark.parametrize("scheme", ["nvfp4", "mxfp4"])
+@_requires_qwen35_moe
 def test_export_describes_fp4_mtp_layers_from_a_real_source_config(scheme, tmp_path):
     """Restored FP4 MTP layers are described in the exported ``config.json``.
 
@@ -948,6 +970,7 @@ def test_export_describes_fp4_mtp_layers_from_a_real_source_config(scheme, tmp_p
     assert "mtp.fc" not in written_config["layer_quant_config"]
 
 
+@_requires_qwen35_moe
 def test_export_leaves_quantizer_that_builds_its_own_state_dict(tmp_path):
     """Quantizers overriding ``get_state_dict_and_metadata`` keep ownership of the export state_dict.
 

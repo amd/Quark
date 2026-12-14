@@ -7,37 +7,72 @@
 
 from .api import MixedPrecisionPlanner
 from .candidates import Candidates
-from .data import TokenDataset, materialize_calibration_tokens, materialize_ppl_tokens, validate_token_datasets
+from .data import (
+    PromptDataset,
+    TokenDataset,
+    materialize_calibration_tokens,
+    materialize_eval_tokens,
+    validate_token_datasets,
+)
 from .decision_space import DecisionSpace
-from .evaluator import CandidateEvaluator, EvaluatorDescriptor, RuntimeQConfigAudit
-from .export import ReloadValidationResult, audit_export_binding, verify_export_roundtrip
+from .errors import (
+    ArtifactCompatibilityError,
+    CandidateEvaluationError,
+    CandidateQuantizationError,
+    EvaluatorStateError,
+    EvaluatorUnavailableError,
+    InfeasibleBudgetError,
+    MixedPrecisionError,
+    ModelSourceError,
+    NoCandidatePassedError,
+    PlanSelectionError,
+    SchemaValidationError,
+    SearchError,
+    SolverUnavailableError,
+)
+from .evaluators.base import CandidateEvaluator, EvaluatorDescriptor, RuntimeQConfigAudit
+from .evaluators.factory import EvaluationRuntimeContext
 from .mixed_precision_plan import MixedPrecisionPlan
 from .mixed_precision_strategy import MixedPrecisionStrategy
 from .model_source import ResolvedModelSource, resolve_model_source, validate_writable_paths
-from .ppl import evaluate_ppl
-from .runtime import EvaluationRuntimeContext
+from .plan_selection import materialize_prompt_datasets
+from .quality_metrics import QUALITY_METRICS, MetricResult, QualityMetricImpl
 from .sensitivity_profile import SensitivityProfile
 
 __all__ = [
+    "QUALITY_METRICS",
+    "ArtifactCompatibilityError",
     "Candidates",
+    "CandidateEvaluationError",
     "CandidateEvaluator",
+    "CandidateQuantizationError",
     "DecisionSpace",
     "EvaluationRuntimeContext",
     "EvaluatorDescriptor",
+    "EvaluatorStateError",
+    "EvaluatorUnavailableError",
+    "InfeasibleBudgetError",
+    "MetricResult",
+    "MixedPrecisionError",
     "MixedPrecisionStrategy",
     "MixedPrecisionPlan",
     "MixedPrecisionPlanner",
-    "ReloadValidationResult",
+    "ModelSourceError",
+    "NoCandidatePassedError",
+    "PlanSelectionError",
+    "PromptDataset",
+    "QualityMetricImpl",
     "ResolvedModelSource",
     "RuntimeQConfigAudit",
+    "SchemaValidationError",
+    "SearchError",
     "SensitivityProfile",
+    "SolverUnavailableError",
     "TokenDataset",
-    "audit_export_binding",
-    "evaluate_ppl",
     "materialize_calibration_tokens",
-    "materialize_ppl_tokens",
+    "materialize_eval_tokens",
+    "materialize_prompt_datasets",
     "resolve_model_source",
     "validate_token_datasets",
     "validate_writable_paths",
-    "verify_export_roundtrip",
 ]

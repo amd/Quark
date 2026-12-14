@@ -17,6 +17,35 @@ def _repo(tmp_path: Path, package: str) -> Path:
     return init_git_repo(tmp_path / f"{package}-repo", {f"{package}/__init__.py": "VALUE = 1\n"})
 
 
+@pytest.mark.parametrize("tampered", [False, True])
+def test_rematerialization_accepts_only_unchanged_recorded_native_links(tmp_path, tampered):
+    from quark.experimental.torch.quant_perf.workspace.sources import (
+        ResolvedSource,
+        SourceResolutionError,
+        materialize_source,
+    )
+
+    package = tmp_path / "installed" / "vllm"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("")
+    (package / "_C.so").write_bytes(b"\x7fELFextension")
+    source = ResolvedSource("framework", "installed_package", package_names=("vllm",), package_roots=(str(package),))
+    overlay = materialize_source(source, session_dir=tmp_path / "first")
+    copied = Path(overlay.source_root) / "vllm"
+    if tampered:
+        library = tmp_path / "other.so"
+        library.write_bytes(b"\x7fELFunrelated")
+        (copied / "_C.so").unlink()
+        (copied / "_C.so").symlink_to(library)
+    source = ResolvedSource("framework", "installed_package", package_names=("vllm",), package_roots=(str(copied),))
+    if tampered:
+        with pytest.raises(SourceResolutionError, match="symlink escapes"):
+            materialize_source(source, session_dir=tmp_path / "second")
+    else:
+        second = materialize_source(source, session_dir=tmp_path / "second")
+        assert (Path(second.source_root) / "vllm/_C.so").resolve() == package / "_C.so"
+
+
 def test_explicit_source_has_highest_priority(tmp_path):
     from quark.experimental.torch.quant_perf.workspace.sources import resolve_source
 
@@ -58,9 +87,11 @@ def test_auto_discovers_editable_git_source(tmp_path, monkeypatch):
     assert source.source_root == str(repo.resolve())
 
 
+@pytest.mark.parametrize("interrupted", [False, True])
 def test_auto_materializes_installed_package_as_git_overlay(
     tmp_path,
     monkeypatch,
+    interrupted,
 ):
     from quark.experimental.torch.quant_perf.workspace import sources as workspace_sources
 
@@ -84,6 +115,11 @@ def test_auto_materializes_installed_package_as_git_overlay(
         mode="auto",
         package_names=("vllm",),
     )
+    overlay = tmp_path / "session" / "workspaces" / "framework-overlay" / "source"
+    if interrupted:
+        overlay.mkdir(parents=True)
+        _git(overlay, "init", "-b", "main")
+        (overlay / "interrupted-marker").write_text("preserve")
     managed = workspace_sources.materialize_source(
         source,
         session_dir=tmp_path / "session",
@@ -95,6 +131,8 @@ def test_auto_materializes_installed_package_as_git_overlay(
     assert _git(overlay, "status", "--porcelain") == ""
     assert _git(overlay, "rev-parse", "HEAD")
     assert (package / "__init__.py").read_text() == "VALUE = 1\n"
+    if interrupted:
+        assert list(overlay.parent.glob("source.incomplete-*/interrupted-marker"))
 
 
 def test_installed_overlay_copies_sources_links_binaries_and_omits_generated_files(
@@ -329,6 +367,51 @@ def test_runtime_origin_verifier_requires_managed_root(tmp_path):
 
     assert evidence["demo_pkg"]["matched"] is True
     assert str(root) in evidence["demo_pkg"]["origin"]
+
+
+def test_activated_runtime_allows_codegen_script_sibling_imports(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+
+    from quark.experimental.torch.quant_perf.session.spec import Spec
+    from quark.experimental.torch.quant_perf.workspace.sources import activate_runtime
+
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setenv("PYTHONPATH", "")
+    script_dir = tmp_path / "codegen"
+    script_dir.mkdir()
+    (script_dir / "helper.py").write_text("VALUE = 42\n")
+    script = script_dir / "generate.py"
+    script.write_text("from helper import VALUE\nprint(VALUE)\n")
+    spec = Spec(
+        model_dir=str(tmp_path),
+        base_model=str(tmp_path),
+        framework="vllm",
+        gpu_type="mi350x",
+        gpu_arch="MI350X",
+        isl=1024,
+        osl=1024,
+        quant_strategy=None,
+        session_dir=str(tmp_path / "session"),
+    )
+    selected_python = tmp_path / "python"
+    selected_python.symlink_to(sys.executable)
+    spec.runtime.runtime_python = str(selected_python)
+    spec.runtime.runtime_env = {"VERIFIED_RUNTIME": "1", "PYTHONSAFEPATH": "1"}
+
+    runtime = activate_runtime(spec)
+    assert runtime.python_exe == str(selected_python)
+    assert spec.runtime_env["VERIFIED_RUNTIME"] == "1"
+    result = subprocess.run(
+        [runtime.python_exe, str(script)],
+        cwd=tmp_path,
+        env=runtime.subprocess_env(),
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "42"
 
 
 def test_runtime_origin_mismatch_is_explicit(tmp_path):

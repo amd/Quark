@@ -12,14 +12,88 @@ actually Atom-specific despite the name in the design doc.
 
 from __future__ import annotations
 
+import contextlib
+import os
 import socket
 import subprocess
+import sys
+import threading
 import time
-from typing import Any
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import IO, Any
 
 import requests  # type: ignore[import-untyped]
 
 from quark.experimental.torch.quant_perf.session.spec import DEFAULT_SERVER_HOST, StageError
+
+SERVER_LOG_SUBDIR = Path("runtime") / "server_logs"
+
+
+def session_server_logs(session_dir: str) -> list[Path]:
+    """Server logs written under the session, oldest name first."""
+    return sorted((Path(session_dir) / SERVER_LOG_SUBDIR).glob("*.log")) if session_dir else []
+
+
+def new_server_log_path(session_dir: str, framework: str, port: int) -> Path | None:
+    """Return a fresh per-launch log path under the session, or ``None`` without a session."""
+    if not session_dir:
+        return None
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    return Path(session_dir) / SERVER_LOG_SUBDIR / f"{framework}-{stamp}-p{port}.log"
+
+
+def _copy_output(stream: IO[bytes], log_path: Path) -> None:
+    # The pipe must be drained even when a sink fails; a full pipe blocks the server.
+    console = getattr(sys.stdout, "buffer", None)
+    log_file: IO[bytes] | None = None
+    with contextlib.suppress(OSError):
+        log_file = log_path.open("ab")
+    try:
+        for line in iter(stream.readline, b""):
+            if not isinstance(line, bytes):
+                break
+            for sink in (log_file, console):
+                if sink is None:
+                    continue
+                with contextlib.suppress(OSError, ValueError):
+                    sink.write(line)
+                    sink.flush()
+    except (OSError, ValueError):
+        pass
+    finally:
+        if log_file is not None:
+            with contextlib.suppress(OSError):
+                log_file.close()
+        with contextlib.suppress(OSError, ValueError):
+            stream.close()
+
+
+def tee_process_output(proc: subprocess.Popen[bytes], log_path: Path) -> threading.Thread | None:
+    """Copy a server's merged stdout/stderr to the console and ``log_path``."""
+    if proc.stdout is None:
+        return None
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    thread = threading.Thread(
+        target=_copy_output,
+        args=(proc.stdout, log_path),
+        name=f"server-log-{log_path.name}",
+        daemon=True,
+    )
+    thread.start()
+    return thread
+
+
+def read_log_tail(log_path: str | Path, *, max_lines: int = 200, max_chars: int = 12000) -> str:
+    """Return the last lines of a server log, bounded for diagnostics."""
+    try:
+        with Path(log_path).open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - 4 * max_chars))
+            text = handle.read().decode(errors="replace")
+    except OSError:
+        return ""
+    return "\n".join(text.splitlines()[-max_lines:])[-max_chars:]
 
 
 def ensure_port_available(port: int, host: str = DEFAULT_SERVER_HOST) -> None:

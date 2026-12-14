@@ -17,6 +17,16 @@
   CHECK_CUDA(x);       \
   CHECK_CONTIGUOUS(x)
 
+// float -> int64 is UB for NaN/Inf/huge values (QUARK-1598): saturate first.
+template <typename F>
+__host__ __device__ inline int64_t saturating_to_int64(F v) {
+  constexpr F kLimit =
+    static_cast<F>(4611686018427387904.0);         // 2^62, exact in float
+  if (!(v > -kLimit)) return -(int64_t{1} << 62);  // NaN, -Inf
+  if (v > kLimit) return int64_t{1} << 62;
+  return static_cast<int64_t>(v);
+}
+
 template <typename T>
 void fake_quantize_tensor_kernel_cuda(
   torch::Tensor& output, const torch::Tensor& input, const torch::Tensor& scale,
@@ -38,7 +48,7 @@ void fake_quantize_tensor_kernel_cuda(
           at::native::gpu_kernel(
             iter, [=] GPU_LAMBDA(scalar_t input_val) -> scalar_t {
               float inv_scale = 1.0f / (*scale_ptr);
-              const auto qval = static_cast<int64_t>(
+              const auto qval = saturating_to_int64(
                 std::floor(input_val * inv_scale + 0.5) + (*zp_ptr)
               );
               return (fminf(quant_max, fmaxf(quant_min, qval)) - (*zp_ptr)) *
@@ -50,7 +60,7 @@ void fake_quantize_tensor_kernel_cuda(
           at::native::gpu_kernel(
             iter, [=] GPU_LAMBDA(scalar_t input_val) -> scalar_t {
               float inv_scale = 1.0f / (*scale_ptr);
-              const auto qval = static_cast<int64_t>(
+              const auto qval = saturating_to_int64(
                 std::round(input_val * inv_scale) + (*zp_ptr)
               );
               return (fminf(quant_max, fmaxf(quant_min, qval)) - (*zp_ptr)) *
@@ -62,7 +72,7 @@ void fake_quantize_tensor_kernel_cuda(
           at::native::gpu_kernel(
             iter, [=] GPU_LAMBDA(scalar_t input_val) -> scalar_t {
               float inv_scale = 1.0f / (*scale_ptr);
-              const auto qval = static_cast<int64_t>(
+              const auto qval = saturating_to_int64(
                 std::nearbyint(input_val * inv_scale) + (*zp_ptr)
               );
               return (fminf(quant_max, fmaxf(quant_min, qval)) - (*zp_ptr)) *

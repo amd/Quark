@@ -6,10 +6,11 @@ import quark.torch.kernel  # noqa
 
 from typing import Any, Union
 from abc import ABC, abstractmethod
-import math
+import dataclasses
 import torch
 import torch.nn as nn
 from quark.torch.quantization.observer.observer import (
+    GgufObserver,
     ObserverBase,
     PerBlockMXBufferReuseObserver,
     PerBlockMXObserver,
@@ -18,9 +19,11 @@ from quark.torch.quantization.observer.observer import (
 from quark.torch.quantization.config.config import QTensorConfig
 from quark.torch.quantization.observer.tqt_observer import TQTObserver
 from quark.torch.quantization.observer.lsq_observer import LSQObserver
+from quark.torch.quantization.observer.learned_qparams_observer import LearnedQParamsObserver
 from quark.torch.quantization.config.type import Dtype, QSchemeType, ZeroPointType, ScaleType
 from quark.torch.quantization.utils import calculate_qmin_qmax, get_num_bits
 from quark.torch.quantization.constants import (
+    GGUF_DTYPES,
     INT_QUANT_DTYPES,
     SCALED_QUANT_DTYPES,
     USING_NON_SCALED_QUANT,
@@ -99,6 +102,7 @@ def dispatch_scaled_fake_quantize(
     round_mode: int | None,
     qscheme: str | None,
     mx_element_dtype: str | None,
+    clipped_ste: bool = False,
 ) -> torch.Tensor:
     """Run ``scaled_fake_quantize``, using its compiled variant whenever that is applicable.
 
@@ -140,6 +144,7 @@ def dispatch_scaled_fake_quantize(
         round_mode,
         qscheme,
         mx_element_dtype,
+        clipped_ste,
     )
 
     if not use_compiled:
@@ -320,6 +325,17 @@ class BufferReusePool:
         self._print_buffer_stats(target_device)
 
 
+def as_token_rows(X: torch.Tensor) -> torch.Tensor:
+    """View ``X`` as ``[1, rows, last_dim]`` for a per-token spec (``QTensorConfig.per_token``).
+
+    A per-token spec is ``per_channel`` on ``ch_axis=1``, which gives one scale per row of the last axis only for
+    ``[1, rows, last_dim]``. Token-gathered inputs of MoE experts are ``[tokens, hidden]`` (axis 1 is the hidden
+    channel), batched activations are ``[batch, seq, hidden]`` (tokens at one position would share a scale across
+    the batch), and some MoE kernels give ``[tokens, top_k, inter]``.
+    """
+    return X.reshape(1, -1, X.shape[-1])
+
+
 class FakeQuantizeBase(ABC, nn.Module):
     r"""Base fake quantize module.
 
@@ -465,6 +481,7 @@ class ScaledFakeQuantize(FakeQuantizeBase):
         self.group_size = quant_spec.group_size
         self.symmetric = quant_spec.symmetric
         self.round_method = getattr(quant_spec.round_method, "value", None)
+        self.clipped_ste = quant_spec.clipped_ste
         self.scale_type = quant_spec.scale_type
         self._num_bits = get_num_bits(quant_spec.dtype)
         self.is_scale_quant = quant_spec.is_scale_quant
@@ -496,18 +513,9 @@ class ScaledFakeQuantize(FakeQuantizeBase):
             X = quark.torch.kernel.tqt_quantize(  # type: ignore[attr-defined]
                 X, self.observer.log_threshold, zero_point, self.observer.domain, self.round_method
             )
-        elif isinstance(self.observer, LSQObserver):
-            grad_factor = 1.0 / math.sqrt(X.numel() * self.observer.quant_max)
-            X = quark.torch.kernel.lsq_quantize(  # type: ignore[attr-defined]
-                X,
-                scale + self.observer.eps,
-                zero_point,
-                grad_factor,
-                self.observer.quant_min,
-                self.observer.quant_max,
-                self.ch_axis,
-                self.round_method,
-            )
+        elif isinstance(self.observer, LearnedQParamsObserver):
+            # Learned quantization parameters (LSQ, learned affine): they live in the observer.
+            X = self.observer.fake_quantize(X)
         else:
             mx_element_dtype_value = "None" if self.mx_element_dtype is None else self.mx_element_dtype.value
 
@@ -530,6 +538,7 @@ class ScaledFakeQuantize(FakeQuantizeBase):
                 self.round_method,
                 self.qscheme_str_name,
                 mx_element_dtype_value,
+                self.clipped_ste,
             )
 
         return X
@@ -575,6 +584,10 @@ class StaticScaledFakeQuantize(ScaledFakeQuantize):
         if qparams is not None:
             _scale, _zero_point = qparams
 
+            if isinstance(self.observer, LearnedQParamsObserver):
+                # Buffers are snapshots; gradients flow through the observer-owned fake quantizer.
+                _scale, _zero_point = _scale.detach(), _zero_point.detach()
+
             assert_no_nan(_scale, message="scale contains NaN!")
             assert_no_nan(_zero_point, message="zero_point contains NaN!")
 
@@ -593,18 +606,11 @@ class StaticScaledFakeQuantize(ScaledFakeQuantize):
             self.observe(X)
 
         if self.is_fake_quant_enabled:
-            # TODO: There should not be this mismatch for `LSQObserver` as to where
-            # scales and zero_points are held.
-            if isinstance(self.observer, LSQObserver):
-                scale = self.observer.scale
-                zero_point = self.observer.zero_point
-            else:
-                scale = self.scale  # type: ignore[assignment]
-                zero_point = self.zero_point
-
             # TODO: do we really need the `.to(X.device)` here? Should we not expect
             # correct device in the first place?
-            X = self.fake_quantize_with_qparams(X, scale=scale.to(X.device), zero_point=zero_point.to(X.device))
+            X = self.fake_quantize_with_qparams(
+                X, scale=self.scale.to(X.device), zero_point=self.zero_point.to(X.device)
+            )
 
         assert_no_nan(X, message="output tensor X contains NaN!")
         return X
@@ -619,6 +625,11 @@ class StaticScaledFakeQuantize(ScaledFakeQuantize):
     def _save_to_state_dict(
         self, destination: dict[str, torch.nn.Parameter | torch.Tensor], prefix: str, keep_vars: bool
     ) -> None:
+        if isinstance(self.observer, LearnedQParamsObserver) and self.observer.initialized:
+            scale, zero_point = self.observer._calculate_qparams()
+            self.update_buffer("scale", scale.detach(), scale.device)
+            self.update_buffer("zero_point", zero_point.detach(), zero_point.device)
+
         # TODO: do we really need this? state_dict() already contains persistent buffers!
 
         # We cannot currently register scalar values as buffers, so need to manually
@@ -683,24 +694,39 @@ class StaticScaledFakeQuantize(ScaledFakeQuantize):
         )  # type: ignore
 
     def to_frozen_module(self, frozen_params: bool) -> nn.Module:
-        frozen_fake_quantize_model = FrozenScaledFakeQuantize(self.dtype, self.quant_spec)
+        frozen_spec = self.quant_spec
+        scale, zero_point = self.scale, self.zero_point
+        if isinstance(self.observer, LearnedQParamsObserver):
+            # The learned parameters may have changed since the last observation: freeze the current export grid.
+            # The frozen quantizer applies that grid with the standard kernel, without the learned / QAT spec.
+            with torch.no_grad():
+                scale, zero_point = self.observer._calculate_qparams()
+                self.update_buffer("scale", scale.detach(), self.scale.device)
+                self.update_buffer("zero_point", zero_point.detach(), self.zero_point.device)
+            scale, zero_point = self.scale.detach().clone(), self.zero_point.detach().clone()
+            frozen_spec = dataclasses.replace(self.quant_spec, qat_spec=None)
+        frozen_fake_quantize_model = FrozenScaledFakeQuantize(self.dtype, frozen_spec)
         if self.dtype in SCALED_QUANT_DTYPES:
-            frozen_fake_quantize_model.register_buffer("scale", self.scale, persistent=self.persistent)
+            frozen_fake_quantize_model.register_buffer("scale", scale, persistent=self.persistent)
 
             persistent = self.persistent and self.dtype in INT_QUANT_DTYPES
-            frozen_fake_quantize_model.register_buffer("zero_point", self.zero_point, persistent=persistent)
+            frozen_fake_quantize_model.register_buffer("zero_point", zero_point, persistent=persistent)
 
         frozen_fake_quantize_model.qscheme = self.qscheme
         frozen_fake_quantize_model.qscheme_str_name = self.qscheme_str_name
         frozen_fake_quantize_model.ch_axis = self.ch_axis
         frozen_fake_quantize_model.group_size = self.group_size
         frozen_fake_quantize_model.round_method = self.round_method
+        frozen_fake_quantize_model.clipped_ste = self.clipped_ste
         frozen_fake_quantize_model.quant_min = getattr(self, "quant_min", None)
         frozen_fake_quantize_model.quant_max = getattr(self, "quant_max", None)
+        if isinstance(self.observer, LSQObserver):
+            frozen_fake_quantize_model.quant_min = self.observer.quant_min
+            frozen_fake_quantize_model.quant_max = self.observer.quant_max
         frozen_fake_quantize_model.mx_element_dtype = self.mx_element_dtype
         frozen_fake_quantize_model.zero_point_type = self.zero_point_type
         frozen_fake_quantize_model.is_scale_quant = self.is_scale_quant
-        frozen_fake_quantize_model.quant_spec = self.quant_spec
+        frozen_fake_quantize_model.quant_spec = frozen_spec
         if hasattr(self, "_quantized_block_scale"):
             frozen_fake_quantize_model._quantized_block_scale = self._quantized_block_scale
         frozen_fake_quantize_model.frozen_params = frozen_params
@@ -720,6 +746,8 @@ class DynamicScaledFakeQuantize(ScaledFakeQuantize):
                 f"DynamicScaledFakeQuantize is meant to be instantiated only for a dynamic quantization configuration, but got `quant_spec.is_dynamic={quant_spec.is_dynamic}`. Please check your code or open an issue."
             )
         self.is_dynamic = True
+        # One scale per row of the last axis whatever the leading dimensions (``ptpc_fp8`` activations).
+        self.per_token = quant_spec.per_token
 
         if quant_spec.is_ocp_mxfp4() and quant_spec.scale_calculation_mode == "even":
             self.fake_quantize_func = mxfp4_dynamic_fake_quantize
@@ -762,6 +790,8 @@ class DynamicScaledFakeQuantize(ScaledFakeQuantize):
 
     def forward(self, X: torch.Tensor) -> torch.Tensor:
         if self.is_fake_quant_enabled:
+            if self.per_token:
+                return self.fake_quantize_func(as_token_rows(X), **self.fake_quantize_func_kwargs).reshape(X.shape)  # type: ignore
             X = self.fake_quantize_func(X, **self.fake_quantize_func_kwargs)  # type: ignore
 
         return X
@@ -770,6 +800,7 @@ class DynamicScaledFakeQuantize(ScaledFakeQuantize):
         return (
             f"fake_quant_enabled={self.fake_quant_enabled}"
             f"quant_min={self.quant_min}, quant_max={self.quant_max}, dtype={self.dtype}, qscheme={self.qscheme}, mx_element_dtype={self.mx_element_dtype}, ch_axis={self.ch_axis}, "
+            f"per_token={self.per_token}"
         )
 
     # The type hint is correct here but mypy complains.
@@ -804,6 +835,9 @@ class FrozenScaledFakeQuantize(nn.Module):
         self.ch_axis: int | None = None
         self.group_size: int | None = None
         self.round_method: int | None = None
+        # Unlike the attributes around it, which `to_frozen_module` always overwrites, this one
+        # is seeded from the spec so that a directly constructed frozen quantizer also honours it.
+        self.clipped_ste: bool = quant_spec.clipped_ste
         self.mx_element_dtype: Dtype | None = None
         self.is_scale_quant: bool = False
         self.frozen_params: bool | None = None
@@ -828,6 +862,7 @@ class FrozenScaledFakeQuantize(nn.Module):
             self.round_method,
             self.qscheme_str_name,
             mx_element_dtype_value,
+            self.clipped_ste,
         )
 
         assert isinstance(X, torch.Tensor)
@@ -870,24 +905,41 @@ class NonScaledFakeQuantize(FakeQuantizeBase):
 
     @staticmethod
     def create_observer(quant_spec: QTensorConfig, device: torch.device | None = None) -> ObserverBase:
+        if quant_spec.dtype in GGUF_DTYPES:
+            return GgufObserver(quant_spec, device)
         return PlaceholderObserver(quant_spec)
+
+    def fake_quantize(self, X: torch.Tensor, importance: torch.Tensor | None) -> torch.Tensor:
+        """Quantize and dequantize ``X``; for a GGUF format, ``importance`` weights the encoder's search.
+
+        ``forward`` calls it with the observer's importance; GPTQ calls it on one GGUF block at a time.
+        """
+        X = quark.torch.kernel.non_scaled_fake_quantize(  # type: ignore[attr-defined]
+            X,
+            self.dtype.value,
+            self.mx_element_dtype.value if self.mx_element_dtype is not None else "",
+            self.axis,
+            self.group_size,
+            self.scale_calculation_mode,
+            importance,
+        )
+        assert isinstance(X, torch.Tensor)
+        return X
 
     def forward(self, X: torch.Tensor) -> torch.Tensor:
         if self.is_fake_quant_enabled:
-            X = quark.torch.kernel.non_scaled_fake_quantize(  # type: ignore[attr-defined]
-                X,
-                self.dtype.value,
-                self.mx_element_dtype.value if self.mx_element_dtype is not None else "",
-                self.axis,
-                self.group_size,
-                self.scale_calculation_mode,
-            )
-        assert isinstance(X, torch.Tensor)
+            X = self.fake_quantize(X, self.observer.importance if isinstance(self.observer, GgufObserver) else None)
         return X
 
     def to_frozen_module(self, frozen_params: bool) -> nn.Module:
         self.frozen_params = frozen_params
         return self
+
+
+def gguf_weight_quantizer(module: nn.Module) -> NonScaledFakeQuantize | None:
+    """The weight quantizer of ``module`` if it quantizes to a GGUF block format, else ``None``."""
+    quantizer = getattr(module, "_weight_quantizer", None)
+    return quantizer if isinstance(quantizer, NonScaledFakeQuantize) and quantizer.dtype in GGUF_DTYPES else None
 
 
 class SequentialQuantize(nn.Sequential):
@@ -920,9 +972,9 @@ class SequentialQuantize(nn.Sequential):
         assert all(not isinstance(quantizer, NonScaledFakeQuantize) for quantizer in quantizers), (
             "NonScaledFakeQuantize is not supported in SequentialQuantize currently"
         )
-        assert all(not isinstance(quantizer.observer, TQTObserver | LSQObserver) for quantizer in quantizers), (
-            "TQTObserver and LSQObserver are not supported in SequentialQuantize currently"
-        )
+        assert all(
+            not isinstance(quantizer.observer, TQTObserver | LearnedQParamsObserver) for quantizer in quantizers
+        ), "TQTObserver and learned observers (e.g. LSQObserver) are not supported in SequentialQuantize currently"
         assert all((quantizer.zero_point_type != ZeroPointType.float32) for quantizer in quantizers), (
             "Float32 zero point is not supported in SequentialQuantize currently"
         )
@@ -964,6 +1016,11 @@ class SequentialQuantize(nn.Sequential):
     @property
     def is_fake_quant_enabled(self) -> bool:
         return any(isinstance(module, FrozenScaledFakeQuantize) or module.is_fake_quant_enabled for module in self)
+
+    @property
+    def group_size(self) -> int | None:
+        """Expose the first-stage tensor group size to generic algorithm processors."""
+        return next(module.group_size for module in self if not module.is_scale_quant)
 
     # store the config of the is_fake_quant_enabled status of each module
     def get_fake_quant_enabled_config(self) -> list[bool | None]:

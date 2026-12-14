@@ -1,0 +1,37 @@
+# lm-eval humaneval against a vLLM server you start yourself, e.g.
+#   vllm serve /path/to/Qwen3.8-Flash-Next --port 8021 --tensor-parallel-size 2 \
+#     --max-num-seqs 256 --gpu-memory-utilization 0.90 --enable-prefix-caching \
+#     --no-enable-flashinfer-autotune
+# Same as running by hand:
+#   HF_ALLOW_CODE_EVAL=1 lm_eval --model local-completions --tasks humaneval ...
+#
+#   quark-eval run --config examples/api_humaneval.yaml [--dry-run]
+api_version: quark-eval/v1
+
+services:
+  model:
+    engine:
+      type: api
+      url: http://127.0.0.1:8021/v1/completions   # humaneval is raw completion, not chat
+      id: /path/to/Qwen3.8-Flash-Next              # the server's model name (vllm serve <path> → <path>)
+
+output_dir: ./results/api_humaneval
+
+workloads:
+  - backend: lm-eval
+    service: model
+    tasks: [humaneval]
+    env:
+      HF_ALLOW_CODE_EVAL: "1"                 # humaneval's code_eval metric refuses to run without it
+    args:                                     # each key is the `lm_eval run` flag of the same name
+      batch_size: 1
+      log_samples: true
+      confirm_run_unsafe_code: true           # humaneval executes generated code
+      model_args:
+        num_concurrent: 32
+        # A served name is not necessarily a loadable HF path: send text, not token ids.
+        tokenizer_backend: none
+        tokenized_requests: false
+      gen_kwargs:
+        max_gen_toks: 2048                    # the task's own default is 1024
+        until: ["\nclass", "\ndef", "\n#", "\nif"]  # vLLM accepts at most four stop strings

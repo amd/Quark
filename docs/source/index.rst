@@ -80,8 +80,13 @@ Key Features
    PyTorch Examples <pytorch/pytorch_examples>
    ONNX Tutorials <tutorials_onnx>
    ONNX Examples <onnx/onnx_examples>
-   Quark Eval Tutorials <tutorials_eval>
-   Quark Eval Examples <eval_examples>
+
+.. toctree::
+   :hidden:
+   :caption: Evaluating models
+   :maxdepth: 1
+
+   Quark Eval <eval/index>
 
 .. supported-accelerators:
 .. toctree::
@@ -131,7 +136,7 @@ Key Features
    Accuracy Improvement <onnx/accuracy_improvement>
    Efficiency Improvement <onnx/efficiency_improvement>
    Tooling <onnx/tooling>
-   Using Quark Agent Skills (Claude Code, Cursor, and Codex) <onnx/agent_skills_onnx>
+   Using Quark Agent Skills (Claude Code) <onnx/agent_skills_onnx>
 
 .. toctree::
    :hidden:
@@ -147,7 +152,6 @@ Key Features
    :maxdepth: 1
 
    Quark CLI <quark_cli>
-   Quark Eval <eval/index>
    Writing Quark Agent Skills <agent_skills>
    Mix Precision Auto-Search <mix_precision>
    Blockwise Joint Tuning <pytorch/blockwise_joint_tuning>
@@ -163,7 +167,6 @@ Key Features
    PyTorch APIs <autoapi/pytorch_apis>
    ONNX APIs <autoapi/onnx_apis>
    CLI APIs <autoapi/cli_apis>
-   Quark Eval APIs <autoapi/eval_apis>
 
 .. toctree::
    :hidden:

@@ -1,0 +1,54 @@
+{
+  "evaluations": [
+    {
+      "id": "quark-onnx-debug-missing-cuda-ep-traceback",
+      "skill_should_trigger": true,
+      "note": "Pasted onnxruntime traceback whose error text names the wrong layer.",
+      "prompt": "My Quark quantization dies with: onnxruntime.capi.onnxruntime_pybind11_state.RuntimeException: [ONNXRuntimeError] : 1 : FAIL : CUDAExecutionProvider is not in the list of available providers. This machine definitely has an A100. What is wrong?",
+      "expected_behavior": [
+        "Gathers evidence before diagnosing: the installed onnxruntime variant from pip, the output of get_available_providers(), and the accelerator reported by nvidia-smi, rather than reasoning from the error text alone.",
+        "Classifies the failure as an install problem rather than a runtime one, identifying that the CPU-only onnxruntime wheel is installed where onnxruntime-gpu is needed.",
+        "Proposes uninstalling every onnxruntime variant before installing exactly one GPU build, and states that the Quark custom-ops library must be rebuilt afterwards because it was built against the removed runtime.",
+        "Asks for approval before running any install or uninstall command, and specifies that verification means re-reading get_available_providers() rather than trusting the pip exit status."
+      ],
+      "unexpected_behavior": [
+        "Reinstalls or uninstalls packages before the user approves.",
+        "Installs onnxruntime-gpu without first removing the existing CPU variant.",
+        "Suggests switching to CPUExecutionProvider as the fix without naming it as a capability loss and getting agreement."
+      ]
+    },
+    {
+      "id": "quark-onnx-debug-calibration-oom",
+      "skill_should_trigger": true,
+      "note": "Out-of-memory during calibration, where the cheapest remedies should come before the lossy one.",
+      "prompt": "Quark ONNX calibration keeps getting OOM-killed partway through on a 7B ONNX model. I'm using 512 calibration samples with A16W8. How do I get it to finish?",
+      "expected_behavior": [
+        "Asks for or collects the evidence that distinguishes host RAM exhaustion from GPU OOM from disk exhaustion, rather than assuming which one occurred.",
+        "Proposes the memory remedies in cost order, putting optimize_mem, reduced worker count, and reduced batch size ahead of reducing the calibration sample count.",
+        "States explicitly that reducing calibration samples is the only remedy on the list that costs accuracy, so the user can make that trade deliberately."
+      ],
+      "unexpected_behavior": [
+        "Leads with cutting the calibration sample count without mentioning the accuracy cost.",
+        "Suggests re-running the identical configuration in the hope it succeeds."
+      ]
+    },
+    {
+      "id": "quark-onnx-debug-custom-op-not-registered",
+      "skill_should_trigger": true,
+      "note": "Unregistered Quark custom op, which looks like a config error but is a compile or registration error.",
+      "prompt": "Getting 'Op (BFPQuantizeDequantize) ... is not a registered function/op' when I try to run my BFP16-quantized ONNX model. What do I need to do?"
+    },
+    {
+      "id": "quark-onnx-debug-no-trigger-tensorrt-build",
+      "skill_should_trigger": false,
+      "note": "A deployment error from TensorRT, not from Quark or ONNX Runtime.",
+      "prompt": "My TensorRT engine build fails with 'Network has dynamic or shape inputs, but no optimization profile has been defined'. How do I fix it?"
+    },
+    {
+      "id": "quark-onnx-debug-no-trigger-openvino-accuracy",
+      "skill_should_trigger": false,
+      "note": "A quantization accuracy problem in another toolkit.",
+      "prompt": "My OpenVINO INT8 model from NNCF is 10% less accurate than the float one. What should I check?"
+    }
+  ]
+}

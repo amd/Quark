@@ -103,6 +103,31 @@ def prepare_config(op_device="CPU", in_device="CPU"):
     return quant_config
 
 
+def prepare_config_with_convert_to_bfloat(convert_to_bfloat_before_bfp: int, convert_to_bfloat_with_rounding_mode: int):
+    """Build a BFP16 config with the given convert_to_bfloat attributes.
+
+    :param int convert_to_bfloat_before_bfp: Value of the attribute (1 = cast then BFP, 2 = cast only).
+    :param int convert_to_bfloat_with_rounding_mode: Rounding mode for the BF16 cast step.
+
+    :return: A :class:`Config` instance configured accordingly with FastFinetune on CPU.
+    """
+    config_copy = copy.deepcopy(BFP16_CONFIG)
+    config_copy.include_fast_ft = True
+    config_copy.extra_options["BFPAttributes"] = {
+        **config_copy.extra_options.get("BFPAttributes", {}),
+        "convert_to_bfloat_before_bfp": convert_to_bfloat_before_bfp,
+        "convert_to_bfloat_with_rounding_mode": convert_to_bfloat_with_rounding_mode,
+    }
+    config_copy.extra_options["FastFinetune"] = {
+        "LearningRate": 0.1,
+        "OptimAlgorithm": "adaquant",
+        "OptimDevice": "cpu",
+        "InferDevice": "cpu",
+        "DedicateDQNode": True,
+    }
+    return Config(global_quant_config=config_copy)
+
+
 def prepare_data():
     data_reader = DataReader(input_tensor)
     return data_reader
@@ -155,6 +180,28 @@ def tensor_quantize(output_dir: str, torch_device="CPU", ort_device="CPU"):
     return output
 
 
+def tensor_quantize_with_convert_to_bfloat(
+    output_dir: str, convert_to_bfloat_before_bfp: int, convert_to_bfloat_with_rounding_mode: int
+):
+    """Quantize the conv model with the given convert_to_bfloat attributes and run CPU inference.
+
+    :param str output_dir: Directory for intermediate and output model files.
+    :param int convert_to_bfloat_before_bfp: Value of the attribute (1 = cast then BFP, 2 = cast only).
+    :param int convert_to_bfloat_with_rounding_mode: Rounding mode for the BF16 cast step.
+
+    :return: The raw ORT output list from a single forward pass on the quantized model.
+    """
+    input_model_path, output_model_path = prepare_model(output_dir)
+    data_reader = prepare_data()
+    quant_config = prepare_config_with_convert_to_bfloat(
+        convert_to_bfloat_before_bfp=convert_to_bfloat_before_bfp,
+        convert_to_bfloat_with_rounding_mode=convert_to_bfloat_with_rounding_mode,
+    )
+    quantizer = prepare_quantizer(quant_config)
+    quantized_model_path = quantize_static(quantizer, input_model_path, output_model_path, data_reader)
+    return infer_quantized_model(quantized_model_path)
+
+
 class TestTensorQuantize(unittest.TestCase):
     # ``run_onnx_op_variants`` runs the pipeline under each loaded ops surface
     # and asserts bit-exact stable-vs-legacy equivalence when both are present.
@@ -180,6 +227,74 @@ class TestTensorQuantize(unittest.TestCase):
     def test_quantize_BFP_cuda_cuda_fastfinetune(self, tmpdir: str):
         out = run_onnx_op_variants(lambda: tensor_quantize(tmpdir, "CUDA", "CUDA"))
         assert_outputs_equivalent(out[0], output_tensor, atol=1e-1)
+
+    @use_temporary_directory
+    def test_quantize_BFP_convert_to_bfloat_before_bfp_1a(self, tmpdir: str):
+        """convert_to_bfloat_before_bfp=1 casts inputs to BF16 precision before BFP quantization.
+
+        The output must be float32, have the same shape as the standard BFP16 output,
+        and be numerically close to it (within a loose tolerance that accounts for the
+        extra BF16 rounding applied before BFP block quantization).
+        """
+        out = run_onnx_op_variants(
+            lambda: tensor_quantize_with_convert_to_bfloat(
+                tmpdir, convert_to_bfloat_before_bfp=1, convert_to_bfloat_with_rounding_mode=0
+            )
+        )
+        self.assertEqual(out[0].dtype, np.float32)
+        self.assertEqual(out[0].shape, output_tensor.shape)
+        assert_outputs_equivalent(out[0], output_tensor, atol=5e-1)
+
+    @use_temporary_directory
+    def test_quantize_BFP_convert_to_bfloat_before_bfp_1b(self, tmpdir: str):
+        """convert_to_bfloat_before_bfp=1 casts inputs to BF16 precision before BFP quantization.
+
+        The output must be float32, have the same shape as the standard BFP16 output,
+        and be numerically close to it (within a loose tolerance that accounts for the
+        extra BF16 rounding applied before BFP block quantization).
+        """
+        out = run_onnx_op_variants(
+            lambda: tensor_quantize_with_convert_to_bfloat(
+                tmpdir, convert_to_bfloat_before_bfp=1, convert_to_bfloat_with_rounding_mode=1
+            )
+        )
+        self.assertEqual(out[0].dtype, np.float32)
+        self.assertEqual(out[0].shape, output_tensor.shape)
+        assert_outputs_equivalent(out[0], output_tensor, atol=5e-1)
+
+    @use_temporary_directory
+    def test_quantize_BFP_convert_to_bfloat_before_bfp_2a(self, tmpdir: str):
+        """convert_to_bfloat_before_bfp=2 skips BFP quantization and performs a BF16 cast only.
+
+        The output must be float32, have the same shape as the input, and be
+        numerically close to the standard BFP16 output (within a loose tolerance
+        that accounts for the absence of BFP block-level quantization).
+        """
+        out = run_onnx_op_variants(
+            lambda: tensor_quantize_with_convert_to_bfloat(
+                tmpdir, convert_to_bfloat_before_bfp=2, convert_to_bfloat_with_rounding_mode=2
+            )
+        )
+        self.assertEqual(out[0].dtype, np.float32)
+        self.assertEqual(out[0].shape, output_tensor.shape)
+        assert_outputs_equivalent(out[0], output_tensor, atol=5e-1)
+
+    @use_temporary_directory
+    def test_quantize_BFP_convert_to_bfloat_before_bfp_2b(self, tmpdir: str):
+        """convert_to_bfloat_before_bfp=2 skips BFP quantization and performs a BF16 cast only.
+
+        The output must be float32, have the same shape as the input, and be
+        numerically close to the standard BFP16 output (within a loose tolerance
+        that accounts for the absence of BFP block-level quantization).
+        """
+        out = run_onnx_op_variants(
+            lambda: tensor_quantize_with_convert_to_bfloat(
+                tmpdir, convert_to_bfloat_before_bfp=2, convert_to_bfloat_with_rounding_mode=3
+            )
+        )
+        self.assertEqual(out[0].dtype, np.float32)
+        self.assertEqual(out[0].shape, output_tensor.shape)
+        assert_outputs_equivalent(out[0], output_tensor, atol=5e-1)
 
 
 if __name__ == "__main__":

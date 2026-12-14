@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Callable
 from pathlib import Path
@@ -31,6 +32,7 @@ from quark.experimental.torch.quant_perf.pipeline.candidate_validation import (
     validate_runtime_environment_candidates,
 )
 from quark.experimental.torch.quant_perf.pipeline.performance_policy import RetestDisposition
+from quark.experimental.torch.quant_perf.session.persistence import write_json_atomic
 from quark.experimental.torch.quant_perf.session.spec import Checkpoint, PerfResult, Spec, StageError
 from quark.experimental.torch.quant_perf.workspace.git import (
     commit_selected_changes,
@@ -60,6 +62,48 @@ def _restore_repo_revision(
 
 class CandidateRetentionService:
     """Apply final accuracy and E2E retention policy to all candidates."""
+
+    def qualify_fusion_reference(self, context: Any) -> tuple[Any, ...]:
+        from quark.experimental.torch.quant_perf.pipeline.fusion_validation import FusionVerificationService
+
+        return FusionVerificationService().qualify_reference(context)
+
+    def validate_and_retain_fusion_candidate(
+        self,
+        context: Any,
+        candidate: Any,
+        skill_root: Path,
+        perf: PerfResult,
+        initial_gain: float,
+        initial_gap: float,
+    ) -> tuple[float, float]:
+        """Verify a frozen fusion using its accuracy, mechanism and non-regression policy."""
+        from quark.experimental.torch.quant_perf.pipeline.fusion_validation import FusionVerificationService
+
+        return FusionVerificationService().validate_and_retain(
+            context, candidate, skill_root, perf, initial_gain, initial_gap
+        )
+
+    def promote_saved_fusion_candidate(
+        self,
+        context: Any,
+        perf: PerfResult,
+        initial_gain: float,
+        initial_gap: float,
+    ) -> tuple[float, float]:
+        from quark.experimental.torch.quant_perf.pipeline.fusion_validation import FusionVerificationService
+
+        return FusionVerificationService().promote_saved_candidate(context, perf, initial_gain, initial_gap)
+
+    def measure_final_fusion_stack(self, spec: Spec, ckpt: Checkpoint, model: str) -> tuple[float, float, float, float]:
+        from quark.experimental.torch.quant_perf.pipeline.fusion_validation import FusionVerificationService
+
+        try:
+            return FusionVerificationService().measure_final_stack(spec, ckpt, model)
+        except StageError:
+            raise
+        except Exception as error:
+            raise StageError("perfopt", f"final fusion stack verification failed: {error}") from error
 
     @staticmethod
     def _measure_quantized_checkpoint(
@@ -517,6 +561,10 @@ class CandidateRetentionService:
                 target_repo,
                 changed_files,
                 f"Quark Quant-Perf kernel patch (retained, gain {current_gain:.3f}->{new_gain:.3f}x)",
+                diagnostic_path=Path(spec.session_dir)
+                / "retention/saves"
+                / f"{len(ckpt.state.get('retain_trials') or []) + 1}.json",
+                automation_identity=target_repo in {spec.framework_worktree, spec.kernel_worktree},
             )
             if not committed:
                 revert(needs_rebuild)
@@ -619,26 +667,35 @@ class CandidateRetentionService:
         stack = ckpt.state.setdefault("retention_stack", [])
         while True:
             _, _, final_gain, effective_floor = measure_final_stack()
+            if not math.isfinite(final_gain) or final_gain <= 0:
+                raise StageError("perfopt", "final stack measurement has no valid throughput gain")
             perf.gain = final_gain
             active = [entry for entry in stack if entry.get("active")]
             final_gap = float(active[-1].get("accuracy_gap_after") or 0.0) if active else quant_gap
             incremental = final_gain / quant_gain - 1.0 if quant_gain > 0.0 else 0.0
+            fusion_entries = [entry for entry in active if entry.get("optimization_kind") == "kernel_fusion"]
+            # The large-kernel prefix has already passed its positive-gain gate.
+            # Fusion must preserve that prefix, including when its own gain is zero.
+            fusion_anchor = float(fusion_entries[0]["gain_before"]) if fusion_entries else None
+            fusion_gate = ckpt.state.get("final_fusion_gate") or {}
+            if fusion_entries and (
+                not fusion_gate.get("comparable")
+                or fusion_gate.get("patches") != [entry["patch"] for entry in fusion_entries]
+            ):
+                raise StageError("perfopt", "final fusion stack requires a comparable source-bound ABBA")
+            accepted = fusion_gate.get("passed") is True if fusion_anchor is not None else incremental > effective_floor
             ckpt.state["final_retention"] = {
                 "quant_only_gain": quant_gain,
                 "final_gain": final_gain,
                 "incremental_gain": incremental,
                 "effective_keep_floor": effective_floor,
+                "fusion_anchor_gain": fusion_anchor,
+                "fusion_multiplier": fusion_gate.get("multiplier") if fusion_entries else None,
                 "active_candidates": len(active),
-                "status": (
-                    "accepted"
-                    if active and incremental > effective_floor
-                    else "quant_only"
-                    if not active
-                    else "reconciling"
-                ),
+                "status": ("accepted" if active and accepted else "quant_only" if not active else "reconciling"),
             }
             ckpt.save()
-            if not active or incremental > effective_floor:
+            if not active or accepted:
                 return final_gain, final_gap
 
             reverted = active[-1]
@@ -696,6 +753,35 @@ class CandidateRetentionService:
         entry["active"] = False
         entry["final_decision"] = "REVERTED"
         entry["revert_reason"] = "final_abba_below_keep_floor"
+        if entry.get("optimization_kind") == "kernel_fusion":
+            entry["revert_reason"] = "final_stack_fusion_regression"
+            for candidates in (
+                ckpt.state.get("fusion_patches") or [],
+                ckpt.state.get("retain_trials") or [],
+            ):
+                for candidate in candidates:
+                    if candidate.get("patch") == entry.get("patch"):
+                        candidate.update(active=False, final_decision="REVERTED", revert_reason=entry["revert_reason"])
+            campaign = ckpt.state.get("kernel_fusion") or {}
+            for candidate in campaign.get("candidates", []):
+                if candidate.get("candidate") == entry.get("candidate"):
+                    candidate.update(status="reverted", reason=entry["revert_reason"])
+            campaign["retained"] = [
+                candidate.get("candidate")
+                for candidate in ckpt.state.get("fusion_patches", [])
+                if candidate.get("active")
+            ]
+            if not campaign["retained"]:
+                campaign["status"] = "reverted"
+            campaign.pop("shared_baseline", None)
+            campaign_path = Path(str(campaign.get("artifacts_dir") or "")) / "campaign.json"
+            if campaign.get("artifacts_dir") and campaign_path.is_file():
+                write_json_atomic(campaign_path, campaign)
+            ckpt.state.pop("final_fusion_gate", None)
+            ckpt.record_phase_event(
+                "verify", "reverted", candidate=entry.get("candidate"), reason=entry["revert_reason"]
+            )
+            return
         if entry.get("kind") == "runtime":
             ckpt.state["retained_runtime_env"] = dict(entry.get("runtime_env_before") or {})
             ckpt.record_phase_event(

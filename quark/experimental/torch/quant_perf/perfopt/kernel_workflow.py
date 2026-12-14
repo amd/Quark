@@ -36,31 +36,29 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from quark.experimental.torch.quant_perf import config
-from quark.experimental.torch.quant_perf.perfopt.workload_contract import WorkloadContract
+from quark.experimental.torch.quant_perf.llm.usage import Invocation
+from quark.experimental.torch.quant_perf.perfopt.launch_capture import launches_per_decode_step, load_live_launches
+from quark.experimental.torch.quant_perf.perfopt.workload_contract import (
+    ServingWorkload,
+    WorkloadContract,
+    scale_cases_to_serving_wave,
+)
 from quark.experimental.torch.quant_perf.session.persistence import write_json_atomic
 from quark.experimental.torch.quant_perf.workspace.git import source_only_git_env
+from quark.experimental.torch.quant_perf.workspace.source_tree import COMPILED_SOURCE_SUFFIXES, is_framework_build_input
 
 _WORKFLOW_SETTINGS = '{"enableWorkflows": true, "ultracode": true}'
 # Preserve unfinished candidates for diagnosis; only final validation grants eligibility.
 _EMIT_DIFF_NAMES = ("final_patch.diff", "current_best.diff", "integrated_patch.diff", "best_patch.diff")
 _RESULT_GRACE_S = 60.0
-_COMPILED_SOURCE_SUFFIXES = {
-    ".c",
-    ".cc",
-    ".cpp",
-    ".cu",
-    ".cuh",
-    ".h",
-    ".hip",
-    ".hpp",
-}
-_EDITABLE_SOURCE_SUFFIXES = {
-    *_COMPILED_SOURCE_SUFFIXES,
+EDITABLE_SOURCE_SUFFIXES = {
+    *COMPILED_SOURCE_SUFFIXES,
     ".S",
     ".asm",
     ".inc",
@@ -107,6 +105,7 @@ def persist_kernel_workflow_artifacts(
     kernel_src: str,
     source_repo: str,
     explicitly_allowed_files: tuple[str, ...] = (),
+    workspace_dir: str = "",
 ) -> dict[str, Any]:
     """Copy transient GEAK outputs into the session before cleanup."""
     persisted = dict(report)
@@ -127,6 +126,7 @@ def persist_kernel_workflow_artifacts(
             kernel_src,
             source_repo,
             explicitly_allowed_files=explicitly_allowed_files,
+            workspace_dir=workspace_dir,
         )
         if preparation.accepted:
             target = artifacts / "final_patch.diff"
@@ -155,6 +155,12 @@ def persist_kernel_workflow_artifacts(
                 "deliverable_changed_files": [],
                 "rejected_new_files": list(preparation.rejected_new_files),
             }
+
+    rejected_value = report.get("rejected_patch", "")
+    rejected = Path(rejected_value) if rejected_value else None
+    if rejected is not None and rejected.is_file() and rejected.stat().st_size > 0:
+        shutil.copy2(rejected, artifacts / "rejected_patch.diff")
+        persisted["rejected_patch"] = str(artifacts / "rejected_patch.diff")
 
     correctness = report.get("round_evaluation", {}).get("correctness")
     if correctness is not None:
@@ -198,10 +204,32 @@ def _create_kernel_workflow_eval_dir(run_dir: str) -> str:
     return tempfile.mkdtemp(prefix=f"{tag}-", dir=root)
 
 
-def gen_workload_spec(trace_dir: str, kernel_name: str, out_path: str) -> str | None:
+def _decode_calls_per_pass(summary_path: Path, target: str) -> float | None:
+    """Launches per decode pass that parse_profile measured for ``target``."""
+    try:
+        summary = json.loads(summary_path.read_text())
+    except (OSError, ValueError):
+        return None
+    for entry in summary.get("top_kernels") or []:
+        if isinstance(entry, dict) and target in str(entry.get("name") or ""):
+            value = (entry.get("calls_per_step") or {}).get("decode")
+            if isinstance(value, int | float) and not isinstance(value, bool) and value > 0:
+                return float(value)
+            return None
+    return None
+
+
+def gen_workload_spec(
+    trace_dir: str,
+    kernel_name: str,
+    out_path: str,
+    serving: ServingWorkload | None = None,
+) -> str | None:
     """Build a workload-v1 spec for `kernel_name` from Quark Quant-Perf's newest torch
     trace via GEAK's parse_profile.py, so kernel_workflow benchmarks the exact
     (shape,dtype) cases the kernel hits in production, weighted by total time.
+    With ``serving``, case counts are rescaled to one wave of the end-to-end
+    benchmark's prefill and decode passes.
 
     Returns the spec path on success, else None (kernel_workflow then falls back
     to unweighted small/medium/large cases — still correct, just not aligned).
@@ -209,10 +237,16 @@ def gen_workload_spec(trace_dir: str, kernel_name: str, out_path: str) -> str | 
     tdir = Path(trace_dir)
     if not tdir.is_dir():
         return None
-    traces = sorted(
-        [p for pat in ("*.pt.trace.json.gz", "*.json.gz", "*.json") for p in tdir.rglob(pat)],
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
+    # Frameworks write JSON metadata next to the profiler traces (e.g. ATOM's
+    # steady_state/execution_details.json), so the trace pattern decides first.
+    capture_dir = tdir / "launch_capture"
+    traces = next(
+        (
+            sorted(matches, key=lambda p: p.stat().st_mtime, reverse=True)
+            for pattern in ("*.pt.trace.json.gz", "*.json.gz", "*.json")
+            if (matches := [path for path in tdir.rglob(pattern) if not path.is_relative_to(capture_dir)])
+        ),
+        [],
     )
     if not traces:
         return None
@@ -222,32 +256,63 @@ def gen_workload_spec(trace_dir: str, kernel_name: str, out_path: str) -> str | 
     # kernel_name may be a full C++ signature; parse_profile --target does a
     # substring match, so pass a short stable token (the demangled symbol stem).
     target = _short_kernel_token(kernel_name)
+    spec_path = Path(out_path)
+    summary_prefix = spec_path.with_name(spec_path.stem + ".profile")
+    command = [
+        sys.executable,
+        str(parser),
+        "--torch-trace",
+        str(traces[0]),
+        "--workload-out",
+        out_path,
+        "--target",
+        target,
+    ]
+    if serving is not None:
+        command += [
+            "--isl",
+            str(serving.isl),
+            "--osl",
+            str(serving.osl),
+            "--conc",
+            str(serving.concurrency),
+            "--out",
+            str(summary_prefix),
+        ]
     try:
-        subprocess.run(
-            [
-                sys.executable,
-                str(parser),
-                "--torch-trace",
-                str(traces[0]),
-                "--workload-out",
-                out_path,
-                "--target",
-                target,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=600,
-            check=True,
-        )
+        subprocess.run(command, capture_output=True, text=True, timeout=600, check=True)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
         return None
-    spec_path = Path(out_path)
     if not spec_path.exists():
         return None
     try:
         workload = json.loads(spec_path.read_text())
     except (OSError, ValueError):
         return None
+    changed = False
+    for kernel in workload.get("kernels", []):
+        for case in kernel.get("cases", []):
+            if not isinstance(case, dict):
+                continue
+            if "baseline_latency_ms" in case and "service_trace_latency_ms" not in case:
+                case["service_trace_latency_ms"] = case.pop("baseline_latency_ms")
+                changed = True
+    live_launches = load_live_launches(capture_dir, kernel_name)
+    if serving is not None:
+        # GPU-side step spans of eager ROCm traces miss about half the launches; the
+        # engine-side step count from the capture does not.
+        live_calls = launches_per_decode_step(live_launches)
+        calls_per_pass = live_calls or _decode_calls_per_pass(Path(f"{summary_prefix}.json"), target)
+        for kernel in workload.get("kernels", []):
+            if scale_cases_to_serving_wave(kernel, serving, calls_per_pass):
+                kernel["serving_wave"]["calls_per_pass_source"] = "live_capture" if live_calls else "trace_step_spans"
+                changed = True
+    if live_launches is not None:
+        for kernel in workload.get("kernels", []):
+            kernel["live_launches"] = live_launches
+        changed = True
+    if changed:
+        spec_path.write_text(json.dumps(workload, indent=2))
     has_dimensions = any(
         case.get("dims")
         for kernel in workload.get("kernels", [])
@@ -291,6 +356,91 @@ def _scan_emit(
             "best_patch": str(patch),
         }
     return None
+
+
+def _is_committed_round_winner(eval_dir: str, patch: str) -> bool:
+    """Whether ``patch`` is the round winner GEAK committed to its canonical workspace.
+
+    kernel_workflow writes ``current_best.diff`` only after a round's winner passed
+    the round's correctness and timing verification, so an unfinished run that
+    salvages exactly this patch lacks only the final Director re-validation.
+    """
+    winner = Path(eval_dir) / "current_best.diff"
+    if not patch or not winner.is_file() or winner.stat().st_size == 0:
+        return False
+    try:
+        return Path(patch).read_bytes() == winner.read_bytes()
+    except OSError:
+        return False
+
+
+_CORRECTNESS_FAIL = re.compile(r"CORRECTNESS[\w ]*?[:=]\s*(?:FAIL|False)\b")
+_WORKSPACE_PLACEHOLDER = re.compile(r"<[^<>\n]*\bworkspace\b[^<>\n]*>", re.IGNORECASE)
+
+
+def _correctness_command(commandment: str, workspace: Path) -> str:
+    """Return COMMANDMENT's CORRECTNESS command with its workspace as ``<workspace>``.
+
+    GEAK's role template reads ``cd <workspace> && ...``, but the benchmark engineer
+    writes the absolute workspace path, usually as a fenced multi-line block, or a
+    placeholder of its own such as ``<your workspace>``.
+    """
+    section = commandment.partition("## CORRECTNESS")[2].split("\n## ")[0]
+    blocks = [block.strip() for block in re.findall(r"```[^\n]*\n(.*?)```", section, re.DOTALL)]
+    candidates = blocks or [line.strip(" `") for line in section.splitlines()]
+    candidates = [_WORKSPACE_PLACEHOLDER.sub("<workspace>", candidate) for candidate in candidates]
+    for path in sorted({str(workspace), str(workspace.resolve())}, key=len, reverse=True):
+        candidates = [candidate.replace(path, "<workspace>") for candidate in candidates]
+    return next((candidate for candidate in candidates if "<workspace>" in candidate), "")
+
+
+def _round_winner_passes_correctness(eval_dir: str, patch: str, env: dict[str, str]) -> bool:
+    """Run GEAK's CORRECTNESS command on its baseline workspace with exactly ``patch`` applied.
+
+    GEAK v4.1.0 publishes current_best.diff before re-checking a hand-merged winner,
+    so a salvaged winner is only trusted after this check passes on its bytes.
+    """
+    from quark.experimental.torch.quant_perf.evaluation.execution import run_isolated_subprocess
+
+    root = Path(eval_dir)
+    workspace = root / "workspace"
+    try:
+        command = _correctness_command((root / "COMMANDMENT.md").read_text(encoding="utf-8"), workspace)
+    except OSError:
+        return False
+    if not command:
+        return False
+    checkout = root / "salvage_check"
+    shutil.rmtree(checkout, ignore_errors=True)
+    try:
+        subprocess.run(["git", "clone", "-q", str(workspace), str(checkout)], check=True, capture_output=True)
+        git = ["git", "-C", str(checkout)]
+        base = subprocess.run([*git, "rev-list", "--max-parents=0", "HEAD"], check=True, capture_output=True, text=True)
+        subprocess.run([*git, "checkout", "-q", base.stdout.split()[0]], check=True, capture_output=True)
+        subprocess.run([*git, "apply", str(Path(patch).resolve())], check=True, capture_output=True)
+        # GEAK keeps its harness untracked so it never enters a diff, and a clone
+        # lacks it. Files the patch creates already exist and are not overwritten.
+        untracked = subprocess.run(
+            ["git", "-C", str(workspace), "ls-files", "-z", "--others", "--exclude-standard"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        for name in filter(None, untracked.stdout.split("\0")):
+            target = checkout / name
+            if not target.exists():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(workspace / name, target)
+        result = run_isolated_subprocess(
+            ["bash", "-c", command.replace("<workspace>", str(checkout))],
+            timeout=3600,
+            env={**os.environ, **env},
+        )
+    except (OSError, IndexError, subprocess.SubprocessError):
+        return False
+    output = result.stdout + result.stderr
+    Path(patch).with_suffix(".log").write_text(output, encoding="utf-8")
+    return result.returncode == 0 and not _CORRECTNESS_FAIL.search(output)
 
 
 # Authoritative final-result speedup fields, in priority order (Director's
@@ -548,13 +698,66 @@ def _git_patch_state(repo: str, patch_path: str) -> tuple[bool, str]:
     return False, error[:300]
 
 
+def kernel_patch_path_violation(
+    path: str,
+    kernel_rel: str,
+    explicitly_allowed_files: tuple[str, ...] = (),
+    *,
+    tracked: bool,
+) -> str:
+    """Why a kernel patch may not modify repository-relative ``path``, or "" when it may.
+
+    A patch may modify tracked source files in the kernel's directory, the kernel itself,
+    and ``explicitly_allowed_files`` (its launcher or config); hidden paths never.
+    """
+    normalized = str(PurePosixPath(path))
+    if any(part.startswith(".") for part in PurePosixPath(normalized).parts):
+        return f"hidden patch paths are not allowed: {normalized}"
+    explicit = {str(PurePosixPath(allowed)) for allowed in explicitly_allowed_files if allowed}
+    kernel_parent = PurePosixPath(kernel_rel).parent
+    kernel_dir = "" if kernel_parent == PurePosixPath(".") else str(kernel_parent)
+    in_kernel_dir = not kernel_dir or normalized == kernel_dir or normalized.startswith(f"{kernel_dir}/")
+    if not in_kernel_dir and normalized not in explicit:
+        return f"patch path is outside the authorized source scope: {normalized}"
+    if not tracked:
+        return f"patch path is not tracked at baseline: {normalized}"
+    if (
+        normalized != kernel_rel
+        and normalized not in explicit
+        and PurePosixPath(normalized).suffix not in EDITABLE_SOURCE_SUFFIXES
+    ):
+        return f"patch path is not an editable source file: {normalized}"
+    return ""
+
+
+def kernel_patch_target_violation(
+    changed_files: list[str] | tuple[str, ...],
+    kernel_rel: str,
+    explicitly_allowed_files: tuple[str, ...] = (),
+) -> str:
+    """Why patched ``changed_files`` miss both the kernel and its launcher/config, or "" when they don't."""
+    explicit = {str(PurePosixPath(allowed)) for allowed in explicitly_allowed_files if allowed}
+    if kernel_rel in changed_files or not explicit.isdisjoint(changed_files):
+        return ""
+    companions = f" or its launcher/config ({', '.join(sorted(explicit))})" if explicit else ""
+    return f"patch does not modify target kernel source: {kernel_rel}{companions}"
+
+
 def prepare_kernel_patch(
     patch_path: str,
     kernel_src: str,
     source_repo: str,
     *,
     explicitly_allowed_files: tuple[str, ...] = (),
+    workspace_dir: str = "",
 ) -> KernelPatchPreparation:
+    """Rebase a GEAK patch onto ``source_repo`` and keep it only if it is a tracked source edit.
+
+    Paths in the patch are relative to ``workspace_dir`` (the directory GEAK copied;
+    the kernel's directory by default). The patch must change the target kernel or
+    one of ``explicitly_allowed_files`` (its launcher or config), and nothing outside
+    the kernel's directory except those files.
+    """
     patch_file = Path(patch_path).resolve()
     try:
         diff = patch_file.read_text(
@@ -571,13 +774,18 @@ def prepare_kernel_patch(
     kernel_dir = "" if kernel_parent == PurePosixPath(".") else str(kernel_parent)
     if kernel_rel.startswith("../"):
         return KernelPatchPreparation(reason=(f"kernel source {kernel_src} is outside source repo {source_repo}"))
+    workspace_rel = kernel_dir
+    if workspace_dir:
+        workspace_rel = os.path.relpath(os.path.abspath(workspace_dir), repo).replace(os.sep, "/")
+        if workspace_rel == ".." or workspace_rel.startswith("../"):
+            return KernelPatchPreparation(reason=f"GEAK workspace {workspace_dir} is outside source repo {source_repo}")
+        workspace_rel = "" if workspace_rel == "." else workspace_rel
 
-    rebased = _rebase_diff(diff, kernel_dir)
+    rebased = _rebase_diff(diff, workspace_rel)
     sections = _patch_sections(rebased)
     if not sections:
         return KernelPatchPreparation(reason="patch contains no file changes")
 
-    explicit = {str(PurePosixPath(path)) for path in explicitly_allowed_files if path}
     changed_files: list[str] = []
     filtered_artifacts: list[str] = []
     rejected_new_files: list[str] = []
@@ -632,34 +840,14 @@ def prepare_kernel_patch(
         if _is_new_file_section(section):
             rejected_new_files.append(normalized)
             continue
-        if any(part.startswith(".") for part in parts):
+        violation = kernel_patch_path_violation(
+            normalized, kernel_rel, explicitly_allowed_files, tracked=tracked.returncode == 0
+        )
+        if violation:
             return KernelPatchPreparation(
                 filtered_artifacts=tuple(filtered_artifacts),
                 rejected_new_files=tuple(rejected_new_files),
-                reason=f"hidden patch paths are not allowed: {normalized}",
-            )
-        in_kernel_dir = not kernel_dir or normalized == kernel_dir or normalized.startswith(f"{kernel_dir}/")
-        if not in_kernel_dir and normalized not in explicit:
-            return KernelPatchPreparation(
-                filtered_artifacts=tuple(filtered_artifacts),
-                rejected_new_files=tuple(rejected_new_files),
-                reason=(f"patch path is outside the authorized source scope: {normalized}"),
-            )
-        if tracked.returncode != 0:
-            return KernelPatchPreparation(
-                filtered_artifacts=tuple(filtered_artifacts),
-                rejected_new_files=tuple(rejected_new_files),
-                reason=f"patch path is not tracked at baseline: {normalized}",
-            )
-        if (
-            normalized != kernel_rel
-            and normalized not in explicit
-            and PurePosixPath(normalized).suffix not in _EDITABLE_SOURCE_SUFFIXES
-        ):
-            return KernelPatchPreparation(
-                filtered_artifacts=tuple(filtered_artifacts),
-                rejected_new_files=tuple(rejected_new_files),
-                reason=(f"patch path is not an editable source file: {normalized}"),
+                reason=violation,
             )
         changed_files.append(normalized)
         canonical_sections.append(section)
@@ -671,11 +859,9 @@ def prepare_kernel_patch(
             reason=("unknown new files are not allowed: " + ", ".join(rejected_new_files)),
         )
 
-    if kernel_rel not in changed_files:
-        return KernelPatchPreparation(
-            filtered_artifacts=tuple(filtered_artifacts),
-            reason=f"patch does not modify target kernel source: {kernel_rel}",
-        )
+    target_violation = kernel_patch_target_violation(changed_files, kernel_rel, explicitly_allowed_files)
+    if target_violation:
+        return KernelPatchPreparation(filtered_artifacts=tuple(filtered_artifacts), reason=target_violation)
 
     prepared_path = str(patch_file.with_suffix(".repo.diff"))
     Path(prepared_path).write_text(
@@ -692,7 +878,7 @@ def prepare_kernel_patch(
             filtered_artifacts=tuple(filtered_artifacts),
             reason=f"canonical patch does not apply: {patch_state}",
         )
-    requires_rebuild = any(PurePosixPath(path).suffix in _COMPILED_SOURCE_SUFFIXES for path in changed_files)
+    requires_rebuild = any(is_framework_build_input(path) for path in changed_files)
     unique_changed_files = tuple(dict.fromkeys(changed_files))
     unique_filtered_artifacts = tuple(dict.fromkeys(filtered_artifacts))
     reason = f"prepared tracked source patch ({patch_state})"
@@ -759,6 +945,27 @@ def rebuild_framework(framework_repo: str, timeout_s: float = 3600.0) -> tuple[b
     return True, "rebuilt framework extension"
 
 
+def kernel_build_env(source_repo: str = "", run_dir: str = "") -> dict[str, str]:
+    """Settings that make kernel benchmarks compile the candidate's own sources."""
+    env = {
+        # GEAK compares source variants in separate processes. FlyDSL's disk
+        # cache can reuse a binary when a builder-only source change does not
+        # alter the inner @kernel cache key, invalidating that comparison.
+        # Compile each isolated candidate from its actual source instead.
+        "FLYDSL_RUNTIME_ENABLE_CACHE": "0",
+    }
+    if source_repo:
+        source_root = Path(source_repo).resolve()
+        if (source_root / "aiter").is_dir():
+            # Check source changes with Ninja before loading a cached module.
+            env["AITER_REBUILD"] = "2"
+            if run_dir:
+                env["AITER_JIT_DIR"] = str(Path(run_dir).resolve() / "build" / "aiter")
+            if (source_root / "csrc").is_dir():
+                env["AITER_ROOT_DIR"] = str(source_root)
+    return env
+
+
 def _build_kernel_workflow_sdk_env(
     *,
     gpu_id: int,
@@ -773,25 +980,12 @@ def _build_kernel_workflow_sdk_env(
         "ROCR_VISIBLE_DEVICES": str(gpu_id),
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         "GEAK_ROOT": geak_root,
-        # GEAK compares source variants in separate processes. FlyDSL's disk
-        # cache can reuse a binary when a builder-only source change does not
-        # alter the inner @kernel cache key, invalidating that comparison.
-        # Compile each isolated candidate from its actual source instead.
-        "FLYDSL_RUNTIME_ENABLE_CACHE": "0",
+        **kernel_build_env(source_repo, run_dir),
     }
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         env["IS_SANDBOX"] = "1"
-    if source_repo:
-        source_root = Path(source_repo).resolve()
-        if (source_root / "aiter").is_dir():
-            # Check source changes with Ninja before loading a cached module.
-            env["AITER_REBUILD"] = "2"
-            if run_dir:
-                env["AITER_JIT_DIR"] = str(Path(run_dir).resolve() / "build" / "aiter")
-            if (source_root / "csrc").is_dir():
-                env["AITER_ROOT_DIR"] = str(source_root)
-        if kernel_path and run_dir:
-            env.update(source_only_git_env(source_repo, kernel_path, run_dir))
+    if source_repo and kernel_path and run_dir:
+        env.update(source_only_git_env(source_repo, kernel_path, run_dir))
     return config.build_subprocess_env(env)
 
 
@@ -804,8 +998,9 @@ def run_kernel_workflow(
     workload_contract: WorkloadContract | None = None,
     source_repo: str = "",
     budget: int = 3,
-    model: str = "claude-opus-4-8",
+    model: str = "claude-opus-5-5",
     hard_timeout_s: float = 5400.0,
+    usage: Invocation | None = None,
 ) -> dict[str, Any]:
     """Optimize a single kernel with GEAK kernel_workflow.
 
@@ -855,6 +1050,9 @@ def run_kernel_workflow(
     # a patch full of quant_perf/*.py). A tmp dir has no parent .git, so the
     # workspace is always isolated.
     eval_dir = _create_kernel_workflow_eval_dir(run_dir)
+
+    if usage:
+        usage.bind_source(eval_dir=eval_dir)
 
     wf_args: dict[str, Any] = {
         "kernel_path": kernel_path,
@@ -931,6 +1129,8 @@ def run_kernel_workflow(
                     # SDK versions expose different message unions; dispatch by runtime type.
                     msg: Any
                     async for msg in client.receive_messages():
+                        if usage:
+                            usage.observe_message(msg)
                         for b in getattr(msg, "content", []) or []:
                             t = getattr(b, "text", None)
                             if t:
@@ -939,6 +1139,8 @@ def run_kernel_workflow(
                         name = type(msg).__name__
                         if name == "TaskStartedMessage":
                             pending.add(msg.task_id)
+                            if usage:
+                                usage.bind_source(task_id=msg.task_id)
                             background_started = True
                         elif name in {"TaskNotificationMessage", "TaskUpdatedMessage"}:
                             status = msg.status if name == "TaskNotificationMessage" else msg.patch.get("status")
@@ -979,22 +1181,40 @@ def run_kernel_workflow(
                         await anyio.sleep(1)
 
     try:
-        anyio.run(_drive)
+        with usage.track_native() if usage else nullcontext():
+            anyio.run(_drive)
     except TimeoutError:
         execution_status = "timed_out"
     except Exception as exc:  # noqa: BLE001
         execution_status = "error"
         error = f"{type(exc).__name__}: {exc}"
 
-    # Completed but the marker landed after the last message; or ended/timed out
-    # without completing -> salvage the best result available (final if present,
-    # else the best committed/candidate patch so far).
-    if not emitted:
-        emitted.update(_scan_final(eval_dir) or _scan_emit(eval_dir) or {})
-
-    if execution_status == "incomplete" and emitted.get("final"):
-        execution_status = "completed"
+    finally:
+        # Resolve the execution outcome before recording its accounting receipt.
+        if not emitted:
+            emitted.update(_scan_final(eval_dir) or _scan_emit(eval_dir) or {})
+        if execution_status == "incomplete" and emitted.get("final"):
+            execution_status = "completed"
+        if usage:
+            usage.finish_native(execution_status)
     patch = emitted.get("best_patch", "")
+    if (
+        execution_status in {"timed_out", "incomplete"}
+        and emitted.get("micro_speedup_source") == "unverified_patch"
+        and _is_committed_round_winner(eval_dir, patch)
+    ):
+        verified = Path(eval_dir) / "salvaged_patch.diff"
+        shutil.copyfile(patch, verified)
+        env = _build_kernel_workflow_sdk_env(
+            gpu_id=gpu_id, geak_root=geak_root, source_repo=source_repo, kernel_path=kernel_path, run_dir=run_dir
+        )
+        if _round_winner_passes_correctness(eval_dir, str(verified), env):
+            patch = str(verified)
+            emitted.update(
+                best_patch=patch,
+                patch_sha256=hashlib.sha256(verified.read_bytes()).hexdigest(),
+                micro_speedup_source="round_winner_salvage",
+            )
     status = {
         "completed": "success",
         "timed_out": "timeout_salvage" if patch else "timeout_no_patch",
@@ -1010,6 +1230,7 @@ def run_kernel_workflow(
         "timed_out": execution_status == "timed_out",
         "error": error,
         "eval_dir": eval_dir,
+        "usage_persisted": usage.persisted if usage else True,
         "round_evaluation": emitted.get("round_evaluation", {"correctness": {"success": None}}),
         "approach_summary": f"kernel_workflow {execution_status} ({time.monotonic() - t0:.0f}s)",
     }
@@ -1023,6 +1244,7 @@ def run_kernel_workflow(
         report.update(
             verified_speedup=None,
             best_patch="",
+            rejected_patch=patch,
             watchdog_status="workload_contract_violation" if contract_violation else "workload_unaligned",
             micro_speedup_source="invalid_workload",
             approach_summary=contract_violation or workload_reason,

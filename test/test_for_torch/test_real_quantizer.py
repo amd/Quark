@@ -2,17 +2,23 @@
 # Copyright (C) 2023, Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
 #
+import copy
 from tempfile import TemporaryDirectory
 
+import pytest
 import torch
+import torch.nn as nn
+from torch.utils.data import DataLoader
 from transformers import AutoConfig, AutoModelForCausalLM
 
 import quark
 from quark.common.utils.testing_utils import skip_if_no_gpu, torch_device
 from quark.torch import ModelQuantizer, export_safetensors, import_model_from_safetensors
+from quark.torch.export.nn.modules.qparamslinear import QParamsLinear
 from quark.torch.export.nn.modules.realquantizer import (
     DynamicScaledQuantizer,
     SequentialRealQuantizer,
+    StaticNonScaledRealQuantizer,
     StaticScaledRealQuantizer,
     get_real_quantizer,
 )
@@ -21,6 +27,8 @@ from quark.torch.quantization.config.config import (
     FP8E4M3PerTensorSpec,
     Int4PerTensorSpec,
     Int8PerChannelSpec,
+    MX6Spec,
+    MX9Spec,
     OCP_MXFP4Spec,
     QConfig,
     QLayerConfig,
@@ -28,10 +36,12 @@ from quark.torch.quantization.config.config import (
     ScaleQuantSpec,
 )
 from quark.torch.quantization.config.type import Dtype, QSchemeType, RoundType, ScaleType
+from quark.torch.quantization.nn.modules.quantize_conv import QuantConv2d
+from quark.torch.quantization.nn.modules.quantize_linear import QuantLinear
 from quark.torch.quantization.observer.observer import PerChannelMinMaxObserver, PerTensorMinMaxObserver
 from quark.torch.quantization.post_calibration import realign_single_sequential_quantizer
 from quark.torch.quantization.tensor_quantize import SequentialQuantize
-from quark.torch.utils import getattr_recursive
+from quark.torch.utils import create_pack_method, getattr_recursive
 
 
 @skip_if_no_gpu
@@ -247,6 +257,204 @@ def test_e8m0_scale_pack_unpack():
     assert torch.equal(scale, scale_float)
 
 
+@pytest.mark.parametrize(
+    "spec_cls,dtype,expected_shape",
+    [
+        pytest.param(MX6Spec, Dtype.mx6, (2, 12), id="mx6"),
+        pytest.param(MX9Spec, Dtype.mx9, (2, 18), id="mx9"),
+    ],
+)
+def test_static_non_scaled_real_quantizer_accepts_mx6_mx9_without_element_dtype(spec_cls, dtype, expected_shape):
+    qspec = spec_cls(ch_axis=-1, block_size=16).to_quantization_spec()
+    quantizer = StaticNonScaledRealQuantizer(
+        qspec=qspec,
+        quantizer=None,
+        reorder=False,
+        real_quantized=True,
+        float_dtype=torch.float32,
+        device=torch.device("cpu"),
+    )
+    param = torch.arange(32, dtype=torch.float32).reshape(2, 16)
+
+    exported = quantizer.to_real_quantize_params(param)
+    direct_real_quantized = quark.torch.kernel.non_scaled_real_quantize(  # type: ignore[attr-defined]
+        param, dtype.value, "", -1, 16
+    )
+    direct = create_pack_method(qscheme=None, dtype=dtype.value).pack(direct_real_quantized, reorder=False)
+
+    assert exported.dtype == torch.uint8
+    assert exported.shape == expected_shape
+    assert torch.equal(exported, direct)
+
+
+@pytest.mark.parametrize(
+    "spec_cls,dtype",
+    [
+        pytest.param(MX6Spec, Dtype.mx6, id="mx6"),
+        pytest.param(MX9Spec, Dtype.mx9, id="mx9"),
+    ],
+)
+def test_static_non_scaled_real_quantizer_forward_dequantizes_mx6_mx9_packed_weight(spec_cls, dtype):
+    qspec = spec_cls(ch_axis=-1, block_size=16).to_quantization_spec()
+    quantizer = StaticNonScaledRealQuantizer(
+        qspec=qspec,
+        quantizer=None,
+        reorder=False,
+        real_quantized=True,
+        float_dtype=torch.float32,
+        device=torch.device("cpu"),
+    )
+    param = torch.linspace(-3.0, 3.0, steps=32, dtype=torch.float32).reshape(2, 16)
+
+    packed = quantizer.to_real_quantize_params(param)
+    dequantized = quantizer(packed)
+    expected = quark.torch.kernel.non_scaled_fake_quantize(  # type: ignore[attr-defined]
+        param, dtype.value, "", -1, 16
+    )
+
+    assert dequantized.shape == param.shape
+    torch.testing.assert_close(dequantized, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "spec_cls,expected_shape",
+    [
+        pytest.param(MX6Spec, (16, 12), id="mx6"),
+        pytest.param(MX9Spec, (16, 18), id="mx9"),
+    ],
+)
+def test_qparamslinear_export_builder_reaches_mx6_mx9_real_quantize(spec_cls, expected_shape):
+    class SmallModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.fc = nn.Linear(16, 16, bias=False)
+
+        def forward(self, x):
+            return self.fc(x)
+
+    qspec = spec_cls(ch_axis=-1, block_size=16).to_quantization_spec()
+    quant_config = QConfig(global_quant_config=QLayerConfig(weight=qspec))
+    model = SmallModel().eval()
+    calib_dataloader = DataLoader(torch.randn(2, 16), batch_size=1)
+
+    quantizer = ModelQuantizer(quant_config)
+    quant_model = quantizer.quantize_model(model, calib_dataloader)
+
+    with torch.no_grad():
+        for batch in calib_dataloader:
+            quant_model(batch)
+
+    qparams_linear = QParamsLinear(quant_model.fc, custom_mode="quark", pack_method="reorder")
+    input_tensor = torch.randn(2, 16)
+
+    assert qparams_linear.weight.dtype == torch.uint8
+    assert tuple(qparams_linear.weight.shape) == expected_shape
+    with torch.no_grad():
+        torch.testing.assert_close(qparams_linear(input_tensor), quant_model.fc(input_tensor), rtol=1e-6, atol=1e-6)
+
+
+def _build_resnet18_for_mx_smoke(num_classes: int = 16) -> nn.Module:
+    torchvision_models = pytest.importorskip("torchvision.models")
+    return torchvision_models.resnet18(weights=None, num_classes=num_classes)
+
+
+@pytest.mark.parametrize(
+    "spec_cls,bytes_per_block",
+    [
+        pytest.param(MX6Spec, 12, id="mx6"),
+        pytest.param(MX9Spec, 18, id="mx9"),
+    ],
+)
+def test_resnet18_mx6_mx9_quantization_packing_smoke(spec_cls, bytes_per_block):
+    model = _build_resnet18_for_mx_smoke().eval()
+    input_tensor = torch.randn(2, 3, 64, 64)
+    qspec = spec_cls(ch_axis=-1, block_size=16).to_quantization_spec()
+    quant_config = QConfig(
+        global_quant_config=QLayerConfig(),
+        layer_quant_config={"fc": QLayerConfig(weight=qspec)},
+        exclude=["conv1", "layer*"],
+    )
+
+    quantizer = ModelQuantizer(quant_config)
+    quant_model = quantizer.quantize_model(model, DataLoader(input_tensor, batch_size=1))
+
+    with torch.no_grad():
+        output = quant_model(input_tensor[:1])
+
+    qparams_linear = QParamsLinear(quant_model.fc, custom_mode="quark", pack_method="reorder")
+    quant_model.fc = qparams_linear
+    with torch.no_grad():
+        packed_output = quant_model(input_tensor[:1])
+
+    assert torch.isfinite(output).all()
+    assert torch.isfinite(packed_output).all()
+    assert qparams_linear.weight.dtype == torch.uint8
+    assert tuple(qparams_linear.weight.shape) == (
+        quant_model.fc.out_features,
+        quant_model.fc.in_features // 16 * bytes_per_block,
+    )
+
+
+def _fold_conv_bn_for_eval(conv: nn.Conv2d, bn: nn.BatchNorm2d) -> None:
+    weight = conv.weight.detach()
+    bias = torch.zeros(weight.shape[0], dtype=weight.dtype, device=weight.device)
+    if conv.bias is not None:
+        bias = conv.bias.detach()
+
+    bn_scale = bn.weight.detach() * torch.rsqrt(bn.running_var.detach() + bn.eps)
+    conv.weight.data.copy_(weight * bn_scale.reshape(-1, 1, 1, 1))
+    conv.bias = nn.Parameter(bn.bias.detach() + (bias - bn.running_mean.detach()) * bn_scale)
+
+
+def _fold_resnet18_conv_bn_for_eval(model: nn.Module) -> None:
+    _fold_conv_bn_for_eval(model.conv1, model.bn1)
+    model.bn1 = nn.Identity()
+    for layer_name in ["layer1", "layer2", "layer3", "layer4"]:
+        for block in getattr(model, layer_name):
+            _fold_conv_bn_for_eval(block.conv1, block.bn1)
+            block.bn1 = nn.Identity()
+            _fold_conv_bn_for_eval(block.conv2, block.bn2)
+            block.bn2 = nn.Identity()
+            if block.downsample is not None:
+                _fold_conv_bn_for_eval(block.downsample[0], block.downsample[1])
+                block.downsample[1] = nn.Identity()
+
+
+def _build_resnet18_mx_full_weight_model(base_model: nn.Module, spec_cls) -> nn.Module:
+    model = copy.deepcopy(base_model).eval()
+    _fold_resnet18_conv_bn_for_eval(model)
+    # For Conv2d weights [out_channels, in_channels, kH, kW], block over the
+    # input-channel axis. ch_axis=0 would group unrelated output filters.
+    conv_qspec = spec_cls(ch_axis=1, block_size=16).to_quantization_spec()
+    linear_qspec = spec_cls(ch_axis=-1, block_size=16).to_quantization_spec()
+    quant_config = QConfig(
+        global_quant_config=QLayerConfig(),
+        layer_type_quant_config={
+            nn.Conv2d: QLayerConfig(weight=conv_qspec),
+            nn.Linear: QLayerConfig(weight=linear_qspec),
+        },
+    )
+    calib_dataloader = DataLoader(torch.zeros(1, 3, 224, 224), batch_size=1)
+    quant_model = ModelQuantizer(quant_config).quantize_model(model, calib_dataloader)
+    with torch.no_grad():
+        quant_model(torch.zeros(1, 3, 224, 224))
+    assert sum(isinstance(module, QuantConv2d) for module in quant_model.modules()) == 20
+    assert sum(isinstance(module, QuantLinear) for module in quant_model.modules()) == 1
+    return quant_model.eval()
+
+
+@pytest.mark.parametrize("spec_cls", [pytest.param(MX6Spec, id="mx6"), pytest.param(MX9Spec, id="mx9")])
+def test_resnet18_mx6_mx9_full_weight_quantization_smoke(spec_cls):
+    model = _build_resnet18_for_mx_smoke().eval()
+    quant_model = _build_resnet18_mx_full_weight_model(model, spec_cls)
+
+    with torch.no_grad():
+        output = quant_model(torch.randn(1, 3, 64, 64))
+
+    assert output.shape == (1, 16)
+    assert torch.isfinite(output).all()
+
+
 def test_freeze_export_reload():
     transformers_config = AutoConfig.from_pretrained("HuggingFaceTB/SmolLM-135M")
 
@@ -259,6 +467,8 @@ def test_freeze_export_reload():
             symmetric=True, scale_type="float", round_method="half_even", ch_axis=0, is_dynamic=False
         ).to_quantization_spec(),
         OCP_MXFP4Spec(ch_axis=-1, is_dynamic=False, scale_calculation_mode="even").to_quantization_spec(),
+        MX6Spec(ch_axis=-1, block_size=16, scale_calculation_mode="even").to_quantization_spec(),
+        MX9Spec(ch_axis=-1, block_size=16, scale_calculation_mode="even").to_quantization_spec(),
     ]
 
     for weight_spec in weight_specs:

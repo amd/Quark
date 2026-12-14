@@ -35,7 +35,8 @@ from torch.utils.data import DataLoader
 
 from quark.experimental.speculative_decoding.config import DataConfig, TrainConfig
 from quark.experimental.speculative_decoding.data.datasets import ConversationDataset, collate
-from quark.experimental.speculative_decoding.eagle.losses import ttt_loss
+from quark.experimental.speculative_decoding.eagle.losses import ttt_forward_kl_loss, ttt_loss
+from quark.experimental.speculative_decoding.eagle.modeling_eagle3 import TTTKVCache
 from quark.experimental.speculative_decoding.extraction import get_extractor
 from quark.experimental.speculative_decoding.training.schedule import build_scheduler
 from quark.experimental.speculative_decoding.utils.checkpointing import find_latest_checkpoint, save_checkpoint
@@ -55,8 +56,9 @@ def _shift_tokens(input_ids: torch.Tensor, by: int) -> tuple[torch.Tensor, torch
         return input_ids, torch.ones_like(input_ids, dtype=torch.bool)
     shifted = torch.zeros_like(input_ids)
     valid = torch.zeros_like(input_ids, dtype=torch.bool)
-    shifted[:, : t - by] = input_ids[:, by:]
-    valid[:, : t - by] = True
+    keep = max(t - by, 0)
+    shifted[:, :keep] = input_ids[:, by:]
+    valid[:, :keep] = True
     return shifted, valid
 
 
@@ -76,30 +78,72 @@ def _ttt_forward(
     loss_mask: torch.Tensor,
     ttt_length: int,
     position_decay: float,
+    kv_cache: bool = True,
+    target_logits: torch.Tensor | None = None,
+    attention_mask: torch.Tensor | None = None,
+    serving_alignment: bool = True,
 ) -> dict[str, torch.Tensor]:
-    """Run the TTT unroll and compute the weighted loss."""
+    """Run the TTT unroll and compute the weighted loss.
+
+    With ``serving_alignment=False`` the draft at slot ``j`` reads ``x[j+k]`` and predicts ``x[j+k+1]`` at depth ``k``,
+    with the loss mask unshifted (the original EAGLE-3 pairing of this trainer); ``target_logits`` and
+    ``attention_mask`` are then not used. The rest of this docstring describes ``serving_alignment=True``.
+
+    Alignment, as in EAGLE-3/4 serving and TorchSpec: the draft at slot ``j`` reads the target's
+    features of position ``j`` together with the embedding of the token that follows it, ``x[j+1]``
+    (the token the target just sampled), and predicts ``x[j+2]``. Depth ``k`` advances all of that by
+    ``k``: it reads ``x[j+1+k]`` and predicts ``x[j+2+k]``. Depth ``k`` is supervised where
+    ``loss_mask[j+k]`` is set (TorchSpec shifts the mask left once per depth).
+
+    With ``target_logits`` ``[B, T, V]`` the loss is the soft-target forward KL against the target's
+    next-token distribution (the target's logits at position ``p`` are its prediction for ``x[p+1]``);
+    otherwise it is cross-entropy on the tokens of ``input_ids``. ``attention_mask`` ``[B, T]`` (1 = real
+    token) keeps slots whose target lies in right padding out of the loss.
+
+    With ``kv_cache`` (the official EAGLE-3/4 scheme) depth ``k`` attends to the step-0 keys plus its own
+    earlier-depth keys at the same position; without it each depth is an independent causal pass.
+    """
+    if target_logits is not None and not serving_alignment:
+        raise ValueError("soft-target training needs serving_alignment=True")
     b, t = input_ids.shape
     device = input_ids.device
     base_positions = torch.arange(t, device=device).unsqueeze(0).expand(b, -1)
+    real = torch.ones_like(input_ids) if attention_mask is None else attention_mask.to(input_ids.dtype)
+    compressed = draft.config.draft_vocab_size != draft.config.vocab_size
 
     feature = draft.combine_hidden_states(aux_hidden)  # step-0 feature from the target
     step_logits = []
     step_targets = []
+    step_target_logits = []
+    step_masks = []
+    cache = TTTKVCache() if kv_cache else None
 
     for k in range(ttt_length):
-        cur_tokens = input_ids if k == 0 else _shift_tokens(input_ids, by=k)[0]
-        # At step k, slot j holds input_ids[j+k], whose true sequence position is j+k, so
-        # RoPE positions must shift by k to match serving (the draft advances one position
-        # per speculative step). Reusing arange(t) for every k mis-places the rotary
-        # embedding for k>0 and can quietly cap acceptance length.
+        ahead = 1 if serving_alignment else 0
+        cur_tokens = _shift_tokens(input_ids, by=k + ahead)[0]
+        # At step k, slot j holds the token ``k`` positions further along, next to the features of position
+        # j + k (k > 0: the draft's own state), so RoPE positions shift by k to match serving, where the draft
+        # advances one position per speculative step. Reusing arange(t) for every k would mis-place the rotary
+        # embedding.
         position_ids = base_positions + k
-        logits, hidden = draft.step(cur_tokens, feature, position_ids)
+        logits, hidden = draft.step(cur_tokens, feature, position_ids, cache)
         feature = hidden  # feed the draft's output as next feature
 
-        # target at step k = the token (k+1) ahead of the base position.
-        tgt, valid = _shift_tokens(input_ids, by=k + 1)
+        slot_mask = _shift_tokens(loss_mask, by=k)[0] if serving_alignment else loss_mask
+        if target_logits is not None:
+            n = max(t - k - 2, 0)  # slots whose target position j+k+1 exists
+            step_logits.append(logits[:, :n])
+            # The target's logits at position j+k+1 predict x[j+k+2], the token draft slot j aims at.
+            step_target_logits.append(target_logits[:, k + 1 : k + 1 + n])
+            # The target's distribution exists wherever its hidden state does, even if x[j+k+2] is padding.
+            step_masks.append((slot_mask * _shift_tokens(real, by=k + 1)[0])[:, :n])
+            continue
+
+        tgt, valid = _shift_tokens(input_ids, by=k + 1 + ahead)
+        if serving_alignment:
+            valid = valid & _shift_tokens(real, by=k + 2)[0].bool()
         tgt = tgt.clone()
-        if draft.config.draft_vocab_size != draft.config.vocab_size:
+        if compressed:
             # Map target ids into the compressed draft vocab. ``t2d_index`` is -1
             # for tokens outside it, and -1 is not cross_entropy's ignore_index,
             # so those positions must be folded into the ignore mask here rather
@@ -109,8 +153,21 @@ def _ttt_forward(
         tgt[~valid] = -100
         step_logits.append(logits)
         step_targets.append(tgt)
+        step_masks.append(slot_mask)
 
-    return ttt_loss(step_logits, step_targets, loss_mask.float(), position_decay=position_decay)
+    if target_logits is not None:
+        draft_to_target = (
+            torch.arange(draft.config.draft_vocab_size, device=device) + draft.d2t.to(device) if compressed else None
+        )
+        return ttt_forward_kl_loss(
+            step_logits,
+            step_target_logits,
+            [m.float() for m in step_masks],
+            position_decay=position_decay,
+            draft_to_target_ids=draft_to_target,
+            target_to_draft_mask=draft.t2d.to(device) if compressed else None,
+        )
+    return ttt_loss(step_logits, step_targets, [m.float() for m in step_masks], position_decay=position_decay)
 
 
 @torch.no_grad()
@@ -122,6 +179,8 @@ def _evaluate(
     position_decay: float,
     device: torch.device,
     max_batches: int = 50,
+    kv_cache: bool = True,
+    serving_alignment: bool = True,
 ) -> dict[str, float]:
     draft.eval()
     tot_loss, tot_acc_len, n = 0.0, 0.0, 0
@@ -131,8 +190,23 @@ def _evaluate(
         input_ids = batch["input_ids"].to(device)
         attn = batch["attention_mask"].to(device)
         loss_mask = batch["loss_mask"].to(device)
-        aux = extractor(input_ids, attn)["aux_hidden"].to(device)
-        out = _ttt_forward(draft, input_ids, aux, loss_mask, ttt_length, position_decay)
+        extracted = extractor(input_ids, attn)
+        aux = extracted["aux_hidden"].to(device)
+        target_logits = extracted.get("target_logits")
+        if target_logits is not None:
+            target_logits = target_logits.to(device)
+        out = _ttt_forward(
+            draft,
+            input_ids,
+            aux,
+            loss_mask,
+            ttt_length,
+            position_decay,
+            kv_cache,
+            target_logits,
+            attn,
+            serving_alignment,
+        )
         tot_loss += float(out["loss"])
         tot_acc_len += float(out["sim_acc_len"])
         n += 1
@@ -158,6 +232,17 @@ def train(
             f"training.num_gpus_per_node=1, or use the TorchSpec trainer in "
             f"examples/experimental/speculative_decoding for a multi-GPU run."
         )
+
+    if train_cfg.loss_type not in ("cross_entropy", "forward_kl"):
+        raise ValueError(f"unknown loss_type {train_cfg.loss_type!r} (use cross_entropy|forward_kl)")
+    if train_cfg.loss_type == "forward_kl" and train_cfg.extraction != "online":
+        raise ValueError(
+            "loss_type='forward_kl' scores the draft against the target's logits, which only the "
+            f"online extraction regime provides (got extraction={train_cfg.extraction!r})."
+        )
+
+    if train_cfg.loss_type == "forward_kl" and not spec_model.ttt_serving_alignment:
+        raise ValueError("loss_type='forward_kl' needs eagle.ttt_serving_alignment: true")
 
     torch.manual_seed(train_cfg.seed)
     os.makedirs(train_cfg.output_dir, exist_ok=True)
@@ -283,7 +368,16 @@ def train(
             # Serve-eval is best-effort, so an unusable result has to fall through to
             # the proxy here. An ``elif`` would make that documented fallback
             # unreachable and silently leave every step unscored.
-            ev = _evaluate(draft, extractor, eval_loader, spec_model.ttt_length, train_cfg.position_decay, device)
+            ev = _evaluate(
+                draft,
+                extractor,
+                eval_loader,
+                spec_model.ttt_length,
+                train_cfg.position_decay,
+                device,
+                kv_cache=spec_model.ttt_kv_cache,
+                serving_alignment=spec_model.ttt_serving_alignment,
+            )
             # Higher-is-better: use sim_acc_len as the proxy, negative loss otherwise.
             metric_val = ev["sim_acc_len"] if metric_name != "eval_loss" else -ev["eval_loss"]
             source = "proxy"
@@ -305,9 +399,24 @@ def train(
             input_ids = batch["input_ids"].to(device)
             attn = batch["attention_mask"].to(device)
             loss_mask = batch["loss_mask"].to(device)
-            aux = extractor(input_ids, attn)["aux_hidden"].to(device)
+            extracted = extractor(input_ids, attn)
+            aux = extracted["aux_hidden"].to(device)
+            target_logits = extracted.get("target_logits")
+            if target_logits is not None:
+                target_logits = target_logits.to(device)
 
-            out = _ttt_forward(draft, input_ids, aux, loss_mask, spec_model.ttt_length, train_cfg.position_decay)
+            out = _ttt_forward(
+                draft,
+                input_ids,
+                aux,
+                loss_mask,
+                spec_model.ttt_length,
+                train_cfg.position_decay,
+                spec_model.ttt_kv_cache,
+                target_logits,
+                attn,
+                spec_model.ttt_serving_alignment,
+            )
             loss = out["loss"] / train_cfg.grad_accum
             loss.backward()
             running_loss += float(out["loss"])

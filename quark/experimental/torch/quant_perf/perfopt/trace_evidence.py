@@ -320,6 +320,8 @@ def enrich_bottlenecks_with_kernel_evidence(
         ):
             if metadata.get(key) not in (None, "", [], {}):
                 bottleneck[key] = metadata[key]
+        if metadata["shape_cases"]:
+            bottleneck["shape_source"] = source
         bottleneck["gemm_shape"] = metadata["gemm_shape"]
         bottleneck["gemm_shapes"] = metadata["gemm_shapes"]
         bottleneck["gemm_shape_evidence"] = _gemm_shape_evidence(

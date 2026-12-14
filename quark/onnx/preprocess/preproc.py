@@ -8,13 +8,10 @@ from pathlib import Path
 from typing import Any
 
 import onnx
-from onnxruntime.quantization.calibrate import CalibrationDataReader, CalibrationMethod
+from onnxruntime.quantization.calibrate import CalibrationMethod
 from onnxruntime.quantization.quant_utils import QuantType
 
-from quark.common.profiler import ProfileStep, profile_scope
 from quark.common.utils.log import ScreenLogger, log_errors
-from quark.onnx.algorithm import apply_pre_quant_algorithms, stem_equalize_transforms
-from quark.onnx.calibration import CachedDataReader
 from quark.onnx.optimizations import optimize_model, optimize_model_using_onnxrt, optimize_model_using_onnxslim
 from quark.onnx.quantization.quant_utils import (
     ExtendedQuantType,
@@ -183,78 +180,6 @@ def apply_pre_optimization_before_algo(
 
 
 @log_errors
-def apply_pre_quantization_algorithms(
-    float_model: onnx.ModelProto,
-    data_reader: CachedDataReader,
-    nodes_to_quantize: list[str] = [],
-    nodes_to_exclude: list[str] = [],
-    op_types_to_quantize: list[str] | None = None,
-    use_external_data_format: bool = False,
-    include_cle: bool = False,
-    include_sq: bool = False,
-    include_rotation: bool = False,
-    extra_options: dict[str, Any] = {},
-) -> onnx.ModelProto:
-    """
-    This is an interface function used for applying pre-quant algorithms on the float model.
-
-    :param onnx.ModelProto float_model: The float model.
-    :param CachedDataReader data_reader: Data reader for the algorithm.
-    :param list[str] nodes_to_quantize: List of nodes names to quantize. When this list is not None only the nodes in this list.
-    :param list[str] nodes_to_exclude: List of nodes names to exclude. The nodes in this list will be excluded from quantization when it is not None.
-    :param Optional[List[str]] op_types_to_quantize: Specify the types of operators to quantize. It quantizes all supported operators by default.
-    :param bool use_external_data_format: Option used for large size (>2GB) model.
-    :param bool include_cle: Option for enabling algorithm CLE.
-    :param bool include_sq: Option for enabling algorithm SmoothQuant.
-    :param bool include_rotation: Option for enabling algorithm QuaRot.
-    :param Dict[str, Any] extra_options: Options for the algorithm.
-
-    :return: The transformed quantized model.
-    """
-
-    if include_cle:
-        # Stem equalization handles the stem conv (BN fan-out downstream) that
-        # Conv->Conv CLE structurally skips; no-op when no stem/BN pattern is found.
-        float_model = stem_equalize_transforms(
-            float_model,
-            op_types_to_quantize if op_types_to_quantize is not None else [],
-            nodes_to_quantize,
-            nodes_to_exclude,
-        )
-
-        float_model = apply_pre_quant_algorithms(
-            float_model,
-            op_types_to_quantize=op_types_to_quantize,
-            nodes_to_quantize=nodes_to_quantize,
-            nodes_to_exclude=nodes_to_exclude,
-            extra_options=extra_options,
-            algorithm="CLE",
-        )
-
-    if include_sq:
-        float_model = apply_pre_quant_algorithms(
-            float_model,
-            data_reader=data_reader,
-            use_external_data_format=use_external_data_format,
-            extra_options=extra_options,
-            algorithm="SmoothQuant",
-        )
-        data_reader.reset_iter()
-
-    if include_rotation:
-        float_model = apply_pre_quant_algorithms(
-            float_model,
-            data_reader=data_reader,
-            use_external_data_format=use_external_data_format,
-            extra_options=extra_options,
-            algorithm="QuaRot",
-        )
-        data_reader.reset_iter()
-
-    return float_model
-
-
-@log_errors
 def apply_pre_optimization_after_algo(
     float_model: onnx.ModelProto,
     nodes_to_quantize: list[str] = [],
@@ -279,12 +204,16 @@ def apply_pre_optimization_after_algo(
     convert_bn_to_conv = extra_options.get("ConvertBNToConv", False)
     convert_reduce_mean_to_global_avg_pool = extra_options.get("ConvertReduceMeanToGlobalAvgPool", False)
     split_large_kernel_pool = extra_options.get("SplitLargeKernelPool", False)
+    # VINT8 turns this on so a scalar attention Div is absorbed into the projection.
+    # Other presets leave it off.
+    fold_div_into_matmul = extra_options.get("FoldDivIntoMatMul", False)
 
     if (
         convert_bn_to_conv
         or convert_reduce_mean_to_global_avg_pool
         or split_large_kernel_pool
         or convert_split_to_slice
+        or fold_div_into_matmul
     ):
         logger.info("Optimizing the model for a better hardware compatibility.")
 
@@ -305,95 +234,7 @@ def apply_pre_optimization_after_algo(
             convert_clip_to_relu=False,
             fold_batch_norm_after_concat=False,
             dedicate_dq_node=False,
-        )
-
-    return float_model
-
-
-@log_errors
-@profile_scope(ProfileStep.PRE_PROCESS)
-def apply_pre_process(
-    float_model: onnx.ModelProto,
-    model_path: Path,
-    data_reader: CalibrationDataReader,
-    calibrate_method: CalibrationMethod = CalibrationMethod.MinMax,
-    activation_type: QuantType = QuantType.QInt8,
-    weight_type: QuantType = QuantType.QInt8,
-    nodes_to_quantize: list[str] = [],
-    nodes_to_exclude: list[str] = [],
-    op_types_to_quantize: list[str] | None = None,
-    skip_pre_process_graph_optimization: bool = False,
-    use_external_data_format: bool = False,
-    convert_fp16_to_fp32: bool = False,
-    convert_nchw_to_nhwc: bool = False,
-    optimize_model_flag: bool = False,
-    include_cle: bool = False,
-    include_sq: bool = False,
-    include_rotation: bool = False,
-    extra_options: dict[str, Any] = {},
-) -> onnx.ModelProto:
-    """
-    This is an interface function used for applying pre-process on the float model.
-
-    :param onnx.ModelProto float_model: The float model to be optimized.
-    :param Path model_path: The path of storing the float model.
-    :param CalibrationDataReader data_reader: Data reader for the algorithm.
-    :param CalibrationMethod calibrate_method: Calibration method, the default is CalibrationMethod.MinMax.
-    :param QuantType activation_type: The quantization type for activation tensors.
-    :param QuantType weight_type: The quantization type for weight tensors.
-    :param list[str] nodes_to_quantize: List of nodes names to quantize. When this list is not None only the nodes in this list.
-    :param list[str] nodes_to_exclude: List of nodes names to exclude. The nodes in this list will be excluded from quantization when it is not None.
-    :param Optional[List[str]] op_types_to_quantize: Specify the types of operators to quantize. It quantizes all supported operators by default.
-    :param bool skip_pre_process_graph_optimization: Whether to skip all graph optimizations in pre_process func.
-    :param bool use_external_data_format: Option used for large size (>2GB) model.
-    :param bool convert_fp16_to_fp32: Convert the fp16 model to a fp32 one. Default is False.
-    :param bool convert_nchw_to_nhwc: Convert the dimension order of inputs from 'nchw' to 'nhwc', which has better performance on NPU. Default is False.
-    :param bool optimize_model_flag: Optimize the model using onnxruntime's graph optimization. Default is False.
-    :param bool include_cle: Option for enabling algorithm CLE.
-    :param bool include_sq: Option for enabling algorithm SmoothQuant.
-    :param bool include_rotation: Option for enabling algorithm QuaRot.
-    :param Dict[str, Any] extra_options: Options for the pre-process.
-
-    :return: The optimized model.
-    """
-
-    if not skip_pre_process_graph_optimization:
-        float_model = apply_pre_optimization_before_algo(
-            float_model,
-            model_path,
-            calibrate_method,
-            activation_type,
-            weight_type,
-            nodes_to_quantize,
-            nodes_to_exclude,
-            op_types_to_quantize,
-            use_external_data_format,
-            convert_fp16_to_fp32,
-            convert_nchw_to_nhwc,
-            optimize_model_flag,
-            extra_options,
-        )
-
-    float_model = apply_pre_quantization_algorithms(
-        float_model,
-        data_reader,
-        nodes_to_quantize,
-        nodes_to_exclude,
-        op_types_to_quantize,
-        use_external_data_format,
-        include_cle,
-        include_sq,
-        include_rotation,
-        extra_options,
-    )
-
-    if not skip_pre_process_graph_optimization:
-        float_model = apply_pre_optimization_after_algo(
-            float_model,
-            nodes_to_quantize,
-            nodes_to_exclude,
-            op_types_to_quantize,
-            extra_options,
+            fold_div_into_matmul=fold_div_into_matmul,
         )
 
     return float_model

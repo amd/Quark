@@ -13,10 +13,12 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from quark.torch.export.nn.modules.realquantizer import get_real_quantizer
 from quark.torch.export.prequantized_config_converter import COMPRESSED_TENSORS_STRATEGY_TO_QUARK_QSCHEME
-from quark.torch.quantization.config.template import MXFP4Scheme
+from quark.torch.quantization.config.template import FP4Block16ScaleE4M3Scheme, MXFP4Scheme
 from quark.torch.quantization.config.type import Dtype, QSchemeType
 from quark.torch.quantization.inverse_quantizer import InverseWeightQuantizer
+from quark.torch.utils.numerics import e8m0_scale_to_float
 
 _VLLM_LINEAR_CLASS_NAMES = {
     "ReplicatedLinear",
@@ -96,6 +98,28 @@ def _source_is_fp8(module: nn.Module) -> bool:
     scheme_name = type(scheme).__name__.lower()
     weight_dtype = str(getattr(scheme, "weight_dtype", "")).lower()
     return "fp8" in scheme_name or weight_dtype in {"fp8", "fp8_e4m3", "float8_e4m3fn"}
+
+
+def _source_is_nvfp4(module: nn.Module) -> bool:
+    return "nvfp4" in type(_effective_quant_scheme(module)).__name__.lower()
+
+
+def _fp8_weight_block_size(module: nn.Module) -> tuple[int, int] | None:
+    scheme = _effective_quant_scheme(module)
+    block_size = (
+        getattr(scheme, "weight_block_size", None)
+        or getattr(getattr(module, "quant_method", None), "weight_block_size", None)
+        or getattr(module, "weight_block_size", None)
+    )
+    if block_size is None and "mxfp8" in type(scheme).__name__.lower():
+        block_size = (1, 32)
+    return tuple(block_size) if block_size is not None else None
+
+
+def _fp8_weight_scale(module: nn.Module, scale: torch.Tensor) -> torch.Tensor:
+    if "mxfp8" in type(_effective_quant_scheme(module)).__name__.lower():
+        return e8m0_scale_to_float(scale.view(torch.uint8), torch.float32)
+    return scale.detach()
 
 
 def _enum_value(value: Any) -> Any:
@@ -201,11 +225,7 @@ def _vllm_source_weight_format(module: nn.Module) -> WeightQuantizationFormat | 
         return None
 
     scheme = _effective_quant_scheme(module)
-    block_size = (
-        getattr(scheme, "weight_block_size", None)
-        or getattr(getattr(module, "quant_method", None), "weight_block_size", None)
-        or getattr(module, "weight_block_size", None)
-    )
+    block_size = _fp8_weight_block_size(module)
 
     source_weight_qscheme = getattr(scheme, "weight_qscheme", None)
     if source_weight_qscheme is None:
@@ -308,7 +328,7 @@ def vllm_source_weight_matches_target(module: nn.Module, layer_quant_config: Any
         # An activation-only target deliberately leaves the packed source
         # weight untouched. Restrict this shortcut to source formats whose
         # activation-only runtime path is understood by this plugin.
-        return _source_is_mxfp4(module) or _source_is_fp8(module)
+        return _source_is_mxfp4(module) or _source_is_nvfp4(module) or _source_is_fp8(module)
 
     return weight_quantization_formats_match(_vllm_source_weight_format(module), target_weight)
 
@@ -360,12 +380,7 @@ class VLLMFp8LinearInverseQuantizer(InverseWeightQuantizer):
             )
 
         self.quant_method_name = type(quant_method).__name__
-        block_size_raw = (
-            getattr(scheme, "weight_block_size", None)
-            or getattr(quant_method, "weight_block_size", None)
-            or getattr(module, "weight_block_size", None)
-        )
-        self.block_size: tuple[int, int] | None = tuple(block_size_raw) if block_size_raw is not None else None
+        self.block_size = _fp8_weight_block_size(module)
         self.block_quant = bool(getattr(scheme, "block_quant", self.block_size is not None))
         self.transpose_output = not self.block_quant
         self.dtype = Dtype.fp8_e4m3
@@ -377,7 +392,7 @@ class VLLMFp8LinearInverseQuantizer(InverseWeightQuantizer):
             raise ValueError(
                 f"vLLM FP8 layer {type(module).__name__} must have either weight_scale_inv or weight_scale."
             )
-        self.register_buffer("scale", scale.detach())
+        self.register_buffer("scale", _fp8_weight_scale(module, scale))
 
     def dequantize(self, quantized_weight: torch.Tensor) -> torch.Tensor:
         if self.block_quant:
@@ -436,16 +451,11 @@ class VLLMFp8MoEWeightInverseQuantizer(InverseWeightQuantizer):
         if scale is None:
             raise ValueError(f"vLLM FP8 MoE layer must have {scale_attr_name} attribute.")
 
-        block_size_raw = (
-            getattr(scheme, "weight_block_size", None)
-            or getattr(quant_method, "weight_block_size", None)
-            or getattr(module, "weight_block_size", None)
-        )
-        self.block_size: tuple[int, int] | None = tuple(block_size_raw) if block_size_raw is not None else None
+        self.block_size = _fp8_weight_block_size(module)
         self.block_quant = bool(getattr(scheme, "block_quant", self.block_size is not None))
         self.scale_attr_name = scale_attr_name
 
-        self.register_buffer("scale", scale.detach())
+        self.register_buffer("scale", _fp8_weight_scale(module, scale))
 
     def dequantize(self, quantized_weight: torch.Tensor) -> torch.Tensor:
         if quantized_weight.ndim != 3:
@@ -495,6 +505,42 @@ class VLLMFp8MoEWeightInverseQuantizer(InverseWeightQuantizer):
                 )
             )
         return torch.stack(outputs, dim=0)
+
+
+class VLLMNvfp4MoEWeightInverseQuantizer(InverseWeightQuantizer):
+    """Decode canonical NVFP4 weights with the loaded per-expert global scales."""
+
+    def __init__(self, module: nn.Module, scale_attr_name: str) -> None:
+        super().__init__()
+        method = _effective_quant_scheme(module)
+        backend = getattr(method, "nvfp4_backend", None)
+        if not _source_is_nvfp4(module) or _enum_value(backend) != "EMULATION":
+            raise NotImplementedError("NVFP4 inverse quantization requires the canonical EMULATION weight layout")
+        scale = getattr(module, scale_attr_name)
+        global_scale = getattr(module, scale_attr_name + "_2")
+        if scale.ndim != 3 or global_scale.shape != scale.shape[:1]:
+            raise ValueError("NVFP4 MoE requires block scales [E, N, K/16] and global scales [E]")
+        global_scale = global_scale.detach().reshape(-1, 1, 1)
+        self.quantizer = get_real_quantizer(
+            qspec=FP4Block16ScaleE4M3Scheme().config.weight,
+            quantizer=None,
+            reorder=True,
+            real_quantized=True,
+            float_dtype=getattr(module, "params_dtype", torch.bfloat16),
+            device=scale.device,
+            scale_shape=[tuple(scale.shape), tuple(global_scale.shape)],
+        )
+        self.quantizer[0].scale = scale.detach()
+        self.quantizer[1].scale = global_scale
+
+    def dequantize(self, quantized_weight: torch.Tensor) -> torch.Tensor:
+        scale = self.quantizer[0].scale
+        if quantized_weight.dtype != torch.uint8 or tuple(quantized_weight.shape) != (
+            *scale.shape[:-1],
+            scale.shape[-1] * 8,
+        ):
+            raise ValueError("NVFP4 packed weight shape must match its block scales")
+        return self.quantizer(quantized_weight)
 
 
 class VLLMMxfp4MoEWeightInverseQuantizer(InverseWeightQuantizer):
@@ -586,7 +632,7 @@ def is_prequantized_vllm_linear(module: nn.Module) -> bool:
     through the prequantized path so they fail explicitly instead of applying
     fake quantization directly to integer carrier bytes.
     """
-    if type(module).__name__ not in _VLLM_LINEAR_CLASS_NAMES:
+    if not any(base.__name__ in _VLLM_LINEAR_CLASS_NAMES for base in type(module).__mro__):
         return False
     weight = getattr(module, "weight", None)
     has_scale = (
@@ -680,6 +726,12 @@ def create_vllm_moe_inverse_quantizers(
         return (
             VLLMMxfp4MoEWeightInverseQuantizer(module, "w13_weight_scale"),
             VLLMMxfp4MoEWeightInverseQuantizer(module, "w2_weight_scale"),
+        )
+
+    if is_prequantized_vllm_moe(module) and _source_is_nvfp4(module):
+        return (
+            VLLMNvfp4MoEWeightInverseQuantizer(module, "w13_weight_scale"),
+            VLLMNvfp4MoEWeightInverseQuantizer(module, "w2_weight_scale"),
         )
 
     if not is_prequantized_vllm_fp8_moe(module):

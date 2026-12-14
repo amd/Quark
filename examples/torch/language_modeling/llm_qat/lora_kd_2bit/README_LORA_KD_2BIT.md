@@ -83,10 +83,16 @@ python ../../llm_ptq/quantize_quark.py \
 ## Step 2 — LoRA+KD training
 
 `train_lora_kd.py` attaches rank-N LoRA adapters (`peft`) to the 2-bit student and
-distills from the BF16 teacher. Two training backends (same adapters/result):
+distills from the BF16 teacher with Quark's `QADTrainer` (`quark.torch.training`).
 
-- **default** — the built-in manual KD loop
-- **`--use_qad_trainer`** — Quark's `QADTrainer` KD loop
+Notes on the training loop:
+
+- `--kd_loss_type kl` (the default) averages the KL over tokens (`KDLoss.KL`), so its values are `seq_len` times
+  smaller than the sum over the sequence, averaged over the batch, of the legacy trainer (`KDLoss.KL_BATCHMEAN`),
+  which this script does not offer. Compare loss values with older logs accordingly.
+- The learning rate follows a linear warmup (`--warmup_steps`) and a cosine decay floored at 5% of `--lr`.
+- `--eval_every N` evaluates the WikiText-2 PPL every N steps (`0` disables it).
+- The loss, learning rate and periodic PPL are written to `<output_dir>/loss_curve.csv` at the end of training.
 
 > ⚠️ **`--lora_target_modules` must match the architecture's projection layout**, or
 > `peft` silently attaches LoRA only to the names that happen to exist (giving a broken
@@ -112,7 +118,6 @@ CUDA_VISIBLE_DEVICES=0,1,2,3,4 python train_lora_kd.py \
   --num_steps 5000 --warmup_steps 400 --lr 1e-4 \
   --kd_temperature 1.2 --kd_alpha 0.85 --kd_loss_type jsd \
   --save_lora_adapters
-# add --use_qad_trainer to train through Quark's QADTrainer instead of the manual loop
 ```
 
 ### Phi-4 (14B) — multi-GPU
@@ -132,12 +137,9 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 python train_lora_kd.py \
   --num_steps 8000 --warmup_steps 500 --lr 1e-4 \
   --kd_temperature 1.2 --kd_alpha 0.85 --kd_loss_type jsd \
   --save_lora_adapters
-# add --use_qad_trainer to train through Quark's QADTrainer instead of the manual loop
 ```
 
-Verified equivalence (Phi-4, 8000 steps, fused targets): manual vs `--use_qad_trainer`
-factored-export WikiText-2 PPL **10.347 vs 10.308** (same band). Reference shipped
-v16 factored: **10.236**.
+Reference shipped v16 factored WikiText-2 PPL (Phi-4): **10.236**.
 
 ## Step 3 — Evaluation
 

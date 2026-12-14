@@ -4,8 +4,8 @@
 #
 """Mapping of parameters to pre-defined Brevitas quantizers."""
 
-import brevitas.quant.experimental.float as brevitas_float  # type: ignore[import-not-found]
 import brevitas.quant.fixed_point as brevitas_fixed_point  # type: ignore[import-not-found]
+import brevitas.quant.float as brevitas_float  # type: ignore[import-not-found]
 import brevitas.quant.scaled_int as brevitas_scaled_int  # type: ignore[import-not-found]
 import brevitas.quant.shifted_scaled_int as brevitas_shifted_scaled_int  # type: ignore[import-not-found]
 

@@ -87,6 +87,41 @@ def test_collect_flydsl_cache_provenance_uses_mlir_without_unpickling(
     assert record["artifact_sha256"]
 
 
+def test_collect_flydsl_cache_provenance_uses_unique_python_kernel_name(
+    tmp_path,
+):
+    repo = tmp_path / "aiter"
+    source = repo / "aiter" / "ops" / "flydsl" / "kernels" / "gemm2.py"
+    init_git_repo(
+        repo,
+        {
+            "aiter/ops/flydsl/kernels/gemm2.py": (
+                "def compile_gemm2():\n"
+                "    @flyc.kernel(name=runtime_name)\n"
+                "    def gemm2_kernel(x):\n"
+                "        return x\n"
+                "    return gemm2_kernel\n"
+            )
+        },
+    )
+    cache_root = tmp_path / "flydsl"
+    _cache_artifact(
+        cache_root,
+        source=source,
+        runtime_name="gemm2_a16w4_port_ne896_h3584_i384_bm32_tn128",
+    )
+
+    records = collect_flydsl_cache_provenance(
+        cache_root,
+        source_roots={"kernel": repo},
+        gpu_arch="MI355X",
+    )
+
+    assert len(records) == 1
+    assert records[0]["source_symbol"] == "gemm2_kernel"
+    assert records[0]["runtime_kernel_name"] == ("gemm2_a16w4_port_ne896_h3584_i384_bm32_tn128.kd")
+
+
 def test_collect_flydsl_cache_provenance_rejects_external_source(
     tmp_path,
 ):

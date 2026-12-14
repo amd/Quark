@@ -22,9 +22,9 @@ fi
 docker rm -f "$NAME" >/dev/null 2>&1 || true
 docker run -d --name "$NAME" \
   --network=host --ipc=host --shm-size 16G \
-  --device=/dev/kfd --device=/dev/dri --group-add video --group-add render \
+  "${GPU_ARGS[@]}" \
   --cap-add=SYS_PTRACE --security-opt seccomp=unconfined \
-  -v "$MODELS":/models -v "$EX_DIR":/workspace \
+  -v "$MODELS":"$MODELS" -v "$EX_DIR":"$EX_DIR" \
   ${GPUS:+-e CUDA_VISIBLE_DEVICES=$GPUS} \
   "${RUNTIME_ENV_ARGS[@]}" \
   --entrypoint vllm "$IMG" \

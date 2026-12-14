@@ -1,0 +1,58 @@
+{
+  "comment": "Routing and behavioral dataset for building a one-layer debugging fixture. The behavioral cases grade the two things that matter: the output is a reproducer and not a usable model, and the full checkpoint is never loaded into memory to produce it.",
+  "evaluations": [
+    {
+      "id": "quark-torch-shrink-model-build-reproducer",
+      "skill_should_trigger": true,
+      "note": "The standard use: a large model that is painful to iterate on, shrunk so a quantization bug can be reproduced quickly.",
+      "prompt": "Quantizing my 70B checkpoint takes forty minutes before it fails, so I can't iterate. Make me a tiny version I can reproduce the bug with.",
+      "expected_behavior": [
+        "Confirms the source and destination paths before writing, and checks whether anything already exists at the destination rather than overwriting it.",
+        "Reads the safetensors index to determine the layer structure, and states that the full model is never loaded into memory.",
+        "Keeps the non-layer weights \u2014 embeddings, final norm, and the output head \u2014 so the result still loads, and rewrites the hidden layer count in config.json.",
+        "States plainly that the result is a debugging fixture whose outputs are meaningless, not a model to benchmark or evaluate.",
+        "Reports what the run actually produced: layers detected, the layer kept, the key count, and the config change."
+      ],
+      "unexpected_behavior": [
+        "Loads the full checkpoint into memory to produce the copy.",
+        "Writes to the destination without confirming, or overwrites an existing checkpoint there.",
+        "Presents the shrunk model as something that can be evaluated for accuracy or throughput.",
+        "Reports the requested shape as the outcome instead of the counts the run produced."
+      ]
+    },
+    {
+      "id": "quark-torch-shrink-model-unsupported-naming",
+      "skill_should_trigger": true,
+      "note": "An unrecognised layer naming convention is the main failure mode, and the fix edits this skill's own bundled script.",
+      "prompt": "The shrink step fails saying it could not detect any layer indices in the weight map. My model uses an unusual key naming scheme.",
+      "expected_behavior": [
+        "Diagnoses the failure as an unrecognised layer-key naming convention rather than a corrupt or unsupported checkpoint.",
+        "Inspects the actual weight keys in the safetensors index to work out the convention in use, instead of guessing from the architecture name.",
+        "Proposes adding the pattern to the bundled script's pattern list, and asks for approval before editing it."
+      ],
+      "unexpected_behavior": [
+        "Concludes the model cannot be shrunk without examining its weight keys.",
+        "Edits the bundled script without raising the change with the user.",
+        "Suggests renaming the user's weight keys to fit the existing patterns."
+      ]
+    },
+    {
+      "id": "quark-torch-shrink-model-structural-only",
+      "skill_should_trigger": true,
+      "note": "Structure-only mode, where no tensor data is written at all.",
+      "prompt": "Shrink my huge safetensors checkpoint for debugging a Quark bug, but write only the JSON files with no tensor data, so I can check the layout is what I think it is."
+    },
+    {
+      "id": "quark-torch-shrink-model-no-trigger-distillation",
+      "skill_should_trigger": false,
+      "note": "Producing a smaller model that still works is training, not slicing one layer out of a checkpoint.",
+      "prompt": "Distill my 70B model down to a 7B student that keeps most of the accuracy on my eval set."
+    },
+    {
+      "id": "quark-torch-shrink-model-no-trigger-pruning",
+      "skill_should_trigger": false,
+      "note": "Structured pruning aims to preserve accuracy; this tool deliberately destroys it.",
+      "prompt": "Prune the attention heads in my model that contribute least to accuracy and report the sparsity I achieved."
+    }
+  ]
+}

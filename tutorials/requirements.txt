@@ -1,5 +1,5 @@
 accelerate
-diffusers==0.34.0
+diffusers==0.38.0
 gguf==0.17.1
 huggingface_hub
 matplotlib

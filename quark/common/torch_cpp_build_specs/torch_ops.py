@@ -47,6 +47,7 @@ def stable_abi_kernel_sources_cuda() -> list[str]:
         str(_CSRC / "mxfp4" / "dequantize.cu"),
         str(_CSRC / "mxfp4" / "fake.cu"),
         str(_CSRC / "tqt" / "tqt.cu"),
+        str(_CSRC / "gguf" / "gguf_encode.cu"),
     ]
 
 

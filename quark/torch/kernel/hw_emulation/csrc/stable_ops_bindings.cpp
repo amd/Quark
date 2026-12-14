@@ -13,7 +13,7 @@
 // are exposed directly by upstream PyTorch (torch/csrc/stable/ops.h),
 // at which point the accompanying test_stable_ops.py harness is also
 // unnecessary. Tracking issue:
-// https://gitenterprise.xilinx.com/AMDNeuralOpt/Quark/issues/5317
+// https://github.com/AMD-NeuralOpt/Quark/issues/5317
 //
 
 #include <torch/csrc/stable/library.h>

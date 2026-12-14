@@ -4,6 +4,10 @@ import argparse
 import json
 import os
 
+from quark.common.utils.log import ScreenLogger
+
+logger = ScreenLogger(__name__)
+
 
 def _text_config(config):
     current = config
@@ -95,7 +99,7 @@ def main():
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with open(args.out, "w") as f:
         json.dump(draft, f, indent=2)
-    print(
+    logger.info(
         f"wrote draft config (1L, hidden={hidden_size}, heads={attention_heads}, "
         f"kv={draft['num_key_value_heads']}, vocab={vocab_size}, aux={aux_layers}) -> {args.out}"
     )

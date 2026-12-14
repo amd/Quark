@@ -10,7 +10,6 @@ method: eagle3
 execution:
   backend: torchspec
   profile: full
-  cache_dir: ~/.cache/amd-quark/eagle3
   image: quark-specdec-rocm:latest
 
 model:

@@ -46,6 +46,12 @@ input_tensor = np.array(
     ]
 ).astype(np.float32)
 
+# Recorded on PyTorch < 2.15. PyTorch 2.15 produces values that differ by at most
+# one quantization step (~0.0138), which stays within atol=1e-1, so the test still
+# passes without a version branch. AdaRound only optimizes rounding direction (a
+# binary per-weight decision), so its output is bounded to ±1 step regardless of
+# graph changes — unlike AdaQuant whose gradient-based scale/zero-point search is
+# sensitive to graph structure and can diverge much further.
 adaround_output_tensor = np.array(
     [
         [
@@ -95,6 +101,38 @@ adaquant_output_tensor = np.array(
         ],
     ]
 ).astype(np.float32)
+
+# PyTorch >= 2.15 changed the TorchScript ONNX export of LayerNorm, producing a
+# different subgraph that shifts the per-channel quantization axis used by AdaQuant,
+# causing it to converge to a different solution.
+adaquant_output_tensor_torch_2_15 = np.array(
+    [
+        [
+            [
+                [-0.1519623, 0.1795918, -0.16577704, 1.3952901],
+                [-0.08288852, 0.13814753, 0.46970162, 0.6285713],
+                [1.1120877, -0.15886967, -0.1519623, 0.52496064],
+                [-0.10361066, 0.13124016, -0.07598115, 1.2502352],
+                [-0.16577704, 0.1519623, 1.409105, -0.1519623],
+                [-0.08288852, 0.0897959, 0.6423861, 0.5111459],
+                [1.0015696, -0.01381475, 0.29701722, -0.0897959],
+                [-0.13814753, 0.22103606, 1.3054942, -0.15886967],
+                [0.01381475, -0.13124016, -0.1174254, 1.409105],
+                [0.9255885, -0.16577704, -0.13814753, 0.69073766],
+                [-0.10361066, 0.12433279, -0.07598115, 1.2502352],
+                [1.5265303, -0.16577704, -0.01381475, -0.15886967],
+                [1.0568286, -0.13814753, 0.43516475, -0.10361066],
+                [0.36609098, 0.00690738, 0.897959, -0.0897959],
+                [1.0291991, -0.08288852, 0.36609098, -0.09670328],
+                [0.6009418, -0.06907377, 0.79434836, -0.0897959],
+            ]
+        ],
+    ]
+).astype(np.float32)
+
+
+def _torch_version_tuple():
+    return tuple(int(x) for x in torch.__version__.split(".")[:2])
 
 
 # In order to cover all the op types we supported, we create a customized model here
@@ -251,7 +289,8 @@ class TestMemoryProfiling(unittest.TestCase):
     def test_quantize_fastft_adaquant(self, tmpdir: str):
         quant_config = prepare_adaquant_config(MemOptLevel=0, SelectMaxMemLayer=True)
         output = tensor_quantize(tmpdir, quant_config)
-        comp_equal = np.allclose(output, adaquant_output_tensor, atol=1e-1)
+        expected = adaquant_output_tensor_torch_2_15 if _torch_version_tuple() >= (2, 15) else adaquant_output_tensor
+        comp_equal = np.allclose(output, expected, atol=1e-1)
         self.assertEqual(np.all(comp_equal), True)
 
     # @use_temporary_directory

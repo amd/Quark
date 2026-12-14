@@ -13,9 +13,9 @@ from typing import Any
 
 import onnx
 import onnxruntime as ort
-from onnxruntime.quantization.calibrate import CalibrationDataReader, CalibrationMethod
+from onnxruntime.quantization.calibrate import CalibrationDataReader
 from onnxruntime.quantization.onnx_model import ONNXModel
-from onnxruntime.quantization.quant_utils import DEQUANT_OP_NAME, QuantFormat, QuantType
+from onnxruntime.quantization.quant_utils import DEQUANT_OP_NAME, QuantFormat
 
 from quark.common.utils.log import ScreenLogger
 from quark.onnx.quantization.config.config import QConfig
@@ -29,7 +29,6 @@ from quark.onnx.quantization.quant_utils import (
     FN_OP_TYPES,
     QUANT_OP_TYPES,
     ExtendedQuantFormat,
-    ExtendedQuantType,
     __version__,
 )
 from quark.onnx.utils.file_utils import save_quantized_info
@@ -132,103 +131,7 @@ def _log_quantized_config_info(**config: Any) -> None:
     _log_param_section("Quantized Configuration information:", list(config.items()))
 
 
-def print_quantize_static_info(
-    model_input: str | Path | onnx.ModelProto,
-    model_output: str | Path | None,
-    calibration_data_reader: CalibrationDataReader | None,
-    calibration_data_path: str | None,
-    quant_format: QuantFormat | ExtendedQuantFormat,
-    input_nodes: list[str] | None,
-    output_nodes: list[str] | None,
-    op_types_to_quantize: list[str] | None,
-    extra_op_types_to_quantize: list[str] | None,
-    per_channel: bool,
-    reduce_range: bool,
-    activation_type: QuantType | ExtendedQuantType,
-    weight_type: QuantType | ExtendedQuantType,
-    nodes_to_quantize: list[str],
-    nodes_to_exclude: list[str],
-    subgraphs_to_exclude: list[tuple[list[str]]],
-    optimize_model: bool,
-    use_external_data_format: bool,
-    calibrate_method: CalibrationMethod | Any,
-    execution_providers: list[str] | None,
-    enable_npu_cnn: bool,
-    enable_npu_transformer: bool,
-    specific_tensor_precision: bool,
-    debug_mode: bool,
-    crypto_mode: bool,
-    convert_fp16_to_fp32: bool,
-    convert_nchw_to_nhwc: bool,
-    include_cle: bool,
-    include_sq: bool,
-    include_rotation: bool,
-    include_fast_ft: bool,
-    extra_options: dict[str, Any],
-) -> None:
-    """Flat dump of the legacy ``Config`` / ``QuantizationConfig`` parameter
-    set. Used by the legacy ``ModelQuantizer`` path that does not opt into the
-    categorized effective-config summary.
-    """
-    if crypto_mode:
-        return
-
-    try:
-        _log_time_info()
-        _log_os_cpu_info()
-        _log_tools_version_info()
-        _log_quantized_config_info(
-            model_input=type(model_input) if isinstance(model_input, onnx.ModelProto) else model_input,
-            model_output=model_output,
-            calibration_data_reader=calibration_data_reader,
-            calibration_data_path=calibration_data_path,
-            quant_format=quant_format,
-            input_nodes=input_nodes,
-            output_nodes=output_nodes,
-            op_types_to_quantize=op_types_to_quantize,
-            extra_op_types_to_quantize=extra_op_types_to_quantize,
-            per_channel=per_channel,
-            reduce_range=reduce_range,
-            activation_type=activation_type,
-            weight_type=weight_type,
-            nodes_to_quantize=nodes_to_quantize,
-            nodes_to_exclude=nodes_to_exclude,
-            subgraphs_to_exclude=subgraphs_to_exclude,
-            optimize_model=optimize_model,
-            use_external_data_format=use_external_data_format,
-            calibrate_method=calibrate_method,
-            execution_providers=execution_providers,
-            enable_npu_cnn=enable_npu_cnn,
-            enable_npu_transformer=enable_npu_transformer,
-            specific_tensor_precision=specific_tensor_precision,
-            debug_mode=debug_mode,
-            convert_fp16_to_fp32=convert_fp16_to_fp32,
-            convert_nchw_to_nhwc=convert_nchw_to_nhwc,
-            include_cle=include_cle,
-            include_sq=include_sq,
-            include_rotation=include_rotation,
-            include_fast_ft=include_fast_ft,
-            extra_options=extra_options,
-        )
-    except Exception:
-        pass
-
-
-def print_quantize_dynamic_info(
-    model_input: str | Path | onnx.ModelProto,
-    model_output: str | Path | None,
-    op_types_to_quantize: list[str] | None,
-    per_channel: bool,
-    reduce_range: bool,
-    weight_type: QuantType | ExtendedQuantType,
-    nodes_to_quantize: list[str],
-    nodes_to_exclude: list[str],
-    subgraphs_to_exclude: list[tuple[list[str]]],
-    use_external_data_format: bool,
-    debug_mode: bool,
-    crypto_mode: bool,
-    extra_options: dict[str, Any],
-) -> None:
+def print_quantize_info(crypto_mode: bool, **config: Any) -> None:
     """
     print os_cpu, time, tool_version, quantized_configuration information.
     """
@@ -240,20 +143,9 @@ def print_quantize_dynamic_info(
         _log_time_info()
         _log_os_cpu_info()
         _log_tools_version_info()
-        _log_quantized_config_info(
-            model_input=type(model_input) if isinstance(model_input, onnx.ModelProto) else model_input,
-            model_output=model_output,
-            op_types_to_quantize=op_types_to_quantize,
-            per_channel=per_channel,
-            reduce_range=reduce_range,
-            weight_type=weight_type,
-            nodes_to_quantize=nodes_to_quantize,
-            nodes_to_exclude=nodes_to_exclude,
-            subgraphs_to_exclude=subgraphs_to_exclude,
-            use_external_data_format=use_external_data_format,
-            debug_mode=debug_mode,
-            extra_options=extra_options,
-        )
+        if isinstance(config["model_input"], onnx.ModelProto):
+            config["model_input"] = type(config["model_input"])
+        _log_quantized_config_info(**config)
     except Exception:
         pass
 
@@ -669,7 +561,7 @@ def print_quantized_info(
 
 
 # Quantizer-family labels for the (not effective on …) annotation. These mirror
-# the dispatch in quark/onnx/quantizers/interface.py::create_static_quantizer.
+# the dispatch in quark/onnx/quantizers/interface.py::static_quantizer_class.
 # Options consumed only by NPU-CNN (XINT8QDQQuantizer) or ExtendedQDQQuantizer:
 # other quantizer paths instantiate with default values but never act on them,
 # so the summary annotates them as "not effective" on those paths.
@@ -711,25 +603,14 @@ def _resolve_active_quantizer(
     calibrate_method: Any,
     enable_npu_cnn: bool,
 ) -> str:
-    """Mirror create_static_quantizer dispatch from effective settings."""
-    from quark.onnx.calibration.methods import Int16Method, LayerWiseMethod, PowerOfTwoMethod
+    """The name of the quantizer class these settings select, or "" when none does, so the summary
+    can degrade gracefully (skip consumed_by annotations) instead of fabricating a quantizer name."""
+    from quark.onnx.quantizers import static_quantizer_class
 
-    enable_npu_cnn = bool(enable_npu_cnn)
-    is_floatscale = (calibrate_method in CalibrationMethod) or (calibrate_method in LayerWiseMethod)
-    is_pow2_or_int16 = (calibrate_method in PowerOfTwoMethod) or (calibrate_method in Int16Method)
-
-    if quant_format is QuantFormat.QOperator:
-        return "ONNXQuantizer" if is_floatscale else "ExtendedONNXQuantizer"
-    if quant_format is QuantFormat.QDQ:
-        if is_pow2_or_int16 and enable_npu_cnn:
-            return "XINT8QDQQuantizer"
-        return "BaseExtendedQDQQuantizer"
-    if quant_format is ExtendedQuantFormat.QDQ:
-        return "ExtendedQDQQuantizer"
-    # No match: mirror create_static_quantizer, which raises in this case.
-    # We return "" so the summary can degrade gracefully (skip consumed_by
-    # annotations) instead of fabricating a fake quantizer name.
-    return ""
+    try:
+        return static_quantizer_class(quant_format, calibrate_method, bool(enable_npu_cnn)).__name__
+    except ValueError:
+        return ""
 
 
 # Category schema: (key, default, consumed_by).
@@ -759,6 +640,7 @@ _QCFG_CATEGORIES: tuple[tuple[str, str, tuple[tuple[str, Any, frozenset[str] | N
             ("FuseGelu", True, None),
             ("FuseLayerNorm", True, None),
             ("FoldBatchNorm", None, None),
+            ("FoldDivIntoMatMul", False, None),
             ("FoldRelu", False, None),
             ("ReplaceClip6Relu", False, None),
         ),

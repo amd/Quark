@@ -9,6 +9,27 @@ from contextlib import contextmanager
 
 
 @contextmanager
+def _isolate_vllm_configs() -> Iterator[None]:
+    """Keep vLLM execution configs out of HF model construction.
+
+    vLLM registers config classes globally in Transformers. Those classes can
+    override native or trusted checkpoint configs and describe runtime visits
+    rather than physical weights. Restore them even if HF loading fails so
+    subsequent vLLM workers retain their execution semantics.
+    """
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+    registrations = CONFIG_MAPPING._extra_content
+    runtime_configs = {name: config for name, config in registrations.items() if config.__module__.startswith("vllm.")}
+    for name in runtime_configs:
+        del registrations[name]
+    try:
+        yield
+    finally:
+        registrations.update(runtime_configs)
+
+
+@contextmanager
 def _transformers_output_recorder_compatibility() -> Iterator[None]:
     """Keep Kimi-K3's old OutputRecorder import working during HF loading.
 

@@ -12,6 +12,7 @@ import re
 import shutil
 import tempfile
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -35,6 +36,11 @@ from quark.common.utils.log import ScreenLogger
 from quark.torch.algorithm.rotation.rotation import RotationProcessor
 from quark.torch.export.config.config import JsonExporterConfig
 from quark.torch.export.constants import QUARK_AWQ_WEIGHT_CONVERSIONS, QUARK_WEIGHT_CONVERSIONS
+from quark.torch.export.functional import add_functional_parameter_export_state
+from quark.torch.export.gguf_export.fake_quant_layout import (
+    ColumnOrderedGgufFakeQuantize,
+    align_gguf_fake_quantization,
+)
 from quark.torch.export.json_export.builder.native_model_info_builder import NativeModelInfoBuilder
 from quark.torch.export.main_export.model_post_process import ModelPostProcessor
 from quark.torch.export.main_export.quant_config_parser import QuantConfigParser, get_layer_quant_config
@@ -49,9 +55,11 @@ from quark.torch.export.utils import (
     _fix_state_dict_key_on_save,
     _handle_multi_device_loading,
     _untie_parameters,
+    get_state_dict_for_export,
     restore_aux_files,
 )
 from quark.torch.quantization.config.type import QuantizationMode
+from quark.torch.quantization.constants import GGUF_DTYPES
 from quark.torch.quantization.inverse_quantizer import is_prequantized_linear
 from quark.torch.quantization.model_transformation import (
     export_cache_state_dict_from_model,
@@ -63,6 +71,10 @@ from quark.torch.utils import getattr_recursive, setattr_recursive
 
 if is_gguf_available_and_minimum_version():
     from quark.torch.export.gguf_export.api import convert_exported_model_to_gguf
+    from quark.torch.export.gguf_export.config_driven_model_writer import (
+        ConfigDrivenModelWriter,
+        register_architecture_configs,
+    )
 if is_transformers_available():
     from transformers import PreTrainedModel
     from transformers.modeling_utils import _get_tied_weight_keys
@@ -77,12 +89,12 @@ if is_safetensors_available():
 
 from quark.torch.utils.accelerate_helper import clone_align_devices_hook
 from quark.torch.utils.llm.device_mapping import create_auto_adjusted_device_map
-from quark.torch.utils.llm.model_preparation import create_model_skeleton, get_device_max_memory
 
 __all__ = [
     "export_safetensors",
     "export_onnx",
     "export_gguf",
+    "align_gguf_fake_quantization",
     "import_model_from_safetensors",
     "save_params",
 ]
@@ -290,8 +302,18 @@ class SafetensorsExporter(BaseExporter):
             else:
                 processed_model._fix_state_dict_key_on_save = staticmethod(_fix_state_dict_key_on_save)
 
+        export_state_dict = get_state_dict_for_export(processed_model)
+        if hasattr(processed_model, "functional_quantization_targets"):
+            export_state_dict = add_functional_parameter_export_state(
+                model=processed_model,
+                state_dict=export_state_dict,
+                custom_mode=self.custom_mode,
+                pack_method=self.pack_method,
+                weight_format=self.weight_format,
+            )
+
         # Export using HF format
-        export_hf_model(model=processed_model, export_dir=str(self.output_dir))
+        export_hf_model(model=processed_model, export_dir=str(self.output_dir), state_dict=export_state_dict)
 
         # Restore tokenizer and auxiliary files from the source checkpoint. Tokenizer files are
         # always overwritten to preserve the original format (tools such as maybe_save_preprocessors
@@ -583,13 +605,23 @@ class OnnxExporter(BaseExporter):
 class GgufExporter(BaseExporter):
     """Exporter for GGUF format."""
 
-    def __init__(self, model: torch.nn.Module, output_dir: Path, model_type: str, tokenizer_path: str | Path) -> None:
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        output_dir: Path,
+        model_type: str,
+        tokenizer_path: str | Path,
+        architecture_config: str | Path | None = None,
+    ) -> None:
         super().__init__()
 
         self.model = model
         self.output_dir = output_dir
         self.model_type = model_type
         self.tokenizer_path = tokenizer_path
+        self.architecture_config = architecture_config
+        # Modules whose weight the exporter rearranges before encoding but whose fake quantization is not aligned.
+        self._unaligned_modules: list[str] = []
 
     def _validate(self) -> None:
         """Validate GGUF export parameters."""
@@ -606,6 +638,85 @@ class GgufExporter(BaseExporter):
 
         self.actual_tokenizer_path = actual_tokenizer_path
 
+        if self.architecture_config is not None:
+            register_architecture_configs(self.architecture_config)
+
+    def _planner(self) -> ConfigDrivenModelWriter | None:
+        """A writer without files for the architecture of the model if a JSON architecture config describes it."""
+        config = getattr(self.model, "config", None)
+        if config is None or not is_gguf_available_and_minimum_version():
+            return None
+        model_config = config.to_dict()
+        if not model_config.get("architectures"):
+            model_config["architectures"] = [type(self.model).__name__]
+        return ConfigDrivenModelWriter.for_model_config(model_config)
+
+    def _pre_encoding_hook(
+        self,
+    ) -> tuple[
+        dict[str, tuple[int, ...]],
+        Callable[[list[nn.Module]], tuple[dict[nn.Module, torch.Tensor], Callable[[], None]]],
+    ]:
+        """
+        Prepare the rearrangement of the GGUF-quantized weights whose tensor rules would cut their GGUF blocks apart,
+        before they are encoded, like llama.cpp converts a checkpoint before ``llama-quantize`` encodes it. Example: the
+        columns of Qwen3.5 ``linear_attn.out_proj`` are reordered by value head (128 values), which cuts the 256-value
+        blocks of ``Q4_K`` and the ``IQ2`` formats; the importance vector (imatrix) of the weight follows its columns.
+
+        The returned function is called by the encoder for the modules of one encoding call only. It returns the
+        rearranged logical weights of those modules, which the encoder uses instead of their own weights, and a function
+        that puts the importance vectors back right after the call. The stored weights are never touched: the logical
+        weight of a pre-quantized layer (FP8 with block scales, packed INT4, ...) is its dequantized weight, so its
+        stored (rearranged) form would no longer line up with the scales or the packing that dequantize it. The
+        rearranged copies live for one call instead of piling up for all the layers of the model.
+
+        :return: The rules applied per weight name (filled while the encoder runs; the writer skips these rules), and
+            the function that rearranges the weights of a list of modules and returns them with the function that
+            restores the importance vectors.
+        """
+        applied: dict[str, tuple[int, ...]] = {}
+        planner = self._planner()
+        names = {module: name for name, module in self.model.named_modules()}
+
+        def prepare(modules: list[nn.Module]) -> tuple[dict[nn.Module, torch.Tensor], Callable[[], None]]:
+            logical_weights: dict[nn.Module, torch.Tensor] = {}
+            originals: list[tuple[Any, torch.Tensor]] = []
+
+            def restore() -> None:
+                for observer, importance in originals:
+                    observer.importance = importance
+
+            if planner is None:
+                return logical_weights, restore
+            try:
+                for module in modules:
+                    quantizer = getattr(module, "_weight_quantizer", None)
+                    if not isinstance(quantizer, NonScaledFakeQuantize) or quantizer.dtype not in GGUF_DTYPES:
+                        continue
+                    # The rules are written for the logical weight, which is what the encoder encodes.
+                    weight = NativeModelInfoBuilder._gguf_weight(module)
+                    name = f"{names[module]}.weight"
+                    indices = planner.pre_encoding_rules(name, tuple(weight.shape), quantizer.dtype.to_block_size())
+                    if not indices:
+                        continue
+                    if not isinstance(quantizer, ColumnOrderedGgufFakeQuantize):
+                        self._unaligned_modules.append(names[module])
+                    rearranged, columns = planner.apply_pre_encoding_rules(name, weight, indices)
+                    importance = getattr(quantizer.observer, "importance", None)
+                    if importance is not None:
+                        quantizer.observer.importance = importance[..., columns.to(importance.device)]
+                        originals.append((quantizer.observer, importance))
+                    logical_weights[module] = rearranged
+                    applied[name.replace("language_model.", "")] = indices
+            except BaseException:
+                # The caller only gets `restore` if this returns, so undo what is done before the error goes on: the
+                # model must not keep sliced importance vectors.
+                restore()
+                raise
+            return logical_weights, restore
+
+        return applied, prepare
+
     def _export_impl(self) -> None:
         """Export model to GGUF format."""
         logger.info("Start exporting GGUF model ...")
@@ -616,8 +727,23 @@ class GgufExporter(BaseExporter):
 
         temp_config = JsonExporterConfig()
         params_dict: dict[str, torch.Tensor] = {}
-        builder = NativeModelInfoBuilder(model=self.model, config=temp_config)
+        # Rules of a configured architecture that would cut GGUF blocks apart are applied to the floating point
+        # weights right before they are encoded (and undone right after), see _pre_encoding_hook.
+        pre_encoded_rules, prepare_weights = self._pre_encoding_hook()
+        builder = NativeModelInfoBuilder(model=self.model, config=temp_config, prepare_weights=prepare_weights)
         info = builder.build_model_info(params_dict)
+        if self._unaligned_modules:
+            logger.warning(
+                f"The GGUF file stores {len(self._unaligned_modules)} weights (e.g. {self._unaligned_modules[0]}) with "
+                "their columns rearranged before encoding, which cuts GGUF blocks apart, but their fake quantization "
+                "groups the columns in the original order: the evaluation of the quantized model in Quark differs from "
+                "the GGUF file for these modules. Call `align_gguf_fake_quantization(model)` after quantizing, before "
+                "evaluating. The exported file itself is not affected."
+            )
+        # The GGUF converter selects its writer from architectures. Configs created in memory or taken from a
+        # multimodal model's text config may omit it; use the model class, as save_pretrained does.
+        if not info["config"].get("architectures"):
+            info["config"]["architectures"] = [type(self.model).__name__]
 
         # Save JSON info
         json_path = temp_quark_dir / f"{self.model_type}.json"
@@ -649,12 +775,32 @@ class GgufExporter(BaseExporter):
             safetensor_path=safetensors_path,
             tokenizer_dir=self.actual_tokenizer_path,
             output_file_path=gguf_output_path,
+            pre_encoded_rules=pre_encoded_rules,
         )
 
         # Clean up temporary files
         shutil.rmtree(temp_quark_dir)
 
         logger.info(f"Successfully exported model to GGUF format: {gguf_output_path}")
+
+
+def _reject_gguf_safetensors_export(model: nn.Module) -> None:
+    """
+    Refuse a safetensors export of a model quantized to a GGUF dtype. The importance matrix that weights the GGUF
+    encoding is not part of the checkpoint, so a reloaded fake-quantized checkpoint could not encode IQ2_XXS / IQ2_XS
+    weights and would encode IQ2_S weights unweighted, and the GGUF block formats are not idempotent, so already
+    quantized weights would be quantized a second time.
+
+    :param torch.nn.Module model: The quantized model to be exported.
+    :raises NotImplementedError: If a quantizer of the model uses a GGUF dtype.
+    """
+    for module_name, module in model.named_modules():
+        if isinstance(module, NonScaledFakeQuantize) and module.dtype in GGUF_DTYPES:
+            raise NotImplementedError(
+                f"`{module_name}` is quantized to {module.dtype.value}, which cannot be exported to safetensors: the "
+                "checkpoint would lose the importance matrix and be quantized a second time when it is reloaded. "
+                "Use export_gguf."
+            )
 
 
 def export_safetensors(
@@ -701,6 +847,7 @@ def export_safetensors(
         # Packed output is opt-in for diffusers: such a checkpoint is only readable by a
         # Quark that has the packed reload path, so the default stays fake_quantized.
         weight_format = "fake_quantized" if is_diffusers_model else "real_quantized"
+    _reject_gguf_safetensors_export(model)
 
     if is_diffusers_model:
         exporter: BaseExporter = DiffusersSafetensorsExporter(
@@ -805,6 +952,7 @@ def export_gguf(
     output_dir: str | Path,
     model_type: str,
     tokenizer_path: str | Path,
+    architecture_config: str | Path | None = None,
 ) -> None:
     """
     Export the gguf file of the quantized PyTorch model.
@@ -813,6 +961,7 @@ def export_gguf(
     :param Union[str, Path] output_dir: Directory to save the GGUF file
     :param str model_type: The model type of the model, e.g. ``"gpt2"``, ``"gptj"``, or ``"llama"``.
     :param Union[str, Path] tokenizer_path: Tokenizer needs to be encoded into gguf model. This argument specifies the directory path of the tokenizer, which contains tokenizer.json, tokenizer_config.json and/or tokenizer.model.
+    :param Optional[Union[str, Path]] architecture_config: A JSON file, or a directory of JSON files, describing how to write the models of an architecture that has no writer in Quark (the metadata keys, the vocabulary and the tensors to rearrange, see ``quark.torch.export.gguf_export.architecture_config``). Default is ``None``. A config whose rules write tensors that only a recent ``gguf`` knows (``attn_qkv_gate`` and ``ssm_beta_alpha`` of the ``qwen35``, ``qwen35moe`` and ``qwen4exp`` configs) needs the ``gguf-py`` of llama.cpp a946eb541a6d or newer (``pip install ./gguf-py`` in a llama.cpp checkout; ``gguf`` 0.19.0 from PyPI is too old). Otherwise the export stops with an error that names the missing tensors before any weight is encoded. Some rules of a config rearrange a weight before it is encoded because they cut GGUF blocks apart (the value-head column reorder of the Qwen3.5 ``linear_attn.out_proj`` with ``Q4_K``, ``IQ4_XS`` and the ``IQ2`` formats), as llama.cpp does; the file is then correct, but the fake quantization of Quark, which groups the columns in Hugging Face order, differs from it. Call :py:func:`align_gguf_fake_quantization` after quantizing to evaluate what the file holds; the export warns about the modules it would apply to.
 
     :return: None
 
@@ -824,8 +973,8 @@ def export_gguf(
         export_gguf(model, output_dir, model_type, tokenizer_path)
 
     Note:
-        Currently, only support asymetric int4 per_group weight-only quantization, and the group_size must be 32.
-        Supported models include Llama2-7b, Llama2-13b, Llama2-70b, and Llama3-8b.
+        Supported weight-only formats are asymmetric int4 per_group quantization with ``group_size=32`` (``Q4_1``) and
+        the ``gguf_*`` block formats. Supported models include Llama2-7b, Llama2-13b, Llama2-70b, and Llama3-8b.
     """
     if not is_gguf_available_and_minimum_version():
         raise ImportError(
@@ -833,7 +982,11 @@ def export_gguf(
         )
 
     exporter = GgufExporter(
-        model=model, output_dir=Path(output_dir), model_type=model_type, tokenizer_path=tokenizer_path
+        model=model,
+        output_dir=Path(output_dir),
+        model_type=model_type,
+        tokenizer_path=tokenizer_path,
+        architecture_config=architecture_config,
     )
     exporter._export()
 
@@ -1099,6 +1252,8 @@ def import_model_from_safetensors(
     # model is not None → load weights into existing model, return as-is.
     if model is not None:
         return importer._import(model=model, model_dir=model_dir, multi_device=multi_device)
+
+    from quark.torch.utils.llm.model_preparation import create_model_skeleton, get_device_max_memory
 
     # model is None → create skeleton, load weights, then dispatch to device below.
     model = create_model_skeleton(

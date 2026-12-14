@@ -6,10 +6,15 @@
 from __future__ import annotations
 
 import gc
+import inspect
 import weakref
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from typing import Any
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from quark.torch import ModelQuantizer
 from quark.torch.quantization.config.config import QConfig
@@ -17,22 +22,144 @@ from quark.torch.quantization.config.config import QConfig
 from ..candidates import Candidate
 from ..data import TokenDataset
 from ..decision_space import DecisionSpace
-from ..errors import CandidateEvaluationError, CandidateQuantizationError, PlanSelectionError
-from ..evaluator import (
-    EvaluatorCandidateResult,
+from ..errors import (
+    CandidateEvaluationError,
+    CandidateQuantizationError,
+    EvaluatorStateError,
+    EvaluatorUnavailableError,
+    PlanSelectionError,
+)
+from ..fingerprints import model_behavior_fingerprint, model_state_fingerprint
+from ..qconfig_builder import _validate_model_binding, audit_qconfig
+from .base import (
+    EVALUATOR_CAPABILITIES,
+    EVALUATOR_PROTOCOL,
+    AppliedCandidate,
+    EvaluatorCapability,
     EvaluatorDescriptor,
+    MetricRuntime,
     ModelFactory,
     RuntimeQConfigAudit,
 )
-from ..ppl import PplResult, evaluate_ppl
-from ..qconfig_builder import _validate_model_binding, audit_qconfig
-from ..sensitivity_profile import model_behavior_fingerprint, model_state_fingerprint
+
+
+def _extract_logits(output: Any) -> torch.Tensor:
+    if isinstance(output, Mapping):
+        logits = output.get("logits")
+    else:
+        logits = getattr(output, "logits", None)
+    if not isinstance(logits, torch.Tensor):
+        raise PlanSelectionError("Model output does not contain a logits tensor.")
+    return logits
+
+
+def _forward_logits(model: nn.Module, sequence: tuple[int, ...], device: torch.device) -> torch.Tensor:
+    input_ids = torch.tensor(sequence, dtype=torch.long, device=device).unsqueeze(0)
+    model_kwargs: dict[str, Any] = {"input_ids": input_ids}
+    forward_parameters = inspect.signature(model.forward).parameters.values()
+    if any(
+        parameter.name == "use_cache" or parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in forward_parameters
+    ):
+        model_kwargs["use_cache"] = False
+    logits = _extract_logits(model(**model_kwargs))
+    if logits.ndim != 3 or logits.shape[0] != 1 or logits.shape[1] < input_ids.shape[1]:
+        raise PlanSelectionError(
+            f"Unexpected logits shape {tuple(logits.shape)} for input shape {tuple(input_ids.shape)}."
+        )
+    return logits[0, : input_ids.shape[1]]
+
+
+@torch.inference_mode()
+def sequence_logits(model: nn.Module, sequence: tuple[int, ...], device: str | torch.device) -> torch.Tensor:
+    """Logits ``[len(sequence), vocab_size]`` of one sequence."""
+    model.eval()
+    return _forward_logits(model, sequence, torch.device(device))
+
+
+@torch.inference_mode()
+def token_logprobs(
+    model: nn.Module,
+    sequences: tuple[tuple[int, ...], ...],
+    device: str | torch.device,
+) -> list[list[float]]:
+    """Per sequence, ``log p(token[i] | token[:i])`` for ``i = 1 .. len - 1``."""
+    model.eval()
+    target_device = torch.device(device)
+    result: list[list[float]] = []
+    for sequence in sequences:
+        logits = _forward_logits(model, sequence, target_device)
+        labels = torch.tensor(sequence[1:], dtype=torch.long, device=logits.device)
+        values: list[float] = []
+        for start in range(0, labels.shape[0], 256):
+            end = min(start + 256, labels.shape[0])
+            log_probs = F.log_softmax(logits[start:end].float(), dim=-1)
+            values.extend(log_probs.gather(1, labels[start:end, None])[:, 0].double().cpu().tolist())
+        result.append(values)
+        del logits
+    return result
 
 
 def _clear_memory() -> None:
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+
+
+def prepend_model(model: nn.Module, model_factory: ModelFactory) -> ModelFactory:
+    """Return a factory that yields ``model`` once, then delegates to ``model_factory``.
+
+    This lets an integrated workflow transfer its profiling model to baseline
+    evaluation without keeping a second reference alive while candidates are
+    evaluated.
+    """
+    preloaded_model: nn.Module | None = model
+
+    def factory() -> nn.Module:
+        nonlocal preloaded_model
+        if preloaded_model is None:
+            return model_factory()
+        result = preloaded_model
+        preloaded_model = None
+        return result
+
+    return factory
+
+
+class HfMetricRuntime:
+    """Metric primitives on one in-memory HF model."""
+
+    def __init__(self, model: nn.Module, device: str | torch.device) -> None:
+        self._model: nn.Module | None = model
+        self._device = device
+
+    def release(self) -> None:
+        """Drop the model reference so the evaluator can free it; later calls raise."""
+        self._model = None
+
+    def _live_model(self) -> nn.Module:
+        if self._model is None:
+            raise EvaluatorStateError("The HF metric runtime was used after its baseline or candidate was released.")
+        return self._model
+
+    def prompt_logprobs(self, sequences: tuple[tuple[int, ...], ...]) -> list[list[float]]:
+        model = self._live_model()
+        try:
+            return token_logprobs(model, sequences, self._device)
+        except Exception as exc:
+            raise CandidateEvaluationError(str(exc)) from exc
+
+    def full_vocab_logits(self, sequence: tuple[int, ...]) -> torch.Tensor:
+        model = self._live_model()
+        try:
+            return sequence_logits(model, sequence, self._device)
+        except Exception as exc:
+            raise CandidateEvaluationError(str(exc)) from exc
+
+    def generate(
+        self, prompts: tuple[tuple[int, ...], ...], *, max_new_tokens: int, stop: tuple[str, ...]
+    ) -> list[str]:
+        raise EvaluatorUnavailableError("The HF evaluator does not support generation; use the vLLM evaluator.")
 
 
 class FreshModelEvaluator:
@@ -55,8 +182,8 @@ class FreshModelEvaluator:
         self._model_refs: list[weakref.ReferenceType[nn.Module]] = []
         self._descriptor = EvaluatorDescriptor(
             backend="hf",
-            protocol="token_ppl_v1",
-            implementation_version=1,
+            protocol=EVALUATOR_PROTOCOL,
+            implementation_version=2,
             runtime_version=torch.__version__,
             options={"device": str(device), "model_isolation": "fresh"},
         )
@@ -79,26 +206,37 @@ class FreshModelEvaluator:
         self._model_refs.append(weakref.ref(model))
         return model
 
-    def evaluate_baseline(self, ppl_tokens: TokenDataset) -> PplResult:
+    @property
+    def capabilities(self) -> frozenset[EvaluatorCapability]:
+        return EVALUATOR_CAPABILITIES["hf"]
+
+    @contextmanager
+    def baseline(self) -> Iterator[MetricRuntime]:
         model: nn.Module | None = None
+        runtime: HfMetricRuntime | None = None
         try:
             model = self._fresh_model()
             _validate_model_binding(model, self._decision_space)
-            return evaluate_ppl(model, ppl_tokens, self._device)
+            runtime = HfMetricRuntime(model, self._device)
+            yield runtime
         finally:
+            # The caller may still hold the runtime; drop its model reference so the model is actually freed.
+            if runtime is not None:
+                runtime.release()
             if model is not None:
                 del model
             _clear_memory()
 
-    def evaluate_candidate(
+    @contextmanager
+    def candidate(
         self,
         decision_space: DecisionSpace,
         candidate: Candidate,
         qconfig: QConfig,
         calibration_tokens: TokenDataset,
-        ppl_tokens: TokenDataset,
-    ) -> EvaluatorCandidateResult:
+    ) -> Iterator[AppliedCandidate]:
         model: nn.Module | None = None
+        runtime: HfMetricRuntime | None = None
         try:
             model = self._fresh_model()
             audit = audit_qconfig(model, decision_space, candidate, qconfig)
@@ -110,11 +248,6 @@ class FreshModelEvaluator:
                     )
                 except Exception as exc:
                     raise CandidateQuantizationError(str(exc)) from exc
-            try:
-                ppl = evaluate_ppl(model, ppl_tokens, self._device)
-            except Exception as exc:
-                raise CandidateEvaluationError(str(exc)) from exc
-
             runtime_audit = RuntimeQConfigAudit(
                 backend="hf",
                 assignment_hash=audit.assignment_hash,
@@ -125,12 +258,11 @@ class FreshModelEvaluator:
                 calibrated_sequences=len(calibration_tokens.sequences),
                 calibrated_tokens=sum(len(sequence) for sequence in calibration_tokens.sequences),
             )
-            return EvaluatorCandidateResult(
-                ppl=ppl,
-                qconfig_hash=audit.qconfig_hash,
-                runtime_audit=runtime_audit,
-            )
+            runtime = HfMetricRuntime(model, self._device)
+            yield AppliedCandidate(runtime=runtime, qconfig_hash=audit.qconfig_hash, runtime_audit=runtime_audit)
         finally:
+            if runtime is not None:
+                runtime.release()
             if model is not None:
                 del model
             _clear_memory()
@@ -139,4 +271,4 @@ class FreshModelEvaluator:
         _clear_memory()
 
 
-__all__ = ["FreshModelEvaluator"]
+__all__ = ["FreshModelEvaluator", "HfMetricRuntime", "prepend_model", "sequence_logits", "token_logprobs"]

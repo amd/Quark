@@ -27,27 +27,33 @@ import torch
 import torch._C._onnx as _C_onnx
 from packaging import version
 from torch import ops  # type: ignore[attr-defined]
+from torch._inductor import config as inductor_config
+from torch._inductor import list_mode_options
 from torch.autograd import Function
-from torch.distributed._tensor import Replicate, Shard
-from torch.distributed._tensor.placement_types import DTensorSpec
 from torch.onnx import errors, symbolic_helper
 
 from quark.common.utils.log import ScreenLogger
 from quark.torch.kernel import mx
+from quark.torch.kernel.hw_emulation import hw_emulation_interface  # registers torch.ops.quark ops
 from quark.torch.kernel.hw_emulation.extensions import kernel_ext
-from quark.torch.kernel.hw_emulation.hw_emulation_interface import fake_quantize_int_per_channel_affine
+from quark.torch.quantization.config.type import QSchemeType
 from quark.torch.utils import QUARK_TORCH_COMPILE_MODE
 
 logger = ScreenLogger(__name__)
 
 try:
+    from torch.distributed._tensor import Replicate, Shard
     from torch.distributed._tensor.experimental import register_sharding
+    from torch.distributed._tensor.placement_types import DTensorSpec
 
     register_sharding_exist = True
 except ImportError:
     register_sharding_exist = False
     logger.warning(
-        "Quark tensor parallelism requires PyTorch >= 2.5 because `register_sharding` was only introduced in PyTorch 2.5. Please upgrade PyTorch to 2.5 or later to enable full functionality."
+        "Quark tensor parallelism is unavailable because the required PyTorch DTensor APIs could not be "
+        "imported. Tensor parallelism requires PyTorch >= 2.5 (which introduced `register_sharding`) built "
+        "with distributed support. Please upgrade PyTorch or install a build with distributed support to "
+        "enable tensor parallelism."
     )
 
 
@@ -186,6 +192,7 @@ class ScaledFakeQuantizeFunction(Function):
         round_mode: int | None,
         qscheme: str | None,
         mx_element_dtype: str | None,
+        clipped_ste: bool = False,
     ) -> torch.Tensor:
         # Default value setting
         zero_point = zero_point if zero_point is not None else torch.Tensor([])  # Set illegal value for zero_point
@@ -194,6 +201,24 @@ class ScaledFakeQuantizeFunction(Function):
         round_mode = round_mode if round_mode is not None else -1  # Set illegal value for round_mode
         qscheme = qscheme if qscheme is not None else "None"
         mx_element_dtype = "None" if mx_element_dtype is None else mx_element_dtype
+
+        # The clipping term of the straight-through estimator is only defined for the integer
+        # schemes whose representable range is the plain `[quant_min, quant_max]` grid. Other
+        # dtypes (MX, FP8) and the grouped scheme keep the pass-through gradient.
+        ctx.clipped_ste = (
+            clipped_ste
+            and quant_dtype.startswith(("int", "uint"))
+            and qscheme in ("per_tensor", "per_channel")
+            and group_size <= 1
+        )
+        if ctx.clipped_ste:
+            # Only references are stored here, the mask itself is built in the backward pass so
+            # that no extra memory is held for tensors that never need a gradient.
+            ctx.save_for_backward(inputs, scale, zero_point)
+            ctx.quant_min = quant_min
+            ctx.quant_max = quant_max
+            ctx.axis = axis
+            ctx.per_channel = qscheme == "per_channel"
 
         return ops.quark.scaled_fake_quantize(
             quant_dtype,
@@ -210,11 +235,53 @@ class ScaledFakeQuantizeFunction(Function):
         )
 
     @staticmethod
-    def backward(ctx: Any, grad_outputs: torch.Tensor) -> Any:
-        return None, grad_outputs, None, None, None, None, None, None, None, None, None
+    def backward(ctx: Any, grad_outputs: torch.Tensor) -> Any:  # pragma: no cover
+        if not ctx.clipped_ste:
+            return None, grad_outputs, None, None, None, None, None, None, None, None, None, None
+
+        inputs, scale, zero_point = ctx.saved_tensors
+
+        # The forward pass computes the quantized value in float32 (see
+        # `fake_quantize_int_per_channel_affine`), so the mask has to be built in float32 as well
+        # to agree with it on values sitting right at the boundary.
+        inputs = inputs.to(torch.float32)
+        scale = scale.to(torch.float32)
+        if ctx.per_channel:
+            unsqueeze_slice = (None,) * ctx.axis + (...,) + (None,) * (inputs.ndim - ctx.axis - 1)
+            scale = scale[unsqueeze_slice]
+            if zero_point.numel() > 0:
+                zero_point = zero_point[unsqueeze_slice]
+
+        # Mirror the forward pass exactly: guard `scale` against denormals, divide through the
+        # reciprocal, and add `zero_point` after rounding. The per-channel forward adds a floating
+        # `zero_point` before rounding instead (see `fake_quantize_per_channel_affine`); the per-tensor
+        # forward is `torch.fake_quantize_per_tensor_affine` or the compiled kernel, which keep rounding first.
+        # Reference: `_fake_quant_per_channel_cachemask_cpu_helper` in https://github.com/pytorch/pytorch/blob/v2.5.1/aten/src/ATen/native/quantized/cpu/kernels/QuantizedOpKernels.cpp.
+        #
+        # `torch.round` is ties-to-even, matching `RoundType.half_even` which every built-in
+        # config uses. Under `RoundType.round` or `floor` an element whose scaled value lands
+        # exactly on a tie *and* exactly on the grid boundary may be masked differently than the
+        # forward pass rounded it. Getting this exact would require the mask to come out of the
+        # forward kernel itself, which is tracked as a follow-up.
+        inv_scale = 1.0 / torch.clamp(scale, min=torch.finfo(torch.float32).tiny)
+        if ctx.per_channel and zero_point.numel() > 0 and zero_point.dtype.is_floating_point:
+            quantized = torch.round(inputs * inv_scale + zero_point.to(torch.float32))
+        else:
+            quantized = torch.round(inputs * inv_scale)
+            if zero_point.numel() > 0:
+                quantized = quantized + zero_point.to(torch.float32)
+
+        # `quantized` is deliberately not clamped: an element is outside the grid precisely when
+        # the value the forward pass would have clamped falls beyond `[quant_min, quant_max]`.
+        # There the forward output is constant, so the true gradient is zero and passing it
+        # through would let the element drift further with no restoring signal. This matches
+        # `TQTQuantize`, `torch.fake_quantize_*` and NVIDIA ModelOpt.
+        mask = (quantized >= ctx.quant_min) & (quantized <= ctx.quant_max)
+
+        return None, grad_outputs * mask, None, None, None, None, None, None, None, None, None, None
 
     @staticmethod
-    @symbolic_helper.parse_args("s", "v", "v", "v", "i", "i", "i", "i", "i", "s", "s")
+    @symbolic_helper.parse_args("s", "v", "v", "v", "i", "i", "i", "i", "i", "s", "s", "b")
     def symbolic(
         g: jit_utils.GraphContext,
         quant_dtype: str,
@@ -228,6 +295,8 @@ class ScaledFakeQuantizeFunction(Function):
         round_mode: int | None = None,
         qscheme: str | None = None,
         mx_element_dtype: str | None = None,
+        # Training-only, has no bearing on the exported graph.
+        clipped_ste: bool = False,
     ) -> torch.Value:
         if quant_dtype == "mx":
             raise NotImplementedError("Exporting MX datatypes to ONNX is not supported yet.")  # pragma: no cover
@@ -310,7 +379,19 @@ class ScaledFakeQuantizeFunction(Function):
 
 scaled_fake_quantize = ScaledFakeQuantizeFunction.apply
 
-scaled_fake_quantize_compiled = torch.compile(scaled_fake_quantize, mode=QUARK_TORCH_COMPILE_MODE, fullgraph=True)
+# The AOTAutograd cache keys a graph on its Dynamo graph, where `quark::scaled_fake_quantize` is opaque: its
+# decomposition is not part of the key. Its version is therefore added to the Inductor config of this compile, which
+# both caches hash, as an `unsafe_marked_cacheable_functions` entry (PyTorch >= 2.8; custom ops are cacheable already,
+# only the value matters), so that the graphs cached by an older Quark are not served after the results change.
+_compile_options = list_mode_options(QUARK_TORCH_COMPILE_MODE or "default")
+if hasattr(inductor_config, "unsafe_marked_cacheable_functions"):
+    _compile_options = {
+        **_compile_options,
+        "unsafe_marked_cacheable_functions": {
+            "quark::scaled_fake_quantize": hw_emulation_interface.SCALED_FAKE_QUANTIZE_VERSION
+        },
+    }
+scaled_fake_quantize_compiled = torch.compile(scaled_fake_quantize, fullgraph=True, options=_compile_options)
 
 
 class NonScaledFakeQuantizeFunction(Function):
@@ -323,6 +404,7 @@ class NonScaledFakeQuantizeFunction(Function):
         axis: int,
         block_size: int,
         scale_calculation_mode: str = "even",
+        importance: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return ops.quark.non_scaled_fake_quantize(
             input_tensor=input_tensor,
@@ -331,11 +413,12 @@ class NonScaledFakeQuantizeFunction(Function):
             axis=axis,
             block_size=block_size,
             scale_calculation_mode=scale_calculation_mode,
+            importance=importance,
         )
 
     @staticmethod
     def backward(ctx: Any, grad_outputs: torch.Tensor) -> Any:
-        return grad_outputs, None, None, None, None, None
+        return grad_outputs, None, None, None, None, None, None
 
     @staticmethod
     @symbolic_helper.parse_args("s", "v")
@@ -420,9 +503,17 @@ scaled_real_quantize = ScaledRealQuantizeFunction.apply
 class NonScaledRealQuantizeFunction(Function):
     @staticmethod
     def forward(
-        ctx: Any, input_tensor: torch.Tensor, quant_dtype: str, mx_element_dtype: str, axis: int, block_size: int
+        ctx: Any,
+        input_tensor: torch.Tensor,
+        quant_dtype: str,
+        mx_element_dtype: str,
+        axis: int,
+        block_size: int,
+        importance: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return ops.quark.non_scaled_real_quantize(input_tensor, quant_dtype, mx_element_dtype, axis, block_size)
+        return ops.quark.non_scaled_real_quantize(
+            input_tensor, quant_dtype, mx_element_dtype, axis, block_size, importance
+        )
 
     @staticmethod
     def backward(ctx: Any, grad_outputs: torch.Tensor) -> Any:
@@ -507,32 +598,46 @@ class TQTQuantize(Function):
         domain: torch.Tensor,
         round_mode: int,
     ) -> Any:
+        # The threshold and the domain may have been cast (e.g. `model.to(torch.bfloat16)`): the kernels read the scale
+        # as float32 as well.
+        ctx.log_threshold_dtype = log_threshold.dtype
+        log_threshold = log_threshold.float()
+        domain = domain.float()
         scale = 2 ** (torch.ceil(log_threshold)) / domain
         quant_max = domain - 1
         quant_min = -domain
         ctx.save_for_backward(inputs, scale, quant_max, quant_min, log_threshold)
+        # The GPU kernels take float32 buffers only: they reject bfloat16 and misread float16.
+        x = inputs.float()
         if kernel_ext is not None and inputs.device != torch.device("cpu"):
-            return kernel_ext.fake_quantize_per_tensor_affine(
-                inputs, scale, zero_point, quant_min, quant_max, round_mode
-            )
+            outputs = kernel_ext.fake_quantize_per_tensor_affine(x, scale, zero_point, quant_min, quant_max, round_mode)
         else:
-            return torch.fake_quantize_per_tensor_affine(
-                inputs, scale, zero_point, int(quant_min.item()), int(quant_max.item())
+            outputs = torch.fake_quantize_per_tensor_affine(
+                x, scale, zero_point, int(quant_min.item()), int(quant_max.item())
             )
+        return outputs.to(inputs.dtype)
 
     @staticmethod
     def backward(ctx: Any, grad_outputs: torch.Tensor) -> Any:  # type: ignore # pragma: no cover
         inputs, scale, quant_max, quant_min, log_threshold = ctx.saved_tensors
         grad_inputs, grad_log_threshold = kernel_ext.tqt_backward(
-            inputs, scale, quant_max, quant_min, log_threshold, grad_outputs
+            inputs.float(), scale, quant_max, quant_min, log_threshold, grad_outputs.float()
         )
-        return grad_inputs, grad_log_threshold, None, None, None
+        return grad_inputs.to(inputs.dtype), grad_log_threshold.to(ctx.log_threshold_dtype), None, None, None
 
 
 tqt_quantize = TQTQuantize.apply
 
 
 class LSQQuantize(Function):
+    """Fake quantization with the LSQ gradients of the scale (https://arxiv.org/abs/1902.08153) and of the zero point.
+
+    ``group_size`` selects per-group quantization along ``ch_axis``, in the layout of
+    ``fake_quantize_int_per_group_affine`` (``scale`` / ``zero_point`` hold one value per group).
+    ``integer_zero_point`` marks a floating ``zero_point`` that holds an integer (a learned one, STE-rounded), so it
+    is rounded as an int32 zero point is; otherwise a floating zero point is added before rounding.
+    """
+
     @staticmethod
     def forward(
         ctx: Any,  # type: ignore
@@ -542,53 +647,99 @@ class LSQQuantize(Function):
         grad_factor: float,
         quant_min: int,
         quant_max: int,
+        quant_dtype: str,
         ch_axis: int | None = None,
-        rounding_key: int = 8,
+        rounding_key: int | None = 8,
+        group_size: int | None = None,
+        integer_zero_point: bool = False,
     ) -> Any:
-        ctx.save_for_backward(x, scale, zero_point)
-        ctx.others = quant_min, quant_max, ch_axis, grad_factor
-
-        if ch_axis is not None:
-            # Per channel
-            result = fake_quantize_int_per_channel_affine(
-                x, scale, zero_point, ch_axis, quant_min, quant_max, rounding_key
-            )
+        ctx.others = quant_min, quant_max, ch_axis, grad_factor, group_size
+        if group_size is not None:
+            qscheme = QSchemeType.per_group
+        elif ch_axis is not None:
+            qscheme = QSchemeType.per_channel
         else:
-            result = kernel_ext.fake_quantize_per_tensor_affine(
-                x, scale, zero_point, quant_min, quant_max, rounding_key
-            )
-        return result
+            qscheme = QSchemeType.per_tensor
+        # The kernels add a float zero point before rounding and an integer one after. A learned zero point is an
+        # integer stored as float (rounded with a STE): `integer_zero_point` passes it as int32, as once frozen. The
+        # per-tensor kernel truncates a float zero point.
+        if zero_point.is_floating_point() and (integer_zero_point or qscheme == QSchemeType.per_tensor):
+            zero_point = zero_point.round().to(torch.int32)
+        # The backward uses the zero point of the forward kernel.
+        ctx.save_for_backward(x, scale, zero_point)
+        return ops.quark.scaled_fake_quantize(
+            quant_dtype,
+            x,
+            scale,
+            zero_point,
+            ch_axis if ch_axis is not None else 1,
+            group_size if group_size is not None else 1,
+            quant_min,
+            quant_max,
+            rounding_key if rounding_key is not None else -1,
+            qscheme.value,
+            "None",
+        )
 
     @staticmethod
     def backward(ctx: Any, grad_output: torch.Tensor) -> Any:  # type: ignore # pragma: no cover
         x, scale, zero_point = ctx.saved_tensors
-        quant_min, quant_max, ch_axis, grad_factor = ctx.others
+        quant_min, quant_max, ch_axis, grad_factor, group_size = ctx.others
 
-        if ch_axis is not None:
-            scaled_x = x.transpose(ch_axis, -1) / scale + zero_point
-            scaled_x = scaled_x.transpose(ch_axis, -1)
+        if group_size is not None:
+            # Per group: same `[n_groups, group_size]` layout as `fake_quantize_int_per_group_affine`.
+            perm = list(range(x.dim()))
+            perm[ch_axis], perm[-1] = perm[-1], perm[ch_axis]
+            permuted_shape = x.permute(perm).shape
+            x = x.permute(perm).reshape(-1, group_size)
+            grad_output = grad_output.permute(perm).reshape(-1, group_size)
+            s, zp = scale.reshape(-1, 1), zero_point.reshape(-1, 1)
+            dims = [1]
+        elif ch_axis is not None:
             dims = [i for i in range(x.dim()) if i != ch_axis]
+            channel_shape = [-1 if i == ch_axis else 1 for i in range(x.dim())]
+            s, zp = scale.reshape(channel_shape), zero_point.reshape(channel_shape)
         else:
-            scaled_x = x / scale + zero_point
             dims = list(range(x.dim()))
+            s, zp = scale, zero_point
 
-        rounded_scaled_x = torch.round(scaled_x)
-        is_lt_min = (rounded_scaled_x < quant_min).float()
-        is_gt_max = (rounded_scaled_x > quant_max).float()
+        # As the forward kernels, the code is `round(x / s + zp)` for a float zero point and `round(x / s) + zp` for an
+        # integer one: they differ for a fractional zero point and at the half-even ties with an odd zero point.
+        scaled_x = x / s
+        if zp.is_floating_point():
+            code = torch.round(scaled_x + zp)
+            rounded_scaled_x = code - zp
+        else:
+            rounded_scaled_x = torch.round(scaled_x)
+            code = rounded_scaled_x + zp
+        is_lt_min = (code < quant_min).float()
+        is_gt_max = (code > quant_max).float()
         is_ge_min_and_le_max = torch.ones(is_lt_min.shape, device=is_lt_min.device) - is_lt_min - is_gt_max
 
         grad_x = is_ge_min_and_le_max * grad_output
         grad_scale = (
-            (is_lt_min * quant_min + is_gt_max * quant_max + is_ge_min_and_le_max * (rounded_scaled_x - scaled_x))
+            (
+                is_lt_min * (quant_min - zp)
+                + is_gt_max * (quant_max - zp)
+                + is_ge_min_and_le_max * (rounded_scaled_x - scaled_x)
+            )
             * grad_output
             * grad_factor
         )
+        grad_zero_point = None
+        if ctx.needs_input_grad[2]:
+            grad_zero_point = -(is_lt_min + is_gt_max) * s * grad_output
         # For channel-only tensor like conv2d's bias we don't do sum computation.
         if dims:
-            # torch.sum() will return a scalar tensor if the computation is performed
-            # on whole dims of the tensor. Use unsequeeze to make it a normal tensor.
-            grad_scale = grad_scale.sum(dims).unsqueeze(0)
-        return grad_x, grad_scale, None, None, None, None, None, None
+            grad_scale = grad_scale.sum(dims)
+            if grad_zero_point is not None:
+                grad_zero_point = grad_zero_point.sum(dims)
+        grad_scale = grad_scale.reshape(scale.shape)
+        if grad_zero_point is not None:
+            grad_zero_point = grad_zero_point.reshape(zero_point.shape)
+        if group_size is not None:
+            grad_x = grad_x.reshape(permuted_shape).permute(perm)
+        return grad_x, grad_scale, grad_zero_point, None, None, None, None, None, None, None, None
 
 
 lsq_quantize = LSQQuantize.apply

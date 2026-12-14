@@ -642,6 +642,20 @@ def test_assert_outputs_equivalent():
             assert_outputs_equivalent(lhs, rhs)
 
 
+@pytest.mark.skipif(not is_torch_available(), reason="needs torch")
+@pytest.mark.parametrize(
+    ("platform", "hip", "expected"),
+    [("win32", "7.16.26385", True), ("win32", None, False), ("linux", "7.2.53211", False)],
+)
+def test_is_windows_rocm_torch(platform: str, hip: str | None, expected: bool) -> None:
+    import torch
+
+    from quark.common.utils import testing_utils
+
+    with patch.object(testing_utils.sys, "platform", platform), patch.object(torch.version, "hip", hip):
+        assert testing_utils._is_windows_rocm_torch() is expected
+
+
 def test_run_op_variants():
     # Exercises every path: both-variants happy return, stable-vs-legacy
     # divergence, the lenient single-variant default (stable_ctx=None
@@ -676,9 +690,21 @@ def test_run_op_variants():
     with (
         patch("quark.common.utils.testing_utils.is_torch_available", return_value=True),
         patch("quark.common.utils.testing_utils.torch_supports_stable_abi", return_value=True),
+        patch("quark.common.utils.testing_utils._is_windows_rocm_torch", return_value=False),
         pytest.raises(RuntimeError, match="legacy_ctx is None"),
     ):
         run_op_variants(pipeline, stable_ctx=_noop_ctx())
+
+    # Windows ROCm cannot build the legacy module yet (QUARK-1582): run stable-only
+    # with a warning instead of failing every dual-variant test.
+    with (
+        patch("quark.common.utils.testing_utils.is_torch_available", return_value=True),
+        patch("quark.common.utils.testing_utils.torch_supports_stable_abi", return_value=True),
+        patch("quark.common.utils.testing_utils._is_windows_rocm_torch", return_value=True),
+        pytest.warns(RuntimeWarning, match="QUARK-1582"),
+    ):
+        out = run_op_variants(pipeline, stable_ctx=_noop_ctx())
+    np.testing.assert_array_equal(out, np.array([1, 2, 3]))
 
     with patch("quark.common.utils.testing_utils.torch_supports_stable_abi", return_value=False):
         out = run_op_variants(pipeline, stable_ctx=_noop_ctx())

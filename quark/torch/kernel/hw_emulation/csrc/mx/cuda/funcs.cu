@@ -21,6 +21,9 @@ void fake_quantize_to_low_precision_fp_cuda(
   float* input, float* output, uint32_t num_elements, int ebits, int mbits,
   float max_norm, RoundMode round_mode
 ) {
+  if (num_elements == 0) {
+    return;
+  }
   int blocks = num_elements % THREADS_PER_BLOCK == 0
                  ? num_elements / THREADS_PER_BLOCK
                  : num_elements / THREADS_PER_BLOCK + 1;

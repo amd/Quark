@@ -39,6 +39,7 @@ class Eagle3Config(PretrainedConfig):
         max_position_embeddings: int = 4096,
         rms_norm_eps: float = 1e-5,
         rope_theta: float = 10000.0,
+        sliding_window: int | None = None,
         fc_norm: bool = False,
         norm_output: bool = True,
         aux_hidden_state_layer_ids: list[int] | None = None,
@@ -61,6 +62,9 @@ class Eagle3Config(PretrainedConfig):
         self.max_position_embeddings = max_position_embeddings
         self.rms_norm_eps = rms_norm_eps
         self.rope_theta = rope_theta
+        if sliding_window is not None and sliding_window < 1:
+            raise ValueError(f"sliding_window must be a positive integer, got {sliding_window!r}.")
+        self.sliding_window = sliding_window
         self.fc_norm = fc_norm
         self.norm_output = norm_output
         self.aux_hidden_state_layer_ids = aux_hidden_state_layer_ids or [2, -3, -1]

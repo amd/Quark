@@ -21,7 +21,7 @@ Passing PIL images avoids the rescale branch entirely and is stable across diffu
 versions (the ndarray branch's semantics have changed between releases).
 
 Shared by the diffusers examples: ``quantize_diffusers.py`` (Wan smoke check) and
-``wan14b_w4a8/reload_wan14b_w4a8.py``. Keep the conversion in one place -- two copies
+``wan2.2_mxfp4/reload_wan14b_mxfp4.py``. Keep the conversion in one place -- two copies
 drift, and the drifted copy is the one that inverts.
 """
 

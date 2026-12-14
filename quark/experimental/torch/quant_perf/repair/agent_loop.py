@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import subprocess
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -18,6 +20,8 @@ from typing import Any
 from quark.experimental.torch.quant_perf import config
 from quark.experimental.torch.quant_perf.evaluation.execution import subprocess_text
 from quark.experimental.torch.quant_perf.llm.audit import append_llm_call
+from quark.experimental.torch.quant_perf.llm.usage import Invocation
+from quark.experimental.torch.quant_perf.llm.usage_adapters import CLAUDE_ADAPTER, run_claude
 from quark.experimental.torch.quant_perf.repair.evidence import (
     extract_failure_evidence,
     render_failure_evidence,
@@ -26,8 +30,9 @@ from quark.experimental.torch.quant_perf.repair.evidence import (
 from quark.experimental.torch.quant_perf.repair.types import FailureEvidence, RepairKnowledgeQuery
 from quark.experimental.torch.quant_perf.session.progress import write_progress
 from quark.experimental.torch.quant_perf.workspace.git import (
+    CommitResult,
     commit_baseline,
-    commit_selected_changes,
+    commit_selected_changes_result,
     reset_hard_to,
 )
 
@@ -50,6 +55,17 @@ _GENERATED_PATH_PARTS = {
 def _is_generated_path(path: str) -> bool:
     parts = path.replace("\\", "/").split("/")
     return any(part in _GENERATED_PATH_PARTS for part in parts) or path.endswith((".pyc", ".pyo"))
+
+
+def _candidate_check_failure(result: CommitResult, changed_files: list[str]) -> bool:
+    """Retry only an identified hook rejection with candidate-local evidence."""
+    text = result.stdout + "\n" + result.stderr
+    if result.step != "commit" or result.returncode != 1 or "- hook id:" not in text or "Failed" not in text:
+        return False
+    if "files were modified by this hook" in text:
+        return True
+    paths = re.findall(r"(?m)^([^\n:]+):\d+(?::\d+)?:\s*error:|::error file=([^,\n]+)", text)
+    return any((path or annotation).removeprefix("./") in changed_files for path, annotation in paths)
 
 
 @dataclass(frozen=True)
@@ -90,6 +106,26 @@ def _capture_candidate(repo: str, baseline_sha: str) -> CandidateSnapshot:
     return _read_candidate(repo, baseline_sha)
 
 
+def agent_text(output: str) -> str:
+    """Recover final or partial assistant text from CLI events for audit and retries."""
+    texts: list[str] = []
+    for line in output.split("\n"):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "result" and isinstance(event.get("result"), str):
+            return event.get("result") or "\n".join(texts)
+        message = event.get("message")
+        if event.get("type") == "assistant" and isinstance(message, dict):
+            for block in message.get("content") or []:
+                if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                    texts.append(block["text"])
+    return "\n".join(texts) if texts else output
+
+
 def parse_summary(output: str) -> dict[str, Any]:
     for line in reversed(output.strip().splitlines()):
         line = line.strip()
@@ -116,9 +152,14 @@ def run_agent_rounds(
     initial_evidence: FailureEvidence | None = None,
     knowledge_text: str = "",
     knowledge_for_round: RepairKnowledgeQuery | None = None,
+    effort: str | None = None,
 ) -> dict[str, Any]:
+    model, effort = config.codegen_model(), config.codegen_effort(effort)
     agent_env = config.build_subprocess_env()
     agent_env["IS_SANDBOX"] = "1"
+    # The managed subprocess timeout owns the round budget. The CLI's shorter
+    # background wait ceiling must not discard unfinished repair evidence.
+    agent_env["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"] = "0"
     context = initial_context
     started = time.monotonic()
     repair_started_at = datetime.now(UTC).isoformat()
@@ -138,6 +179,23 @@ def run_agent_rounds(
     retry_candidate_diff = ""
     candidate = CandidateSnapshot("", [])
     phase_seconds: dict[str, float] = {}
+    reported_models: list[str] = []
+
+    def audit(outcome: str, output: str) -> None:
+        if session_dir:
+            append_llm_call(
+                session_dir,
+                invocation_id=usage.invocation_id,
+                call_type=label,
+                model=model,
+                effort=effort,
+                reported_models=reported_models,
+                round_id=rounds_done,
+                prompt=prompt,
+                output=output,
+                outcome=outcome,
+                knowledge_ids=round_knowledge_ids,
+            )
 
     def publish(event: dict[str, Any]) -> None:
         event.update(
@@ -220,6 +278,9 @@ def run_agent_rounds(
                 "evidence_paths": list(round_evidence.evidence_paths) if round_evidence else [],
                 "generation_seconds": phase_seconds.get("generating", 0.0),
                 "verification_seconds": phase_seconds.get("verifying", 0.0),
+                "model": model,
+                "effort": effort,
+                "reported_models": list(reported_models),
             }
         )
 
@@ -256,6 +317,7 @@ def run_agent_rounds(
             round_evidence = None
             patch_path = ""
             phase_seconds.clear()
+            reported_models = []
             round_knowledge_text = knowledge_text
             round_knowledge_ids = list(knowledge_ids or [])
             if knowledge_for_round is not None and current_evidence is not None:
@@ -263,48 +325,59 @@ def run_agent_rounds(
             prompt = make_prompt(round_num, context, current_evidence)
             if round_knowledge_text:
                 prompt += "\n\n" + round_knowledge_text
+            prompt += (
+                "\n\nWork only in the candidate repository. Never modify Quark source, checkpoint weights, "
+                "benchmark data or model math. Read the model card and declared dependencies before changing implementation."
+            )
             if round_dir is not None:
                 (round_dir / "agent.prompt.txt").write_text(prompt, encoding="utf-8")
+            usage = Invocation(
+                session_dir,
+                stage="repair",
+                call_type=label,
+                source="cli",
+                model=model,
+                adapter=CLAUDE_ADAPTER,
+            )
+            native_session_id = str(uuid.uuid4())
+            usage.bind_source(session_id=native_session_id)
             try:
                 with phase("generating"):
-                    result = subprocess.run(
+                    result = run_claude(
                         [
                             "claude",
                             "-p",
                             "--model",
-                            config.codegen_model(),
+                            model,
+                            "--effort",
+                            effort,
                             "--dangerously-skip-permissions",
+                            "--output-format",
+                            "stream-json",
+                            "--verbose",
+                            "--session-id",
+                            native_session_id,
                             prompt,
                         ],
-                        capture_output=True,
-                        text=True,
+                        observe=usage.observe_message,
                         timeout=timeout_s,
                         env=agent_env,
                         cwd=framework_repo,
                     )
             except subprocess.TimeoutExpired as error:
+                usage.finish_native("timed_out")
                 save_output(error.stdout, error.stderr)
                 candidate, patch_path = save_candidate()
                 partial_output = "\n".join(
                     text
                     for text in (
-                        subprocess_text(error.stdout),
+                        agent_text(subprocess_text(error.stdout)),
                         subprocess_text(error.stderr),
                     )
                     if text
                 ).strip()
                 changed_files = candidate.changed_files
-                if session_dir:
-                    append_llm_call(
-                        session_dir,
-                        call_type=label,
-                        model=config.codegen_model(),
-                        round_id=round_num,
-                        prompt=prompt,
-                        output=partial_output,
-                        outcome="timeout",
-                        knowledge_ids=round_knowledge_ids,
-                    )
+                audit("timeout", partial_output)
                 note(
                     round_num,
                     changed_files,
@@ -322,24 +395,24 @@ def run_agent_rounds(
                 reset_hard_to(framework_repo, baseline_sha)
                 attempts[-1]["rolled_back"] = True
                 continue
+            except BaseException:
+                usage.finish_native("failed")
+                raise
+            usage.finish_native("returned" if result.returncode == 0 else "failed")
             save_output(result.stdout, result.stderr)
+            output = agent_text(result.stdout)
             candidate, patch_path = save_candidate()
             summary = parse_summary(result.stdout)
+            if summary.get("type") == "result":
+                reported_models = list(summary.get("modelUsage") or {})
+                summary = {} if summary.get("is_error") else parse_summary(output)
+            else:
+                summary = parse_summary(output)
             if summary.get("changed_files"):
                 last_summary = summary
             if not summary.get("success", False) or result.returncode != 0:
-                if session_dir:
-                    append_llm_call(
-                        session_dir,
-                        call_type=label,
-                        model=config.codegen_model(),
-                        round_id=round_num,
-                        prompt=prompt,
-                        output=result.stdout or result.stderr,
-                        outcome="agent_failed",
-                        knowledge_ids=round_knowledge_ids,
-                    )
-                context = (result.stderr or result.stdout)[-2000:]
+                audit("agent_failed", output or result.stderr)
+                context = (result.stderr or output)[-2000:]
                 note(
                     round_num,
                     candidate.changed_files,
@@ -352,19 +425,26 @@ def run_agent_rounds(
             with phase("verifying"):
                 ok, verification_failure = verify()
             candidate_changed_files = candidate.changed_files
-            if not ok:
-                round_evidence = extract_failure_evidence(verification_failure)
-                if round_dir is not None and not round_evidence.evidence_paths:
-                    round_evidence = save_failure_evidence(round_evidence, round_dir)
-                fail_context = render_failure_evidence(round_evidence)
             if ok:
                 try:
                     if _capture_candidate(framework_repo, baseline_sha) != candidate:
                         raise RuntimeError("candidate source changed during verification")
                     if _read_candidate(framework_repo, "HEAD").diff:
-                        if not commit_selected_changes(framework_repo, candidate_changed_files, commit_msg):
-                            raise RuntimeError("could not commit verified candidate")
-                    if (
+                        commit_result = commit_selected_changes_result(
+                            framework_repo, candidate_changed_files, commit_msg
+                        )
+                        if not commit_result.success:
+                            verification_failure = extract_failure_evidence(commit_result.diagnostic)
+                            if round_dir is not None:
+                                verification_failure = save_failure_evidence(verification_failure, round_dir)
+                            if not _candidate_check_failure(commit_result, candidate_changed_files):
+                                raise RuntimeError(commit_result.diagnostic)
+                            candidate, patch_path = save_candidate()
+                            if not set(candidate.changed_files) <= set(candidate_changed_files):
+                                raise RuntimeError("commit hook changed source outside the verified candidate")
+                            candidate_changed_files = candidate.changed_files
+                            ok = False
+                    if ok and (
                         _read_candidate(framework_repo, f"{baseline_sha}..HEAD") != candidate
                         or _capture_candidate(framework_repo, "HEAD").diff
                     ):
@@ -378,6 +458,7 @@ def run_agent_rounds(
                         outcome="candidate_rejected",
                     )
                     raise
+            if ok:
                 note(
                     round_num,
                     candidate_changed_files,
@@ -385,17 +466,7 @@ def run_agent_rounds(
                     "",
                     outcome="verified",
                 )
-                if session_dir:
-                    append_llm_call(
-                        session_dir,
-                        call_type=label,
-                        model=config.codegen_model(),
-                        round_id=round_num,
-                        prompt=prompt,
-                        output=result.stdout,
-                        outcome="verified",
-                        knowledge_ids=round_knowledge_ids,
-                    )
+                audit("verified", output)
                 success = True
                 return {
                     "success": True,
@@ -405,7 +476,10 @@ def run_agent_rounds(
                     "attempts": attempts,
                     "baseline_sha": baseline_sha,
                 }
-            assert round_evidence is not None
+            round_evidence = extract_failure_evidence(verification_failure)
+            if round_dir is not None and not round_evidence.evidence_paths:
+                round_evidence = save_failure_evidence(round_evidence, round_dir)
+            fail_context = render_failure_evidence(round_evidence)
             current_evidence = round_evidence
             verifier_signature = round_evidence.signature
             outcome = (
@@ -426,17 +500,7 @@ def run_agent_rounds(
                 fail_context,
                 outcome=outcome,
             )
-            if session_dir:
-                append_llm_call(
-                    session_dir,
-                    call_type=label,
-                    model=config.codegen_model(),
-                    round_id=round_num,
-                    prompt=prompt,
-                    output=result.stdout,
-                    outcome="verifier_rejected",
-                    knowledge_ids=round_knowledge_ids,
-                )
+            audit("verifier_rejected", output)
             retry_candidate_diff = candidate.diff
             reset_hard_to(framework_repo, baseline_sha)
             attempts[-1]["rolled_back"] = True

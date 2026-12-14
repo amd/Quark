@@ -1,6 +1,6 @@
 ---
 name: quark-torch-quant-perf
-description: "Run, resume, monitor, diagnose, and report Quark Quant-Perf workflows for PyTorch and HuggingFace transformers models. Use whenever the user asks for mixed-precision search, Quark MXFP4/FP8/PTPC-FP8 quantization with accuracy and performance validation, vLLM throughput, TraceLens bottleneck analysis, GEAK kernel optimization, PerfOpt retries, workspace source discovery, or a natural-language request that must become a quark-quant-perf command. Not for ONNX models."
+description: "Runs managed Quant-Perf sessions for PyTorch and HuggingFace models, with configuration search, baseline-versus-quantized accuracy acceptance, throughput measurement, performance optimization, and persistent execution records. Covers session creation, continuation, status, diagnosis, and final reports, including fixed-recipe checkpoint export within a requested managed session. Preserves requested calibration, precision, GPU allocation, and framework or kernel source policy. Not for ONNX models."
 ---
 
 <!-- Discovery adapter; keep name and description aligned with the canonical skill. -->

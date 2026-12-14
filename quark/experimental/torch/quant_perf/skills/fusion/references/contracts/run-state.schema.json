@@ -1,0 +1,202 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "fusion-run-state",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "experiment_id",
+    "contract",
+    "stages",
+    "verdict"
+  ],
+  "properties": {
+    "validation_mode": {
+      "enum": [
+        "standalone",
+        "managed"
+      ],
+      "default": "standalone"
+    },
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "experiment_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "contract": {
+      "$ref": "#/$defs/artifact"
+    },
+    "stages": {
+      "type": "object",
+      "required": [
+        "baseline",
+        "unit",
+        "quality",
+        "mechanism",
+        "performance"
+      ],
+      "properties": {
+        "baseline": {
+          "$ref": "#/$defs/stage"
+        },
+        "unit": {
+          "$ref": "#/$defs/stage"
+        },
+        "quality": {
+          "$ref": "#/$defs/stage"
+        },
+        "mechanism": {
+          "$ref": "#/$defs/stage"
+        },
+        "performance": {
+          "$ref": "#/$defs/stage"
+        }
+      },
+      "additionalProperties": false
+    },
+    "verdict": {
+      "enum": [
+        "not_proven",
+        "local_only",
+        "validated",
+        "rejected"
+      ]
+    }
+  },
+  "$defs": {
+    "artifact": {
+      "type": "object",
+      "required": [
+        "path",
+        "sha256"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-fA-F0-9]{64}$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "stage": {
+      "type": "object",
+      "required": [
+        "status",
+        "reason",
+        "artifacts"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "not_run",
+            "running",
+            "pass",
+            "fail",
+            "inconclusive"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/artifact"
+          }
+        },
+        "scope": {
+          "enum": [
+            "target",
+            "diagnostic"
+          ]
+        },
+        "acceptance_mode": {
+          "enum": [
+            "real",
+            "not_applicable"
+          ]
+        },
+        "paired_accuracy": {
+          "type": "object",
+          "required": [
+            "baseline_correct",
+            "candidate_correct",
+            "total",
+            "minimum_pct",
+            "max_drop_pp"
+          ],
+          "properties": {
+            "baseline_correct": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "candidate_correct": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "total": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "minimum_pct": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100
+            },
+            "max_drop_pp": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "enum": [
+                  "pass",
+                  "fail",
+                  "inconclusive"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "artifacts": {
+                "minItems": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "not_run"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "artifacts": {
+                "maxItems": 0
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

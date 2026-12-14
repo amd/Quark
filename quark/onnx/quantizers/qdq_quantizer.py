@@ -1243,7 +1243,7 @@ class BaseExtendedQDQQuantizer(OrtQDQQuantizer):  # type: ignore
     ) -> Any:
         initializer = find_by_name(weight_name, self.model.initializer())
         if initializer is None:
-            raise ValueError("{} is not an initializer", weight_name)
+            raise ValueError(f"{weight_name} is not an initializer")
 
         weights = tensor_proto_to_array(initializer)
         weights_rank = len(weights.shape)

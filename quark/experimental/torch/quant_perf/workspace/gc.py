@@ -263,7 +263,7 @@ def gc_workspaces(
         root = Path(raw_root).resolve()
         if not root.is_dir():
             continue
-        for marker_path in root.rglob(_MARKER_NAME):
+        for marker_path in sorted(root.rglob(_MARKER_NAME)):
             result["scanned"] += 1
             try:
                 marker = _load_marker(marker_path, root)

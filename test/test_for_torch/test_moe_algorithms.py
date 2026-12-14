@@ -68,7 +68,8 @@ def get_dataloader(model_name="facebook/opt-125m", device=torch_device):
     return calib_dataloader
 
 
-def test_moe_gptq():
+@pytest.mark.parametrize("path", ["fused", "unfused"])
+def test_moe_gptq(path):
     # dataset
     config_path = "./test/test_for_torch/configs/moe_model/mixtral"
     dataloader = get_dataloader(config_path, torch_device)
@@ -79,7 +80,11 @@ def test_moe_gptq():
     logits_original = model(dataloader.dataset).logits
 
     # algorithm config
-    algo_config = load_quant_algo_config_from_file(config_path + "/gptq_config.json")
+    if path == "unfused":
+        preprocess_for_quantization(model)
+        algo_config = load_quant_algo_config_from_file(config_path + "/gptq_unfused_config.json")
+    else:
+        algo_config = load_quant_algo_config_from_file(config_path + "/gptq_config.json")
     quant_config = QConfig(
         global_quant_config=W_UINT4_PER_CHANNEL_ASYM_CONFIG, algo_config=[algo_config], exclude=["lm_head", "*gate"]
     )
@@ -95,7 +100,8 @@ def test_moe_gptq():
     logger.info("MoE GPTQ is checked valid!")
 
 
-def test_moe_qronos():
+@pytest.mark.parametrize("path", ["fused", "unfused"])
+def test_moe_qronos(path):
     # dataset
     config_path = "./test/test_for_torch/configs/moe_model/mixtral"
     dataloader = get_dataloader(config_path, torch_device)
@@ -106,7 +112,11 @@ def test_moe_qronos():
     logits_original = model(dataloader.dataset).logits
 
     # algorithm config
-    algo_config = load_quant_algo_config_from_file(config_path + "/qronos_config.json")
+    if path == "unfused":
+        preprocess_for_quantization(model)
+        algo_config = load_quant_algo_config_from_file(config_path + "/qronos_unfused_config.json")
+    else:
+        algo_config = load_quant_algo_config_from_file(config_path + "/qronos_config.json")
     quant_config = QConfig(
         global_quant_config=W_UINT4_PER_CHANNEL_ASYM_CONFIG, algo_config=[algo_config], exclude=["lm_head", "*gate"]
     )
@@ -121,7 +131,8 @@ def test_moe_qronos():
     assert (logits_original - logits_smooth).abs().max().item() < 5e-3
 
 
-def test_moe_gptaq():
+@pytest.mark.parametrize("path", ["fused", "unfused"])
+def test_moe_gptaq(path):
     # dataset
     config_path = "./test/test_for_torch/configs/moe_model/mixtral"
     dataloader = get_dataloader(config_path, torch_device)
@@ -132,7 +143,11 @@ def test_moe_gptaq():
     logits_original = model(dataloader.dataset).logits
 
     # algorithm config
-    algo_config = load_quant_algo_config_from_file(config_path + "/gptaq_config.json")
+    if path == "unfused":
+        preprocess_for_quantization(model)
+        algo_config = load_quant_algo_config_from_file(config_path + "/gptaq_unfused_config.json")
+    else:
+        algo_config = load_quant_algo_config_from_file(config_path + "/gptaq_config.json")
     quant_config = QConfig(
         global_quant_config=W_UINT4_PER_CHANNEL_ASYM_CONFIG, algo_config=[algo_config], exclude=["lm_head", "*gate"]
     )
@@ -158,6 +173,7 @@ def test_moe_awq():
     logits_original = model(dataloader.dataset).logits
 
     # algorithm config
+    preprocess_for_quantization(model)
     algo_config = load_quant_algo_config_from_file(config_path + "/awq_config.json")
     quant_config = QConfig(
         global_quant_config=W_UINT4_PER_CHANNEL_ASYM_CONFIG, algo_config=[algo_config], exclude=["lm_head", "*gate"]
@@ -201,6 +217,7 @@ def test_moe_autosmoothquant(global_quant_config, model_config_name):
     logits_original = model(dataloader.dataset).logits
 
     # algorithm config
+    preprocess_for_quantization(model)
     algo_config = load_quant_algo_config_from_file(config_path + "/autosmoothquant_config.json")
     quant_config = QConfig(
         global_quant_config=global_quant_config, algo_config=[algo_config], exclude=["lm_head", "*gate"]

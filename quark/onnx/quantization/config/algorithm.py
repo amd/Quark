@@ -7,7 +7,7 @@
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from quark.common.utils.log import ScreenLogger
 
@@ -17,7 +17,25 @@ from .utils import config_to_dict
 logger = ScreenLogger(__name__)
 
 
-class AlgoConfig(ABC):
+class LegacyAlgoConfig(ABC):
+    """The base of the ONNX built-in algorithm configs — CLE, SmoothQuant, AdaRound and the rest.
+
+    "Legacy" names what distinguishes it: a subclass reaches the pipeline by translating itself into
+    ``extra_options`` string keys through ``_get_config``, and by being recognized in core by
+    its concrete type. A registered algorithm's config subclasses
+    ``quark.common.config.BaseAlgoConfig`` instead and is handed to its ``QuarkAlgorithm`` whole.
+    Both kinds go in ``QConfig.algo_config``; the pipeline routes each to the path that runs it.
+
+    The two hierarchies are disjoint, which is what makes that routing an ``isinstance`` check.
+    """
+
+    #: Set by every subclass's ``__init__``; the key the config is serialized and dispatched under.
+    name: str
+
+    #: The registered legacy adapter that runs this algorithm. ``ModelQuantizer`` converts the
+    #: config to a ``LegacyAlgorithmConfig`` of this name.
+    _adapter_name: ClassVar[str]
+
     @abstractmethod
     def _get_config(self, extra_options: dict[str, Any]) -> dict[str, Any]:
         raise NotImplementedError()
@@ -30,7 +48,13 @@ class AlgoConfig(ABC):
         return self._get_config({})
 
 
-class SmoothQuantConfig(AlgoConfig):
+#: Deprecated alias. ``AlgoConfig`` is exported from ``quark.onnx`` and collides by name with the
+#: unrelated ``quark.torch.quantization.config.config.AlgoConfig``, which is why the class was
+#: renamed. Kept so existing imports and type annotations keep working.
+AlgoConfig = LegacyAlgoConfig
+
+
+class SmoothQuantConfig(LegacyAlgoConfig):
     """Configuration for the Smooth Quant algorithm, which is originally proposed in the following paper:
     "Guangxuan Xiao et al., SmoothQuant: Accurate and Efficient Post-Training Quantization for Large Language Models,
     arXiv:2211.10438, 2022."
@@ -52,6 +76,8 @@ class SmoothQuantConfig(AlgoConfig):
                         enabling optimal balancing for quantization accuracy. Defaults to 0.5.
     """
 
+    _adapter_name = "legacy_smooth_quant"
+
     def __init__(self, alpha: float = 0.5):
         self.name: str = "smooth_quant"
         self.alpha = alpha
@@ -63,7 +89,7 @@ class SmoothQuantConfig(AlgoConfig):
         return smooth_quant_config
 
 
-class CLEConfig(AlgoConfig):
+class CLEConfig(LegacyAlgoConfig):
     """Configuration for the CLE algorithm, which is originally proposed in the following paper:
     "Markus Nagel et al., Data-Free Quantization Through Weight Equalization and Bias Correction,
     arXiv:1906.04721, 2019."
@@ -89,6 +115,8 @@ class CLEConfig(AlgoConfig):
     :param bool cle_scale_use_threshold: Whether use the threshold when calculating the scale of the wegiths. Defaults to True.
     :param float cle_total_layer_diff_threshold: The threshold represents the sum of mean transformations of CrossLayerEqualization transformations across all layers. Defaults to 1.9e-7.
     """
+
+    _adapter_name = "legacy_cle"
 
     def __init__(
         self,
@@ -124,7 +152,7 @@ class CLEConfig(AlgoConfig):
         return cle_config
 
 
-class BiasCorrectionConfig(AlgoConfig):
+class BiasCorrectionConfig(LegacyAlgoConfig):
     """Configuration for the Bias Correction algorithm, which is originally proposed in the following paper:
     "Markus Nagel et al., Data-Free Quantization Through Weight Equalization and Bias Correction,
     arXiv:1906.04721, 2019."
@@ -141,6 +169,8 @@ class BiasCorrectionConfig(AlgoConfig):
 
     """
 
+    _adapter_name = "legacy_bias_correction"
+
     def __init__(self) -> None:
         self.name: str = "bias_correction"
 
@@ -150,7 +180,7 @@ class BiasCorrectionConfig(AlgoConfig):
         return bias_correction_config
 
 
-class GPTQConfig(AlgoConfig):
+class GPTQConfig(LegacyAlgoConfig):
     """Configuration for the GPTQ algorithm, which is originally proposed in the following paper:
     "Elias Frantar et al., GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers,
     arXiv:2210.17323, 2022."
@@ -172,6 +202,8 @@ class GPTQConfig(AlgoConfig):
     :param bool mse: Whether to use MSE method to do data calibration in GPTQ. Defaults to False.
     :param bool weight_symmetric: Whether to only quantize weights of the model. Defaults to True.
     """
+
+    _adapter_name = "legacy_gptq"
 
     def __init__(
         self,
@@ -219,7 +251,7 @@ class GPTQConfig(AlgoConfig):
         return gptq_config
 
 
-class AdaRoundConfig(AlgoConfig):
+class AdaRoundConfig(LegacyAlgoConfig):
     """Configuration for the AdaRound algorithm, which is originally proposed in the following paper:
     "Markus Nagel et al., Up or Down? Adaptive Rounding for Post-Training Quantization,
     arXiv:2004.10568, 2020."
@@ -286,6 +318,8 @@ class AdaRoundConfig(AlgoConfig):
     :param bool pin_memory: If True, the DataLoader will copy tensors into CUDA pinned memory before returning them.
     :param bool use_gds: If True, with optim_device equals to 'cuda' and mem_opt_level equals to 2  on special GPU, the GDS (GPU Direct Storage) pipeline will be built to speedup the fine tuning process.
     """
+
+    _adapter_name = "legacy_fast_finetune"
 
     def __init__(
         self,
@@ -411,7 +445,7 @@ class AdaRoundConfig(AlgoConfig):
         return adaround_config
 
 
-class AdaQuantConfig(AlgoConfig):
+class AdaQuantConfig(LegacyAlgoConfig):
     """Configuration for the AdaQuant algorithm, which is originally proposed in the following paper:
     "Itay Hubara et al., Improving Post Training Neural Quantization: Layer-wise Calibration and Integer Programming,
     arXiv:2006.10518, 2020."
@@ -469,6 +503,8 @@ class AdaQuantConfig(AlgoConfig):
     :param bool pin_memory: If True, the DataLoader will copy tensors into CUDA pinned memory before returning them.
     :param bool use_gds: If True, with optim_device equals to 'cuda' and mem_opt_level equals to 2  on special GPU, the GDS (GPU Direct Storage) pipeline will be built to speedup the fine tuning process.
     """
+
+    _adapter_name = "legacy_fast_finetune"
 
     def __init__(
         self,
@@ -594,7 +630,7 @@ class AdaQuantConfig(AlgoConfig):
         return adaquant_config
 
 
-class QuarotConfig(AlgoConfig):
+class QuarotConfig(LegacyAlgoConfig):
     """Configuration for the Quarot algorithm, which is originally proposed in the following paper:
     "Saleh Ashkboos et al., QuaRot: Outlier-Free 4-Bit Inference in Rotated LLMs,
     arXiv:2404.00456, 2024."
@@ -621,6 +657,8 @@ class QuarotConfig(AlgoConfig):
     :param Optional[str] r_config_path: The path of rotation config file. This is necessary when using QuaRot. Defaults to None.
     """
 
+    _adapter_name = "legacy_quarot"
+
     def __init__(
         self, r_matrix_dim: int = 4096, use_random_had: bool = False, r_config_path: str | None = None
     ) -> None:
@@ -640,11 +678,7 @@ class QuarotConfig(AlgoConfig):
         return quarot_config
 
 
-def _algo_flag(algorithms: list[AlgoConfig], algo_config: type[AlgoConfig]) -> bool:
-    return any(isinstance(algo, algo_config) for algo in algorithms)
-
-
-def _resolove_algo_conflict(algorithms: list[AlgoConfig]) -> list[AlgoConfig]:
+def _resolove_algo_conflict(algorithms: list[LegacyAlgoConfig]) -> list[LegacyAlgoConfig]:
     new_algorithms = set()
     ada_count = 0
     for algo in algorithms:
@@ -658,7 +692,7 @@ def _resolove_algo_conflict(algorithms: list[AlgoConfig]) -> list[AlgoConfig]:
     return list(new_algorithms)
 
 
-class AutoMixprecisionConfig(AlgoConfig):
+class AutoMixprecisionConfig(LegacyAlgoConfig):
     """Configuration for automatic mixed precision on quantized ONNX models.
 
     :param target_layer_config: Required. One of three forms:
@@ -718,6 +752,8 @@ class AutoMixprecisionConfig(AlgoConfig):
     :param int worker_num: Number of parallel workers for sensitivity analysis.
         Each worker scores one candidate spec independently. Default is ``1`` (serial).
     """
+
+    _adapter_name = "legacy_auto_mixprecision"
 
     def __init__(
         self,
@@ -859,7 +895,7 @@ ALGO_NAME_TO_CLASS = {
 }
 
 
-def from_dict(d: dict[str, Any]) -> AlgoConfig:
+def from_dict(d: dict[str, Any]) -> LegacyAlgoConfig:
     """
     Convert a dictionary into an algorithm configuration object.
 
@@ -867,7 +903,7 @@ def from_dict(d: dict[str, Any]) -> AlgoConfig:
     to a supported algorithm configuration class.
 
     :param dict[str, Any] d: Dictionary representation of an algorithm config.
-    :return: Constructed AlgoConfig instance.
+    :return: Constructed LegacyAlgoConfig instance.
     :raises ValueError: If the algorithm name is missing or unknown.
     """
     if "name" not in d:
@@ -885,10 +921,10 @@ def from_dict(d: dict[str, Any]) -> AlgoConfig:
     return Cls(**kwargs)
 
 
-def add_method_to_subclasses(base_cls: type[AlgoConfig], method_name: str, method: Callable[..., Any]) -> None:
+def add_method_to_subclasses(base_cls: type[LegacyAlgoConfig], method_name: str, method: Callable[..., Any]) -> None:
     for cls in base_cls.__subclasses__():
         setattr(cls, method_name, method)
         add_method_to_subclasses(cls, method_name, method)
 
 
-add_method_to_subclasses(AlgoConfig, "from_dict", from_dict)  # type: ignore[type-abstract]
+add_method_to_subclasses(LegacyAlgoConfig, "from_dict", from_dict)  # type: ignore[type-abstract]

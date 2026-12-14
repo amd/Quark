@@ -10,15 +10,10 @@ is a "generated at runtime" field, not user input).
 
 from __future__ import annotations
 
-import argparse
 import hashlib
 import json
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
-
-from quark.experimental.torch.quant_perf.orchestration.spec_factory import build_spec_from_args
-from quark.experimental.torch.quant_perf.session.spec import Spec
 
 
 def compute_arch_fingerprint(config_json: dict[str, Any]) -> str:
@@ -77,19 +72,9 @@ def load_model_config(model_dir: str) -> dict[str, Any]:
     return json.loads(Path(path).read_text())
 
 
-def build_spec(args: argparse.Namespace) -> Spec:
-    """The real entry point cli.py's main() should call: parses args into a
-    Spec (via cli.build_spec) then fills in arch_fingerprint from the base
-    model's real config.json."""
-    spec = build_spec_from_args(args)
-    config_json = load_model_config(spec.base_model)
-    raw_text_config = config_json.get("text_config")
-    text_config = raw_text_config if isinstance(raw_text_config, dict) else {}
-    # The profile is resolved and frozen by the orchestrator after the session
-    # directory exists, so evidence and optional LLM extraction are auditable.
-    return replace(
-        spec,
-        model_arch=str(config_json.get("model_type") or text_config.get("model_type") or "unknown"),
-        arch_fingerprint=compute_arch_fingerprint(config_json),
-        eval_profile=None,
-    )
+def model_arch(config: dict[str, Any]) -> str:
+    """Resolve the model family from the root config or effective text config."""
+    text = config.get("text_config") or {}
+    if not isinstance(text, dict):
+        text = {}
+    return str(config.get("model_type") or text.get("model_type") or "unknown")

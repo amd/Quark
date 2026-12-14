@@ -7,11 +7,14 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("isolated_gpu_visibility")
 
 
 def test_forge_model_view_normalizes_optional_null_without_mutating_source(
@@ -147,7 +150,12 @@ def test_vendor_lane_uses_runtime_kernel_evidence():
 
 def test_vendor_result_retry_is_bounded_and_versioned():
     from quark.experimental.torch.quant_perf.perfopt import vendor_gemm
+    from quark.experimental.torch.quant_perf.perfopt.aiter_gemm import AITER_GEMM_TUNER_VERSION
 
+    current = {
+        "capability_version": vendor_gemm.VENDOR_TUNER_CAPABILITY_VERSION,
+        "tuner_version": AITER_GEMM_TUNER_VERSION,
+    }
     assert vendor_gemm.vendor_result_needs_run({})
     assert vendor_gemm.vendor_result_needs_run(
         {
@@ -156,10 +164,15 @@ def test_vendor_result_retry_is_bounded_and_versioned():
             "attempt_count": 1,
         }
     )
+    # Results from the Forge-only tuner never tuned the aiter-dispatched GEMMs.
+    assert vendor_gemm.vendor_result_needs_run({"status": "candidate", "capability_version": 4, "attempt_count": 1})
+    assert vendor_gemm.vendor_result_needs_run(
+        {"status": "candidate", **current, "tuner_version": AITER_GEMM_TUNER_VERSION - 1}
+    )
     assert vendor_gemm.vendor_result_needs_run(
         {
             "status": "failed",
-            "capability_version": 4,
+            **current,
             "attempt_count": 1,
             "retryable": True,
         }
@@ -167,7 +180,7 @@ def test_vendor_result_retry_is_bounded_and_versioned():
     assert not vendor_gemm.vendor_result_needs_run(
         {
             "status": "failed",
-            "capability_version": 4,
+            **current,
             "attempt_count": 2,
             "retryable": True,
         }
@@ -175,7 +188,7 @@ def test_vendor_result_retry_is_bounded_and_versioned():
     assert not vendor_gemm.vendor_result_needs_run(
         {
             "status": "failed",
-            "capability_version": 4,
+            **current,
             "attempt_count": 1,
             "retryable": False,
         }
@@ -183,7 +196,7 @@ def test_vendor_result_retry_is_bounded_and_versioned():
     assert not vendor_gemm.vendor_result_needs_run(
         {
             "status": "candidate",
-            "capability_version": 4,
+            **current,
             "attempt_count": 1,
         }
     )
@@ -237,7 +250,7 @@ def test_tuner_unavailable_is_a_nonfatal_skip(tmp_path, monkeypatch):
     from quark.experimental.torch.quant_perf.perfopt import vendor_gemm
 
     monkeypatch.setattr(vendor_gemm, "resolve_forge_command", lambda: None)
-    result = vendor_gemm.run_vendor_gemm_tuning(
+    result = vendor_gemm.run_forge_gemm_tuning(
         [{"gemm_shape": {"M": 1, "N": 2, "K": 3}}],
         SimpleNamespace(
             quant_ckpt_dir="/q",
@@ -287,7 +300,7 @@ def test_flydsl_w4a8_routes_vendor_mm_to_vllm_tunableop(
 
     monkeypatch.setattr(vendor_gemm.subprocess, "run", fake_run)
 
-    result = vendor_gemm.run_vendor_gemm_tuning(
+    result = vendor_gemm.run_forge_gemm_tuning(
         [
             {
                 "op_name": "Cijk_vendor.kd",
@@ -310,7 +323,7 @@ def test_flydsl_w4a8_routes_vendor_mm_to_vllm_tunableop(
     )
 
     assert result["status"] == "candidate"
-    assert result["capability_version"] == 4
+    assert result["capability_version"] == vendor_gemm.VENDOR_TUNER_CAPABILITY_VERSION
     cmd = captured["cmd"]
     assert cmd[cmd.index("--tuner") + 1] == "vllm_dense_tunableop"
     assert cmd[cmd.index("--tunableop-input") + 1] == str(tunable_input)
@@ -330,7 +343,7 @@ def test_w4a8_vendor_lane_without_shape_capture_has_precise_skip(
     run = MagicMock()
     monkeypatch.setattr(vendor_gemm.subprocess, "run", run)
 
-    result = vendor_gemm.run_vendor_gemm_tuning(
+    result = vendor_gemm.run_forge_gemm_tuning(
         [{"op_name": "Cijk_vendor.kd", "parent_op_name": "aten::mm"}],
         SimpleNamespace(
             quant_ckpt_dir="/q",
@@ -347,7 +360,7 @@ def test_w4a8_vendor_lane_without_shape_capture_has_precise_skip(
 
     assert result["status"] == "skipped"
     assert result["reason"] == "missing_exact_gemm_shape_evidence"
-    assert result["capability_version"] == 4
+    assert result["capability_version"] == vendor_gemm.VENDOR_TUNER_CAPABILITY_VERSION
     run.assert_not_called()
 
 
@@ -408,7 +421,7 @@ def test_vllm_vendor_without_shapes_skips_model_wide_tunableop(
     run = MagicMock()
     monkeypatch.setattr(vendor_gemm.subprocess, "run", run)
 
-    result = vendor_gemm.run_vendor_gemm_tuning(
+    result = vendor_gemm.run_forge_gemm_tuning(
         [
             {
                 "op_name": "Cijk_Alik_Bljk_F8BS_kernel.kd",
@@ -432,7 +445,7 @@ def test_vllm_vendor_without_shapes_skips_model_wide_tunableop(
 
     assert result["status"] == "skipped"
     assert result["reason"] == "missing_exact_gemm_shape_evidence"
-    assert result["capability_version"] == 4
+    assert result["capability_version"] == vendor_gemm.VENDOR_TUNER_CAPABILITY_VERSION
     assert result["lanes"][0]["scope"] == "trace_selected"
     run.assert_not_called()
     assert json.loads((model / "config.json").read_text())["text_config"]["moe_intermediate_size"] is None
@@ -473,7 +486,7 @@ def test_shaped_f8bs_vendor_uses_trace_selected_tunableop_signatures(
 
     monkeypatch.setattr(vendor_gemm.subprocess, "run", fake_run)
 
-    result = vendor_gemm.run_vendor_gemm_tuning(
+    result = vendor_gemm.run_forge_gemm_tuning(
         [
             {
                 "op_name": "Cijk_Alik_Bljk_F8BS_kernel.kd",
@@ -519,7 +532,7 @@ def test_flydsl_a4w4_skips_incompatible_vendor_tuner(
     run = MagicMock()
     monkeypatch.setattr(vendor_gemm.subprocess, "run", run)
 
-    result = vendor_gemm.run_vendor_gemm_tuning(
+    result = vendor_gemm.run_forge_gemm_tuning(
         [
             {
                 "op_name": "aiter::gemm_a4w4_blockscale",
@@ -542,7 +555,7 @@ def test_flydsl_a4w4_skips_incompatible_vendor_tuner(
     assert result["status"] == "skipped"
     assert result["reason"] == "unsupported_flydsl_dense_backend"
     assert result["candidates"] == []
-    assert result["capability_version"] == 4
+    assert result["capability_version"] == vendor_gemm.VENDOR_TUNER_CAPABILITY_VERSION
     run.assert_not_called()
 
 
@@ -577,7 +590,7 @@ def test_forge_candidate_normalizes_runtime_environment(
         return MagicMock(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(vendor_gemm.subprocess, "run", fake_run)
-    result = vendor_gemm.run_vendor_gemm_tuning(
+    result = vendor_gemm.run_forge_gemm_tuning(
         [
             {
                 "op_name": "aiter::gemm_a4w4_blockscale",
@@ -696,6 +709,129 @@ def test_non_tunableop_zero_improved_shapes_is_not_a_candidate(tmp_path):
     }
 
     assert _candidate_from_result(result, "vllm_tunableop") == []
+
+
+def test_forge_speedup_falls_back_to_the_best_tuner_row(tmp_path):
+    from quark.experimental.torch.quant_perf.perfopt.vendor_gemm import _candidate_from_result
+
+    tuned = tmp_path / "tuned.csv"
+    tuned.write_text("result\n")
+    result = {
+        "micro_decision": "candidate",
+        "recommended_env": {"AITER_CONFIG_GEMM_A8W8_BLOCKSCALE": str(tuned)},
+        "tuners_run": [
+            {
+                "tuner": "a8w8_blockscale",
+                "artifact": str(tuned),
+                "candidate": True,
+                "total_shapes": 4,
+                "improved_shapes": 2,
+                "best_micro_speedup": 1.18,
+            }
+        ],
+    }
+
+    (candidate,) = _candidate_from_result(result, "fp8_blockscale")
+
+    assert candidate["micro_speedup"] == 1.18
+
+
+def test_forge_command_resolves_the_hyperloom_kernelforge_entry_point(monkeypatch):
+    from quark.experimental.torch.quant_perf.perfopt import vendor_gemm
+
+    monkeypatch.delenv("QUARK_QUANT_PERF_FORGE_GEMM_TUNE", raising=False)
+    monkeypatch.setattr(
+        vendor_gemm.shutil,
+        "which",
+        lambda name: "/venv/bin/kernelforge" if name == "kernelforge" else None,
+    )
+    assert vendor_gemm.resolve_forge_command() == ["/venv/bin/kernelforge", "gemm-tune"]
+
+    monkeypatch.setattr(vendor_gemm.shutil, "which", lambda name: None)
+    monkeypatch.setattr(vendor_gemm, "_module_available", lambda name: name == "kernelforge")
+    assert vendor_gemm.resolve_forge_command() == [sys.executable, "-m", "kernelforge.cli", "gemm-tune"]
+
+    monkeypatch.setenv("QUARK_QUANT_PERF_FORGE_GEMM_TUNE", "/opt/forge/bin/kernelforge gemm-tune")
+    assert vendor_gemm.resolve_forge_command() == ["/opt/forge/bin/kernelforge", "gemm-tune"]
+    monkeypatch.setenv("QUARK_QUANT_PERF_FORGE_GEMM_TUNE", "off")
+    assert vendor_gemm.resolve_forge_command() is None
+
+
+def test_atom_vendor_gemms_are_tuned_by_aiter_and_never_sent_to_forge(tmp_path, monkeypatch):
+    from quark.experimental.torch.quant_perf.perfopt import aiter_gemm, vendor_gemm
+
+    aiter_candidate = {"name": "aiter_vendor_gemm:bf16", "runtime_env": {"AITER_CONFIG_GEMM_BF16": "/s/bf16.csv"}}
+    monkeypatch.setattr(
+        aiter_gemm,
+        "run_aiter_gemm_tuning",
+        lambda spec, run_dir, **kwargs: {
+            "status": "candidate",
+            "candidates": [aiter_candidate],
+            "lanes": [{"lane": "aiter_bf16", "status": "candidate"}],
+        },
+    )
+    forge = MagicMock()
+    monkeypatch.setattr(vendor_gemm, "run_forge_gemm_tuning", forge)
+
+    result = vendor_gemm.run_vendor_gemm_tuning(
+        [{"op_name": "Cijk_Alik_Bljk_BBS_kernel.kd", "parent_op_name": "aten::mm"}],
+        SimpleNamespace(framework="atom"),
+        tmp_path,
+    )
+
+    forge.assert_not_called()
+    assert result["status"] == "candidate"
+    assert result["candidates"] == [aiter_candidate]
+    assert [(row["backend"], row["status"]) for row in result["lanes"]] == [
+        ("aiter", "candidate"),
+        ("forge", "skipped"),
+    ]
+    assert result["lanes"][1]["reason"] == "aiter_dispatched_gemm"
+    assert result["lanes"][1]["kernel"] == "Cijk_Alik_Bljk_BBS_kernel.kd"
+    assert json.loads((tmp_path / "quark_quant_perf_result.json").read_text())["backend"] == "aiter+forge"
+
+
+def test_forge_tunes_the_vendor_gemms_aiter_does_not_dispatch(tmp_path, monkeypatch):
+    from quark.experimental.torch.quant_perf.perfopt import aiter_gemm, vendor_gemm
+
+    aiter_candidate = {"name": "aiter_vendor_gemm:a4w4", "runtime_env": {"AITER_CONFIG_GEMM_A4W4": "/s/a4w4.csv"}}
+    monkeypatch.setattr(
+        aiter_gemm,
+        "run_aiter_gemm_tuning",
+        lambda spec, run_dir, **kwargs: {"status": "candidate", "candidates": [aiter_candidate], "lanes": []},
+    )
+    tunableop = {"name": "forge_vendor_gemm:vllm_tunableop", "runtime_env": {"PYTORCH_TUNABLEOP_FILENAME": "/s/op.csv"}}
+    a4w4 = {"name": "forge_vendor_gemm:a4w4_blockscale", "runtime_env": {"AITER_CONFIG_GEMM_A4W4": "/s/forge.csv"}}
+    forge_inputs = []
+
+    def forge(bottlenecks, spec, run_dir, **kwargs):
+        forge_inputs.append([bottleneck["op_name"] for bottleneck in bottlenecks])
+        return {
+            "status": "candidate",
+            "candidates": [tunableop, a4w4],
+            "lanes": [
+                {"lane": "vllm_tunableop", "status": "candidate", "candidates": [tunableop]},
+                {"lane": "a4w4_blockscale", "status": "candidate", "candidates": [a4w4]},
+            ],
+        }
+
+    monkeypatch.setattr(vendor_gemm, "run_forge_gemm_tuning", forge)
+
+    result = vendor_gemm.run_vendor_gemm_tuning(
+        [
+            {"op_name": "Cijk_torch_mm.kd", "parent_op_name": "aten::mm"},
+            {"op_name": "Cijk_aiter_hipb_mm.kd", "parent_op_name": "aiter::hipb_mm"},
+        ],
+        SimpleNamespace(framework="vllm"),
+        tmp_path,
+    )
+
+    assert forge_inputs == [["Cijk_torch_mm.kd"]]
+    assert result["candidates"] == [aiter_candidate, tunableop]
+    forge_lanes = {row["lane"]: row for row in result["lanes"] if row["backend"] == "forge"}
+    assert forge_lanes["a4w4_blockscale"]["status"] == "skipped"
+    assert forge_lanes["a4w4_blockscale"]["reason"] == "aiter_table_conflict:AITER_CONFIG_GEMM_A4W4"
+    assert forge_lanes["forge"]["kernel"] == "Cijk_aiter_hipb_mm.kd"
 
 
 def test_resolve_untuned_csv_requires_model_matching_k(tmp_path):

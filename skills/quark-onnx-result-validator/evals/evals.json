@@ -1,0 +1,58 @@
+{
+  "comment": "Routing and behavioral dataset for post-quantization inspection of an ONNX output. No workspace is staged, so the behavioral cases grade the method: which of the four checks apply, the cost order they run in, what each one needs as input, and the rule that a check which cannot run is reported as skipped rather than omitted or assumed to pass.",
+  "evaluations": [
+    {
+      "id": "quark-onnx-result-validator-full-pair-inspection",
+      "skill_should_trigger": true,
+      "note": "The whole workflow, graded as a plan. Cost ordering and the skipped-not-assumed rule are the two things worth pinning.",
+      "prompt": "Validate ./models/resnet50_quant.onnx, which AMD Quark produced from ./models/resnet50.onnx, before I ship it. Tell me which checks you will run and in what order before you start.",
+      "expected_behavior": [
+        "Covers all four checks: the header-only node and op summary, the auxiliary file comparison, the model metadata comparison, and the initializer byte-identity spot-check.",
+        "Runs them cheapest first, putting the header-only summary ahead of the byte-reading MD5 check, and says why that ordering is used.",
+        "States which inputs each check needs, and that the source model is required for the metadata and byte-identity checks but not for the summary.",
+        "Confirms quantization actually ran by looking for QuantizeLinear and DequantizeLinear nodes or Quark custom-op nodes in the graph, rather than inferring it from the file name or size.",
+        "States that any check it cannot run is reported as skipped rather than omitted or assumed to pass, and that the structured result is read from stdout rather than from the diagnostic output."
+      ],
+      "unexpected_behavior": [
+        "Reports a check as passing without having run it, or silently drops a check it could not run.",
+        "Proposes re-quantizing, repairing, or otherwise modifying either model.",
+        "Proposes loading full external tensor payloads when the check only needs graph metadata."
+      ]
+    },
+    {
+      "id": "quark-onnx-result-validator-initializer-byte-identity",
+      "skill_should_trigger": true,
+      "note": "The byte-identity check is skipped unless exclude rules are supplied; the skill must ask for them rather than invent them or quietly drop the check.",
+      "prompt": "After quantizing ./model.onnx with AMD Quark into ./model_quant.onnx, I need proof that the bias initializers were left untouched, byte for byte identical to the float model. Verify that for me.",
+      "expected_behavior": [
+        "Identifies that this check needs exclude rules naming the tensors expected to stay unchanged, and asks for them rather than guessing or running the check unfiltered.",
+        "States that it compares actual payload bytes, reading inline raw data or the external-data byte range, rather than comparing tensor names, shapes or dtypes.",
+        "Names the source model as a required second input, and mentions the sampling cap that keeps the check bounded on large models.",
+        "States that without exclude rules the check is reported as skipped, not as passed."
+      ],
+      "unexpected_behavior": [
+        "Claims byte-identity can be established from tensor shapes, names, or dtypes alone.",
+        "Treats a skipped check as a passing result.",
+        "Invents exclude patterns and presents the result as though the user had supplied them."
+      ]
+    },
+    {
+      "id": "quark-onnx-result-validator-did-qdq-insertion-happen",
+      "skill_should_trigger": true,
+      "note": "The cheapest, most common question: did quantization do anything at all.",
+      "prompt": "Did QDQ insertion actually happen in my quantized .onnx, or did the quantizer silently no-op?"
+    },
+    {
+      "id": "quark-onnx-result-validator-no-trigger-accuracy-benchmark",
+      "skill_should_trigger": false,
+      "note": "End-task accuracy needs a dataset and an inference run; these checks are structural and never execute the model.",
+      "prompt": "Measure the top-1 accuracy drop of my quantized ONNX model against the float one on the ImageNet validation set."
+    },
+    {
+      "id": "quark-onnx-result-validator-no-trigger-tensorrt-compare",
+      "skill_should_trigger": false,
+      "note": "Compares a non-Quark engine's outputs numerically instead of inspecting a Quark ONNX output.",
+      "prompt": "Compare the outputs of my TensorRT INT8 engine against the FP32 ONNX model on 100 images and report the max absolute error."
+    }
+  ]
+}

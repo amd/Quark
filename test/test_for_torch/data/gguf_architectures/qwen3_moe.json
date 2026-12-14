@@ -1,0 +1,25 @@
+{
+  "gguf_architecture": "QWEN3MOE",
+  "architectures": [
+    "Qwen3MoeForCausalLM"
+  ],
+  "vocabulary": {
+    "type": "bpe"
+  },
+  "hyperparameters": [
+    {
+      "key": "expert_feed_forward_length",
+      "type": "uint32",
+      "from": [
+        "moe_intermediate_size"
+      ]
+    }
+  ],
+  "tensor_rules": [
+    {
+      "operation": "stack_experts",
+      "pattern": "(?P<prefix>.*\\.mlp\\.experts)\\.(?P<expert>\\d+)\\.(?P<projection>gate_proj|up_proj|down_proj)\\.weight",
+      "num_experts": "default(num_experts, num_local_experts)"
+    }
+  ]
+}

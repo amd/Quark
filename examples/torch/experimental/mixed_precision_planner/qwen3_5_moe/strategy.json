@@ -1,0 +1,62 @@
+{
+  "schema_version": 2,
+  "hardware": {
+    "target": "mi355"
+  },
+  "deployment_backend": {
+    "name": "vllm"
+  },
+  "decision_space": {
+    "quantization_formats": [
+      "mxfp4_fp8",
+      "mxfp4"
+    ]
+  },
+  "sensitivity_profile": {
+    "method": "output_fisher"
+  },
+  "calibration": {
+    "dataset": "pileval",
+    "num_samples": 16,
+    "max_length": 512,
+    "batch_size": 1,
+    "revision": null,
+    "sync_moe_expert_input_amax": true
+  },
+  "search": {
+    "granularity": "fine",
+    "algorithm": "linear_programming",
+    "budget": {
+      "metric": "effective_bits",
+      "value": 6.0,
+      "scope": "searchable"
+    },
+    "num_candidates": 3,
+    "diversity": {
+      "high_impact_fraction": 0.3,
+      "min_high_impact_differences": 1
+    }
+  },
+  "plan_selection": {
+    "evaluator": {
+      "backend": "hf"
+    },
+    "eval_tokens": {
+      "dataset": "wikitext2",
+      "num_chunks": 8,
+      "max_length": 2048,
+      "revision": null
+    },
+    "quality_metrics": [
+      {
+        "name": "ppl",
+        "max_degradation": 0.03
+      }
+    ],
+    "selection_policy": "lowest_effective_bits"
+  },
+  "output": {
+    "dir": "./qwen3_5_moe_planner_run"
+  },
+  "seed": 42
+}

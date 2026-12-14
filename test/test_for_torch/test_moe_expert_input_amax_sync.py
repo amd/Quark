@@ -217,7 +217,14 @@ def test_sync_moe_expert_input_quantizer_qparams_synchronizes_each_substage() ->
             ]
         )
     )
-    model = DummyMoeModel([expert_zero, expert_one, expert_two, expert_three, expert_four])
+    unobserved_quantizer = DummyQuantizer(
+        DummyObserver(
+            min_value=torch.tensor(float("inf"), dtype=torch.float32),
+            max_value=torch.tensor(float("-inf"), dtype=torch.float32),
+        )
+    )
+    expert_five = DummyExpert(gate_input_quantizer=nn.ModuleList([unobserved_quantizer]))
+    model = DummyMoeModel([expert_zero, expert_one, expert_two, expert_three, expert_four, expert_five])
 
     synchronized_module_count = sync_moe_expert_input_quantizer_qparams(model)
 
@@ -228,7 +235,7 @@ def test_sync_moe_expert_input_quantizer_qparams_synchronizes_each_substage() ->
     qparams_none_quantizer = expert_four.gate_proj._input_quantizer[0]
     unmatched_down_quantizer = expert_zero.down_proj._input_quantizer
 
-    assert synchronized_module_count == 4
+    assert synchronized_module_count == 5
 
     assert torch.allclose(expert_zero_stage_zero.observer.min_val, torch.tensor([-6.0], dtype=torch.float32))
     assert torch.allclose(expert_zero_stage_zero.observer.max_val, torch.tensor([6.0], dtype=torch.float32))
@@ -243,6 +250,14 @@ def test_sync_moe_expert_input_quantizer_qparams_synchronizes_each_substage() ->
     assert torch.allclose(expert_zero_stage_zero.zero_point, torch.tensor([-6.0], dtype=torch.float32))
     assert torch.allclose(expert_zero_stage_one.scale, torch.tensor([7.0], dtype=torch.float32))
     assert torch.allclose(expert_zero_stage_one.zero_point, torch.tensor([-7.0], dtype=torch.float32))
+
+    # A never-routed expert does not contribute to the shared maximum, but it
+    # receives the calibrated range and qparams just like it did before the
+    # grouping helper was introduced.
+    assert torch.allclose(unobserved_quantizer.observer.min_val, torch.tensor(-6.0, dtype=torch.float32))
+    assert torch.allclose(unobserved_quantizer.observer.max_val, torch.tensor(6.0, dtype=torch.float32))
+    assert torch.allclose(unobserved_quantizer.scale, torch.tensor(6.0, dtype=torch.float32))
+    assert torch.allclose(unobserved_quantizer.zero_point, torch.tensor(-6.0, dtype=torch.float32))
 
     assert qparams_none_quantizer.updated_buffers == {}
     assert torch.allclose(qparams_none_quantizer.scale, torch.tensor([1.0], dtype=torch.float32))

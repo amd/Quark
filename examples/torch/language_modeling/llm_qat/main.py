@@ -17,7 +17,6 @@ from transformers import (
     AutoModelForCausalLM,
     AutoTokenizer,
     HfArgumentParser,
-    Trainer,
     TrainerCallback,
     TrainingArguments,
 )
@@ -34,6 +33,7 @@ from quark.contrib.llm_eval import task_eval
 from quark.torch import export_safetensors, import_model_from_safetensors
 from quark.torch.export.safetensors import _load_weights_from_safetensors
 from quark.torch.quantization.tensor_quantize import FrozenScaledFakeQuantize
+from quark.torch.training import QATTrainer
 from quark.torch.utils.llm import get_loader, get_trainer_dataset
 
 
@@ -67,7 +67,7 @@ class DataArguments:
 
 @dataclass
 class TrainingArguments(TrainingArguments):
-    model: str | None = field(default="THUDM/chatglm3-6b", metadata={"help": "Specify where the HuggingFace model is."})
+    model: str | None = field(default="Qwen/Qwen3-8B", metadata={"help": "Specify where the HuggingFace model is."})
     model_trust_remote_code: bool = field(default=False)
     skip_quantization: bool = field(default=False)
     quant_resume: bool = field(default=False)
@@ -196,17 +196,6 @@ def load_original_model(training_args):
     if not tokenizer.pad_token_id:
         tokenizer.pad_token_id = tokenizer.unk_token_id
 
-    # ChatGLM model do not have bos_token
-    if "sop" in tokenizer.get_added_vocab() and not tokenizer.bos_token:
-        tokenizer.add_special_tokens(
-            {
-                "bos_token": "sop",
-            }
-        )
-        embeddings = model.get_input_embeddings()
-        if len(tokenizer) > embeddings.weight.shape[0]:
-            model.resize_token_embeddings(len(tokenizer))
-
     return model, tokenizer
 
 
@@ -324,12 +313,9 @@ def run(training_args, data_args, export_args):
         if training_args.gradient_checkpointing and training_args.gradient_checkpointing_kwargs is None:
             training_args.gradient_checkpointing_kwargs = {"use_reentrant": True}
 
-        import transformers
-
-        trainer_tokenizer_kwarg = "processing_class" if transformers.__version__ >= "5.0.0" else "tokenizer"
-        trainer = Trainer(
+        trainer = QATTrainer(
             model=model,
-            **{trainer_tokenizer_kwarg: tokenizer},
+            processing_class=tokenizer,
             args=training_args,
             compute_metrics=compute_metrics,
             preprocess_logits_for_metrics=preprocess_logits_for_metrics,

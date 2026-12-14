@@ -19,7 +19,7 @@ __all__ = ["OnlineExtractor", "get_extractor"]
 def get_extractor(mode: str, spec_model: Any, train_cfg: Any) -> Any:
     """Factory for the extractor selected by ``train_cfg.extraction``."""
     if mode == "online":
-        return OnlineExtractor(spec_model)
+        return OnlineExtractor(spec_model, return_logits=getattr(train_cfg, "loss_type", "") == "forward_kl")
     if mode == "offline":
         from quark.experimental.speculative_decoding.extraction.offline import OfflineExtractor
 

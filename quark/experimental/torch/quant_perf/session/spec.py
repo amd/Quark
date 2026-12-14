@@ -10,11 +10,12 @@ Design ref: IMPL_SPEC §5.1 / §5.1.1 / §4.1 (state.json schema + reliability t
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import hashlib
 import json
 import os
+import shutil
 import signal
+import sys
 import uuid
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import UTC, datetime
@@ -22,10 +23,11 @@ from pathlib import Path
 from subprocess import Popen
 from typing import Any, Literal, TextIO, cast
 
+from quark.experimental.torch.mix_precision.vllm_args import parse_vllm_args
 from quark.experimental.torch.quant_perf.session.persistence import write_json_atomic
 from quark.experimental.torch.quant_perf.session.state import SessionState
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 12
 DEFAULT_SERVER_HOST = "127.0.0.1"
 PerformanceMode = Literal["off", "measure", "optimize"]
 
@@ -68,6 +70,8 @@ class EvalProfile:
     num_fewshot: int = 0
     prompting_strategy: str = "cot"
     thinking_control: str = ""
+    think_end_token: str | None = None
+    chat_template_kwargs: dict[str, bool] = field(default_factory=dict)
     system_instruction: str = ""
     gen_kwargs: dict[str, object] = field(default_factory=lambda: {"temperature": 0, "top_p": 1})
     evaluation_purpose: str = "quality_gate"
@@ -76,6 +80,10 @@ class EvalProfile:
     reference_score: float | None = None
     reference_setting: str = ""
     evidence_hash: str = ""
+    length_sources: dict[str, str] = field(default_factory=dict)
+    requested_max_gen_toks: int | None = None
+    requests_hash: str = ""
+    tokenizer: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -94,6 +102,8 @@ class EvalProfile:
         payload.pop("source_reference", None)
         payload.pop("reference_score", None)
         payload.pop("reference_setting", None)
+        payload.pop("length_sources", None)
+        payload.pop("requested_max_gen_toks", None)
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         return replace(self, profile_hash=digest)
 
@@ -102,6 +112,8 @@ class EvalProfile:
 class RuntimeContext:
     """Mutable execution details discovered after a run specification is fixed."""
 
+    vllm_options: dict[str, Any] | None = None
+    inference_engines: dict[str, str] = field(default_factory=dict)
     resolved_framework_repo: str = ""
     resolved_kernel_repo: str = ""
     framework_source_kind: str = ""
@@ -117,6 +129,9 @@ class RuntimeContext:
     kernel_version: str = ""
     framework_worktree: str = ""
     kernel_worktree: str = ""
+    package_worktrees: dict[str, str] = field(default_factory=dict)
+    checkpoint_adapter_path: str = ""
+    checkpoint_adapter_hash: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {key: value for key, value in asdict(self).items() if value not in ("", None, {}, [])}
@@ -126,6 +141,20 @@ class RuntimeContext:
         values = dict(data or {})
         known = {item.name for item in fields(cls)}
         return cls(**{key: value for key, value in values.items() if key in known})
+
+
+def option_value(tokens: list[str], *flags: str) -> str | None:
+    """Return the last value of any of ``flags`` (``--flag value`` or ``--flag=value``, ``_`` or ``-``) in ``tokens``."""
+    value: str | None = None
+    for index, token in enumerate(tokens):
+        name, separator, attached = token.partition("=")
+        if name.replace("_", "-") not in flags:
+            continue
+        if separator:
+            value = attached
+        else:
+            value = tokens[index + 1] if index + 1 < len(tokens) else ""
+    return value
 
 
 @dataclass(frozen=True)
@@ -143,6 +172,8 @@ class Spec:
     isl: int  # input sequence length (affects roofline estimation and profiling)
     osl: int  # output sequence length
     quant_strategy: str | None  # None -> mix_precision_search; "fp8"/"mxfp4"/etc. -> direct_ptq
+    skip_quantization: bool = False  # use --model directly and run PerfOpt only
+    quantize_only: bool = False  # fixed PTQ and artifact validation, without inference
 
     # -- Quantization control ----------------------------------------------
     accuracy_gap: float = 0.02  # max allowed accuracy drop (relative to source)
@@ -153,6 +184,8 @@ class Spec:
     kv_cache_scheme: str | None = None  # None or "fp8" (Atom's flag only accepts bf16/fp8)
     exclude_layers: list[str] | None = None
     file2file_export: bool = False  # export mixed-precision candidates through the shard-wise public API
+    day0_support: bool = False  # permit bounded discovery for unsupported new models
+    roofline_method: str = "op_roofline"
     layer_precision_candidates: list[str] | None = None  # None = auto: search every scheme the GPU
     # target supports EXCEPT mxfp6_e2m3 (arch-aware, resolved in search.py:
     # gfx942 -> native/fp8/ptpc_fp8; gfx950 -> + mxfp4/mxfp4_fp8). Explicit
@@ -165,20 +198,15 @@ class Spec:
     search_gpu_memory_utilization: float | None = None  # override shared vLLM memory for search only
 
     # -- Baseline health gate ----------------------------------------------
-    baseline_floor: float = 0.03  # min baseline (unquantized) GSM8K for the run to
-    # be meaningful. A base model that scores below this in the framework is
-    # broken there (crash / silent fallback / garbage output), which makes the
-    # accuracy gap and throughput gain undefined -- the pipeline aborts with
-    # `base_unhealthy` instead of measuring the quantized model. Set 0 to disable.
-    fix_base_framework: bool = False  # opt-in: on an unhealthy baseline, make ONE
-    # bounded repair attempt for the BASE model before aborting.
-    # Default off -- fixing base-model framework support is out of Quark Quant-Perf's core
-    # scope (quant/perf co-design) and open-ended; the default is fail-fast.
+    baseline_floor: float = 0.03  # minimum meaningful comparison score; 0 disables.
+    # Below-floor scores block comparison but do not prove a runtime bug.
+    fix_base_framework: bool = False  # opt-in baseline repair outside Day 0 support
     recheck_baseline: bool = False  # ignore an exact cached baseline failure
-    # and run the real health gate again. --fix-base-framework implies this.
+    # and run the real health gate again. Enabling baseline repair implies this.
     retry_accuracy_gate: bool = False  # explicitly reopen a terminal failed
     # session at the quantized accuracy gate. If its saved quant checkpoint was
     # deleted, the persisted exhaustive-search winner is re-exported first.
+    retry_compatibility: bool = False  # retry the original request after runtime support changes
     retry_perfopt: bool = False  # explicitly reopen a terminal perf_failed
     # session at bottleneck discovery using validated upstream artifacts.
 
@@ -187,6 +215,8 @@ class Spec:
     search_gsm8k_num_samples: int | None = None  # per-candidate search budget;
     # None preserves the historical behavior by using gsm8k_num_samples.
     vllm_extra_args: list[str] = field(default_factory=list)
+    hf_trust_remote_code: bool = True
+    server_extra_args: list[str] = field(default_factory=list)  # native Atom server options
     # None preserves a legacy --moe-backend passthrough override. Otherwise
     # search delegates to mix_precision and inference keeps model-aware auto.
     search_moe_backend: str | None = None
@@ -218,6 +248,15 @@ class Spec:
     bottleneck_mode: str = "differential"
     tracelens_gpu_arch_json: str = ""  # optional explicit TraceLens roofline architecture JSON
     keep_floor: float = 0.01  # the KEEP/REVERT stability floor (1%)
+    kernel_fusion: bool = False
+    fusion_skill_dir: str = ""
+    fusion_context_dir: str = ""
+    fusion_max_repair_rounds: int = 5
+    fusion_max_turns: int = 32  # 0 removes the agent turn limit
+    fusion_max_delivery_retries: int = 2  # resume interrupted SDK deliveries before spending a repair
+    fusion_max_candidates: int = 3  # distinct fusion mechanisms; preparation attempts are counted separately
+    fusion_aa_max_absolute_difference: float = 0.01
+    fusion_max_absolute_accuracy_drop: float = 0.005
     framework_repo: str = ""  # the framework's source directory (kernel->source mapping)
     kernel_repo: str = ""  # optional dependency/kernel source repo
     workspace_source: str = "auto"
@@ -226,11 +265,18 @@ class Spec:
     # default CONC and is the realistic production operating point.
 
     # -- GEAK control ---------------------------------------------------------
-    geak_model: str = "claude-opus-4-8"
+    geak_model: str = "claude-opus-5-5"
     geak_direction_budget: int = 3  # kernel_workflow optimization-direction budget.
     geak_timeout_s: float = 5400.0  # per-kernel wall-clock budget: run
     # kernel_workflow to completion within this, else salvage the best result so
-    # far (complete-or-salvage, not early-emit).
+    # far (complete-or-salvage, not early-emit). Also bounds each Claude Code session.
+    # "kernel" optimizes the selected bottleneck kernels one at a time with
+    # kernel_optimizer; "e2e" hands the whole serving stack to GEAK's e2e_workflow,
+    # whose deliverable is validated as a runtime candidate.
+    geak_mode: str = "kernel"
+    geak_e2e_timeout_s: float = 43200.0  # wall-clock budget of one e2e_workflow run.
+    kernel_optimizer: str = "geak"  # geak: kernel_workflow; claude: one Claude Code session per kernel
+    kernel_optimizer_model: str = "claude-opus-5-5"  # Claude model for kernel_optimizer="claude"
     # Also used by Landing (atom_adapter/vllm_adapter) as the starting physical
     # GPU index for ROCR_VISIBLE_DEVICES -- a real E2E run on a shared 8-GPU
     # host where GPU0-3 were busy showed a hardcoded range(tp) starting at 0
@@ -250,15 +296,77 @@ class Spec:
     runtime: RuntimeContext = field(default_factory=RuntimeContext, compare=False, repr=False)
 
     def __post_init__(self) -> None:
-        from quark.experimental.torch.quant_perf.runtime.backends import extract_kv_cache_dtype
-
-        extract_kv_cache_dtype(self.expanded_vllm_args, self.kv_cache_scheme)
+        if self.fusion_max_turns < 0:
+            raise ValueError("fusion_max_turns must be nonnegative")
+        if self.fusion_max_delivery_retries < 0:
+            raise ValueError("fusion_max_delivery_retries must be nonnegative")
+        if self.fusion_max_candidates < 0:
+            raise ValueError("fusion_max_candidates must be nonnegative")
+        if self.fusion_max_repair_rounds < 0:
+            raise ValueError("fusion_max_repair_rounds must be nonnegative")
+        if not 0 <= self.fusion_aa_max_absolute_difference <= 1:
+            raise ValueError("fusion A/A accuracy tolerance must be in [0, 1]")
+        if not 0 <= self.fusion_max_absolute_accuracy_drop <= 1:
+            raise ValueError("fusion accuracy drop tolerance must be in [0, 1]")
+        if self.quantize_only and (
+            not self.quant_strategy
+            or self.skip_quantization
+            or self.effective_performance_mode != "off"
+            or self.target_gain is not None
+            or self.retry_accuracy_gate
+            or self.retry_perfopt
+            or self.layer_precision_candidates is not None
+            or self.search_gsm8k_num_samples is not None
+        ):
+            raise ValueError(
+                "quantize_only requires a fixed strategy without search, accuracy retry, or performance work"
+            )
         if self.search_gpu_memory_utilization is not None and not 0 < self.search_gpu_memory_utilization <= 1:
             raise ValueError("search_gpu_memory_utilization must be finite and in (0, 1]")
+        if self.roofline_method not in ("op_roofline", "profile_roofline"):
+            raise ValueError("roofline_method must be op_roofline or profile_roofline")
+        if self.roofline_method == "profile_roofline" and self.framework != "vllm":
+            raise ValueError("profile_roofline currently requires the vllm inference framework")
+        if self.roofline_method == "profile_roofline" and set(self.kv_cache_precision_candidates) not in (
+            {"native"},
+            {"native", "fp8"},
+        ):
+            raise ValueError("profile_roofline KV search supports native or native+fp8")
+        if self.skip_quantization and self.quant_strategy:
+            raise ValueError("skip_quantization cannot be combined with quant_strategy")
+        if self.skip_quantization and self.framework not in {"atom", "vllm"}:
+            raise ValueError("skip_quantization requires an Atom or vLLM inference backend")
         if self.performance_mode not in {None, "off", "measure", "optimize"}:
             raise ValueError(f"unsupported performance mode: {self.performance_mode}")
+        if self.skip_quantization and self.effective_performance_mode != "optimize":
+            raise ValueError("skip_quantization requires performance_mode='optimize'")
+        if self.skip_quantization and (self.target_gain is None or self.target_gain <= 1.0):
+            raise ValueError("skip_quantization requires target_gain > 1.0; the input checkpoint is the 1.0x baseline")
+        if self.skip_quantization and self.baseline_repair_enabled:
+            raise ValueError(
+                "fix_base_framework is not supported with skip_quantization yet (including Day 0 repair): "
+                "repairs are verified with vLLM rather than on the Atom server"
+            )
         if self.target_gain is not None and self.target_gain <= 0:
             raise ValueError("target_gain must be greater than zero")
+        if self.geak_mode not in {"kernel", "e2e"}:
+            raise ValueError(f"unsupported geak_mode: {self.geak_mode}")
+        if self.geak_mode == "e2e" and self.framework != "vllm":
+            raise ValueError("geak_mode='e2e' requires framework='vllm'; GEAK's e2e_workflow serves vllm or sglang")
+        if not self.geak_e2e_timeout_s > 0:
+            raise ValueError("geak_e2e_timeout_s must be positive")
+        if self.kernel_optimizer not in {"geak", "claude"}:
+            raise ValueError(f"unsupported kernel_optimizer: {self.kernel_optimizer}")
+        if self.kernel_optimizer == "claude" and self.geak_mode != "kernel":
+            raise ValueError(
+                "kernel_optimizer='claude' optimizes kernels one at a time and requires geak_mode='kernel'"
+            )
+        if self.framework != "atom" and self.server_extra_args:
+            raise ValueError("server_extra_args are supported only with framework='atom'")
+        if self.server_extra_args:
+            from quark.experimental.torch.quant_perf.landing.atom_adapter import server_launch_limits
+
+            server_launch_limits(self)
         if self.performance_mode in {"off", "measure"} and self.target_gain is not None:
             raise ValueError("target_gain requires performance_mode='optimize'")
         for phase in ("search", "inference"):
@@ -269,6 +377,11 @@ class Spec:
         if self.performance_mode is not None:
             return self.performance_mode
         return "optimize" if self.target_gain is not None else "off"
+
+    @property
+    def baseline_repair_enabled(self) -> bool:
+        """Day 0 includes baseline repair; ordinary runs opt in separately."""
+        return self.day0_support or self.fix_base_framework
 
     @property
     def quant_ckpt_dir(self) -> str:
@@ -352,75 +465,61 @@ class Spec:
         return self.runtime.kernel_worktree
 
     @property
-    def tp(self) -> int:
-        """Parse tensor-parallel-size from vllm_extra_args.
+    def vllm_engine_options(self) -> dict[str, Any]:
+        """Native values; saved snapshots keep status/reporting free of vLLM imports."""
+        tokens, _ = self._moe_backend_args()
+        snapshot = self.runtime.vllm_options
+        if snapshot is not None and snapshot["args"] == tokens:
+            return snapshot["values"]
+        return parse_vllm_args(tokens)
 
-        Handles both pre-split (['--tensor-parallel-size', '2']) and
-        shell-quoted single-string ('--tensor-parallel-size 2') forms, plus
-        argparse-style '--tensor-parallel-size=2'.
+    def resolve_vllm_options(self) -> None:
+        """Capture native parsing evidence after the selected runtime is active.
+
+        This snapshot is for metadata only. Engines reparse the original tokens,
+        since serialized native config objects are not constructor arguments.
         """
-        tokens = self.expanded_vllm_args
-        for i, t in enumerate(tokens):
-            if t in ("--tensor-parallel-size", "-tp") and i + 1 < len(tokens):
-                try:
-                    return int(tokens[i + 1])
-                except ValueError:
-                    pass
-            if t.startswith("--tensor-parallel-size="):
-                try:
-                    return int(t.split("=", 1)[1])
-                except ValueError:
-                    pass
-        return 1
+        tokens, _ = self._moe_backend_args()
+        values = parse_vllm_args(tokens, python_exe=self.runtime_python, env=self.runtime_env)
+        self.runtime.vllm_options = {"args": tokens, "values": json.loads(json.dumps(values, default=str))}
+        _ = self.vllm_kv_cache_dtype  # Validate the recipe against native CLI input.
+
+    @property
+    def tp(self) -> int:
+        from quark.experimental.torch.quant_perf.runtime.inference import get_backend
+
+        return int(get_backend(self.framework).resources(self)["tensor_parallel_size"])
+
+    @property
+    def inference_gpu_memory_utilization(self) -> float:
+        from quark.experimental.torch.quant_perf.runtime.inference import get_backend
+
+        return float(get_backend(self.framework).resources(self)["gpu_memory_utilization"])
 
     @property
     def vllm_gpu_memory_utilization(self) -> float:
-        """Parse gpu-memory-utilization from vllm_extra_args."""
-        tokens = self.expanded_vllm_args
-        for i, token in enumerate(tokens):
-            if token == "--gpu-memory-utilization" and i + 1 < len(tokens):
-                try:
-                    return float(tokens[i + 1])
-                except ValueError:
-                    pass
-            if token.startswith("--gpu-memory-utilization="):
-                try:
-                    return float(token.split("=", 1)[1])
-                except ValueError:
-                    pass
-        return 0.85
+        return float(self.vllm_engine_options.get("gpu_memory_utilization", 0.85))
 
     @property
     def vllm_max_num_seqs(self) -> int | None:
-        """Preserve an explicit scheduler limit across online and offline runs."""
-        value = None
-        tokens = self.expanded_vllm_args
-        for index, token in enumerate(tokens):
-            flag = token.replace("_", "-")
-            if flag == "--max-num-seqs":
-                value = tokens[index + 1] if index + 1 < len(tokens) else ""
-            elif flag.startswith("--max-num-seqs="):
-                value = token.split("=", 1)[1]
-        if value is None:
-            return None
-        try:
-            count = int(value)
-        except ValueError as error:
-            raise ValueError("--max-num-seqs must be a positive integer") from error
-        if count <= 0:
+        value = self.vllm_engine_options.get("max_num_seqs")
+        if value is not None and value <= 0:
             raise ValueError("--max-num-seqs must be a positive integer")
-        return count
+        return value
+
+    @property
+    def vllm_max_model_len(self) -> int | None:
+        """Return an explicit context ceiling; native auto/-1 requests have none."""
+        value = self.vllm_engine_options.get("max_model_len")
+        if value is None or value == -1:
+            return None
+        if value <= 0:
+            raise ValueError("--max-model-len must be positive or auto/-1")
+        return value
 
     @property
     def vllm_trust_remote_code(self) -> bool:
-        """Honor vLLM's boolean flags, including the last explicit opt-out."""
-        for token in reversed(self.expanded_vllm_args):
-            flag = token.replace("_", "-")
-            if flag == "--trust-remote-code":
-                return True
-            if flag == "--no-trust-remote-code":
-                return False
-        return False
+        return bool(self.vllm_engine_options.get("trust_remote_code", False))
 
     @property
     def effective_search_gsm8k_num_samples(self) -> int:
@@ -436,21 +535,23 @@ class Spec:
         return "" if backend == "auto" else backend
 
     @property
+    def requested_vllm_kv_cache_dtype(self) -> str | None:
+        """The user's KV-cache dtype, or None when unspecified (the runtime then follows the checkpoint)."""
+        requested = self.vllm_engine_options.get("kv_cache_dtype")
+        if requested is not None and self.kv_cache_scheme is not None and requested != self.kv_cache_scheme:
+            raise ValueError("conflicting --kv-cache-scheme/--kv-cache-dtype settings")
+        return requested or self.kv_cache_scheme
+
+    @property
     def vllm_kv_cache_dtype(self) -> str:
         """Effective storage dtype, independent of the native/FP8 search candidates."""
-        from quark.experimental.torch.quant_perf.runtime.backends import extract_kv_cache_dtype, resolve_kv_cache_dtype
+        from quark.experimental.torch.quant_perf.runtime.backends import resolve_kv_cache_dtype
 
-        _, requested = extract_kv_cache_dtype(self.expanded_vllm_args, self.kv_cache_scheme)
-        return resolve_kv_cache_dtype(self.base_model, requested)
+        return resolve_kv_cache_dtype(self.base_model, self.requested_vllm_kv_cache_dtype)
 
     def _with_kv_cache_dtype(self, args: list[str]) -> list[str]:
-        from quark.experimental.torch.quant_perf.runtime.backends import extract_kv_cache_dtype
-
-        remaining, _ = extract_kv_cache_dtype(args, self.kv_cache_scheme)
         dtype = self.vllm_kv_cache_dtype
-        if dtype != "auto":
-            remaining.append(f"--kv-cache-dtype={dtype}")
-        return remaining
+        return [*args, f"--kv-cache-dtype={dtype}"] if dtype != "auto" else args
 
     def _moe_backend_args(self) -> tuple[list[str], str]:
         """Separate the legacy global MoE option from shared vLLM arguments."""
@@ -510,30 +611,68 @@ class Spec:
     @property
     def expanded_vllm_args(self) -> list[str]:
         """Shell-expand repeated --vllm-extra-arg values once."""
+        import re
         import shlex
 
         tokens: list[str] = []
         for arg in self.vllm_extra_args or []:
-            tokens.extend(shlex.split(arg))
+            # JSON is already shell-unquoted in argv; splitting it again corrupts
+            # quoted keys and string values. Preserve standalone/attached JSON.
+            json_option = re.fullmatch(r"(-+[^\s=]+)(?:=|\s+)([\[{].*)", arg.strip(), re.DOTALL)
+            if json_option:
+                tokens.extend(json_option.groups())
+            elif arg.lstrip().startswith(("{", "[")):
+                tokens.append(arg)
+            else:
+                tokens.extend(shlex.split(arg))
         return tokens
 
     @property
+    def expanded_server_args(self) -> list[str]:
+        """Shell-expand repeated framework server arguments once."""
+        import shlex
+
+        tokens: list[str] = []
+        for arg in self.server_extra_args or []:
+            tokens.extend(shlex.split(arg))
+        return tokens
+
+    def server_option(self, *flags: str) -> str | None:
+        """Return the last value of a server option, accepting ``_`` in its name."""
+        return option_value(self.expanded_server_args, *flags)
+
+    @property
+    def served_model_name(self) -> str:
+        """Return the last explicit OpenAI API model alias, if supplied."""
+        return self.server_option("--served-model-name") or ""
+
+    @property
+    def online_quant_config(self) -> dict[str, Any]:
+        """Return Atom's JSON online-quant configuration, when supplied."""
+        value = self.server_option("--online-quant-config")
+        if not value:
+            return {}
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            return {}
+        return dict(parsed) if isinstance(parsed, dict) else {}
+
+    @property
+    def quantization_intent(self) -> str:
+        """Describe PTQ or Atom online quantization for PerfOpt prompts."""
+        if self.quant_strategy:
+            return self.quant_strategy
+        online = self.online_quant_config
+        scheme = online.get("global_quant_config")
+        if scheme:
+            return f"online_{scheme}"
+        return "online_quant" if online else "native"
+
+    @property
     def vllm_passthrough_args(self) -> list[str]:
-        """Return vLLM args excluding server settings owned by Quant-Perf."""
-        tokens = self.inference_vllm_args
-        passthrough: list[str] = []
-        i = 0
-        while i < len(tokens):
-            token = tokens[i]
-            if token in ("--tensor-parallel-size", "-tp", "--host", "--port"):
-                i += 2
-                continue
-            if token.startswith(("--tensor-parallel-size=", "--host=", "--port=")):
-                i += 1
-                continue
-            passthrough.append(token)
-            i += 1
-        return passthrough
+        """Engine arguments are shared with serving without stripping options."""
+        return self.inference_vllm_args
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -585,6 +724,8 @@ class ServerHandle:
     port: int
     proc: Popen[Any]
     process_group_id: int  # Equals proc.pid for a new session leader.
+    log_path: str = ""
+    log_thread: Any = field(default=None, repr=False, compare=False)
 
     def stop(self) -> None:
         # The group ID is captured when the process is spawned. Looking it up
@@ -595,6 +736,9 @@ class ServerHandle:
         # on the same port.
         with contextlib.suppress(Exception):
             self.proc.wait(timeout=30)
+        if self.log_thread is not None:
+            with contextlib.suppress(Exception):
+                self.log_thread.join(timeout=10)
 
 
 @dataclass
@@ -645,6 +789,21 @@ class DeployPackage:
         return cls(**{k: v for k, v in restored.items() if k in known})
 
 
+def performance_validation_policy(spec: Spec) -> dict[str, Any]:
+    """Describe the stability rules applied to the run's throughput samples."""
+    policy: dict[str, Any] = {
+        "policy_version": 1,
+        "timed_samples": 3,
+        "max_timed_samples": 4,
+        "stability_relative_mad": 0.015,
+        "strong_gain_floor": 0.05,
+    }
+    if spec.skip_quantization:
+        # Atom server rounds also bound each sample's deviation from the median.
+        policy.update(policy_version=2, max_timed_samples=8, stability_max_relative_deviation=0.015)
+    return policy
+
+
 def _fresh_state(spec: Spec) -> SessionState:
     """The initial state.json content for a new run (IMPL_SPEC §4.1)."""
     eval_profile_resolver_version = None
@@ -670,13 +829,22 @@ def _fresh_state(spec: Spec) -> SessionState:
                 "prompting_strategy": spec.eval_prompting_strategy,
                 "enable_thinking": thinking,
                 "max_gen_toks": spec.eval_max_gen_toks,
+                "max_model_len": spec.vllm_max_model_len,
             },
         )
     return {
         "schema_version": SCHEMA_VERSION,
+        "day0": {"support": {}, "attempts": [], "history": []},
+        "quantization_artifacts": [],
         "session_id": str(uuid.uuid4()),
         "stage": "quantize",
-        "path": "direct_ptq" if spec.quant_strategy else "mix_precision_search",
+        "path": (
+            "input_checkpoint"
+            if spec.skip_quantization
+            else "direct_ptq"
+            if spec.quant_strategy
+            else "mix_precision_search"
+        ),
         # -- fact fields (must be preserved across resume) --
         "quant_ckpt_dir": None,
         "best_candidate": None,
@@ -706,13 +874,7 @@ def _fresh_state(spec: Spec) -> SessionState:
         "final_retention": {},
         "performance_runtime": None,
         "performance_status": ("not_requested" if spec.effective_performance_mode == "off" else "pending"),
-        "performance_validation": {
-            "policy_version": 1,
-            "timed_samples": 3,
-            "max_timed_samples": 4,
-            "stability_relative_mad": 0.015,
-            "strong_gain_floor": 0.05,
-        },
+        "performance_validation": performance_validation_policy(spec),
         "recovery_attempts": [],
         "eval_profile": (spec.eval_profile.to_dict() if spec.eval_profile is not None else None),
         "eval_profile_hash": (spec.eval_profile.profile_hash if spec.eval_profile is not None else None),
@@ -794,7 +956,7 @@ def _migrate_v8_state(state: SessionState) -> SessionState:
         if repo_field in invocation_spec:
             migrated_spec[repo_field] = invocation_spec[repo_field]
 
-    state["schema_version"] = SCHEMA_VERSION
+    state["schema_version"] = 9
     state["run_spec"] = migrated_spec
     state["runtime_context"] = runtime.to_dict()
     return state
@@ -830,6 +992,31 @@ class Checkpoint:
         if version == 8:
             state = _migrate_v8_state(state)
             version = state.get("schema_version")
+        if version == 9:
+            state.setdefault("day0", {"support": {}, "attempts": [], "artifacts": [], "history": []})
+            state["schema_version"] = 10
+            version = 10
+        if version == 10:
+            day0 = state.setdefault("day0", {})
+            original = day0.pop("request", None)
+            if original:
+                state.setdefault("invocation", {}).setdefault("spec", original)
+            preparation = day0.pop("preparation", None)
+            if preparation:
+                state.setdefault("mix_precision_search", {}).setdefault("preparation", preparation)
+            state.setdefault("quantization_artifacts", []).extend(day0.pop("artifacts", []))
+            for saved in (state.get("run_spec"), (state.get("invocation") or {}).get("spec")):
+                if isinstance(saved, dict):
+                    saved.setdefault("day0_support", False)
+            day0.setdefault("policy_origin", "legacy_unspecified")
+            state["schema_version"] = 11
+            version = 11
+        if version == 11:
+            for saved in (state.get("run_spec"), (state.get("invocation") or {}).get("spec")):
+                if isinstance(saved, dict):
+                    saved.setdefault("quantize_only", False)
+            state["schema_version"] = SCHEMA_VERSION
+            version = SCHEMA_VERSION
         if version != SCHEMA_VERSION:
             raise StageError(
                 "checkpoint",
@@ -841,6 +1028,67 @@ class Checkpoint:
     def save(self) -> None:
         path = self.session_dir / "state.json"
         write_json_atomic(path, self.state)
+
+    def save_runtime(self, spec: Spec) -> None:
+        """Persist the effective execution context without replacing the original request."""
+        self.state.update({"run_spec": spec.to_dict(), "runtime_context": spec.runtime.to_dict()})
+        if spec.eval_profile is not None:
+            self.state.update(
+                {"eval_profile": spec.eval_profile.to_dict(), "eval_profile_hash": spec.eval_profile.profile_hash}
+            )
+        self.save()
+
+    def invalidate_evidence(self, reason: str, *, search: bool = False, inference: bool = True) -> None:
+        """Archive affected evidence and reopen the original request at its first invalid stage."""
+        day0 = self.state.setdefault("day0", {})
+        keys: tuple[str, ...] = (
+            "performance_runtime",
+            "performance_measurements",
+            "baseline_tps",
+            "quant_tps",
+            "quant_ckpt_dir",
+        )
+        if search or inference:
+            keys += (
+                "baseline_gsm8k",
+                "baseline_reference",
+                "baseline_runtime_health",
+                "baseline_runtime_fingerprint",
+                "accuracy_validation",
+                "accuracy_attempts",
+                "best_accuracy_gap",
+            )
+        state = cast(dict[str, Any], self.state)
+        prior = {key: state.get(key) for key in keys}
+        prior["resolution"] = day0.pop("resolution", None)
+        prior["independent_export_attempted"] = day0.pop("independent_export_attempted", None)
+        day0.pop("independent_export_error", None)
+        prior.update(reason=reason, runtime_context=dict(self.state.get("runtime_context") or {}))
+        if search:
+            prior["mix_precision_search"] = self.state.get("mix_precision_search")
+            artifact = str(self.state.get("quant_ckpt_dir") or "")
+            if (
+                artifact
+                and Path(artifact).is_dir()
+                and self.state.get("path") != "input_checkpoint"
+                and Path(artifact).resolve().is_relative_to(self.session_dir.resolve())
+            ):
+                archive = self.session_dir / "artifacts" / "history" / str(len(day0.get("history") or []))
+                archive.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(artifact, archive)
+                prior["quant_ckpt_dir"] = str(archive)
+            self.state["quant_ckpt_dir"] = None
+            self.state["best_candidate"] = None
+            self.state["mix_precision_search"] = {}
+        day0.setdefault("history", []).append(prior)
+        for key in keys:
+            if key != "quant_ckpt_dir":
+                state[key] = [] if key.endswith("attempts") or key == "performance_measurements" else None
+        self.state["baseline_tps"] = self.state["quant_tps"] = 0.0
+        self.state["stage"] = "land" if self.state.get("quant_ckpt_dir") else "quantize"
+        self.state["terminal_stage"] = self.state["terminal_result"] = None
+        self.state["reporting"] = {"status": "pending", "paths": {}, "error": ""}
+        self.save()
 
     def record_phase_event(
         self,
@@ -867,6 +1115,13 @@ class SessionLock:
         self._fh: TextIO | None = None
 
     def acquire(self) -> None:
+        # fcntl is POSIX-only. Importing it here instead of at module level keeps
+        # the package (and `quark-quant-perf --help`) importable on Windows, where
+        # Quant-Perf sessions are not supported.
+        if sys.platform == "win32":
+            raise StageError("orchestrator", "Quark Quant-Perf sessions are not supported on Windows")
+        import fcntl
+
         self._fh = open(self._path, "w")  # noqa: SIM115 - held for the lock lifetime
         try:
             fcntl.flock(self._fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -882,6 +1137,8 @@ class SessionLock:
 
     def release(self) -> None:
         if self._fh is not None:
+            import fcntl
+
             fcntl.flock(self._fh, fcntl.LOCK_UN)
             self._fh.close()
             self._fh = None

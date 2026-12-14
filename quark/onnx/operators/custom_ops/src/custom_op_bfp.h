@@ -26,6 +26,7 @@ struct BFPFixNeuronKernel {
     int64_t axis, int64_t bit_width, int64_t block_size, int64_t rounding_mode,
     int64_t sub_block_size, int64_t sub_block_shift_bits,
     int64_t convert_to_bfloat_before_bfp,
+    int64_t convert_to_bfloat_with_rounding_mode,
     int64_t use_compiler_version_cpu_kernel
   );
   ~BFPFixNeuronKernel();
@@ -76,10 +77,14 @@ struct BFPFixNeuronKernel {
   int64_t axis_ = 1;
   int64_t bit_width_ = 16;
   int64_t block_size_ = 8;
+  // 0: half away from zero (default), 1: half upward, 2: half to even
   int64_t rounding_mode_ = 0;
   int64_t sub_block_size_ = 2;
   int64_t sub_block_shift_bits_ = 1;
   int64_t convert_to_bfloat_before_bfp_ = 0;
+  // 0: half away from zero, 1: half upward, 2: half to even (default), 3:
+  // truncate
+  int64_t convert_to_bfloat_with_rounding_mode_ = 2;
   int64_t use_compiler_version_cpu_kernel_ = 0;
 };
 
@@ -99,6 +104,7 @@ struct BFPFixNeuron
     int64_t sub_block_size;
     int64_t sub_block_shift_bits;
     int64_t convert_to_bfloat_before_bfp;
+    int64_t convert_to_bfloat_with_rounding_mode;
     int64_t use_compiler_version_cpu_kernel;
 
     // It has two steps to get attribute with string datatype
@@ -137,6 +143,11 @@ struct BFPFixNeuron
     );
     if (status != nullptr) convert_to_bfloat_before_bfp = 0;
     status = api.KernelInfoGetAttribute_int64(
+      info, "convert_to_bfloat_with_rounding_mode",
+      &convert_to_bfloat_with_rounding_mode
+    );
+    if (status != nullptr) convert_to_bfloat_with_rounding_mode = 2;
+    status = api.KernelInfoGetAttribute_int64(
       info, "use_compiler_version_cpu_kernel", &use_compiler_version_cpu_kernel
     );
     if (status != nullptr) use_compiler_version_cpu_kernel = 0;
@@ -144,7 +155,7 @@ struct BFPFixNeuron
     return new BFPFixNeuronKernel(
       api, info, bfp_method, axis, bit_width, block_size, rounding_mode,
       sub_block_size, sub_block_shift_bits, convert_to_bfloat_before_bfp,
-      use_compiler_version_cpu_kernel
+      convert_to_bfloat_with_rounding_mode, use_compiler_version_cpu_kernel
     );
   };
 

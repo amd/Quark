@@ -18,6 +18,7 @@ from quark.torch.quantization.graph.optimization.model_optimization import (
     select_proper_hw_constrain_passes,
     trans_opsfunc_2_quant_module,
 )
+from quark.torch.quantization.graph.optimization.pre_quant.subpixel_conv import ConvertUpsampleConvToSubpixelConv
 from quark.torch.quantization.graph.optimization.remove_dropout_node import RemoveDropoutNode
 from quark.torch.quantization.graph.processor.insert_quantizer import apply_layer_quant_config, insert_quantizer
 from quark.torch.quantization.graph.processor.processor_utils import OP_TO_ANNOTATOR, STATIC_OPS, propagate_annotation
@@ -33,12 +34,14 @@ global_post_quant_hw_constrain_func: Callable[[torch.fx.GraphModule], torch.fx.G
 
 # befor quant (befor inset the quantizer)
 def _pre_quant_optimize(
-    model: torch.fx.GraphModule, hw_constrain: bool = True, cle_algo: bool = False
+    model: torch.fx.GraphModule, hw_constrain: bool = True, cle_algo: bool = False, config: QConfig | None = None
 ) -> torch.fx.GraphModule:
     """
     NOTE currently
     pre_quant_optimize strategy will be performed regardless of pow-of-2 or float scale quant.
     """
+    if config is not None and config.enable_subpixel_conv:
+        model = ConvertUpsampleConvToSubpixelConv(config.exclude)(model)
     model = trans_opsfunc_2_quant_module(model)
     if hw_constrain:
         model = apply_pre_hw_constrain_passes(model=model)
@@ -132,7 +135,7 @@ def prepare_quant_model(model: torch.fx.GraphModule, config: QConfig) -> torch.f
 
     # Replace various non-quantized `call_function` by their quantized equivalent
     # e.g. torch.ops.aten.linear.default call_function -> QuantLinear call_module.
-    model = _pre_quant_optimize(model, hw_constrain=True)
+    model = _pre_quant_optimize(model, hw_constrain=True, config=config)
 
     # Add meta `quantization_annotation` attached to the graph nodes, which are later used to add additional FakeQuantize nodes if necessary.
     annotate(model, config)

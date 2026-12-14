@@ -12,13 +12,14 @@ import json
 import math
 import os
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
 import torch
 
-from quark.torch.quantization.config.config import QConfig, QLayerConfig
+from quark.torch.quantization.config.config import QConfig, QLayerConfig, QTensorConfig
 
 from .._serialization import sha256_json
 from ..candidates import Candidate
@@ -32,14 +33,20 @@ from ..errors import (
     PlanSelectionError,
     SchemaValidationError,
 )
-from ..evaluator import (
-    EvaluatorCandidateResult,
+from ..hardware_capability import get_scheme_config
+from ..qconfig_builder import qconfig_semantic_hash
+from ..quality_metrics.base import MetricResult
+from ..quality_metrics.ppl import ppl_from_logprobs
+from ..quantizable_modules import ModuleStatus
+from .base import (
+    EVALUATOR_CAPABILITIES,
+    EVALUATOR_PROTOCOL,
+    AppliedCandidate,
+    EvaluatorCapability,
     EvaluatorDescriptor,
+    MetricRuntime,
     RuntimeQConfigAudit,
 )
-from ..hardware_capability import get_scheme_config
-from ..ppl import PplResult
-from ..qconfig_builder import qconfig_semantic_hash
 
 _WORKER_CLASS = "quark.experimental.torch.plugin.fakequant_worker.QuarkFakeQuantWorker"
 
@@ -64,12 +71,20 @@ class VllmRuntimeConfig:
             raise SchemaValidationError("vLLM expected model behavior fingerprint must be a SHA-256 value.")
         if self.model_revision == "":
             raise SchemaValidationError("vLLM model revision must not be empty.")
-        if self.tensor_parallel_size != 1:
-            raise SchemaValidationError("MVP vLLM tensor_parallel_size must be 1.")
+        if isinstance(self.tensor_parallel_size, bool) or self.tensor_parallel_size < 1:
+            raise SchemaValidationError("vLLM tensor_parallel_size must be a positive integer.")
         if not 0.0 < self.gpu_memory_utilization <= 1.0:
             raise SchemaValidationError("vLLM gpu_memory_utilization must be in (0, 1].")
         if self.max_model_len <= 1:
             raise SchemaValidationError("vLLM max_model_len must be greater than one.")
+
+
+# HF -> vLLM suffix renames per model type, applied to a Decision Unit's ``layers.``-relative name when it
+# has no exact runtime match. MiniMax-M3's vLLM model keeps the checkpoint's ``block_sparse_moe`` container,
+# while Transformers names it ``mlp``.
+_RUNTIME_SUFFIX_ALIASES: dict[str, tuple[tuple[str, str], ...]] = {
+    "minimax_m3_vl": ((".mlp.experts", ".block_sparse_moe.experts"),),
+}
 
 
 def _target_tail(name: str) -> str:
@@ -78,16 +93,84 @@ def _target_tail(name: str) -> str:
     return name[index:] if index >= 0 else name
 
 
+def _runtime_tail(unit_id: str, model_type: str) -> str:
+    tail = _target_tail(unit_id)
+    for hf_suffix, runtime_suffix in _RUNTIME_SUFFIX_ALIASES.get(model_type, ()):
+        if tail.endswith(hf_suffix):
+            return tail[: -len(hf_suffix)] + runtime_suffix
+    return tail
+
+
+def _is_tensor_parallel_invariant(layer_config: QLayerConfig) -> bool:
+    """Whether every quantizer of ``layer_config`` keeps its scales when vLLM shards the weight.
+
+    MX formats keep one E8M0 scale per block of the reduction dimension, so column- and row-parallel shards
+    whose input size is a multiple of the block reproduce the unsharded scales. Per-tensor and per-channel
+    scales would be computed per shard instead.
+    """
+    for spec in (layer_config.weight, layer_config.input_tensors, layer_config.output_tensors):
+        for tensor_config in spec if isinstance(spec, list) else (spec,):
+            if tensor_config is not None and tensor_config.scale_format != "e8m0":
+                return False
+    return True
+
+
+def validate_vllm_tensor_parallel(
+    decision_space: DecisionSpace,
+    tensor_parallel_size: int,
+    candidates: Iterable[Candidate] | None = None,
+) -> None:
+    """Reject a tensor-parallel evaluation whose fake-quantized scales would differ from the exported ones.
+
+    With ``candidates``, only the schemes they assign are checked, so a Decision Space that merely allows a
+    per-tensor scheme can still be evaluated with TP when no candidate picks it. Without, every allowed scheme is.
+    """
+    if tensor_parallel_size == 1:
+        return
+    model_type = decision_space.payload.model_type
+    modules = {module.name: module for module in decision_space.payload.modules}
+    used: dict[str, set[str]] | None = None
+    if candidates is not None:
+        used = {}
+        for candidate in candidates:
+            for entry in candidate.assignment:
+                used.setdefault(entry.module_name, set()).add(entry.scheme)
+    for unit in decision_space.payload.decision_units:
+        schemes = (
+            unit.allowed_schemes
+            if used is None
+            else sorted({scheme for member in unit.members for scheme in used.get(member, ())})
+        )
+        for scheme in schemes:
+            if scheme == "native":
+                continue
+            layer_config = get_scheme_config(model_type, scheme)
+            if not _is_tensor_parallel_invariant(layer_config):
+                raise SchemaValidationError(
+                    f"vLLM tensor_parallel_size={tensor_parallel_size} requires TP-invariant schemes; "
+                    f"{scheme!r} of {unit.unit_id!r} uses per-tensor or per-channel scales."
+                )
+            weight = layer_config.weight
+            group_size = weight.group_size if isinstance(weight, QTensorConfig) and weight.group_size else 1
+            for member in unit.members:
+                in_features = modules[member].weight_shape[1]
+                if in_features % (group_size * tensor_parallel_size):
+                    raise SchemaValidationError(
+                        f"vLLM tensor_parallel_size={tensor_parallel_size} would split {member!r} "
+                        f"(in_features={in_features}) across {scheme!r} blocks of {group_size}."
+                    )
+
+
 def _resolve_runtime_targets(
     decision_space: DecisionSpace,
     runtime_module_names: tuple[str, ...],
 ) -> dict[str, str]:
+    model_type = decision_space.payload.model_type
     resolved: dict[str, str] = {}
     for unit in decision_space.payload.decision_units:
         exact = [name for name in runtime_module_names if name == unit.unit_id]
-        candidates = exact or [
-            name for name in runtime_module_names if _target_tail(name) == _target_tail(unit.unit_id)
-        ]
+        runtime_tail = _runtime_tail(unit.unit_id, model_type)
+        candidates = exact or [name for name in runtime_module_names if _target_tail(name) == runtime_tail]
         if len(candidates) != 1:
             raise CandidateQuantizationError(
                 f"Decision unit {unit.unit_id!r} resolved to runtime targets {sorted(candidates)}."
@@ -102,7 +185,13 @@ def _build_runtime_qconfig(
     decision_space: DecisionSpace,
     candidate: Candidate,
     runtime_targets: dict[str, str],
+    runtime_module_names: tuple[str, ...],
 ) -> tuple[QConfig, tuple[str, ...], tuple[str, ...]]:
+    """Build the worker QConfig: quantize the selected targets and exclude every other runtime module.
+
+    Excluding every non-target module explicitly keeps fixed-native and pre-quantized modules untouched; the
+    worker otherwise widens routed-expert rules to its ``*experts*`` alias, which also matches shared experts.
+    """
     assignment = {entry.module_name: entry.scheme for entry in candidate.assignment}
     layer_quant_config: dict[str, QLayerConfig] = {}
     native_targets: list[str] = []
@@ -125,7 +214,7 @@ def _build_runtime_qconfig(
             global_quant_config=QLayerConfig(),
             layer_quant_config=layer_quant_config,
             layer_type_quant_config={},
-            exclude=sorted(native_targets),
+            exclude=sorted(set(runtime_module_names) - set(quantized_targets)),
             kv_cache_quant_config={},
             kv_cache_group=[],
             shared_scale_groups=[],
@@ -145,44 +234,117 @@ def _logprob_value(entry: Any) -> float:
     return result
 
 
-def evaluate_manifest_ppl(llm: Any, token_dataset: TokenDataset, sampling_params_cls: type[Any]) -> PplResult:
-    """Compute the planner token-PPL protocol from exact token-id prompts."""
+def manifest_prompt_logprobs(
+    llm: Any, sequences: tuple[tuple[int, ...], ...], sampling_params_cls: type[Any]
+) -> list[list[float]]:
+    """Per sequence, the prompt logprob of every token after the first, from exact token-id prompts."""
     sampling_params = sampling_params_cls(
         temperature=0.0,
         max_tokens=1,
         prompt_logprobs=1,
         detokenize=False,
     )
-    prompts = [{"prompt_token_ids": list(sequence)} for sequence in token_dataset.sequences]
+    prompts = [{"prompt_token_ids": list(sequence)} for sequence in sequences]
     outputs = llm.generate(prompts, sampling_params=sampling_params, use_tqdm=False)
     if len(outputs) != len(prompts):
         raise CandidateEvaluationError(f"vLLM returned {len(outputs)} outputs for {len(prompts)} token sequences.")
 
-    nll_sum = 0.0
-    token_count = 0
-    for sequence, output in zip(token_dataset.sequences, outputs, strict=True):
+    result: list[list[float]] = []
+    for sequence, output in zip(sequences, outputs, strict=True):
         prompt_logprobs = getattr(output, "prompt_logprobs", None)
         if not isinstance(prompt_logprobs, list) or len(prompt_logprobs) < len(sequence):
             raise CandidateEvaluationError("vLLM returned incomplete prompt logprobs.")
+        values: list[float] = []
         for position, token_id in enumerate(sequence[1:], start=1):
-            values = prompt_logprobs[position]
-            if values is None or token_id not in values:
+            entries = prompt_logprobs[position]
+            if entries is None or token_id not in entries:
                 raise CandidateEvaluationError(
                     f"vLLM prompt logprobs omit target token {token_id} at position {position}."
                 )
-            nll_sum -= _logprob_value(values[token_id])
-            token_count += 1
+            values.append(_logprob_value(entries[token_id]))
+        result.append(values)
+    return result
 
-    expected_count = sum(len(sequence) - 1 for sequence in token_dataset.sequences)
-    if token_count != expected_count:
-        raise CandidateEvaluationError(f"vLLM scored {token_count} tokens, expected {expected_count}.")
-    try:
-        ppl = math.exp(nll_sum / token_count)
-    except OverflowError as exc:
-        raise CandidateEvaluationError("vLLM PPL overflowed to a non-finite value.") from exc
-    if not math.isfinite(ppl):
-        raise CandidateEvaluationError("vLLM PPL is non-finite.")
-    return PplResult(nll_sum=nll_sum, token_count=token_count, ppl=ppl)
+
+def evaluate_manifest_ppl(llm: Any, token_dataset: TokenDataset, sampling_params_cls: type[Any]) -> MetricResult:
+    """Compute token PPL of a manifest from exact token-id prompts."""
+    return ppl_from_logprobs(
+        token_dataset.sequences, manifest_prompt_logprobs(llm, token_dataset.sequences, sampling_params_cls)
+    )
+
+
+def _shutdown_engine(llm: Any) -> None:
+    """Shut down the engine core (and its TP workers) explicitly instead of waiting for GC to collect the LLM."""
+    engine_core = getattr(getattr(llm, "llm_engine", None), "engine_core", None)
+    shutdown = getattr(engine_core, "shutdown", None)
+    if callable(shutdown):
+        shutdown()
+
+
+class VllmMetricRuntime:
+    """Metric primitives on the shared vLLM engine, with the baseline or one candidate applied."""
+
+    def __init__(
+        self, llm: Any, sampling_params_cls: type[Any], reset_caches: Callable[[], None], max_model_len: int
+    ) -> None:
+        self._llm: Any = llm
+        self._sampling_params_cls = sampling_params_cls
+        self._reset_caches = reset_caches
+        self._max_model_len = max_model_len
+        self._released = False
+
+    def release(self) -> None:
+        """Mark the runtime stale and drop its engine reference, so the evaluator can free the engine.
+
+        The caller may still hold the runtime after its baseline or candidate is released.
+        """
+        self._released = True
+        self._llm = None
+
+    def _check_live(self) -> None:
+        if self._released:
+            raise EvaluatorStateError("The vLLM metric runtime was used after its baseline or candidate was released.")
+
+    def prompt_logprobs(self, sequences: tuple[tuple[int, ...], ...]) -> list[list[float]]:
+        self._check_live()
+        self._reset_caches()
+        try:
+            return manifest_prompt_logprobs(self._llm, sequences, self._sampling_params_cls)
+        except CandidateEvaluationError:
+            raise
+        except Exception as exc:
+            raise CandidateEvaluationError(str(exc)) from exc
+
+    def full_vocab_logits(self, sequence: tuple[int, ...]) -> torch.Tensor:
+        raise EvaluatorUnavailableError(
+            "The vLLM evaluator cannot return full-vocabulary logits; use the HF evaluator for KL."
+        )
+
+    def generate(
+        self, prompts: tuple[tuple[int, ...], ...], *, max_new_tokens: int, stop: tuple[str, ...]
+    ) -> list[str]:
+        self._check_live()
+        longest = max(len(prompt) for prompt in prompts)
+        if longest + max_new_tokens > self._max_model_len:
+            # vLLM would reject the prompt or cut generation short at the context limit.
+            raise PlanSelectionError(
+                f"A {longest}-token prompt plus max_new_tokens={max_new_tokens} exceeds vLLM "
+                f"max_model_len={self._max_model_len}; raise --max-model-len or shorten the prompts."
+            )
+        self._reset_caches()
+        sampling_params = self._sampling_params_cls(temperature=0.0, max_tokens=max_new_tokens, stop=list(stop))
+        try:
+            outputs = self._llm.generate(
+                [{"prompt_token_ids": list(prompt)} for prompt in prompts],
+                sampling_params=sampling_params,
+                use_tqdm=False,
+            )
+            texts = [output.outputs[0].text for output in outputs]
+        except Exception as exc:
+            raise CandidateEvaluationError(str(exc)) from exc
+        if len(texts) != len(prompts) or any(not isinstance(text, str) for text in texts):
+            raise CandidateEvaluationError(f"vLLM returned {len(texts)} completions for {len(prompts)} prompts.")
+        return texts
 
 
 def validate_vllm_decision_space(decision_space: DecisionSpace) -> None:
@@ -192,6 +354,19 @@ def validate_vllm_decision_space(decision_space: DecisionSpace) -> None:
             "The vLLM evaluator cannot faithfully bind a no_fusion Decision Space: vLLM uses one "
             "quantizer and scale domain for each fused QKV or gate/up module. Use the HF evaluator "
             "or build the Decision Space for the vLLM deployment backend."
+        )
+    # The fake-quant worker turns any excluded shared-expert module into a global ``*shared_expert*`` exclude, so
+    # a candidate that keeps one shared expert native would silently un-quantize every other one.
+    searchable_shared = sorted(
+        module.name
+        for module in decision_space.payload.modules
+        if module.status is ModuleStatus.SEARCHABLE and "shared_expert" in module.name
+    )
+    if searchable_shared:
+        raise EvaluatorUnavailableError(
+            "The vLLM evaluator cannot search shared experts per module: the fake-quant worker excludes all "
+            f"shared experts once any is native. Exclude them (for example '*.shared_experts.*'); searchable: "
+            f"{searchable_shared[:3]}."
         )
 
 
@@ -224,8 +399,10 @@ class VllmEvaluator:
         self._sampling_params_cls = sampling_params_cls
         self._descriptor = EvaluatorDescriptor(
             backend="vllm",
-            protocol="token_ppl_v1",
-            implementation_version=1,
+            protocol=EVALUATOR_PROTOCOL,
+            # 2: tensor parallelism, HF -> vLLM suffix aliases, and explicit excludes of non-target modules.
+            # 3: metric runtime primitives (prompt logprobs, generation).
+            implementation_version=3,
             runtime_version=runtime_version or "test-double",
             options={
                 "model": runtime.model,
@@ -289,36 +466,52 @@ class VllmEvaluator:
         if not results or not all(results):
             raise EvaluatorStateError(f"vLLM model reset failed: {results}.")
 
-    def evaluate_baseline(self, ppl_tokens: TokenDataset) -> PplResult:
+    @property
+    def capabilities(self) -> frozenset[EvaluatorCapability]:
+        return EVALUATOR_CAPABILITIES["vllm"]
+
+    def _metric_runtime(self) -> VllmMetricRuntime:
+        return VllmMetricRuntime(self._llm, self._sampling_params_cls, self._reset_caches, self._runtime.max_model_len)
+
+    @contextmanager
+    def baseline(self) -> Iterator[MetricRuntime]:
         try:
             self._reset_caches()
             self._reset_model()
-            return evaluate_manifest_ppl(self._llm, ppl_tokens, self._sampling_params_cls)
-        except CandidateEvaluationError:
+        except EvaluatorStateError:
+            self.close()
             raise
-        except Exception as exc:
-            raise PlanSelectionError(f"vLLM baseline evaluation failed: {exc}") from exc
+        runtime = self._metric_runtime()
+        try:
+            yield runtime
         finally:
+            runtime.release()
             try:
                 self._reset_caches()
             except EvaluatorStateError:
                 self.close()
                 raise
 
-    def evaluate_candidate(
+    @contextmanager
+    def candidate(
         self,
         decision_space: DecisionSpace,
         candidate: Candidate,
         qconfig: QConfig,
         calibration_tokens: TokenDataset,
-        ppl_tokens: TokenDataset,
-    ) -> EvaluatorCandidateResult:
+    ) -> Iterator[AppliedCandidate]:
+        try:
+            validate_vllm_tensor_parallel(decision_space, self._runtime.tensor_parallel_size, (candidate,))
+        except SchemaValidationError as exc:
+            raise CandidateQuantizationError(str(exc)) from exc
         runtime_qconfig, expected_quantized, expected_native = _build_runtime_qconfig(
             decision_space,
             candidate,
             self._runtime_targets,
+            self._runtime_module_names,
         )
         runtime_qconfig_hash = sha256_json(runtime_qconfig.to_dict())
+        runtime: VllmMetricRuntime | None = None
         try:
             self._reset_caches()
             self._reset_model()
@@ -356,35 +549,29 @@ class VllmEvaluator:
                     raise CandidateQuantizationError(
                         f"vLLM quantized targets differ; expected={expected_quantized}, actual={actual_quantized}."
                     )
+                runtime_audit = RuntimeQConfigAudit(
+                    backend="vllm",
+                    assignment_hash=candidate.candidate_id,
+                    runtime_qconfig_hash=runtime_qconfig_hash,
+                    resolved_quantized=expected_quantized,
+                    resolved_native=expected_native,
+                    calibration_token_hash=calibration_tokens.token_hash,
+                    calibrated_sequences=int(worker_audit["calibrated_sequences"]),
+                    calibrated_tokens=int(worker_audit["calibrated_tokens"]),
+                )
             except CandidateQuantizationError:
                 raise
             except Exception as exc:
+                # A malformed worker audit is a per-candidate quantization failure, like any other audit mismatch.
                 raise CandidateQuantizationError(str(exc)) from exc
 
-            self._reset_caches()
-            try:
-                ppl = evaluate_manifest_ppl(self._llm, ppl_tokens, self._sampling_params_cls)
-            except CandidateEvaluationError:
-                raise
-            except Exception as exc:
-                raise CandidateEvaluationError(str(exc)) from exc
-
-            runtime_audit = RuntimeQConfigAudit(
-                backend="vllm",
-                assignment_hash=candidate.candidate_id,
-                runtime_qconfig_hash=runtime_qconfig_hash,
-                resolved_quantized=expected_quantized,
-                resolved_native=expected_native,
-                calibration_token_hash=calibration_tokens.token_hash,
-                calibrated_sequences=int(worker_audit["calibrated_sequences"]),
-                calibrated_tokens=int(worker_audit["calibrated_tokens"]),
-            )
-            return EvaluatorCandidateResult(
-                ppl=ppl,
-                qconfig_hash=qconfig_semantic_hash(qconfig),
-                runtime_audit=runtime_audit,
+            runtime = self._metric_runtime()
+            yield AppliedCandidate(
+                runtime=runtime, qconfig_hash=qconfig_semantic_hash(qconfig), runtime_audit=runtime_audit
             )
         finally:
+            if runtime is not None:
+                runtime.release()
             try:
                 self._reset_model()
                 self._reset_caches()
@@ -396,8 +583,12 @@ class VllmEvaluator:
         if getattr(self, "_closed", False):
             return
         self._closed = True
+        llm = getattr(self, "_llm", None)
         if hasattr(self, "_llm"):
             del self._llm
+        if llm is not None:
+            _shutdown_engine(llm)
+            del llm
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -405,7 +596,9 @@ class VllmEvaluator:
 
 __all__ = [
     "VllmEvaluator",
+    "VllmMetricRuntime",
     "VllmRuntimeConfig",
     "evaluate_manifest_ppl",
+    "manifest_prompt_logprobs",
     "validate_vllm_decision_space",
 ]

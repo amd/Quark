@@ -58,11 +58,14 @@ def prepare_model(output_dir):
     return onnx_model_path, onnx_optimized_model_path
 
 
-def prepare_yaml(output_dir, onnx_model_path, onnx_optimized_model_path):
+def prepare_yaml(output_dir, onnx_model_path, onnx_optimized_model_path, target_opset_version=20, upgrade_only=None):
     yaml_path = Path(output_dir, "opset.yaml").as_posix()
+    pass_config = {"target_opset_version": target_opset_version}
+    if upgrade_only is not None:
+        pass_config["upgrade_only"] = upgrade_only
     config = {
         "input_model_path": onnx_model_path,
-        "passes": {"onnx_convert_opset_version": {"target_opset_version": 20}},
+        "passes": {"onnx_convert_opset_version": pass_config},
         "output_model_path": onnx_optimized_model_path,
     }
 
@@ -85,6 +88,64 @@ class TestTensorQuantize(unittest.TestCase):
         cli(["shapeshifter", yaml_path])
         flag = check_opset_version(onnx_optimized_model_path, 20)
         self.assertEqual(flag, True)
+
+    @use_temporary_directory
+    def test_onnx_convert_opset_version_pass_downgrades_by_default(self, tmpdir: str):
+        """Without upgrade_only the target is an exact pin, so a lower target lowers the opset."""
+        onnx_model_path, onnx_optimized_model_path = prepare_model(tmpdir)
+        source_opset = onnx.load(onnx_model_path).opset_import[0].version
+
+        yaml_path = prepare_yaml(
+            tmpdir, onnx_model_path, onnx_optimized_model_path, target_opset_version=source_opset - 2
+        )
+        cli(["shapeshifter", yaml_path])
+
+        self.assertTrue(
+            check_opset_version(onnx_optimized_model_path, source_opset - 2),
+            f"the pass did not convert down from {source_opset}",
+        )
+
+    @use_temporary_directory
+    def test_onnx_convert_opset_version_pass_never_downgrades_with_upgrade_only(self, tmpdir: str):
+        """With upgrade_only the target is a floor: a model already above it is left alone.
+
+        Downgrading would discard the semantics of any newer operator the model uses, and
+        version_converter raises outright when it cannot represent one at the older version.
+        """
+        onnx_model_path, onnx_optimized_model_path = prepare_model(tmpdir)
+        source_opset = onnx.load(onnx_model_path).opset_import[0].version
+
+        # Ask for an opset below the model's own.
+        yaml_path = prepare_yaml(
+            tmpdir,
+            onnx_model_path,
+            onnx_optimized_model_path,
+            target_opset_version=source_opset - 2,
+            upgrade_only=True,
+        )
+        cli(["shapeshifter", yaml_path])
+
+        self.assertTrue(
+            check_opset_version(onnx_optimized_model_path, source_opset),
+            f"the pass lowered the opset from {source_opset}",
+        )
+
+    @use_temporary_directory
+    def test_onnx_convert_opset_version_pass_upgrade_only_still_upgrades(self, tmpdir: str):
+        """upgrade_only must not block a conversion that raises the opset."""
+        onnx_model_path, onnx_optimized_model_path = prepare_model(tmpdir)
+        source_opset = onnx.load(onnx_model_path).opset_import[0].version
+
+        yaml_path = prepare_yaml(
+            tmpdir,
+            onnx_model_path,
+            onnx_optimized_model_path,
+            target_opset_version=source_opset + 2,
+            upgrade_only=True,
+        )
+        cli(["shapeshifter", yaml_path])
+
+        self.assertTrue(check_opset_version(onnx_optimized_model_path, source_opset + 2))
 
 
 if __name__ == "__main__":

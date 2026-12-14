@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, TypeVar
 import torch
 from torch import Tensor
 
-from quark.torch.quantization.config.type import Dtype, QSchemeType, ZeroPointType
+from quark.torch.quantization.config.type import MX6, MX9, Dtype, QSchemeType, ZeroPointType
 from quark.torch.quantization.constants import PER_GROUP_INT_TRANSPOSE_DTYPES
 from quark.torch.quantization.utils import get_dtype_params
 from quark.torch.utils.numerics import safe_log2
@@ -746,6 +746,159 @@ class Pack_fp6(PackMethod):
         return tuple(shape_list)
 
 
+class Pack_mx6_mx9(PackMethod):
+    """Packs MicroeXponent real-quantized blocks into Quark torch export bytes."""
+
+    def __init__(
+        self, qscheme: str | None, dtype: str, block_size: int, element_bits: int, packed_bytes_per_block: int
+    ) -> None:
+        super().__init__(qscheme, dtype)
+        self.block_size = block_size
+        self.element_bits = element_bits
+        self.intermediate_values_per_block = block_size + 2
+        self.packed_bytes_per_block = packed_bytes_per_block
+
+    def pack(self, to_pack: torch.Tensor, reorder: bool) -> torch.Tensor:
+        input_shape = list(to_pack.shape)
+        if input_shape[-1] % self.intermediate_values_per_block != 0:
+            raise ValueError(
+                f"{self.dtype} packing expects the last dimension to be a multiple of "
+                f"{self.intermediate_values_per_block}; got shape {tuple(input_shape)}."
+            )
+
+        blocks = to_pack.reshape(-1, self.intermediate_values_per_block)
+        block_exp = blocks[:, :1].to(torch.int8).contiguous().view(torch.uint8)
+        sub_block_bits = blocks[:, 1:2].to(torch.uint8)
+        codes = blocks[:, 2:].to(torch.int32)
+        self._check_code_range(codes)
+
+        packed_codes = self._pack_codes(codes)
+        packed = torch.cat([block_exp, sub_block_bits, packed_codes], dim=-1)
+
+        input_shape[-1] = input_shape[-1] // self.intermediate_values_per_block * self.packed_bytes_per_block
+        return packed.reshape(input_shape).contiguous()
+
+    def unpack(
+        self, to_unpack: torch.Tensor, reorder: bool, origin_packed_axis_size: int | None = None
+    ) -> torch.Tensor:
+        input_shape = list(to_unpack.shape)
+        if input_shape[-1] % self.packed_bytes_per_block != 0:
+            raise ValueError(
+                f"{self.dtype} unpacking expects the last dimension to be a multiple of "
+                f"{self.packed_bytes_per_block}; got shape {tuple(input_shape)}."
+            )
+
+        blocks = to_unpack.reshape(-1, self.packed_bytes_per_block)
+        block_exp = blocks[:, :1].contiguous().view(torch.int8).to(torch.float32)
+        sub_block_bits = blocks[:, 1:2].to(torch.float32)
+        codes = self._unpack_codes(blocks[:, 2:]).to(torch.float32)
+
+        unpacked = torch.cat([block_exp, sub_block_bits, codes], dim=-1)
+        input_shape[-1] = input_shape[-1] // self.packed_bytes_per_block * self.intermediate_values_per_block
+        return unpacked.reshape(input_shape).contiguous()
+
+    def infer_packed_shape(
+        self,
+        unpacked_shape: tuple[int, ...],
+        quantization_spec: "QTensorConfig",
+        legacy: bool = False,
+        custom_mode: str = "quark",
+    ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
+        return self._infer_tensor_shape(unpacked_shape), (), ()
+
+    def _infer_tensor_shape(self, unpacked_shape: tuple[int, ...]) -> tuple[int, ...]:
+        shape_list = list(unpacked_shape)
+        if shape_list[-1] % self.block_size != 0:
+            raise ValueError(
+                f"{self.dtype} packing expects the last dimension to be divisible by "
+                f"{self.block_size}; got shape {unpacked_shape}."
+            )
+        shape_list[-1] = shape_list[-1] // self.block_size * self.packed_bytes_per_block
+        return tuple(shape_list)
+
+    def _check_code_range(self, codes: torch.Tensor) -> None:
+        if codes.numel() == 0:
+            return
+        code_max = (1 << (self.element_bits - 1)) - 1
+        code_min = -code_max
+        if int(codes.min()) < code_min or int(codes.max()) > code_max:
+            raise ValueError(
+                f"{self.dtype} packing expects codes in [{code_min}, {code_max}]; got range "
+                f"[{int(codes.min())}, {int(codes.max())}]."
+            )
+
+    def _pack_codes(self, codes: torch.Tensor) -> torch.Tensor:
+        raise NotImplementedError
+
+    def _unpack_codes(self, code_bytes: torch.Tensor) -> torch.Tensor:
+        raise NotImplementedError
+
+
+class Pack_mx6(Pack_mx6_mx9):
+    """Pack 16 signed 5-bit MX6 codes into a 10-byte little-endian bitstream."""
+
+    code_bytes_per_block = 10
+
+    def __init__(self, qscheme: str | None, dtype: str) -> None:
+        super().__init__(
+            qscheme=qscheme,
+            dtype=dtype,
+            block_size=MX6.k1,
+            element_bits=MX6.element_bits,
+            packed_bytes_per_block=2 + self.code_bytes_per_block,
+        )
+
+    def _pack_codes(self, codes: torch.Tensor) -> torch.Tensor:
+        encoded = (codes & ((1 << self.element_bits) - 1)).to(torch.int64)
+        packed = torch.zeros(encoded.shape[0], self.code_bytes_per_block, dtype=torch.int64, device=codes.device)
+
+        for code_index in range(self.block_size):
+            bit_offset = code_index * self.element_bits
+            byte_index = bit_offset // 8
+            bit_index = bit_offset % 8
+            value = encoded[:, code_index]
+            packed[:, byte_index] |= (value << bit_index) & 0xFF
+            if bit_index + self.element_bits > 8:
+                packed[:, byte_index + 1] |= (value >> (8 - bit_index)) & 0xFF
+
+        return packed.to(torch.uint8)
+
+    def _unpack_codes(self, code_bytes: torch.Tensor) -> torch.Tensor:
+        code_bytes_i64 = code_bytes.to(torch.int64)
+        codes = []
+
+        for code_index in range(self.block_size):
+            bit_offset = code_index * self.element_bits
+            byte_index = bit_offset // 8
+            bit_index = bit_offset % 8
+            raw = (code_bytes_i64[:, byte_index] >> bit_index) & 0x1F
+            if bit_index + self.element_bits > 8:
+                raw |= (code_bytes_i64[:, byte_index + 1] << (8 - bit_index)) & 0x1F
+            sign_bit = 1 << (self.element_bits - 1)
+            codes.append(torch.where((raw & sign_bit) != 0, raw - (1 << self.element_bits), raw))
+
+        return torch.stack(codes, dim=-1).to(torch.int32)
+
+
+class Pack_mx9(Pack_mx6_mx9):
+    """Pack 16 signed 8-bit MX9 codes into 16 bytes in element order."""
+
+    def __init__(self, qscheme: str | None, dtype: str) -> None:
+        super().__init__(
+            qscheme=qscheme,
+            dtype=dtype,
+            block_size=MX9.k1,
+            element_bits=MX9.element_bits,
+            packed_bytes_per_block=2 + MX9.k1,
+        )
+
+    def _pack_codes(self, codes: torch.Tensor) -> torch.Tensor:
+        return codes.to(torch.int8).contiguous().view(torch.uint8)
+
+    def _unpack_codes(self, code_bytes: torch.Tensor) -> torch.Tensor:
+        return code_bytes.contiguous().view(torch.int8).to(torch.int32)
+
+
 def create_pack_method(qscheme: str | None, dtype: str, mx_element_dtype: str | None = None) -> PackMethod:
     if dtype == "mx":
         if mx_element_dtype == "fp4":
@@ -756,6 +909,11 @@ def create_pack_method(qscheme: str | None, dtype: str, mx_element_dtype: str | 
             return Pack_mxfp6(qscheme, dtype, e_bits, m_bits)
         else:
             raise ValueError(f"Unsupported MX element dtype: {mx_element_dtype}")
+
+    if dtype == "mx6":
+        return Pack_mx6(qscheme, dtype)
+    if dtype == "mx9":
+        return Pack_mx9(qscheme, dtype)
 
     if dtype in ["fp6_e2m3", "fp6_e3m2"]:
         e_bits, m_bits, _ = get_dtype_params(dtype)

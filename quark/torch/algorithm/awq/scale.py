@@ -171,6 +171,33 @@ def scale_fc_fc(
         scales = scales_tmp.expand(num_key_value_heads, num_head_repeats, head_dims).reshape(-1)
         return prev_scales, scales
 
+    # A GQA-shaped pair (prev_op inside attention, fc1 rows < scale width) needs valid head
+    # counts to fold the scale per KV-head group. When they are default (-1, -1), because the
+    # model exposes head counts only per-layer (heterogeneous config) and no unambiguous global
+    # value could be read, we were silently skipping GQA after which the pair fails the MHA shape
+    # check and only surfacing a generic "unknown fc1-scales-fc2 pair" warning. Emit the real
+    # cause here instead. Guard on ``<`` (not ``!=``): the ``fc1 rows > scale width`` merged-QKV
+    # case (e.g. Phi-3-mini) does not use head counts -- it smooths via the MHA slice branch and
+    # must not be skipped. Only ``fc1 rows < scale width`` would otherwise raise the RuntimeError.
+    if (
+        is_prev_op_in_attention_module
+        and fc1.weight.shape[0] < scales.size(0)
+        and (num_attention_heads <= 0 or num_key_value_heads <= 0)
+    ):
+        logger.warning(
+            "Skipping group-query-attention scale (smooth) because the model's attention head "
+            "counts are ambiguous (read as num_attention_heads=%s, num_key_value_heads=%s). This "
+            "happens for heterogeneous per-layer configs where no unambiguous global head count is "
+            "available. The attention pair (fc1 rows=%s, scale width=%s) will be left un-smoothed; "
+            "this may impact quantization accuracy.",
+            num_attention_heads,
+            num_key_value_heads,
+            fc1.weight.shape[0],
+            scales.size(0),
+            allow_duplicate=False,
+        )
+        return
+
     # Group Query Attention
     if (
         is_prev_op_in_attention_module

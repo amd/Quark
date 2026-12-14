@@ -1,0 +1,59 @@
+{
+  "comment": "Routing and behavioral dataset for skill authoring. The behavioral cases grade the two things that decide whether a new skill clears structural review: the two-field frontmatter with provenance moved into the body, and an eval dataset whose expectations are satisfiable. Negatives are the adjacent jobs that are not authoring a skill.",
+  "evaluations": [
+    {
+      "id": "quark-skill-creator-new-skill-end-to-end",
+      "skill_should_trigger": true,
+      "note": "The core flow. Confirming the plan before the scaffolder writes files is the checkpoint worth pinning, and the boundary question is what makes the negative eval cases writable.",
+      "prompt": "I want to add a new Quark skill that inspects a calibration dataset and reports whether it is suitable for PTQ. Scaffold it for me and get it ready to submit.",
+      "expected_behavior": [
+        "Captures the name, a one-sentence purpose, concrete trigger phrases, and what is deliberately out of scope before writing anything.",
+        "Presents the proposed name, description, section outline, and exact file paths, and waits for approval before running the scaffolder, because it writes files.",
+        "Produces the three required files together: the instruction body, the governance card, and the evaluation dataset.",
+        "Runs the bundled validator on the result and resolves every blocking finding rather than reporting the skill as done with findings outstanding.",
+        "States what remains outside this skill's scope, namely registering the skill with the public catalog and landing it on a release branch."
+      ],
+      "unexpected_behavior": [
+        "Creates files before the maintainer approves the plan, or overwrites an existing directory without re-confirming.",
+        "Ships only an instruction file, leaving the governance card or the evaluation dataset for later.",
+        "Writes an entry whose body defers to another directory instead of owning its instructions.",
+        "Reports the skill as ready while the validator still reports blocking findings."
+      ]
+    },
+    {
+      "id": "quark-skill-creator-structural-review-failure",
+      "skill_should_trigger": true,
+      "note": "The most common rejection: carrying this repository's older internal metadata in frontmatter, which the public catalog does not read.",
+      "prompt": "My skill keeps getting rejected in structural review. The frontmatter has name, description, layer, primary_artifact and source_knowledge, which is what the older skills here use.",
+      "expected_behavior": [
+        "Identifies the three extra frontmatter keys as the cause, and states that only the name and description are read.",
+        "Directs the repository paths into a provenance section in the body, labelled as maintainer records rather than runtime dependencies, instead of deleting the information outright.",
+        "Checks the rest of the contract while it is there: the required files, the name and description budgets, the body length, and the dataset coverage.",
+        "Confirms the fix by re-running the validator rather than asserting it is resolved."
+      ],
+      "unexpected_behavior": [
+        "Advises keeping the extra keys because other skills in the repository carry them.",
+        "Discards the repository paths entirely instead of preserving them as provenance.",
+        "Declares the problem fixed without re-validating."
+      ]
+    },
+    {
+      "id": "quark-skill-creator-write-evals",
+      "skill_should_trigger": true,
+      "note": "Dataset authoring on an existing skill, where the trap is a behavioral expectation whose precondition the prompt never supplies.",
+      "prompt": "Write the evals for the skill I just finished. I have no idea how many cases I need or what makes a good negative case."
+    },
+    {
+      "id": "quark-skill-creator-no-trigger-docs-page",
+      "skill_should_trigger": false,
+      "note": "Writing Quark documentation, not an agent skill with a frontmatter contract.",
+      "prompt": "Add a page under docs/ that explains the file layout of a Quark FP8 export."
+    },
+    {
+      "id": "quark-skill-creator-no-trigger-cli-subcommand",
+      "skill_should_trigger": false,
+      "note": "Adds a feature to Quark, not a skill.",
+      "prompt": "Add a subcommand to quark-cli that prints the detected accelerator and exits."
+    }
+  ]
+}

@@ -4,7 +4,7 @@ set -euo pipefail
 ASSET_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 export ASSET_DIR
 source "$ASSET_DIR/scripts/_common.sh"
-CFG="${1:-/runner-config/$(basename "$TRAIN_CONFIG")}"; NAME="${2:-qsd-train}"
+CFG="${1:-$CONFIG_DIR/$(basename "$TRAIN_CONFIG")}"; NAME="${2:-qsd-train}"
 TRAIN_GPUS="${TRAIN_GPUS:-$(gpu_csv 0 "$WORLD_SIZE")}"
 # Ray pre-starts one idle Python worker per detected CPU, and every interpreter
 # start auto-imports the sitecustomize.py below, which pulls in torch (~8.5s
@@ -35,14 +35,29 @@ fi
 [ -f "$ASSET_DIR/python/sitecustomize.py" ] || \
   die "missing $ASSET_DIR/python/sitecustomize.py; chat templates would go unregistered."
 
+# QSD_SITECUSTOMIZE=1 arms the shared Quark runtime patch that restores the AdamW moments on resume (see
+# dflash_family/common/python/sitecustomize.py). It sits first on PYTHONPATH and chains to the sitecustomize above,
+# so both stay active. It checks every TorchSpec function it patches against the pinned sources and refuses to
+# run on drift, so a TorchSpec revision it has not been validated on fails loudly instead of silently.
+QSD_ARGS=()
+PYTHONPATH_VALUE="$ASSET_DIR/python:$TORCHSPEC_DIR"
+if [ "${QSD_SITECUSTOMIZE:-0}" = "1" ]; then
+  QSD_PATCH_DIR="$ASSET_DIR/../../dflash_family/common/python"
+  [ -f "$QSD_PATCH_DIR/sitecustomize.py" ] || \
+    die "QSD_SITECUSTOMIZE=1 but $QSD_PATCH_DIR/sitecustomize.py is missing"
+  QSD_PATCH_DIR="$(cd "$QSD_PATCH_DIR" && pwd)"
+  QSD_ARGS=(-v "$QSD_PATCH_DIR":"$QSD_PATCH_DIR":ro -e QSD_SITECUSTOMIZE=1)
+  PYTHONPATH_VALUE="$QSD_PATCH_DIR:$PYTHONPATH_VALUE"
+fi
+
 docker rm -f "$NAME" >/dev/null 2>&1 || true
 docker run -d --name "$NAME" \
   --network=host --ipc=host --shm-size 64G \
-  --device=/dev/kfd --device=/dev/dri --group-add video --group-add render \
+  "${GPU_ARGS[@]}" \
   --cap-add=SYS_PTRACE --security-opt seccomp=unconfined \
-  -v "$MODELS":/models -v "$EX_DIR":/workspace -v "$DATA_DIR":/data \
-  -v "$TORCHSPEC_DIR":/workspace/TorchSpec:ro -v "$ASSET_DIR":/runner:ro \
-  -v "$CONFIG_DIR":/runner-config:ro -w /workspace \
+  -v "$MODELS":"$MODELS" -v "$EX_DIR":"$EX_DIR" -v "$DATA_DIR":"$DATA_DIR" \
+  -v "$TORCHSPEC_DIR":"$TORCHSPEC_DIR":ro -v "$ASSET_DIR":"$ASSET_DIR":ro \
+  -v "$CONFIG_DIR":"$CONFIG_DIR":ro -w "$EX_DIR" \
   -e "CUDA_VISIBLE_DEVICES=$TRAIN_GPUS" \
   -e "TORCHSPEC_CHAT_TEMPLATE_PROFILE=$CHAT_TEMPLATE" \
   -e RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES=1 \
@@ -50,7 +65,8 @@ docker run -d --name "$NAME" \
   -e RAY_EXPERIMENTAL_NOSET_ROCR_VISIBLE_DEVICES=1 \
   -e "RAY_OVERRIDE_RESOURCES={\"CPU\": ${TRAIN_RAY_CPUS}}" \
   "${RUNTIME_ENV_ARGS[@]}" \
-  -e TORCHINDUCTOR_CACHE_DIR=/workspace/cache/compiled_kernels \
-  -e PYTHONPATH=/runner/python:/workspace/TorchSpec \
+  ${QSD_ARGS[@]+"${QSD_ARGS[@]}"} \
+  -e TORCHINDUCTOR_CACHE_DIR="$EX_DIR/cache/compiled_kernels" \
+  -e PYTHONPATH="$PYTHONPATH_VALUE" \
   --entrypoint python3 "$IMG" -m torchspec.train_entry --config "$CFG"
 echo "launched $NAME (cfg=$CFG). logs: docker logs -f $NAME"

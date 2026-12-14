@@ -103,13 +103,21 @@ def base_url() -> str:
 
 
 def decision_model() -> str:
-    """Lightweight model for bounded decision points."""
-    return os.getenv("QUARK_QUANT_PERF_LLM_DECISION_MODEL", "claude-haiku-4-5")
+    """Model for bounded decision points."""
+    return os.getenv("QUARK_QUANT_PERF_LLM_DECISION_MODEL", "claude-sonnet-5-5")
 
 
 def codegen_model() -> str:
     """High-quality model for repair code generation."""
-    return os.getenv("QUARK_QUANT_PERF_LLM_CODEGEN_MODEL", "claude-opus-4-8")
+    return os.getenv("QUARK_QUANT_PERF_LLM_CODEGEN_MODEL", "claude-opus-5-5")
+
+
+def codegen_effort(override: str | None = None) -> str:
+    """Resolve the explicit repair effort, rejecting unsupported CLI values."""
+    effort = override if override is not None else os.getenv("QUARK_QUANT_PERF_LLM_CODEGEN_EFFORT", "high")
+    if effort not in {"low", "medium", "high", "xhigh", "max"}:
+        raise ConfigError(f"Invalid repair effort: {effort!r}")
+    return effort
 
 
 def geak_model() -> str:
@@ -117,7 +125,15 @@ def geak_model() -> str:
 
     :return: Configured model name.
     """
-    return os.getenv("GEAK_MODEL", "claude-opus-4-8")
+    return os.getenv("GEAK_MODEL", "claude-opus-5-5")
+
+
+def kernel_optimizer_model() -> str:
+    """Return the model ``--kernel-optimizer claude`` drives Claude Code with.
+
+    :return: Configured model name.
+    """
+    return os.getenv("QUARK_QUANT_PERF_KERNEL_OPTIMIZER_MODEL", "claude-opus-5-5")
 
 
 # --- External tool roots --------------------------------------------------
@@ -185,12 +201,20 @@ _KEY_ALIASES = (
 )
 
 
-def build_subprocess_env(base: dict[str, str] | None = None) -> dict[str, str]:
+def build_subprocess_env(
+    base: dict[str, str] | None = None,
+    *,
+    foreground_bash_timeout_ms: int | None = None,
+) -> dict[str, str]:
     """Env dict for child processes (GEAK, Quark skill via claude_agent_sdk).
 
     Fans the resolved key out to every alias the child might read, and sets the
     gateway user. `setdefault` never clobbers an explicitly-provided value.
     Design ref: Hyperloom cli.py:1924 alias fan-out (concept only; reimplemented).
+
+    When foreground_bash_timeout_ms is provided, default Claude Bash commands
+    to foreground execution with that timeout. An explicitly configured Bash
+    timeout supplies the missing default or maximum; caller values are preserved.
 
     The `claude` CLI (spawned by claude_agent_sdk for the Quark llm-ptq skill)
     is a separate consumer with a different auth contract: it talks to the AMD
@@ -213,4 +237,11 @@ def build_subprocess_env(base: dict[str, str] | None = None) -> dict[str, str]:
     env.setdefault("ANTHROPIC_BASE_URL", base_url())
     env["ANTHROPIC_API_KEY"] = "dummy"
     env["ANTHROPIC_CUSTOM_HEADERS"] = f"Ocp-Apim-Subscription-Key: {key}"
+    if foreground_bash_timeout_ms is not None:
+        env.setdefault(
+            "BASH_MAX_TIMEOUT_MS",
+            env.get("BASH_DEFAULT_TIMEOUT_MS", str(foreground_bash_timeout_ms)),
+        )
+        env.setdefault("BASH_DEFAULT_TIMEOUT_MS", env["BASH_MAX_TIMEOUT_MS"])
+        env.setdefault("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1")
     return env

@@ -18,6 +18,7 @@ def convert_exported_model_to_gguf(
     safetensor_path: str | Path,
     tokenizer_dir: str | Path,
     output_file_path: str | Path,
+    pre_encoded_rules: dict[str, tuple[int, ...]] | None = None,
 ) -> None:
     """This function is used to convert quark exported model to gguf model.
 
@@ -29,6 +30,8 @@ def convert_exported_model_to_gguf(
         tokenizer_dir (Union[str, Path]): Tokenizer needs to be encoded into gguf model.
             This argument specifies the directory path of tokenizer which contains tokenizer.json, tokenizer_config.json and/or tokenizer.model
         output_file_path (str): The path of generated gguf model.
+        pre_encoded_rules (Optional[dict]): For a configured architecture, the tensor rules per weight that the
+            exporter applied before encoding the weight (``ConfigDrivenModelWriter.pre_encoding_rules``).
     """
     tokenizer_dir = Path(tokenizer_dir)
     output_file_path = Path(output_file_path)
@@ -43,6 +46,8 @@ def convert_exported_model_to_gguf(
         tokenizer_dir=tokenizer_dir,
         fname_out=output_file_path,
     )
+    if pre_encoded_rules:
+        model_writer.pre_encoded_rules = pre_encoded_rules  # type: ignore[attr-defined]
     model_writer.set_gguf_parameters()
     model_writer.set_vocab()
     model_writer.write()

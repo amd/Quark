@@ -46,7 +46,9 @@ BFPFixNeuronKernel::BFPFixNeuronKernel(
   const OrtApi& ort_api, const OrtKernelInfo* k_info, std::string bfp_method,
   int64_t axis, int64_t bit_width, int64_t block_size, int64_t rounding_mode,
   int64_t sub_block_size, int64_t sub_block_shift_bits,
-  int64_t convert_to_bfloat_before_bfp, int64_t use_compiler_version_cpu_kernel
+  int64_t convert_to_bfloat_before_bfp,
+  int64_t convert_to_bfloat_with_rounding_mode,
+  int64_t use_compiler_version_cpu_kernel
 )
   : ort_(ort_api),
     bfp_method_(bfp_method),
@@ -57,6 +59,7 @@ BFPFixNeuronKernel::BFPFixNeuronKernel(
     sub_block_size_(sub_block_size),
     sub_block_shift_bits_(sub_block_shift_bits),
     convert_to_bfloat_before_bfp_(convert_to_bfloat_before_bfp),
+    convert_to_bfloat_with_rounding_mode_(convert_to_bfloat_with_rounding_mode),
     use_compiler_version_cpu_kernel_(use_compiler_version_cpu_kernel) {
   Ort::ConstKernelInfo info{k_info};
   info_copy_ = info.Copy();
@@ -222,8 +225,67 @@ void BFPFixNeuronKernel::Compute(OrtKernelContext* context) {
   cudaDeviceSynchronize();
 #endif
 
-  if (convert_to_bfloat_before_bfp_ != 0) {
-    to_bfloat(input_tensor);
+  auto write_output = [&](Ort::Value& tensor) {
+    if (is_fp16_input_) {
+      auto fp16_ret = cast_to_fp16(context, tensor);
+      auto output =
+        ctx.GetOutput(0, fp16_ret.GetTensorTypeAndShapeInfo().GetShape());
+#ifdef USE_CUDA
+      cudaMemcpy(
+        output.GetTensorMutableRawData(), fp16_ret.GetTensorMutableRawData(),
+        output.GetTensorTypeAndShapeInfo().GetElementCount() * 2,
+        cudaMemcpyKind::cudaMemcpyDeviceToDevice
+      );
+#else
+      memcpy(
+        output.GetTensorMutableRawData(), fp16_ret.GetTensorMutableRawData(),
+        output.GetTensorTypeAndShapeInfo().GetElementCount() * 2
+      );
+#endif
+    } else {
+      auto output =
+        ctx.GetOutput(0, tensor.GetTensorTypeAndShapeInfo().GetShape());
+#ifdef USE_CUDA
+      cudaMemcpy(
+        output.GetTensorMutableRawData(), tensor.GetTensorMutableRawData(),
+        tensor.GetTensorTypeAndShapeInfo().GetElementCount() * 4,
+        cudaMemcpyKind::cudaMemcpyDeviceToDevice
+      );
+#else
+      memcpy(
+        output.GetTensorMutableRawData(), tensor.GetTensorMutableRawData(),
+        tensor.GetTensorTypeAndShapeInfo().GetElementCount() * 4
+      );
+#endif
+    }
+  };
+
+  // Just cast float to bfloat16 only, skip doing BFP.
+  if (convert_to_bfloat_before_bfp_ == 2) {
+    // Allocate a writable copy of the input, round it in-place via to_bfloat,
+    // then write to output.  This avoids aliasing: ctx.GetOutput may return the
+    // same buffer as the read-only input tensor, so mutating input_tensor and
+    // then memcpy-ing into the output slot would be a no-op on those elements.
+    size_t n = input_tensor.GetTensorTypeAndShapeInfo().GetElementCount();
+    Ort::AllocatorWithDefaultOptions allocator;
+    auto temp_tensor = Ort::Value::CreateTensor<float>(
+      allocator, dimensions.data(), dimensions.size()
+    );
+    memcpy(
+      temp_tensor.GetTensorMutableData<float>(),
+      input_tensor.GetTensorData<float>(), n * 4
+    );
+    to_bfloat(
+      temp_tensor, static_cast<int>(convert_to_bfloat_with_rounding_mode_)
+    );
+    write_output(temp_tensor);
+    return;
+  }
+  // Cast float to bfloat16
+  else if (convert_to_bfloat_before_bfp_ == 1) {
+    to_bfloat(
+      input_tensor, static_cast<int>(convert_to_bfloat_with_rounding_mode_)
+    );
   }
 
   Ort::Value ret{nullptr};
@@ -267,37 +329,7 @@ void BFPFixNeuronKernel::Compute(OrtKernelContext* context) {
   cudaDeviceSynchronize();
 #endif
 
-  if (is_fp16_input_) {
-    auto fp16_ret = cast_to_fp16(context, ret);
-    auto output =
-      ctx.GetOutput(0, fp16_ret.GetTensorTypeAndShapeInfo().GetShape());
-#ifdef USE_CUDA
-    cudaMemcpy(
-      output.GetTensorMutableRawData(), fp16_ret.GetTensorMutableRawData(),
-      output.GetTensorTypeAndShapeInfo().GetElementCount() * 2,
-      cudaMemcpyKind::cudaMemcpyDeviceToDevice
-    );
-#else
-    memcpy(
-      output.GetTensorMutableRawData(), fp16_ret.GetTensorMutableRawData(),
-      output.GetTensorTypeAndShapeInfo().GetElementCount() * 2
-    );
-#endif
-  } else {
-    auto output = ctx.GetOutput(0, ret.GetTensorTypeAndShapeInfo().GetShape());
-#ifdef USE_CUDA
-    cudaMemcpy(
-      output.GetTensorMutableRawData(), ret.GetTensorMutableRawData(),
-      output.GetTensorTypeAndShapeInfo().GetElementCount() * 4,
-      cudaMemcpyKind::cudaMemcpyDeviceToDevice
-    );
-#else
-    memcpy(
-      output.GetTensorMutableRawData(), ret.GetTensorMutableRawData(),
-      output.GetTensorTypeAndShapeInfo().GetElementCount() * 4
-    );
-#endif
-  }
+  write_output(ret);
 
   for (Buffer b : tmp_buffers_) {
     b.release();

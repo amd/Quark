@@ -65,8 +65,8 @@ class QuantPosManager:
                         i.CopyFrom(new_init)
                 else:
                     # Handle float16 scale
-                    ort_val = tensor_proto_to_array(i).dtype
-                    new_val = np.array(new_scale).astype(ort_val.dtype)
+                    scale_dtype = tensor_proto_to_array(i).dtype
+                    new_val = np.array(new_scale).astype(scale_dtype)
                     new_init = onnx.numpy_helper.from_array(new_val, name=i.name)
                     i.CopyFrom(new_init)
 
@@ -82,13 +82,13 @@ class QuantPosManager:
             if node.output:
                 for n in self.model.model.graph.node:
                     if n.name == node.output[0].removesuffix(postfix) and n.op_type in DEQUANT_OP_TYPES:
-                        self.set_scale(node, new_scale)
+                        self.set_scale(n, new_scale)
         elif node.op_type in DEQUANT_OP_TYPES:
             new_scale = pos2scale(new_pos)
             self.set_scale(node, new_scale)
             for n in self.model.model.graph.node:
                 if n.name == node.input[0].removesuffix(postfix) and n.op_type in QUANT_OP_TYPES:
-                    self.set_scale(node, new_scale)
+                    self.set_scale(n, new_scale)
 
     def find_node_name(self, name: str) -> Any:
         for node in self.model.model.graph.node:

@@ -7,6 +7,8 @@ run_ptq/landing/AccuracyGate/throughput_benchmark all mocked out (no GPU)."""
 
 import os
 import sys
+from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -14,17 +16,25 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from test_for_torch.experimental.quant_perf.testing import mock_vllm_parser as _mock_vllm_parser  # noqa: F401
+
+from quark.experimental.torch.quant_perf.evaluation.gate import AccuracyGate
 from quark.experimental.torch.quant_perf.evaluation.gsm8k import EvaluationFailure
 from quark.experimental.torch.quant_perf.evaluation.throughput import (
     BenchmarkFailure,
     ThroughputMeasurement,
 )
 from quark.experimental.torch.quant_perf.orchestration.orchestrator import Orchestrator
+from quark.experimental.torch.quant_perf.perfopt.aiter_gemm import AITER_GEMM_TUNER_VERSION
+from quark.experimental.torch.quant_perf.perfopt.vendor_gemm import VENDOR_TUNER_CAPABILITY_VERSION
 from quark.experimental.torch.quant_perf.pipeline.accuracy_stage import (
     AccuracyStage,
     BaselineHealthStage,
 )
-from quark.experimental.torch.quant_perf.pipeline.benchmarking import BenchmarkCoordinator
+from quark.experimental.torch.quant_perf.pipeline.benchmarking import (
+    BenchmarkCoordinator,
+    input_checkpoint_anchor_config,
+)
 from quark.experimental.torch.quant_perf.pipeline.retention import CandidateRetentionService
 from quark.experimental.torch.quant_perf.runtime.recovery import (
     build_accuracy_fingerprint,
@@ -46,6 +56,29 @@ from ..quantize.quant_artifact_fixtures import (
 )
 from ..testing import init_git_repo
 from ..testing import run_git as _git
+
+
+def _git_repo(path: Path) -> Path:
+    return init_git_repo(path, {"module.py": "VALUE = 1\n"})
+
+
+@pytest.fixture(autouse=True)
+def prepared_context(monkeypatch):
+    monkeypatch.setattr(Orchestrator, "_bind_original_source", staticmethod(lambda spec, ckpt: spec))
+    monkeypatch.setattr(Orchestrator, "_resolve_model_support", lambda *args, **kwargs: None)
+    # The real probe starts a Python subprocess that imports torch and hashes the Quark sources (about 3 s per
+    # ``Orchestrator().run``). The probe itself is covered by runtime/test_compatibility.py.
+    monkeypatch.setattr(
+        "quark.experimental.torch.quant_perf.runtime.compatibility.probe_runtime",
+        lambda *args, **kwargs: {"packages": {}},
+    )
+    monkeypatch.setattr(
+        "quark.experimental.torch.quant_perf.orchestration.orchestrator.prepare_module_search", lambda spec, ckpt: {}
+    )
+    monkeypatch.setattr(
+        "quark.experimental.torch.quant_perf.orchestration.orchestrator.prepare_eval_context",
+        lambda model, profile, **kwargs: profile,
+    )
 
 
 def make_spec(tmp_path: Path, **overrides) -> Spec:
@@ -76,6 +109,168 @@ def make_spec(tmp_path: Path, **overrides) -> Spec:
     return Spec(**defaults, runtime=RuntimeContext(**runtime_overrides))
 
 
+def test_runtime_recovery_retries_preparation(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from quark.experimental.torch.quant_perf.session.spec import DeployPackage
+
+    spec = make_spec(tmp_path, quant_strategy=None, performance_mode="off", target_gain=None)
+    recovered = replace(
+        spec, runtime=replace(spec.runtime, runtime_python=sys.executable, runtime_env={"RECOVERED": "1"})
+    )
+    runner = Orchestrator()
+    monkeypatch.setattr(runner, "_prepare_managed_workspaces", lambda *args: None)
+    monkeypatch.setattr(runner, "_bind_execution_evidence", lambda *args: None)
+    monkeypatch.setattr(runner, "_cleanup_workspaces_and_generate_final_reports", lambda s, c, p: p)
+    pipeline = MagicMock(return_value=DeployPackage(status="success"))
+    monkeypatch.setattr(runner, "_execute_checkpointed_pipeline", pipeline)
+    recovery = MagicMock(return_value=recovered)
+    monkeypatch.setattr(runner, "_resolve_model_support", recovery)
+
+    def prepare_context(model, profile, **kwargs):
+        if not kwargs["runtime_env"].get("RECOVERED"):
+            raise ValueError("profile requires compatible runtime")
+        return replace(profile, requests_hash="prepared-requests")
+
+    module = "quark.experimental.torch.quant_perf.orchestration.orchestrator"
+    search = MagicMock()
+    monkeypatch.setattr(f"{module}.prepare_module_search", search)
+    monkeypatch.setattr(f"{module}.prepare_eval_context", prepare_context)
+
+    def check_baseline(current, checkpoint, gate):
+        assert current.runtime_env == recovered.runtime_env
+        assert current.eval_profile.requests_hash == "prepared-requests"
+        state = Checkpoint.load(tmp_path).state
+        assert state["eval_profile"] == current.eval_profile.to_dict()
+        assert state["eval_profile_hash"] == current.eval_profile.profile_hash
+        return AccuracyGate(current), None
+
+    baseline = MagicMock(side_effect=check_baseline)
+    monkeypatch.setattr(runner, "_check_baseline_before_quantization", baseline)
+    result = runner.run(spec)
+    recovery.assert_called_once()
+    assert search.call_count == 2
+    assert result.status == "success"
+    baseline.assert_called_once()
+    pipeline.assert_called_once()
+
+
+@pytest.mark.parametrize("valid,corruption", [(True, "weights"), (True, "config"), (False, None)])
+def test_quantize_only_finishes_and_resumes_without_inference(tmp_path, monkeypatch, valid, corruption):
+    import json
+    from contextlib import nullcontext
+
+    spec = make_spec(
+        tmp_path,
+        model_dir=str(tmp_path / "source"),
+        base_model=str(tmp_path / "source"),
+        framework="vllm",
+        quantize_only=True,
+        performance_mode="off",
+        target_gain=None,
+        eval_profile=None,
+    )
+    Path(spec.model_dir).mkdir()
+    source_config = Path(spec.model_dir) / "config.json"
+    source_config.write_text('{"model_type": "qwen3"}')
+    forbidden = MagicMock(side_effect=AssertionError("inference is not requested"))
+    for name in (
+        "_prepare_managed_workspaces",
+        "_resolve_and_freeze_eval_profile",
+        "_check_baseline_before_quantization",
+    ):
+        monkeypatch.setattr(Orchestrator, name, forbidden)
+    monkeypatch.setattr("quark.experimental.torch.quant_perf.runtime.inference.get_backend", forbidden)
+    manager = MagicMock()
+    manager.execution_worktree.return_value = nullcontext(tmp_path)
+    monkeypatch.setattr(
+        "quark.experimental.torch.quant_perf.orchestration.orchestrator.RepoWorkspaceManager", lambda **kw: manager
+    )
+
+    async def quantize(spec, *args, **kwargs):
+        if valid:
+            write_valid_quant_checkpoint(Path(spec.quant_ckpt_dir))
+            config = {"quant_method": "quark", "global_quant_config": {"weight": {"dtype": "fp8_e4m3"}}}
+            (Path(spec.quant_ckpt_dir) / "config.json").write_text(json.dumps({"quantization_config": config}))
+            (tmp_path / "ptq_result.json").write_text(
+                json.dumps(
+                    {"status": "success", "quantization_config": config, "quantized_model_dir": spec.quant_ckpt_dir}
+                )
+            )
+        return {
+            "status": "success" if valid else "failed",
+            "agent_summary": "PTQ execution",
+            "quantized_model_dir": spec.quant_ckpt_dir,
+        }
+
+    run = AsyncMock(side_effect=quantize)
+    monkeypatch.setattr("quark.experimental.torch.quant_perf.orchestration.orchestrator.run_ptq", run)
+    result = Orchestrator().run(spec)
+    assert result.status == ("success" if valid else "execution_failed")
+    assert result.report_status == "complete"
+    report = json.loads(Path(result.report_paths["session_breakdown_json"]).read_text())
+    assert report["accuracy"]["status"] == "not_requested"
+    assert report["capability_summary"]["accuracy_gate"]["status"] == "not_requested"
+    assert report["performance"]["status"] == "not_requested"
+    assert not report["warnings"] or not any("Runtime reproduction unavailable" in x for x in report["warnings"])
+    assert Orchestrator().run(spec).status == result.status
+    assert run.await_count == 1
+    forbidden.assert_not_called()
+    if valid:
+        from dataclasses import replace
+
+        original = (tmp_path / "state.json").read_bytes()
+        for changed in (replace(spec, quant_strategy="ptpc_fp8"), replace(spec, quantize_only=False)):
+            with pytest.raises(StageError, match="request changed"):
+                Orchestrator().run(changed)
+            assert (tmp_path / "state.json").read_bytes() == original
+        source_config.write_text('{"model_type": "qwen3", "changed": true}')
+        with pytest.raises(StageError, match="source changed"):
+            Orchestrator().run(spec)
+        source_config.write_text('{"model_type": "qwen3"}')
+        # Restore the original file identity before checking checkpoint corruption.
+        import os
+
+        stamp = Checkpoint.load(tmp_path).state["ptq_source_stamp"][0]
+        os.utime(source_config, ns=(stamp[2], stamp[2]))
+        if corruption == "weights":
+            (Path(spec.quant_ckpt_dir) / "model.safetensors").write_bytes(b"broken")
+        else:
+            (Path(spec.quant_ckpt_dir) / "config.json").write_text("{}")
+        corrupt = Orchestrator().run(spec)
+        assert corrupt.status == "execution_failed"
+        assert Checkpoint.load(tmp_path).state["stage"] == "failed"
+
+
+@pytest.mark.parametrize("error_type", [OSError, RuntimeError, ValueError])
+def test_unclassified_failure_can_resume_without_terminal_retry(tmp_path, monkeypatch, error_type):
+    (tmp_path / "config.json").write_text('{"model_type": "llama"}')
+    spec = make_spec(
+        tmp_path, model_dir=str(tmp_path), base_model=str(tmp_path), performance_mode="off", target_gain=None
+    )
+    Checkpoint.fresh(spec).save()
+    bind = MagicMock(side_effect=[error_type("temporary source failure"), spec])
+    monkeypatch.setattr(Orchestrator, "_bind_original_source", bind)
+    orchestrator = Orchestrator()
+    with pytest.raises(error_type, match="temporary source failure"):
+        orchestrator.run(spec)
+    state = Checkpoint.load(tmp_path).state
+    assert not state.get("terminal_result") and state["stage"] != "failed"
+    monkeypatch.setattr(orchestrator, "_bind_execution_evidence", lambda *args: None)
+    monkeypatch.setattr(orchestrator, "_prepare_managed_workspaces", lambda *args: None)
+    monkeypatch.setattr(
+        orchestrator, "_cleanup_workspaces_and_generate_final_reports", lambda spec, ckpt, package: package
+    )
+    gate = MagicMock()
+    gate.spec = spec
+    monkeypatch.setattr(orchestrator, "_check_baseline_before_quantization", lambda *args: (gate, None))
+    pipeline = MagicMock(side_effect=StageError("quantize", "resumed pipeline"))
+    monkeypatch.setattr(orchestrator, "_execute_checkpointed_pipeline", pipeline)
+    result = orchestrator.run(spec)
+    assert bind.call_count == 2 and pipeline.call_count == 1
+    assert result.status == "execution_failed" and "resumed pipeline" in result.message
+
+
 def _throughput_measurement(tps, relative_mad=0.002, stable=True):
     return ThroughputMeasurement(
         samples_tps=(tps - 1.0, tps, tps + 1.0),
@@ -87,6 +282,44 @@ def _throughput_measurement(tps, relative_mad=0.002, stable=True):
     )
 
 
+@patch("quark.experimental.torch.quant_perf.orchestration.orchestrator.AccuracyGate")
+@patch("quark.experimental.torch.quant_perf.orchestration.orchestrator.run_module_search", return_value="/quant")
+def test_saved_search_export_restores_profile_before_preparation(mock_search, mock_gate_cls, tmp_path, monkeypatch):
+    from quark.experimental.torch.quant_perf.evaluation.profile import (
+        EVAL_PROFILE_RESOLVER_VERSION,
+        eval_profile_input_hash,
+    )
+
+    profile = make_spec(tmp_path).eval_profile
+    spec = make_spec(tmp_path, quant_strategy=None, eval_profile=None, performance_mode="off", target_gain=None)
+    ckpt = Checkpoint.fresh(spec)
+    ckpt.state.update(
+        stage="quantize",
+        path="mix_precision_search",
+        eval_profile=profile.to_dict(),
+        eval_profile_hash=profile.profile_hash,
+        eval_profile_resolver_version=EVAL_PROFILE_RESOLVER_VERSION,
+        eval_profile_input_hash=eval_profile_input_hash(spec.base_model, **Orchestrator._eval_profile_options(spec)),
+    )
+    ckpt.state["mix_precision_search"].update(
+        status="completed", candidate_queue=[{"config": {"mlp_mode": "mxfp4"}, "status": "pending"}]
+    )
+    ckpt.save()
+    prepared_profiles = []
+    monkeypatch.setattr(
+        "quark.experimental.torch.quant_perf.orchestration.orchestrator.prepare_module_search",
+        lambda current, checkpoint: prepared_profiles.append(current.eval_profile),
+    )
+    _good_gate_mock(mock_gate_cls)
+
+    result = Orchestrator().run(spec)
+
+    assert result.status == "success"
+    assert prepared_profiles and all(current is not None for current in prepared_profiles)
+    assert all(current.profile_hash == profile.profile_hash for current in prepared_profiles)
+    mock_search.assert_called_once()
+
+
 def fake_server() -> ServerHandle:
     proc = MagicMock()
     server = ServerHandle(
@@ -96,10 +329,6 @@ def fake_server() -> ServerHandle:
     )
     server.stop = MagicMock()
     return server
-
-
-def _git_repo(path: Path) -> Path:
-    return init_git_repo(path, {"module.py": "VALUE = 1\n"})
 
 
 def _good_gate_mock(mock_gate_cls):
@@ -156,6 +385,7 @@ def test_accuracy_stage_routes_missing_aiter_backend_to_kernel_repair(
         passed=True,
     )
     gate = MagicMock()
+    gate.check_baseline_health.return_value = (True, "", 0.8)
     gate.eval_quantized.side_effect = [
         RuntimeError("W4A8 FlyDSL backend is unavailable in the installed AITER build."),
         expected,
@@ -229,7 +459,7 @@ def test_perf_failed_resume_reopens_vendor_tuning_after_capability_upgrade():
     state = {
         "vendor_gemm_tuning": {
             "status": "failed",
-            "capability_version": 2,
+            "capability_version": VENDOR_TUNER_CAPABILITY_VERSION - 1,
             "attempt_count": 1,
         },
         "kernel_journey": [
@@ -244,7 +474,8 @@ def test_perf_failed_resume_reopens_vendor_tuning_after_capability_upgrade():
 
     state["vendor_gemm_tuning"].update(
         {
-            "capability_version": 4,
+            "capability_version": VENDOR_TUNER_CAPABILITY_VERSION,
+            "tuner_version": AITER_GEMM_TUNER_VERSION,
             "retryable": False,
         }
     )
@@ -378,10 +609,30 @@ def test_readonly_workspace_does_not_create_source_branches(tmp_path):
     assert ckpt.state["resolved_sources"]["framework"]["kind"] == "readonly"
 
 
+@pytest.mark.parametrize(
+    ("geak_mode", "outcome"),
+    [("e2e", pytest.raises(StageError, match="tensor parallelism only")), ("kernel", nullcontext())],
+)
+def test_e2e_mode_rejects_pipeline_parallel_serving_before_quantization(tmp_path, mock_vllm_parser, geak_mode, outcome):
+    from quark.experimental.torch.quant_perf.session.spec import Checkpoint
+
+    args = ["--tensor-parallel-size", "2", "--pipeline-parallel-size", "2"]
+    mock_vllm_parser((args, {"tensor_parallel_size": 2, "pipeline_parallel_size": 2}))
+    spec = make_spec(
+        tmp_path / "session",
+        framework="vllm",
+        framework_repo=str(_git_repo(tmp_path / "vllm")),
+        workspace_source="readonly",
+        geak_mode=geak_mode,
+        vllm_extra_args=args,
+    )
+
+    with outcome:
+        Orchestrator()._prepare_managed_workspaces(spec, Checkpoint.fresh(spec))
+
+
 @patch("quark.experimental.torch.quant_perf.orchestration.orchestrator.run_ptq", new_callable=AsyncMock)
 def test_dirty_repo_is_rejected_before_quantization(mock_run_ptq, tmp_path):
-    from quark.experimental.torch.quant_perf.workspace.manager import WorkspaceError
-
     framework = _git_repo(tmp_path / "vllm")
     (framework / "local.txt").write_text("user work\n")
     spec = make_spec(
@@ -389,8 +640,9 @@ def test_dirty_repo_is_rejected_before_quantization(mock_run_ptq, tmp_path):
         framework_repo=str(framework),
     )
 
-    with pytest.raises(WorkspaceError, match="commit or clean"):
-        Orchestrator().run(spec)
+    result = Orchestrator().run(spec)
+    assert result.status == "execution_failed"
+    assert "commit or clean" in result.message
 
     mock_run_ptq.assert_not_called()
     assert (framework / "local.txt").read_text() == "user work\n"
@@ -598,7 +850,13 @@ def test_measure_only_run_skips_perfopt_even_when_quantized_is_slower(
     "_resolve_and_freeze_eval_profile",
     side_effect=lambda spec, _ckpt: spec,
 )
+@patch.object(
+    Orchestrator,
+    "_check_baseline_before_quantization",
+    side_effect=lambda spec, _ckpt, gate=None: (AccuracyGate(spec), None),
+)
 def test_throughput_failure_is_not_reported_as_target_miss(
+    _mock_baseline,
     _mock_profile,
     _mock_pipeline,
     _mock_reports,
@@ -623,7 +881,7 @@ def test_throughput_failure_is_not_reported_as_target_miss(
 
 @patch("quark.experimental.torch.quant_perf.orchestration.orchestrator.AccuracyGate")
 @patch("quark.experimental.torch.quant_perf.orchestration.orchestrator.run_ptq", new_callable=AsyncMock)
-def test_quantize_failure_returns_accuracy_failed(
+def test_quantize_failure_returns_execution_failed(
     mock_run_ptq,
     mock_gate_cls,
     tmp_path,
@@ -632,7 +890,7 @@ def test_quantize_failure_returns_accuracy_failed(
     mock_run_ptq.return_value = {"status": "failed", "agent_summary": "no safetensors written"}
     spec = make_spec(tmp_path)
     result = Orchestrator().run(spec)
-    assert result.status == "accuracy_failed"
+    assert result.status == "execution_failed"
     assert "no safetensors" in result.message
 
 
@@ -657,14 +915,16 @@ def test_exact_baseline_hard_failure_fail_fasts_without_recheck(
     mock_run_ptq.assert_not_called()
 
 
+@pytest.mark.parametrize("retry_option", ["recheck_baseline", "fix_base_framework"])
 @patch("quark.experimental.torch.quant_perf.evaluation.throughput.throughput_benchmark", return_value=2000.0)
 @patch("quark.experimental.torch.quant_perf.orchestration.orchestrator.AccuracyGate")
 @patch("quark.experimental.torch.quant_perf.orchestration.orchestrator.run_ptq", new_callable=AsyncMock)
-def test_recheck_baseline_bypasses_hard_failure(
+def test_explicit_baseline_recheck_bypasses_hard_failure(
     mock_run_ptq,
     mock_gate_cls,
     mock_tps,
     tmp_path,
+    retry_option,
 ):
     kb = MagicMock()
     kb.baseline_hard_failure.return_value = {
@@ -680,8 +940,8 @@ def test_recheck_baseline_bypasses_hard_failure(
     result = Orchestrator(experience_store=kb).run(
         make_spec(
             tmp_path,
-            recheck_baseline=True,
             target_gain=1.0,
+            **{retry_option: True},
         )
     )
 
@@ -689,44 +949,12 @@ def test_recheck_baseline_bypasses_hard_failure(
     mock_gate_cls.return_value.check_baseline_health.assert_called_once()
 
 
-@patch("quark.experimental.torch.quant_perf.evaluation.throughput.throughput_benchmark", return_value=2000.0)
-@patch("quark.experimental.torch.quant_perf.orchestration.orchestrator.AccuracyGate")
-@patch("quark.experimental.torch.quant_perf.orchestration.orchestrator.run_ptq", new_callable=AsyncMock)
-def test_fix_base_framework_bypasses_exact_hard_failure(
-    mock_run_ptq,
-    mock_gate_cls,
-    mock_tps,
-    tmp_path,
-):
-    kb = MagicMock()
-    kb.baseline_hard_failure.return_value = {
-        "diagnosis": "unsupported architecture",
-        "failure_class": "framework",
-    }
-    _good_gate_mock(mock_gate_cls)
-    mock_run_ptq.return_value = {
-        "status": "success",
-        "quantized_model_dir": "/quant_ckpt",
-    }
-
-    result = Orchestrator(experience_store=kb).run(
-        make_spec(
-            tmp_path,
-            fix_base_framework=True,
-            target_gain=1.0,
-        )
-    )
-
-    assert result.status == "success"
-    mock_gate_cls.return_value.check_baseline_health.assert_called_once()
-
-
-@pytest.mark.parametrize("fix_base_framework", [False, True])
-def test_baseline_padding_oom_recovery_requires_optin(tmp_path, monkeypatch, fix_base_framework):
+@pytest.mark.parametrize("day0,repair,enabled", [(False, False, False), (False, True, True), (True, False, True)])
+def test_baseline_padding_oom_recovery_requires_optin(tmp_path, monkeypatch, day0, repair, enabled):
     from quark.experimental.torch.quant_perf.session.spec import Checkpoint
 
     monkeypatch.delenv("VLLM_ROCM_MOE_PADDING", raising=False)
-    spec = make_spec(tmp_path, fix_base_framework=fix_base_framework)
+    spec = make_spec(tmp_path, day0_support=day0, fix_base_framework=repair)
     ckpt = Checkpoint.fresh(spec)
     gate = MagicMock()
     gate._source_cache = 0.8
@@ -748,7 +976,7 @@ def test_baseline_padding_oom_recovery_requires_optin(tmp_path, monkeypatch, fix
         framework_commit="abc",
     )
 
-    if not fix_base_framework:
+    if not enabled:
         assert "OutOfMemoryError" in diagnosis
         gate.check_baseline_health.assert_called_once()
         assert not ckpt.state["retained_runtime_env"]
@@ -796,7 +1024,14 @@ def test_benchmark_pair_applies_bounded_padding_and_kv_recovery(
     mock_tps,
     tmp_path,
     monkeypatch,
+    mock_vllm_parser,
 ):
+    mock_vllm_parser(
+        (
+            ["--tensor-parallel-size=4", "--gpu-memory-utilization=0.75"],
+            {"tensor_parallel_size": 4, "gpu_memory_utilization": 0.75},
+        )
+    )
     from quark.experimental.torch.quant_perf.session.spec import Checkpoint
 
     monkeypatch.delenv("VLLM_ROCM_MOE_PADDING", raising=False)
@@ -1058,7 +1293,7 @@ def test_performance_repair_verification_reruns_accuracy_and_complete_pair(
     spec = make_spec(
         tmp_path,
         framework="vllm",
-        framework_repo="/repo",
+        framework_repo=str(init_git_repo(tmp_path / "framework", {"loader.py": "x = 1\n"})),
     )
     ckpt = Checkpoint.fresh(spec)
     ckpt.state["baseline_gsm8k"] = 0.8
@@ -1085,10 +1320,10 @@ def test_performance_repair_verification_reruns_accuracy_and_complete_pair(
         spec,
         ckpt,
         "/quant",
-        error="shape mismatch",
+        error="shape tensor mismatch",
         role="baseline",
         diagnosis=classify_failure(
-            "shape mismatch",
+            "shape tensor mismatch",
             framework_repo=spec.framework_repo,
         ),
     )
@@ -1107,15 +1342,21 @@ def test_benchmark_resume_reuses_effective_runtime_and_retained_env(
     mock_tps,
     tmp_path,
     monkeypatch,
+    mock_vllm_parser,
 ):
+    mock_vllm_parser((["--gpu-memory-utilization=0.75"], {"gpu_memory_utilization": 0.75}))
+    from quark.experimental.torch.quant_perf.runtime.recovery import build_runtime_fingerprint
     from quark.experimental.torch.quant_perf.session.spec import Checkpoint
 
     monkeypatch.delenv("VLLM_ROCM_MOE_PADDING", raising=False)
+    env_key = "VLLM_ROCM_USE_AITER_FP8BMM"
+    monkeypatch.delenv(env_key, raising=False)
     mock_tps.side_effect = [1000.0, 1500.0]
     spec = make_spec(
         tmp_path,
         base_model="/base",
         vllm_extra_args=["--gpu-memory-utilization=0.75"],
+        runtime_env={env_key: "1"},
     )
     ckpt = Checkpoint.fresh(spec)
     ckpt.state["performance_runtime"] = {
@@ -1123,10 +1364,12 @@ def test_benchmark_resume_reuses_effective_runtime_and_retained_env(
     }
     ckpt.state["retained_runtime_env"] = {
         "VLLM_ROCM_MOE_PADDING": "0",
+        env_key: "0",
     }
     ckpt.save()
 
-    result = _benchmark_coordinator().measure_baseline_and_quantized_throughput(
+    coordinator = _benchmark_coordinator()
+    result = coordinator.measure_baseline_and_quantized_throughput(
         spec,
         ckpt,
         "/quant",
@@ -1136,6 +1379,29 @@ def test_benchmark_resume_reuses_effective_runtime_and_retained_env(
     assert [call.kwargs["gpu_memory_utilization"] for call in mock_tps.call_args_list] == [0.85, 0.85]
     assert os.environ["VLLM_ROCM_MOE_PADDING"] == "0"
     assert ckpt.state["performance_runtime"]["effective_gpu_memory_utilization"] == 0.85
+    expected = build_runtime_fingerprint(
+        spec,
+        framework_commit=coordinator._current_framework_commit(spec),
+        runtime_env={**os.environ, **spec.runtime_env},
+        stage="throughput",
+        effective_gpu_memory_utilization=0.85,
+    )
+    assert ckpt.state["performance_runtime"]["fingerprint"] == expected
+    ckpt.state["stage"] = "perfopt"
+    ckpt.state["performance_measurements"] = [
+        {
+            "role": "quant_only",
+            "baseline_tps": result[0],
+            "quantized_tps": result[1],
+            "gain": result[2],
+            "isl": spec.isl,
+            "osl": spec.osl,
+            "concurrency": spec.bench_concurrency,
+        }
+    ]
+    assert coordinator.reuse_matching_quantized_throughput_pair(spec, ckpt) == result
+    spec.runtime.runtime_env[env_key] = "0"
+    assert coordinator.reuse_matching_quantized_throughput_pair(spec, ckpt) is None
 
 
 @patch(
@@ -1174,11 +1440,11 @@ def test_search_stage_error_reports_terminal_result_and_cleans_worktree(
 
     state = Checkpoint.load(session).state
     worktree = Path(state["repo_workspaces"]["framework"]["integration_path"])
-    assert result.status == "accuracy_failed"
+    assert result.status == "execution_failed"
     assert "produced no candidate" in result.message
     assert result.report_status == "complete"
     assert state["stage"] == "failed"
-    assert state["terminal_result"]["status"] == "accuracy_failed"
+    assert state["terminal_result"]["status"] == "execution_failed"
     assert state["cleanup"]["status"] == "complete"
     assert not worktree.exists()
     mock_write_reports.assert_called_once()
@@ -1213,7 +1479,7 @@ def test_accuracy_failure_returns_before_landing_and_benchmark(
 )
 @patch("quark.experimental.torch.quant_perf.orchestration.orchestrator.AccuracyGate")
 @patch("quark.experimental.torch.quant_perf.orchestration.orchestrator.run_ptq", new_callable=AsyncMock)
-def test_accuracy_repair_crash_keeps_stage_at_land(
+def test_accuracy_repair_crash_preserves_resumable_checkpoint(
     mock_run_ptq,
     mock_gate_cls,
     _mock_classify,
@@ -1249,8 +1515,9 @@ def test_accuracy_repair_crash_keeps_stage_at_land(
 
     with pytest.raises(RuntimeError, match="repair crashed"):
         Orchestrator(repair_service=repair_service).run(spec)
-
-    assert Checkpoint.load(session).state["stage"] == "land"
+    state = Checkpoint.load(session).state
+    assert not state.get("terminal_result") and state["stage"] != "failed"
+    assert state["quant_ckpt_dir"] == "/quant_ckpt"
 
 
 @patch(
@@ -1408,7 +1675,9 @@ def test_success_persists_accuracy_and_performance_attempts(
     mock_tps,
     mock_reports,
     tmp_path,
+    mock_vllm_parser,
 ):
+    mock_vllm_parser((["--gpu-memory-utilization=0.75"], {"gpu_memory_utilization": 0.75}))
     mock_run_ptq.return_value = {
         "status": "success",
         "quantized_model_dir": "/quant_ckpt",
@@ -1583,6 +1852,7 @@ def test_freeze_eval_profile_resolves_new_profile_before_gpu_work(
                     "prompting_strategy": "cot",
                     "enable_thinking": False,
                     "max_gen_toks": 768,
+                    "max_model_len": None,
                 },
                 "artifact_dir": Path(spec.session_dir) / "evaluation" / "profile",
             },
@@ -1647,24 +1917,64 @@ def test_stale_eval_profile_refreshes_active_session_and_invalidates_accuracy(
     assert ckpt.state["stage"] == "land"
 
 
-def test_stale_eval_profile_rejects_perfopt_only_retry(tmp_path):
+@pytest.mark.parametrize("changed", ["inputs", "requests"])
+@pytest.mark.parametrize("day0_support", [False, True])
+def test_stale_eval_profile_rejects_perfopt_only_retry(tmp_path, monkeypatch, changed, day0_support):
+    from quark.experimental.torch.quant_perf.orchestration import orchestrator
     from quark.experimental.torch.quant_perf.session.spec import Checkpoint, StageError
 
-    spec = make_spec(tmp_path, retry_perfopt=True)
+    spec = make_spec(tmp_path, retry_perfopt=True, day0_support=day0_support)
     ckpt = Checkpoint.fresh(spec)
+    runner = Orchestrator()
+    spec = runner._resolve_and_freeze_eval_profile(spec, ckpt)
+    quant = tmp_path / "quant_ckpt"
+    quant.mkdir()
+    report = tmp_path / "session_report.md"
+    report.write_text("validated result")
     ckpt.state.update(
         {
             "stage": "perf_failed",
-            "eval_profile_resolver_version": -1,
-            "eval_profile_input_hash": "stale",
+            "quant_ckpt_dir": str(quant),
+            "baseline_gsm8k": 0.95,
+            "accuracy_validation": {"passed": True},
+            "run_spec": spec.to_dict(),
         }
+    )
+    if changed == "inputs":
+        ckpt.state["eval_profile_input_hash"] = "stale"
+    else:
+
+        def prepare(model, profile, **kwargs):
+            profile = replace(profile, requests_hash="changed").with_computed_hash()
+            path = Path(kwargs["artifact_dir"]) / "profile" / "resolved_profile.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("candidate profile")
+            return profile
+
+        monkeypatch.setattr(orchestrator, "prepare_eval_context", prepare)
+    formal = tmp_path / "evaluation" / "profile" / "resolved_profile.json"
+    formal.parent.mkdir(parents=True, exist_ok=True)
+    formal.write_text("validated profile")
+    ckpt.save()
+    before = (tmp_path / "state.json").read_bytes()
+    monkeypatch.setattr(runner, "_prepare_managed_workspaces", MagicMock())
+    monkeypatch.setattr(runner, "_execute_checkpointed_pipeline", MagicMock())
+    monkeypatch.setattr(
+        runner, "_check_baseline_before_quantization", MagicMock(side_effect=AssertionError("upstream retry"))
     )
 
     with pytest.raises(
         StageError,
         match="--retry-accuracy-gate",
-    ):
-        Orchestrator()._resolve_and_freeze_eval_profile(spec, ckpt)
+    ) as error:
+        runner.run(spec)
+    assert error.value.code == "stale_eval_profile"
+    assert (tmp_path / "state.json").read_bytes() == before
+    assert report.read_text() == "validated result"
+    assert formal.read_text() == "validated profile"
+    assert not (tmp_path / "perfopt_history").exists()
+    runner._prepare_managed_workspaces.assert_not_called()
+    runner._execute_checkpointed_pipeline.assert_not_called()
 
 
 def test_stale_eval_profile_keeps_terminal_session_immutable(
@@ -1940,6 +2250,8 @@ def test_apply_validate_retain_applies_patch_to_recorded_kernel_repo(
         kernel_repo,
         ["kernel.py"],
         "Quark Quant-Perf kernel patch (retained, gain 1.000->1.200x)",
+        diagnostic_path=Path(spec.session_dir) / "retention/saves/1.json",
+        automation_identity=True,
     )
     trial = ckpt.state["retain_trials"][0]
     assert trial["attempt"] == 1
@@ -2459,7 +2771,12 @@ def test_resume_rechecks_accuracy_when_tp_changes(
     mock_gate_cls,
     _mock_tps,
     tmp_path,
+    mock_vllm_parser,
 ):
+    mock_vllm_parser(
+        (["--tensor-parallel-size=4"], {"tensor_parallel_size": 4}),
+        (["--tensor-parallel-size=8"], {"tensor_parallel_size": 8}),
+    )
     from quark.experimental.torch.quant_perf.session.spec import Checkpoint
 
     measured = make_spec(
@@ -2497,6 +2814,50 @@ def test_resume_of_already_done_run_is_idempotent(tmp_path):
 
     assert result.status == "success"
     assert result.quant_ckpt_dir == "/prior/quant_ckpt"
+
+
+@pytest.mark.parametrize("table,rejected", [("/tables/a.csv", False), ("/tables/b.csv", True)])
+def test_resume_rejects_a_changed_inherited_launch_environment(tmp_path, monkeypatch, table, rejected):
+    from quark.experimental.torch.quant_perf.orchestration import orchestrator
+
+    for key in list(os.environ):
+        if key.startswith(orchestrator.RUNTIME_ENV_PREFIXES):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("AITER_CONFIG_GEMM_BF16", table)
+    spec = make_spec(tmp_path)
+    ckpt = Checkpoint.fresh(spec)
+    ckpt.state["stage"] = "done"
+    ckpt.state["quant_ckpt_dir"] = "/prior/quant_ckpt"
+    ckpt.state["launch_env"] = {"AITER_CONFIG_GEMM_BF16": "/tables/a.csv"}
+    ckpt.save()
+
+    if rejected:
+        with pytest.raises(StageError, match="AITER_CONFIG_GEMM_BF16"):
+            Orchestrator().run(spec)
+        assert Checkpoint.load(tmp_path).state["stage"] == "done"
+    else:
+        assert Orchestrator().run(spec).status == "success"
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_device_reallocation_requires_compatibility_retry(tmp_path, monkeypatch, retry):
+    from quark.experimental.torch.quant_perf.orchestration import orchestrator
+
+    for key in list(os.environ):
+        if key.startswith(orchestrator.RUNTIME_ENV_PREFIXES):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "1,2,4,6")
+    spec = make_spec(tmp_path, retry_compatibility=retry)
+    ckpt = Checkpoint.fresh(spec)
+    ckpt.state["launch_env"] = {"ROCR_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7"}
+    if retry:
+        orchestrator._pin_launch_env(ckpt, spec)
+        assert ckpt.state["launch_env"] == {"ROCR_VISIBLE_DEVICES": "1,2,4,6"}
+        assert ckpt.state["launch_env_history"] == [{"ROCR_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7"}]
+    else:
+        with pytest.raises(StageError, match="ROCR_VISIBLE_DEVICES"):
+            orchestrator._pin_launch_env(ckpt, spec)
+        assert ckpt.state["launch_env"] == {"ROCR_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7"}
 
 
 @patch("quark.experimental.torch.quant_perf.reporting.service.write_final_artifacts")
@@ -2588,7 +2949,7 @@ def test_retry_failed_search_without_candidate_preserves_matching_baseline(
 
     result = Orchestrator().run(spec)
 
-    assert result.status == "accuracy_failed"
+    assert result.status == ("execution_failed" if retry else "accuracy_failed")
     state = Checkpoint.load(tmp_path).state
     assert state["stage"] == "failed"
     assert state["reporting"]["status"] == "complete"
@@ -2742,7 +3103,7 @@ def test_retry_accuracy_gate_recovers_completed_direct_ptq_artifacts(
 @patch("quark.experimental.torch.quant_perf.evaluation.throughput.throughput_benchmark", return_value=2000.0)
 @patch("quark.experimental.torch.quant_perf.orchestration.orchestrator.AccuracyGate")
 @patch("quark.experimental.torch.quant_perf.orchestration.orchestrator.run_module_search")
-def test_retry_accuracy_gate_recovers_completed_search_artifacts_when_state_path_is_missing(
+def test_retry_accuracy_gate_exports_pending_search_candidate_when_state_path_is_missing(
     mock_search,
     mock_gate_cls,
     _mock_tps,
@@ -2803,7 +3164,17 @@ def test_retry_accuracy_gate_recovers_completed_search_artifacts_when_state_path
         }
     )
     ckpt.save()
-    mock_search.return_value = str(quant_dir)
+
+    def export_current_candidate(_spec, checkpoint):
+        search_state = checkpoint.state["mix_precision_search"]
+        entry = search_state["candidate_queue"][search_state["candidate_cursor"]]
+        checkpoint.state["best_candidate"] = dict(entry["config"])
+        checkpoint.state["quant_ckpt_dir"] = str(quant_dir)
+        entry["status"] = "exported"
+        checkpoint.save()
+        return str(quant_dir)
+
+    mock_search.side_effect = export_current_candidate
     _good_gate_mock(mock_gate_cls)
 
     orchestrator = Orchestrator(perfopt=None)
@@ -2812,9 +3183,13 @@ def test_retry_accuracy_gate_recovers_completed_search_artifacts_when_state_path
 
     assert result.status == "success"
     assert result.quant_ckpt_dir == str(quant_dir)
-    mock_search.assert_not_called()
+    mock_search.assert_called_once()
     orchestrator._prepare_managed_workspaces.assert_called_once()
-    assert Checkpoint.load(tmp_path).state["best_candidate"] == winner
+    state = Checkpoint.load(tmp_path).state
+    assert state["best_candidate"] == fallback
+    entry = state["mix_precision_search"]["candidate_queue"][1]
+    assert entry["status"] == "accepted"
+    assert entry["real_gate"]["candidate"] == fallback
 
 
 @patch("quark.experimental.torch.quant_perf.evaluation.throughput.throughput_benchmark", return_value=2000.0)
@@ -3306,6 +3681,47 @@ def test_retry_accuracy_gate_reuses_checkpoint_when_failure_was_other_candidate(
     assert state["phase_timeline"][-1]["action"] != "quantization"
 
 
+@pytest.mark.parametrize("recover_path", [False, True])
+@pytest.mark.parametrize("search_status", ["completed", "partial_timeout"])
+@pytest.mark.parametrize("repair_fixed", [False, True])
+def test_resume_exports_pending_candidate_instead_of_loading_previous_artifact(
+    tmp_path, monkeypatch, recover_path, search_status, repair_fixed
+):
+    from quark.experimental.torch.quant_perf.session.spec import Checkpoint
+
+    spec = make_spec(tmp_path, quant_strategy=None, retry_accuracy_gate=True)
+    ckpt = Checkpoint.fresh(spec)
+    quant_dir = tmp_path / "quant_ckpt"
+    quant_dir.mkdir()
+    previous, pending = {"self_attn_mode": "mxfp4"}, {"self_attn_mode": "ptpc_fp8"}
+    ckpt.state.update(
+        stage="failed",
+        path="mix_precision_search",
+        quant_ckpt_dir=None if recover_path else str(quant_dir),
+        best_candidate=previous,
+    )
+    if repair_fixed:
+        ckpt.state["accuracy_attempts"] = [{"passed": False, "candidate": previous}]
+        ckpt.state["repair_journey"] = [{"failure_class": "accuracy_gap", "status": "fixed"}]
+    ckpt.state["mix_precision_search"].update(
+        status=search_status,
+        candidate_cursor=1,
+        candidate_queue=[
+            {"config": previous, "status": "rejected"},
+            {"config": pending, "status": "pending"},
+        ],
+    )
+    orchestrator = Orchestrator(perfopt=None)
+    monkeypatch.setattr(orchestrator, "_completed_quant_checkpoint_dir", lambda spec: str(quant_dir))
+    assert orchestrator._resume_session_or_return_terminal_result(spec, ckpt) is None
+    assert ckpt.state["stage"] == "quantize"
+    assert ckpt.state["quant_ckpt_dir"] is None
+    assert ckpt.state["best_candidate"] == previous
+    assert ckpt.state["post_repair_rechecked_configs"] == []
+    assert ckpt.state["mix_precision_search"]["candidate_cursor"] == 1
+    assert ckpt.state["mix_precision_search"]["candidate_queue"][1]["status"] == "pending"
+
+
 def test_real_accuracy_attempt_records_candidate_identity(tmp_path):
     from quark.experimental.torch.quant_perf.session.spec import Checkpoint
 
@@ -3388,7 +3804,8 @@ def test_perf_failed_retries_when_new_kernel_repo_is_added(
     assert reloaded.state["kernel_repo"] == str(kernel_repo)
 
 
-def test_perfopt_resume_reuses_matching_quant_only_pair(tmp_path):
+def test_perfopt_resume_reuses_matching_quant_only_pair(tmp_path, mock_vllm_parser):
+    mock_vllm_parser((["--tensor-parallel-size=4"], {"tensor_parallel_size": 4}))
     from quark.experimental.torch.quant_perf.runtime.recovery import build_runtime_fingerprint
     from quark.experimental.torch.quant_perf.session.spec import Checkpoint
 
@@ -3437,7 +3854,11 @@ def test_perfopt_resume_reuses_matching_quant_only_pair(tmp_path):
     )
 
 
-def test_perfopt_resume_rejects_pair_from_different_tp(tmp_path):
+def test_perfopt_resume_rejects_pair_from_different_tp(tmp_path, mock_vllm_parser):
+    mock_vllm_parser(
+        (["--tensor-parallel-size=4"], {"tensor_parallel_size": 4}),
+        (["--tensor-parallel-size=8"], {"tensor_parallel_size": 8}),
+    )
     from quark.experimental.torch.quant_perf.runtime.recovery import build_runtime_fingerprint
     from quark.experimental.torch.quant_perf.session.spec import Checkpoint
 
@@ -3494,7 +3915,9 @@ def test_perfopt_resume_does_not_remeasure_matching_pair(
     mock_gate_cls,
     mock_tps,
     tmp_path,
+    mock_vllm_parser,
 ):
+    mock_vllm_parser((["--tensor-parallel-size=4"], {"tensor_parallel_size": 4}))
     from quark.experimental.torch.quant_perf.runtime.recovery import build_runtime_fingerprint
     from quark.experimental.torch.quant_perf.session.spec import Checkpoint
 
@@ -3662,6 +4085,8 @@ def test_retry_perfopt_resets_only_perfopt_state(tmp_path):
     assert (history_dir / "reports" / "final.json").is_file()
     assert not trace.exists()
     assert not reports.exists()
+    with pytest.raises(StageError, match="accuracy fingerprint.*--retry-accuracy-gate"):
+        Orchestrator()._restore_perfopt_retry_context(spec, ckpt)
 
 
 @patch("quark.experimental.torch.quant_perf.evaluation.throughput.throughput_benchmark")
@@ -3710,7 +4135,7 @@ def test_retry_perfopt_execution_bypasses_upstream_stages(tmp_path):
         side_effect=AssertionError("accuracy must not run")
     )
 
-    result = orchestrator._execute_checkpointed_pipeline(spec, ckpt)
+    result = orchestrator._execute_checkpointed_pipeline(spec, ckpt, gate=None)
 
     assert result is expected
     orchestrator._restore_perfopt_retry_context.assert_called_once_with(
@@ -3825,6 +4250,168 @@ def test_perf_failed_resumes_same_repo_when_kernel_candidates_remain(
     perfopt.generate_optimization_candidates.assert_called_once()
 
 
+def test_skip_quantization_uses_input_checkpoint_without_ptq(tmp_path):
+    model = tmp_path / "Kimi-K3"
+    model.mkdir()
+    spec = make_spec(
+        tmp_path / "session",
+        model_dir=str(model),
+        base_model=str(model),
+        quant_strategy=None,
+        skip_quantization=True,
+        target_gain=1.01,
+    )
+    ckpt = Checkpoint.fresh(spec)
+
+    with (
+        patch(
+            "quark.experimental.torch.quant_perf.orchestration.orchestrator.run_ptq",
+            side_effect=AssertionError("PTQ must not run"),
+        ),
+        patch(
+            "quark.experimental.torch.quant_perf.orchestration.orchestrator.run_module_search",
+            side_effect=AssertionError("search must not run"),
+        ),
+    ):
+        quant_dir, terminal = Orchestrator()._prepare_quantized_checkpoint(
+            spec,
+            ckpt,
+        )
+
+    assert terminal is None
+    assert quant_dir == str(model.resolve())
+    assert ckpt.state["quant_ckpt_dir"] == str(model.resolve())
+    assert ckpt.state["phase_timeline"][-1]["status"] == "skipped"
+
+
+def test_skip_quantization_records_single_input_throughput_anchor(tmp_path):
+    spec = make_spec(
+        tmp_path,
+        quant_strategy=None,
+        skip_quantization=True,
+        target_gain=1.01,
+    )
+    ckpt = Checkpoint.fresh(spec)
+    anchor = _throughput_measurement(100.0)
+
+    with patch(
+        "quark.experimental.torch.quant_perf.pipeline.candidate_validation.measure_quantized_candidate",
+        return_value=anchor,
+    ) as measure:
+        pair = Orchestrator()._measure_or_reuse_quantized_throughput(
+            spec,
+            ckpt,
+            "/models/Kimi-K3",
+            0.0,
+        )
+
+    assert pair == (100.0, 100.0, 1.0)
+    measure.assert_called_once_with(spec, "/models/Kimi-K3")
+    measurement = ckpt.state["performance_measurements"][-1]
+    assert measurement["role"] == "quant_only"
+    assert measurement["mode"] == "input_anchor"
+    assert measurement["anchor_measurements"] == [anchor.to_dict()]
+
+
+def test_input_checkpoint_anchor_tracks_runtime_identity(tmp_path):
+    model = tmp_path / "Kimi-K3"
+    model.mkdir()
+    (model / "config.json").write_text('{"model_type":"kimi_k3"}')
+    spec = make_spec(
+        tmp_path / "session",
+        model_dir=str(model),
+        base_model=str(model),
+        quant_strategy=None,
+        skip_quantization=True,
+        target_gain=1.01,
+    )
+    original = input_checkpoint_anchor_config(spec, str(model))
+
+    spec.runtime.runtime_python = "/different/python"
+
+    assert input_checkpoint_anchor_config(spec, str(model)) != original
+
+
+def test_vllm_input_anchor_is_measured_again_when_engine_arguments_change(tmp_path, mock_vllm_parser):
+    from dataclasses import replace
+
+    mock_vllm_parser(
+        (["--dtype=float16"], {"dtype": "float16"}),
+        (["--dtype=bfloat16"], {"dtype": "bfloat16"}),
+    )
+    model = tmp_path / "phi-4"
+    model.mkdir()
+    (model / "config.json").write_text('{"model_type":"phi3"}')
+    spec = make_spec(
+        tmp_path / "session",
+        model_dir=str(model),
+        base_model=str(model),
+        framework="vllm",
+        quant_strategy=None,
+        skip_quantization=True,
+        target_gain=1.01,
+        vllm_extra_args=["--dtype=float16"],
+    )
+    ckpt = Checkpoint.fresh(spec)
+    orchestrator = Orchestrator()
+
+    with patch(
+        "quark.experimental.torch.quant_perf.pipeline.candidate_validation.measure_quantized_candidate",
+        side_effect=[_throughput_measurement(100.0), _throughput_measurement(80.0)],
+    ) as measure:
+        first = orchestrator._measure_or_reuse_quantized_throughput(spec, ckpt, str(model), 0.0)
+        rerun = orchestrator._measure_or_reuse_quantized_throughput(spec, ckpt, str(model), 0.0)
+        new_dtype = orchestrator._measure_or_reuse_quantized_throughput(
+            replace(spec, vllm_extra_args=["--dtype=bfloat16"]), ckpt, str(model), 0.0
+        )
+
+    assert first == rerun == (100.0, 100.0, 1.0)
+    assert new_dtype == (80.0, 80.0, 1.0)
+    assert measure.call_count == 2
+    anchors = [row["anchor_config"]["vllm_args"] for row in ckpt.state["performance_measurements"]]
+    assert anchors == [["--dtype=float16"], ["--dtype=bfloat16"]]
+
+
+def test_skip_quantization_final_gain_uses_frozen_input_anchor(tmp_path):
+    spec = make_spec(
+        tmp_path,
+        quant_strategy=None,
+        skip_quantization=True,
+        target_gain=1.01,
+    )
+    ckpt = MagicMock()
+    ckpt.state = {
+        "performance_measurements": [
+            {
+                "role": "quant_only",
+                "mode": "input_anchor",
+                "anchor_config": input_checkpoint_anchor_config(
+                    spec,
+                    "/models/Kimi-K3",
+                ),
+                "anchor_measurements": [_throughput_measurement(100.0).to_dict()],
+            }
+        ]
+    }
+
+    with patch(
+        "quark.experimental.torch.quant_perf.pipeline.benchmarking.measure_quantized_candidate",
+        side_effect=[
+            _throughput_measurement(110.0),
+            _throughput_measurement(112.0),
+        ],
+    ) as measure:
+        baseline, final, gain, _ = BenchmarkCoordinator(Orchestrator().repair_service).measure_final_stack_with_abba(
+            spec, ckpt, "/models/Kimi-K3"
+        )
+
+    assert measure.call_count == 2
+    assert baseline == 100.0
+    assert final == pytest.approx((110.0 * 112.0) ** 0.5)
+    assert gain == pytest.approx(((110.0 * 112.0) / (100.0 * 100.0)) ** 0.5)
+    assert ckpt.state["performance_measurements"][-1]["mode"] == "frozen_anchor"
+
+
 def test_final_pair_uses_abba_geometric_gain(tmp_path):
     spec = make_spec(tmp_path)
     ckpt = MagicMock()
@@ -3864,6 +4451,8 @@ def test_final_pair_uses_abba_geometric_gain(tmp_path):
     ],
 )
 @patch("quark.experimental.torch.quant_perf.evaluation.gsm8k.gsm8k_eval_offline", return_value=0.79)
+# Retention writes directly to os.environ, including keys absent before the test.
+@patch.dict(os.environ)
 def test_runtime_env_candidate_is_kept_after_real_validation(
     mock_accuracy,
     mock_tps,
@@ -4130,7 +4719,9 @@ def test_throughput_recovery_budget_exhaustion_reaches_final_report(
     mock_tps,
     mock_write_reports,
     tmp_path,
+    mock_vllm_parser,
 ):
+    mock_vllm_parser((["--gpu-memory-utilization=0.75"], {"gpu_memory_utilization": 0.75}))
     from quark.experimental.torch.quant_perf.session.spec import Checkpoint
 
     _good_gate_mock(mock_gate_cls)
@@ -4205,7 +4796,7 @@ def test_terminal_result_runs_final_stage_and_surfaces_reports(
 
     state = Checkpoint.load(tmp_path).state
     progress = read_progress(tmp_path)
-    assert result.status == "accuracy_failed"
+    assert result.status == "execution_failed"
     assert result.report_status == "complete"
     assert result.report_paths["final_json"].endswith("final.json")
     assert state["stage"] == "failed"
@@ -4242,7 +4833,7 @@ def test_report_failure_does_not_mask_terminal_result(
     from quark.experimental.torch.quant_perf.session.spec import Checkpoint
 
     state = Checkpoint.load(tmp_path).state
-    assert result.status == "accuracy_failed"
+    assert result.status == "execution_failed"
     assert result.report_status == "failed"
     assert result.report_paths == {}
     assert state["stage"] == "failed"
@@ -4358,7 +4949,13 @@ def test_resume_from_failed_terminal_only_regenerates_reports(mock_run_ptq, mock
     "_cleanup_workspaces_and_generate_final_reports",
 )
 @patch.object(Orchestrator, "_execute_checkpointed_pipeline")
+@patch.object(
+    Orchestrator,
+    "_check_baseline_before_quantization",
+    side_effect=lambda spec, _ckpt, gate=None: (AccuracyGate(spec), None),
+)
 def test_base_unhealthy_terminal_reenters_pipeline_when_fix_requested(
+    _mock_baseline,
     mock_run_locked,
     mock_finalize,
     tmp_path,
@@ -4402,7 +4999,7 @@ def test_fix_base_framework_optin_retries_then_proceeds(
     gate = mock_gate_cls.return_value
     gate._source_cache = 0.8
     # unhealthy first, then healthy after the repair
-    gate.check_baseline_health.side_effect = [(False, "broken", 0.0), (True, "", 0.8)]
+    gate.check_baseline_health.side_effect = [(False, "size of tensor 1 must match", 0.0), (True, "", 0.8)]
     gate.eval_quantized.return_value = AccuracyResult(gap=0.01, source_gsm8k=0.8, quantized_gsm8k=0.79, passed=True)
     kb = MagicMock()
     kb.base_unhealthy_seen.return_value = False
@@ -4432,7 +5029,7 @@ def test_fix_base_framework_optin_retries_then_proceeds(
     assert mock_repair.call_args.kwargs["framework_repo"] != str(framework_repo)
     assert mock_repair.call_args.kwargs["quant_ckpt_dir"] == spec.base_model
     # records the fix so a future run won't fast-fail
-    assert any(c.kwargs.get("outcome") == "fixed" for c in kb.record_baseline_health.call_args_list)
+    assert any(c.kwargs.get("outcome") == "healthy" for c in kb.record_baseline_health.call_args_list)
 
 
 @patch("quark.experimental.torch.quant_perf.evaluation.throughput.throughput_benchmark", return_value=2000.0)
@@ -4525,3 +5122,64 @@ def test_resume_reuses_fingerprinted_prequant_baseline(
     assert result.status == "success"
     gate.check_baseline_health.assert_not_called()
     assert gate._source_cache == 0.8
+
+
+@patch("quark.experimental.torch.quant_perf.reporting.service.write_final_artifacts", return_value={})
+def test_busy_candidate_cleanup_allows_fallback_and_saves_terminal_result(mock_reports, tmp_path, monkeypatch):
+    import errno
+    from types import SimpleNamespace
+
+    from quark.experimental.torch.quant_perf.workspace.manager import RepoWorkspaceManager
+
+    spec = make_spec(
+        tmp_path / "session",
+        day0_support=True,
+        quant_strategy=None,
+        framework="vllm",
+        performance_mode="off",
+        target_gain=None,
+    )
+    orchestrator = Orchestrator()
+    manager = None
+    repo = init_git_repo(tmp_path / "repo", {"loader.py": "value = 1\n"})
+
+    def prepare(spec, ckpt):
+        nonlocal manager
+        manager = RepoWorkspaceManager(
+            session_dir=spec.session_dir, session_id=ckpt.state["session_id"], ckpt=ckpt, root_dir=tmp_path / "owned"
+        )
+        manager.prepare("framework", str(repo))
+        ckpt.state.setdefault("day0", {})["preparation"] = {"binding": "source"}
+
+    def pipeline(spec, ckpt, **kwargs):
+        with manager.candidate("framework", "repair", intent="repair"):
+            repair_fixed = False
+        assert not repair_fixed
+        raise StageError("quantize", "repair did not fix adapter")
+
+    remove = RepoWorkspaceManager._remove_worktree
+
+    def remove_busy(self, repo, path, kind):
+        if kind == "candidate_worktree":
+            raise OSError(errno.EBUSY, "device busy")
+        return remove(self, repo, path, kind)
+
+    monkeypatch.setattr(RepoWorkspaceManager, "_remove_worktree", remove_busy)
+    monkeypatch.setattr(orchestrator, "_prepare_managed_workspaces", prepare)
+    monkeypatch.setattr(orchestrator, "_workspace_root", lambda *a: tmp_path / "owned")
+    monkeypatch.setattr(orchestrator, "_bind_execution_evidence", lambda *a: None)
+    monkeypatch.setattr(orchestrator, "_resolve_and_freeze_eval_profile", lambda spec, ckpt: spec)
+    monkeypatch.setattr(
+        orchestrator, "_check_baseline_before_quantization", lambda spec, ckpt, gate: (SimpleNamespace(spec=spec), None)
+    )
+    monkeypatch.setattr(orchestrator, "_execute_checkpointed_pipeline", pipeline)
+    monkeypatch.setattr(orchestrator, "_verify_independent_artifact", lambda *a: None)
+    with patch(
+        "quark.experimental.torch.quant_perf.orchestration.orchestrator.export_temporary_start", return_value="fallback"
+    ) as export:
+        result = orchestrator.run(spec)
+    state = Checkpoint.load(Path(spec.session_dir)).state
+    export.assert_called_once()
+    assert result.status == state["terminal_result"]["status"] == "execution_failed"
+    assert state["day0"]["independent_export_decision"] == "export_validated"
+    assert state["cleanup"]["status"] == "failed"

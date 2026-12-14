@@ -1,6 +1,6 @@
 accelerate
 addict
-compressed-tensors>=0.15.0
+compressed-tensors>=0.19.0
 datasets
 easydict
 einops

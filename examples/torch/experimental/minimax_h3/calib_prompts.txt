@@ -1,0 +1,32 @@
+# Calibration prompt pool for the MiniMax-H3 W4A8 SVDQuant recipe.
+#
+# A greedy dimension cover over VBench's `VBench_full_info.json`
+# (https://github.com/Vchitect/VBench, Apache-2.0), restricted to prompts that
+# are NOT in the evaluation set: the SVD factors must not be fit on the prompts
+# the result is scored on. Replace this file with your own held-out pool via
+# `--prompt-file` if you evaluate on a different set.
+The bund Shanghai, oil painting
+a cat drinking water
+bar
+a tv
+a red car
+a knife and a tv
+A person is squat
+In a still frame, a pear
+The bund Shanghai, tilt up
+a bed on the left of a tv, front view
+A beautiful coastal beach in spring, waves lapping on sand by Hokusai, in the style of Ukiyo
+a dog drinking water
+sky
+skis
+a blue car
+a cake and a vase
+A person is crying
+a laptop, frozen in time
+The bund Shanghai, zoom in
+a bird on the left of a cat, front view
+Fireworks.
+a cat playing in park
+arch
+a bed
+a pink car

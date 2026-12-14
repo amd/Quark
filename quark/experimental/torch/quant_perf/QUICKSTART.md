@@ -37,7 +37,7 @@ The constraints below list the validated runtime versions for this image.
 
 ```bash
 export QUARK_REF=main  # Or the desired release branch name.
-git clone --branch "$QUARK_REF" https://gitenterprise.xilinx.com/AMDNeuralOpt/Quark.git /workspace/Quark
+git clone --branch "$QUARK_REF" https://github.com/AMD-NeuralOpt/Quark.git /workspace/Quark
 cd /workspace/Quark
 export PATH="$HOME/.local/bin:$PATH"
 apt-get update
@@ -118,6 +118,22 @@ packed MXFP4, and AITER W4A16 two-stage with matching source weights. Selection
 does not depend on model names. A short execution probe checks the activation
 hooks before candidate accuracy evaluation. Logs record the selected concrete
 implementation and rejection reasons; inference has a separate backend policy.
+
+### Fixed PTQ through the common interface
+
+For "Export Qwen/Qwen3-0.6B to FP8 through Quant-Perf, using 128 calibration
+samples of length 512, without accuracy or throughput evaluation":
+
+```bash
+quark-quant-perf --model Qwen/Qwen3-0.6B --quant-strategy fp8 --quantize-only \
+  --num-calib-data 128 --calib-seqlen 512 --gpu-id 0 \
+  --no-hf-trust-remote-code --session-dir /workspace/runs/qwen3-export
+```
+
+The checkpoint is in `quant_ckpt/`; the session preserves PTQ planning and
+execution artifacts plus the common FINAL reports. Accuracy and performance
+are `not_requested`. For fixed PTQ with accuracy and throughput validation,
+omit `--quantize-only` and add `--performance-mode measure`.
 
 ### Scenario 1: accuracy only
 

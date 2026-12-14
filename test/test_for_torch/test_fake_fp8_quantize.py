@@ -4,15 +4,11 @@
 #
 
 
-import numpy as np
 import pytest
 import torch
 
 import quark.torch.kernel
 from quark.common.data_type import BaseFP8_E5M3
-from quark.common.utils.testing_utils import local_test_only, require_torch_cuda, torch_device
-from quark.torch.quantization.config.config import AmdFP4Spec, OCP_MXFP4Spec
-from quark.torch.quantization.tensor_quantize import DynamicScaledFakeQuantize
 
 E5M3_MAX = BaseFP8_E5M3.max_value
 
@@ -326,94 +322,3 @@ def test_fp8_e5m3_subnormals(device: str):
     )
 
     assert torch.equal(subnormal_values, dequantized)
-
-
-def do_bench(f, kwargs, num_runs, num_warmup):
-    # warmup
-    for _ in range(num_warmup):
-        f(**kwargs)
-
-    torch.cuda.synchronize()
-
-    start_events = [torch.cuda.Event(enable_timing=True) for _ in range(num_runs)]
-    end_events = [torch.cuda.Event(enable_timing=True) for _ in range(num_runs)]
-
-    torch.cuda.synchronize()
-
-    cache_size = 512 * 1024 * 1024
-    cache = torch.empty(int(cache_size // 4), dtype=torch.int, device="cuda")
-
-    for i in range(num_runs):
-        cache.zero_()  # L2 eviction.
-
-        start_events[i].record()
-        f(**kwargs)
-        end_events[i].record()
-
-    torch.cuda.synchronize()
-
-    times = [start_events[i].elapsed_time(end_events[i]) for i in range(num_runs)]
-
-    mean = np.mean(times)
-    median = np.median(times)
-
-    return mean, median
-
-
-@local_test_only
-@require_torch_cuda
-def test_e5m3_latency():
-    # NOTE: Run this test with QUARK_COUNT_OBSERVED_SAMPLES=0 QUARK_DISABLE_COMPILE=1 for profiling.
-    dtype = torch.bfloat16
-    M = 16
-    N = 4096
-    K = 4096
-    num_runs = 300
-    num_warmup = 30
-
-    # Create input and weight tensors
-    input_tensor = torch.randn(M, K, dtype=dtype, device=torch_device)
-    weight = torch.randn(K, N, dtype=dtype, device=torch_device)
-
-    # Setup amdfp4 quantizer with is_dynamic=True, group_size=16
-    amdfp4_spec = AmdFP4Spec(ch_axis=-1, group_size=16, is_dynamic=True)
-    amdfp4_qtensor_config = amdfp4_spec.to_quantization_spec()
-    amdfp4_fake_quantize = DynamicScaledFakeQuantize(amdfp4_qtensor_config, torch_device)
-
-    # Setup OCP_MXFP4 quantizer with is_dynamic=True
-    ocp_mxfp4_spec = OCP_MXFP4Spec(ch_axis=-1, is_dynamic=True)
-    ocp_mxfp4_qtensor_config = ocp_mxfp4_spec.to_quantization_spec()
-    ocp_mxfp4_fake_quantize = DynamicScaledFakeQuantize(ocp_mxfp4_qtensor_config, torch_device)
-
-    # Baseline: BF16 GEMM
-    def bf16_gemm(x, w):
-        return torch.matmul(x, w)
-
-    # With input QDQ using amdfp4
-    def bf16_gemm_with_amdfp4_qdq(x, w):
-        x_qdq = amdfp4_fake_quantize(x)
-        return torch.matmul(x_qdq, w)
-
-    # With input QDQ using OCP_MXFP4
-    def bf16_gemm_with_ocp_mxfp4_qdq(x, w):
-        x_qdq = ocp_mxfp4_fake_quantize(x)
-        return torch.matmul(x_qdq, w)
-
-    # Benchmark BF16 GEMM
-    mean_bf16, median_bf16 = do_bench(bf16_gemm, {"x": input_tensor, "w": weight}, num_runs, num_warmup)
-
-    # Benchmark with amdfp4 input QDQ
-    mean_amdfp4, median_amdfp4 = do_bench(
-        bf16_gemm_with_amdfp4_qdq, {"x": input_tensor, "w": weight}, num_runs, num_warmup
-    )
-
-    # Benchmark with OCP_MXFP4 input QDQ
-    mean_ocp_mxfp4, median_ocp_mxfp4 = do_bench(
-        bf16_gemm_with_ocp_mxfp4_qdq, {"x": input_tensor, "w": weight}, num_runs, num_warmup
-    )
-
-    print(f"\nBF16 GEMM: mean={mean_bf16:.3f}ms, median={median_bf16:.3f}ms")
-    print(f"BF16 GEMM with input QDQ (amdfp4): mean={mean_amdfp4:.3f}ms, median={median_amdfp4:.3f}ms")
-    print(f"  Overhead: {((mean_amdfp4 - mean_bf16) / mean_bf16 * 100):.2f}%")
-    print(f"BF16 GEMM with input QDQ (OCP_MXFP4): mean={mean_ocp_mxfp4:.3f}ms, median={median_ocp_mxfp4:.3f}ms")
-    print(f"  Overhead: {((mean_ocp_mxfp4 - mean_bf16) / mean_bf16 * 100):.2f}%")

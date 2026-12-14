@@ -11,7 +11,6 @@ execution:
   backend: torchspec
   profile: quick
   runner_profile: minimax_m3_best_recipe
-  cache_dir: ~/.cache/amd-quark/eagle3
   image: quark-specdec-rocm:latest
   target_tp_size: 4
   world_size: 8

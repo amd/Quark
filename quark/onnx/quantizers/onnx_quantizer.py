@@ -301,7 +301,7 @@ class ExtendedONNXQuantizer(OrtONNXQuantizer):  # type: ignore
             params = self.quantization_params[param_name]
             if not isinstance(params, QuantizationParams):
                 raise TypeError(f"Unexpected type {type(params)} for {param_name!r}.")
-            if params is None or len(params) != 3:
+            if len(params) != 3:
                 raise ValueError(
                     "Quantization parameters should contain zero point, scale, quant type. "
                     f"Specified values for output {param_name}: {params}"
@@ -711,7 +711,7 @@ class ExtendedONNXQuantizer(OrtONNXQuantizer):  # type: ignore
 
         initializer = find_by_name(weight_name, self.model.initializer())
         if initializer is None:
-            raise ValueError("{} is not an initializer", weight_name)
+            raise ValueError(f"{weight_name} is not an initializer")
 
         weights = tensor_proto_to_array(initializer)
         channel_count = weights.shape[channel_axis]

@@ -1,0 +1,69 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
+# TorchSpec training config for the EAGLE-4 stage-1 (dense) draft of Qwen3.8-27B. `run_all.sh` rewrites the
+# paths, chat template, GPU counts and aux layers below from the runner environment and the draft config. The
+# paths here are placeholders relative to the run directory; the active copy holds absolute host paths.
+model:
+  target_model_path: models/target
+  trust_remote_code: true
+  draft_model_config: runtime/draft_config.json
+  # The target's text tower sits under `model.language_model`.
+  embedding_key: model.language_model.embed_tokens.weight
+  lm_head_key: lm_head.weight
+  norm_key: model.language_model.norm.weight
+dataset:
+  train_data_path: data/onpolicy_train.jsonl
+  eval_data_path: data/onpolicy_eval.jsonl
+  eval_interval: 500
+  chat_template: qwen3.8-thinking
+  prompt_key: conversations
+training:
+  # Sliding-window drafts are only masked by the sdpa backend.
+  attention_backend: sdpa
+  # Soft-target forward KL against the target's distribution (TorchSpec's default, stated for clarity).
+  loss_type: forward_kl
+  continual_training: false
+  load_path: null
+  micro_batch_size: 1
+  draft_accumulation_steps: 8
+  learning_rate: 1e-4
+  max_grad_norm: 1.0
+  max_seq_length: 8192
+  num_epochs: 2
+  seed: 43
+  training_num_gpus_per_node: 4
+  training_num_nodes: 1
+  ttt_length: 7
+  save_per_epoch: true
+  warmup_ratio: 0.015
+  gradient_checkpointing: true
+inference:
+  inference_engine_type: vllm
+  inference_num_gpus: 4
+  inference_num_gpus_per_engine: 1
+  inference_num_gpus_per_node: 8
+  # Four captured layers (three taps plus the final one) of a 5120-wide target are about 40 KB per token, so
+  # a full 8192-token sample is about 335 MB; keep the pool well inside the 32 GB Mooncake segment.
+  max_sample_pool_size: 32
+  inference_buffer_threshold: 16
+  inference_batch_size: 8
+  aux_hidden_states_layers: auto
+  vllm:
+    tp_size: 1
+    mem_fraction_static: 0.80
+    extra_args:
+      max_num_batched_tokens: 8192
+      # The vision tower is not loaded, and the hybrid (linear-attention) target runs its extractor eagerly.
+      language_model_only: true
+      enforce_eager: true
+mooncake:
+  master_server_address: null
+  metadata_server: null
+  protocol: tcp
+  global_segment_size: 32GB
+  local_buffer_size: 4GB
+  max_seq_len: 8192
+output_dir: outputs/qwen3-8-27b-eagle4
+cache_dir: cache
+model_download_dir: null

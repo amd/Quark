@@ -31,24 +31,11 @@ def measure_quantized_candidate(
     spec: Spec,
     model_dir: str,
 ) -> ThroughputMeasurement:
-    from quark.experimental.torch.quant_perf.evaluation.throughput import measure_throughput
+    from quark.experimental.torch.quant_perf.runtime.backends import validation_runtime_env_for_spec
+    from quark.experimental.torch.quant_perf.runtime.inference import get_backend
 
     def run_once() -> ThroughputMeasurement:
-        return measure_throughput(
-            model_dir,
-            gpu_id=spec.gpu_id,
-            isl=spec.isl,
-            osl=spec.osl,
-            tp=spec.tp,
-            concurrency=spec.bench_concurrency,
-            gpu_memory_utilization=spec.vllm_gpu_memory_utilization,
-            moe_backend=spec.vllm_moe_backend,
-            max_num_seqs=spec.vllm_max_num_seqs,
-            trust_remote_code=spec.vllm_trust_remote_code,
-            runtime_python=spec.runtime_python,
-            runtime_env=spec.runtime_env,
-            kv_cache_dtype=spec.vllm_kv_cache_dtype,
-        )
+        return get_backend(spec.framework).measure(spec, model_dir, runtime_env=validation_runtime_env_for_spec(spec))
 
     measurement = run_once()
     return measurement if measurement.stable else run_once()
@@ -59,25 +46,16 @@ def measure_candidate_screen(
     model_dir: str,
     runtime_env: dict[str, str],
 ) -> ThroughputMeasurement:
-    from quark.experimental.torch.quant_perf.evaluation.throughput import measure_throughput
+    from quark.experimental.torch.quant_perf.runtime.backends import validation_runtime_env_for_spec
+    from quark.experimental.torch.quant_perf.runtime.inference import get_backend
 
-    return measure_throughput(
+    return get_backend(spec.framework).measure(
+        spec,
         model_dir,
-        gpu_id=spec.gpu_id,
-        isl=spec.isl,
-        osl=spec.osl,
+        runtime_env=validation_runtime_env_for_spec(spec, runtime_env),
         num_prompts=2 * spec.bench_concurrency,
-        tp=spec.tp,
-        concurrency=spec.bench_concurrency,
-        gpu_memory_utilization=spec.vllm_gpu_memory_utilization,
         timed_samples=2,
         max_timed_samples=2,
-        moe_backend=spec.vllm_moe_backend,
-        max_num_seqs=spec.vllm_max_num_seqs,
-        trust_remote_code=spec.vllm_trust_remote_code,
-        runtime_python=spec.runtime_python,
-        runtime_env=runtime_env,
-        kv_cache_dtype=spec.vllm_kv_cache_dtype,
     )
 
 
@@ -85,7 +63,8 @@ def evaluate_candidate_accuracy(
     spec: Spec,
     model_dir: str,
 ) -> tuple[str, float | None, str]:
-    from quark.experimental.torch.quant_perf.evaluation.gsm8k import gsm8k_eval_offline
+    from quark.experimental.torch.quant_perf.runtime.backends import validation_runtime_env_for_spec
+    from quark.experimental.torch.quant_perf.runtime.inference import get_backend
 
     last_error: Exception | None = None
     last_code = "unknown"
@@ -93,19 +72,10 @@ def evaluate_candidate_accuracy(
         try:
             return (
                 "passed",
-                gsm8k_eval_offline(
+                get_backend(spec.framework).evaluate(
+                    spec,
                     model_dir,
-                    gpu_id=spec.gpu_id,
-                    num_questions=spec.gsm8k_num_samples,
-                    tp=spec.tp,
-                    gpu_memory_utilization=(spec.vllm_gpu_memory_utilization),
-                    moe_backend=spec.vllm_moe_backend,
-                    profile=spec.eval_profile,
-                    trust_remote_code=spec.vllm_trust_remote_code,
-                    max_num_seqs=spec.vllm_max_num_seqs,
-                    runtime_python=spec.runtime_python,
-                    runtime_env=spec.runtime_env,
-                    kv_cache_dtype=spec.vllm_kv_cache_dtype,
+                    runtime_env=validation_runtime_env_for_spec(spec),
                 ),
                 "",
             )
@@ -277,6 +247,7 @@ def validate_runtime_environment_candidates(
         gain_before = best_gain
         gap_before = best_gap
         name = str(candidate.get("name") or "runtime_candidate")
+        phase = str(candidate.get("phase") or "vendor_gemm")
         if candidate.get("requires_screen"):
             screen_anchor_env = {
                 **spec.runtime_env,
@@ -298,7 +269,7 @@ def validate_runtime_environment_candidates(
                 )
             except Exception as exc:
                 ckpt.record_phase_event(
-                    "vendor_gemm",
+                    phase,
                     "retryable_fault",
                     candidate=name,
                     reason=f"screen_error:{str(exc)[-1000:]}",
@@ -314,7 +285,7 @@ def validate_runtime_environment_candidates(
             if screen_anchor.stable and screen_candidate.stable and screen_gain <= -screen_floor:
                 _restore_environment(snapshot)
                 ckpt.record_phase_event(
-                    "vendor_gemm",
+                    phase,
                     "rejected",
                     candidate=name,
                     reason="screen_confirmed_no_gain",
@@ -331,7 +302,7 @@ def validate_runtime_environment_candidates(
                 )
             except Exception as exc:
                 ckpt.record_phase_event(
-                    "vendor_gemm",
+                    phase,
                     "retryable_fault",
                     reason=f"anchor_error:{str(exc)[-1000:]}",
                 )
@@ -345,7 +316,7 @@ def validate_runtime_environment_candidates(
             if accuracy_status != "passed" or score is None:
                 _restore_environment(snapshot)
                 ckpt.record_phase_event(
-                    "vendor_gemm",
+                    phase,
                     ("needs_review" if accuracy_status == "needs_review" else "retryable_fault"),
                     candidate=name,
                     reason=accuracy_reason,
@@ -359,7 +330,7 @@ def validate_runtime_environment_candidates(
             if gap > spec.accuracy_gap:
                 _restore_environment(snapshot)
                 ckpt.record_phase_event(
-                    "vendor_gemm",
+                    phase,
                     "rejected",
                     candidate=name,
                     reason="accuracy_regression",
@@ -374,7 +345,7 @@ def validate_runtime_environment_candidates(
         except Exception as exc:
             _restore_environment(snapshot)
             ckpt.record_phase_event(
-                "vendor_gemm",
+                phase,
                 "rejected",
                 candidate=name,
                 reason=f"validation_error: {exc}",
@@ -402,7 +373,7 @@ def validate_runtime_environment_candidates(
         except Exception as exc:
             _restore_environment(snapshot)
             ckpt.record_phase_event(
-                "vendor_gemm",
+                phase,
                 "retryable_fault",
                 candidate=name,
                 reason=f"retest_error:{str(exc)[-1000:]}",
@@ -443,7 +414,7 @@ def validate_runtime_environment_candidates(
                 ckpt.state,
                 {
                     "ts": datetime.now(UTC).isoformat(),
-                    "role": "vendor_gemm",
+                    "role": phase,
                     "candidate": name,
                     "mode": retest.mode,
                     "quantized_tps": current_anchor.median_tps,
@@ -458,7 +429,7 @@ def validate_runtime_environment_candidates(
                 },
             )
             ckpt.record_phase_event(
-                "vendor_gemm",
+                phase,
                 "kept",
                 candidate=name,
                 gain=gain,
@@ -469,7 +440,7 @@ def validate_runtime_environment_candidates(
             if retest.candidate_active:
                 _restore_environment(snapshot)
             ckpt.record_phase_event(
-                "vendor_gemm",
+                phase,
                 ("rejected" if (retest.disposition is RetestDisposition.DROP_CONFIRMED) else "needs_review"),
                 candidate=name,
                 reason=(

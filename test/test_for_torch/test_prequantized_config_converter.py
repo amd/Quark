@@ -177,10 +177,18 @@ def _fp8_module_with_unsupported_weight_dtype():
     return m
 
 
+def _fp8_module_with_dequantized_bf16_weight():
+    m = nn.Module()
+    m.weight = nn.Parameter(torch.zeros(4, 4, dtype=torch.bfloat16), requires_grad=False)
+    m.activation_scheme = "dynamic"
+    m.block_size = [128, 128]
+    return m
+
+
 @pytest.mark.parametrize(
     "module_factory",
-    [_fp8_module_without_weight, _fp8_module_with_unsupported_weight_dtype],
-    ids=["weight_missing", "unsupported_weight_dtype"],
+    [_fp8_module_without_weight, _fp8_module_with_unsupported_weight_dtype, _fp8_module_with_dequantized_bf16_weight],
+    ids=["weight_missing", "unsupported_weight_dtype", "dequantized_bf16_weight"],
 )
 def test_fp8_converter_returns_none(module_factory):
     assert FP8LinearConfigConverter().convert(module_factory()) is None
@@ -222,6 +230,37 @@ def test_fp8_converter_per_block_static_keeps_input_per_tensor():
     assert cfg.input_tensors.is_dynamic is False
 
 
+def _mxfp8_module(scale_dtype=torch.uint8, block_size=(1, 32), activation_scheme="dynamic"):
+    """An MXFP8 checkpoint's FP8Linear: block_size [1, 32] and UE8M0 weight_scale_inv bytes."""
+    m = _FP8LinearLike(activation_scheme=activation_scheme, block_size=list(block_size))
+    m.weight_scale_inv = nn.Parameter(torch.full((4, 1), 120, dtype=torch.uint8).view(scale_dtype), requires_grad=False)
+    return m
+
+
+@pytest.mark.parametrize("scale_dtype", [torch.uint8, torch.float8_e8m0fnu], ids=["uint8", "float8_e8m0fnu"])
+def test_fp8_converter_ue8m0_scales_become_ocp_mxfp8(scale_dtype):
+    """UE8M0 block scales -> OCP MXFP8 (per_group 32, e8m0), the layout Quark's MX export writes."""
+    cfg = FP8LinearConfigConverter().convert(_mxfp8_module(scale_dtype))
+    for spec, dynamic in ((cfg.weight, False), (cfg.input_tensors, True)):
+        assert spec.dtype == Dtype.fp8_e4m3
+        assert spec.qscheme == QSchemeType.per_group
+        assert spec.group_size == 32
+        assert spec.ch_axis == -1
+        assert spec.scale_format == "e8m0"
+        assert spec.is_dynamic is dynamic
+    assert cfg.weight.block_size is None
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [({"block_size": (128, 128)}, "block_size"), ({"activation_scheme": "static"}, "static")],
+    ids=["non_mx_block", "static_activation"],
+)
+def test_fp8_converter_rejects_unsupported_ue8m0_layouts(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        FP8LinearConfigConverter().convert(_mxfp8_module(**kwargs))
+
+
 # ============================================================================
 #  convert_prequantized_module_to_quark_config dispatch
 # ============================================================================
@@ -240,3 +279,15 @@ def test_dispatch_routes_quantization_scheme_attr_to_compressed_converter():
     out = convert_prequantized_module_to_quark_config(m)
     assert out is not None
     assert out.weight.dtype == Dtype.fp8_e4m3
+
+
+def test_dispatch_rejects_dequantized_fp8_expert_linear():
+    """FP8ExpertLinear with bf16 weight is no longer preservable FP8 storage."""
+
+    class FP8ExpertLinear(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.zeros(4, 4, dtype=torch.bfloat16), requires_grad=False)
+            self.block_size = [128, 128]
+
+    assert convert_prequantized_module_to_quark_config(FP8ExpertLinear()) is None

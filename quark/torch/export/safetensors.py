@@ -426,14 +426,17 @@ def _quantizer_detached_for_save(model: "torch.nn.Module", restored_tensor_count
         model.hf_quantizer = hf_quantizer
 
 
-def export_hf_model(model: "PreTrainedModel", export_dir: str | Path) -> None:
+def export_hf_model(
+    model: "PreTrainedModel", export_dir: str | Path, state_dict: dict[str, torch.Tensor] | None = None
+) -> None:
     """
     This function is used to export models in Hugging Face safetensors format.
     """
 
     logger.info("Start exporting huggingface_format quantized model ...")
 
-    state_dict = get_state_dict_for_export(model)
+    if state_dict is None:
+        state_dict = get_state_dict_for_export(model)
 
     # Patch `state_dict` adding any weight that may have been silently dropped (e.g. mtp.* in Qwen3.5 that is part of `_keys_to_ignore_on_load_unexpected` in Transformers).
     missing_tensors = _find_missing_weights_from_source(model, state_dict.keys())

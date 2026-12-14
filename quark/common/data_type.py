@@ -46,6 +46,124 @@ class BaseDataType:
     max_value: float | int
 
 
+class BaseGgufBlock(BaseDataType):
+    """
+    Base class for the llama.cpp / GGML block quantization formats.
+
+    Attributes:
+        bitwidth (int): Bit-width of one stored element code (the per-block scales are not counted).
+        block_size (int): Number of weights encoded together in one GGML block.
+        type_size (int): Number of bytes of one encoded GGML block.
+    """
+
+    block_size: int
+    type_size: int
+
+
+class BaseGguf_Q4_0(BaseGgufBlock):
+    """GGML Q4_0 block data type."""
+
+    bitwidth = 4
+    block_size = 32
+    type_size = 18
+
+
+class BaseGguf_Q4_1(BaseGgufBlock):
+    """GGML Q4_1 block data type."""
+
+    bitwidth = 4
+    block_size = 32
+    type_size = 20
+
+
+class BaseGguf_Q5_0(BaseGgufBlock):
+    """GGML Q5_0 block data type."""
+
+    bitwidth = 5
+    block_size = 32
+    type_size = 22
+
+
+class BaseGguf_Q5_1(BaseGgufBlock):
+    """GGML Q5_1 block data type."""
+
+    bitwidth = 5
+    block_size = 32
+    type_size = 24
+
+
+class BaseGguf_Q8_0(BaseGgufBlock):
+    """GGML Q8_0 block data type."""
+
+    bitwidth = 8
+    block_size = 32
+    type_size = 34
+
+
+class BaseGguf_Q4_K(BaseGgufBlock):
+    """GGML Q4_K super-block data type."""
+
+    bitwidth = 4
+    block_size = 256
+    type_size = 144
+
+
+class BaseGguf_Q5_K(BaseGgufBlock):
+    """GGML Q5_K super-block data type."""
+
+    bitwidth = 5
+    block_size = 256
+    type_size = 176
+
+
+class BaseGguf_Q6_K(BaseGgufBlock):
+    """GGML Q6_K super-block data type."""
+
+    bitwidth = 6
+    block_size = 256
+    type_size = 210
+
+
+class BaseGguf_IQ4_NL(BaseGgufBlock):
+    """GGML IQ4_NL (non-linear 4-bit codebook) block data type."""
+
+    bitwidth = 4
+    block_size = 32
+    type_size = 18
+
+
+class BaseGguf_IQ4_XS(BaseGgufBlock):
+    """GGML IQ4_XS (non-linear 4-bit codebook) super-block data type."""
+
+    bitwidth = 4
+    block_size = 256
+    type_size = 136
+
+
+class BaseGguf_IQ2_XXS(BaseGgufBlock):
+    """GGML IQ2_XXS (2-bit lattice codebook, 256 points) super-block data type."""
+
+    bitwidth = 2
+    block_size = 256
+    type_size = 66
+
+
+class BaseGguf_IQ2_XS(BaseGgufBlock):
+    """GGML IQ2_XS (2-bit lattice codebook, 512 points) super-block data type."""
+
+    bitwidth = 2
+    block_size = 256
+    type_size = 74
+
+
+class BaseGguf_IQ2_S(BaseGgufBlock):
+    """GGML IQ2_S (2-bit lattice codebook, 1024 points) super-block data type."""
+
+    bitwidth = 2
+    block_size = 256
+    type_size = 82
+
+
 class BaseMX(BaseDataType):
     """Microscaling data type."""
 

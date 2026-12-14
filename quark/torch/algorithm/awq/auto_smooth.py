@@ -31,6 +31,7 @@ from quark.torch.algorithm.utils.module import (
     resolve_per_layer_kwargs,
 )
 from quark.torch.algorithm.utils.prepare import (
+    build_scaling_selection_plan,
     cache_model_inps,
     get_layers_for_scaling,
     get_model_layers,
@@ -54,6 +55,8 @@ CUDA = torch.device("cuda")
 
 
 class AutoSmoothQuantProcessor(BaseAlgoProcessor):
+    supports_selection_check = True
+
     def __init__(self, model: nn.Module, quant_algo_config: Any, data_loader: DataLoader[torch.Tensor]) -> None:
         self.model = model
         # If accelerate is used, the model will have the attribute _hf_hook
@@ -64,6 +67,14 @@ class AutoSmoothQuantProcessor(BaseAlgoProcessor):
         self.scaling_layers = quant_algo_config.scaling_layers
         self.compute_scale_loss = quant_algo_config.compute_scale_loss
         self.device_map = init_device_map(self.model)
+        # Report scaling groups that get_layers_for_scaling would drop, before calibration, not after the run.
+        build_scaling_selection_plan(
+            self.__class__.__name__,
+            self.model,
+            self.model_decoder_layers,
+            self.scaling_layers,
+            self._hooked_modules,
+        ).validate()
         self.modules, self.module_kwargs, self.inps = self.init_quant()
         self.num_attention_heads, self.num_key_value_heads = get_num_attn_heads_from_model(model)
 
@@ -72,9 +83,7 @@ class AutoSmoothQuantProcessor(BaseAlgoProcessor):
         for i in tqdm(range(len(self.modules)), desc="Auto-SmoothQuant"):
             with self._layer_on_device(i) as common_device:
                 # [STEP 1]: Get layer, extract linear modules, extract input features
-                named_linears = get_named_quant_linears(self.modules[i])
-                moe_input_layers = get_moe_layers(self.modules[i])
-                named_input_layers = self._select_input_hook_targets({**named_linears, **moe_input_layers})
+                named_input_layers = self._hooked_modules(self.modules[i])
                 input_feat = self._get_input_feat(self.modules[i], named_input_layers)
                 clear_memory()
 
@@ -172,6 +181,9 @@ class AutoSmoothQuantProcessor(BaseAlgoProcessor):
         if str(device) == "cpu":
             return self.device_map[f"{self.model_decoder_layers}.{index}"], not self.using_accelerate
         return device, False
+
+    def _hooked_modules(self, layer: nn.Module) -> dict[str, nn.Module]:
+        return self._select_input_hook_targets({**get_named_quant_linears(layer), **get_moe_layers(layer)})
 
     def _select_input_hook_targets(self, named_input_layers: dict[str, nn.Linear]) -> dict[str, nn.Linear]:
         """Hook only the modules whose inputs are read back.

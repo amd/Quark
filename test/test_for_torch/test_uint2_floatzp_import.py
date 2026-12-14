@@ -15,14 +15,16 @@ import json
 import os
 import tempfile
 
+import pytest
 import torch
 from transformers import AutoConfig, AutoModelForCausalLM
 
 from quark.torch import import_model_from_safetensors
-from quark.torch.export.nn.modules.realquantizer import StaticScaledRealQuantizer
+from quark.torch.export.nn.modules.realquantizer import StaticScaledRealQuantizer, get_real_quantizer
 from quark.torch.quantization.config.config import QTensorConfig
 from quark.torch.quantization.config.type import Dtype, QSchemeType, RoundType, ScaleType, ZeroPointType
 from quark.torch.quantization.observer.observer import PerGroupMinMaxObserver
+from quark.torch.quantization.tensor_quantize import StaticScaledFakeQuantize
 from quark.torch.utils import create_pack_method
 
 MODEL = "facebook/opt-125m"
@@ -183,6 +185,54 @@ def test_float_zero_point_follows_the_per_group_scale_transpose() -> None:
     assert quantizer.zero_point.shape == quantizer.scale.shape, (
         f"zero-point is {tuple(quantizer.zero_point.shape)} but the scale is "
         f"{tuple(quantizer.scale.shape)}; the two must stay aligned"
+    )
+
+
+@pytest.mark.parametrize("dtype", [Dtype.uint2, Dtype.uint4, Dtype.int4])
+def test_float_zero_point_survives_export_from_calibrated_quantizer(dtype: Dtype) -> None:
+    """Exporting from a calibrated fake quantizer must keep its fractional zero-point.
+
+    Truncating it to an integer shifts the whole quantization grid, so the exported
+    weights land up to a full step away from the originals instead of half a step.
+    """
+    torch.manual_seed(0)
+    qspec = QTensorConfig(
+        dtype=dtype,
+        qscheme=QSchemeType.per_group,
+        observer_cls=PerGroupMinMaxObserver,
+        symmetric=False,
+        scale_type=ScaleType.float,
+        zero_point_type=ZeroPointType.float32,
+        round_method=RoundType.half_even,
+        is_dynamic=False,
+        ch_axis=1,
+        group_size=G,
+    )
+    weight = torch.randn(16, 4 * G) + 0.3
+    fake_quantizer = StaticScaledFakeQuantize(qspec, device=torch.device("cpu"))
+    fake_quantizer(weight)
+    calibrated_zero_point = fake_quantizer.zero_point.clone()
+    assert not torch.equal(calibrated_zero_point, calibrated_zero_point.round()), "test needs a fractional zero-point"
+
+    real_quantizer = get_real_quantizer(
+        qspec=qspec,
+        quantizer=fake_quantizer,
+        reorder=True,
+        real_quantized=True,
+        float_dtype=torch.float32,
+        device=torch.device("cpu"),
+    )
+    packed_weight = real_quantizer.real_quantize_static_weight(weight)
+
+    _, exported_zero_point = real_quantizer.unpack_params()
+    assert exported_zero_point is not None
+    assert exported_zero_point.is_floating_point(), f"float zero-point was exported as {exported_zero_point.dtype}"
+    torch.testing.assert_close(exported_zero_point, calibrated_zero_point, rtol=0, atol=0)
+
+    step = fake_quantizer.scale.repeat_interleave(G, dim=1)
+    error_in_steps = (real_quantizer(packed_weight) - weight).abs() / step
+    assert error_in_steps.max().item() <= 0.5 + 1e-4, (
+        f"exported weights are {error_in_steps.max().item():.3f} steps from the originals; rounding allows 0.5"
     )
 
 

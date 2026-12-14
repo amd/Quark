@@ -24,6 +24,9 @@ def append_llm_call(
     output: str,
     outcome: str,
     knowledge_ids: list[str] | None = None,
+    invocation_id: str | None = None,
+    effort: str | None = None,
+    reported_models: list[str] | None = None,
 ) -> None:
     path = Path(session_dir) / "llm_calls.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -37,5 +40,9 @@ def append_llm_call(
         "outcome": outcome,
         "knowledge_ids": list(knowledge_ids or []),
     }
+    if invocation_id:
+        row["invocation_id"] = invocation_id
+    if effort is not None:
+        row.update(effort=effort, reported_models=list(reported_models or []))
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(row, sort_keys=True) + "\n")

@@ -9,6 +9,8 @@ import os
 import time
 from pathlib import Path
 
+import pytest
+
 from ..testing import run_git as _git
 
 
@@ -27,7 +29,7 @@ def _marker(
     marker.write_text(
         json.dumps(
             {
-                "session_id": "session",
+                "session_id": worktree.relative_to(root).parts[0],
                 "resource_type": resource_type,
                 "worktree_path": str(worktree),
                 "source_repo": str(source_repo),
@@ -72,21 +74,22 @@ def test_gc_dry_run_reports_orphan_without_deleting(tmp_path):
     assert worktree.exists()
 
 
-def test_gc_removes_owned_orphan_with_missing_source(tmp_path):
+@pytest.mark.parametrize("session_count", [1, 3])
+def test_gc_removes_owned_orphans_with_missing_source(tmp_path, session_count):
     from quark.experimental.torch.quant_perf.workspace.gc import gc_workspaces
 
     root = tmp_path / "owned"
-    worktree = root / "session" / "framework" / "integration" / "worktree"
-    _marker(
-        root,
-        source_repo=tmp_path / "missing-source",
-        worktree=worktree,
-    )
+    worktrees = [root / f"session-{index}" / "framework" / "integration" / "worktree" for index in range(session_count)]
+    for worktree in worktrees:
+        _marker(root, source_repo=tmp_path / "missing-source", worktree=worktree)
 
     result = gc_workspaces([root], dry_run=False, max_age_hours=1)
 
-    assert str(worktree) in result["removed"]
-    assert not worktree.exists()
+    assert result["scanned"] == session_count
+    assert result["candidates"] == session_count
+    assert set(result["removed"]) == {str(worktree) for worktree in worktrees}
+    assert result["errors"] == []
+    assert not root.exists()
 
 
 def test_gc_keeps_candidate_with_live_owner(tmp_path):

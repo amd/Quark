@@ -34,7 +34,7 @@ class ONNXCrossLayerEqualizationPass(ONNXPass):
 
         Returns:
             dict[str, PassConfigParam]: Configuration parameters. The keys map onto
-            the arguments / ``extra_options`` consumed by ``apply_CLE``.
+            the arguments / ``extra_options`` consumed by the built-in CLE.
         """
         config: dict[str, PassConfigParam] = {
             "cross_layer_equalization": PassConfigParam(
@@ -113,7 +113,7 @@ class ONNXCrossLayerEqualizationPass(ONNXPass):
 
         If ``cross_layer_equalization`` is disabled, the model is returned
         unchanged. Otherwise the pass builds the ``extra_options`` dict expected by
-        ``apply_CLE`` and delegates to the existing CLE implementation.
+        the built-in CLE and runs it.
 
         Args:
             model: The ONNX model to process.
@@ -128,7 +128,7 @@ class ONNXCrossLayerEqualizationPass(ONNXPass):
 
         # Imported lazily to avoid an import cycle
         # (quark.shapeshifter.__init__ -> passes -> quark.onnx).
-        from quark.onnx.algorithm.interface import apply_CLE
+        from quark.onnx.algorithm.legacy_adapters import run_cle
 
         # Empty op_types would make CLE a no-op (see Optimizer.should_quantize_node),
         # so fall back to the CLE-supported operator types.
@@ -146,11 +146,5 @@ class ONNXCrossLayerEqualizationPass(ONNXPass):
             "CLETotalLayerDiffThreshold": config.get("cle_total_layer_diff_threshold", 2e-7),
         }
 
-        model = apply_CLE(
-            model,
-            op_types_to_quantize=op_types_to_quantize,
-            nodes_to_quantize=nodes_to_quantize,
-            nodes_to_exclude=nodes_to_exclude,
-            extra_options=extra_options,
-        )
-        return model
+        # CLE alone: the stem equalization that include_cle adds is not part of this pass.
+        return run_cle(model, op_types_to_quantize, nodes_to_quantize, nodes_to_exclude, extra_options)

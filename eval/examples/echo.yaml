@@ -1,0 +1,5 @@
+api_version: quark-eval/v1
+output_dir: ./out/echo
+workloads:
+  - backend: echo           # needs no model: it scores tasks deterministically from their names
+    tasks: [hellaswag, mmlu, gsm8k]

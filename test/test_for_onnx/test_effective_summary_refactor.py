@@ -98,7 +98,7 @@ def test_unknown_method_returns_empty():
         (QuantFormat.QDQ, PowerOfTwoMethod.MinMSE, True, "XINT8QDQQuantizer"),
         (QuantFormat.QOperator, CalibrationMethod.MinMax, False, "ONNXQuantizer"),
         (QuantFormat.QOperator, PowerOfTwoMethod.MinMSE, False, "ExtendedONNXQuantizer"),
-        # No matching dispatch → empty string (mirrors create_static_quantizer
+        # No matching dispatch → empty string (mirrors static_quantizer_class
         # raising in this case; summary degrades gracefully without annotations).
         ("not-a-quant-format", CalibrationMethod.MinMax, False, ""),
     ],

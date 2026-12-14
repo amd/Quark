@@ -27,6 +27,7 @@ class KnowledgeContext:
     error_text: str = ""
     workload: dict[str, Any] = field(default_factory=dict)
     kernel_context: dict[str, Any] = field(default_factory=dict)
+    optimization_kind: str = "kernel"
 
     def for_domain(self, domain: str) -> KnowledgeContext:
         return replace(self, domain=domain)

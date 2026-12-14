@@ -6,6 +6,8 @@ The [vision example](example_quark_torch_vision.rst), included with AMD Quark, c
 | --------------------------------- | ----------------------- | ------------------- |
 | Post-Training Quantization (PTQ)  | MobileNet-V2, ResNet-18 | int8                |
 | Quantization-Aware Training (QAT) | MobileNet-V2, ResNet-18 | int8                |
+| Post-Training Quantization (PTQ)  | YOLO26s                 | int8                |
+| Quantization-Aware Training (QAT) | YOLO26s                 | int8                |
 
 <!--
 ## License

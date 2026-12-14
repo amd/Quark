@@ -38,7 +38,16 @@ class BaseConfigImpl:
 
 @dataclass
 class BaseAlgoConfig(BaseConfigImpl):
-    pass
+    def validate_composition(
+        self, algorithms: list["BaseAlgoConfig"], index: int, quant_config: Any | None = None
+    ) -> None:
+        """Validate this algorithm's position and neighbours in an algorithm pipeline.
+
+        Algorithms that do not constrain composition inherit this no-op implementation.
+        ``quant_config`` is the enclosing quantization config when the caller has one.
+        """
+        del quant_config
+        pass
 
 
 @dataclass
@@ -70,6 +79,12 @@ class BaseQTensorConfig(ABC):
     symmetric: bool | None = None
 
     round_method: BaseRoundType | None = None
+
+    # Whether the straight-through estimator zeroes the gradient of values that fall outside
+    # `[quant_min, quant_max]`. Only affects QAT: the forward pass clamps those values, so their
+    # true gradient is zero and passing it through lets them drift with no restoring signal.
+    # Opt-in, so that existing configurations keep the unclipped estimator they were tuned on.
+    clipped_ste: bool = False
 
     scale_type: BaseScaleType | None = None
 

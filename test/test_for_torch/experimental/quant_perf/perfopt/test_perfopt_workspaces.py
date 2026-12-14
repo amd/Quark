@@ -7,6 +7,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import os
 import pickle
 import tempfile
 from dataclasses import replace
@@ -22,6 +23,7 @@ from quark.experimental.torch.quant_perf.perfopt.kernel_source import (
     ResolutionConfidence,
     SourceResolution,
 )
+from quark.experimental.torch.quant_perf.perfopt.launch_capture import CAPTURE_ENV
 from quark.experimental.torch.quant_perf.perfopt.service import OptimizationService
 from quark.experimental.torch.quant_perf.session.spec import Checkpoint, Spec
 
@@ -133,9 +135,10 @@ def test_graph_replayed_kernel_uses_shared_eager_shape_sidecar(
         19080,
         profiler_dir=captured["profiler_dir"],
         isl=spec.isl,
-        osl=16,
+        osl=17,
         warmup_steps=2,
         profile_steps=32,
+        profile_concurrency=spec.bench_concurrency,
         extract_steady_state=False,
     )
     server.stop.assert_called_once()
@@ -147,6 +150,97 @@ def test_graph_replayed_kernel_uses_shared_eager_shape_sidecar(
             [32, 8],
         ]
     ]
+
+
+@pytest.mark.parametrize(("isl", "osl", "expected"), [(8192, 1024, 80), (1024, 1024, 24), (8192, 32, 32)])
+def test_shape_sidecar_requests_outlast_the_prefill_ramp(tmp_path, isl, osl, expected):
+    from quark.experimental.torch.quant_perf.perfopt.service import _sidecar_output_tokens
+
+    spec = replace(_spec(tmp_path, tmp_path / "aiter"), isl=isl, osl=osl)
+
+    assert _sidecar_output_tokens(spec) == expected
+
+
+def test_serving_workload_counts_the_checkpoint_attention_layer_types(tmp_path, monkeypatch):
+    from quark.experimental.torch.quant_perf.perfopt import service
+
+    ckpt_dir = tmp_path / "ckpt"
+    ckpt_dir.mkdir()
+    layer_types = ["sliding_attention"] * 5 + ["full_attention"]
+    (ckpt_dir / "config.json").write_text(json.dumps({"text_config": {"head_dim": 256, "layer_types": layer_types}}))
+
+    def conflicting_kv_cache(model_dir, requested):
+        raise ValueError("conflicting KV cache settings")
+
+    monkeypatch.setattr(service, "resolve_kv_cache_dtype", conflicting_kv_cache)
+
+    workload = service._serving_workload(_spec(tmp_path, tmp_path / "aiter"), str(ckpt_dir))
+
+    assert workload.model_attention == {"head_dim": 256, "layer_types": {"sliding_attention": 5, "full_attention": 1}}
+    assert workload.kv_cache_dtype == "auto"
+
+
+def test_input_anchor_is_the_latest_quantized_throughput(tmp_path):
+    from quark.experimental.torch.quant_perf.perfopt.service import _input_anchor_tps
+
+    ckpt = Checkpoint.fresh(_spec(tmp_path, tmp_path / "aiter"))
+    assert _input_anchor_tps(ckpt) is None
+
+    ckpt.state["performance_measurements"] = [
+        {"role": "quant_only", "quantized_tps": 2900.0},
+        {"role": "quant_only", "quantized_tps": 3175.2},
+        {"role": "kernel_patch", "quantized_tps": 3300.0},
+    ]
+    assert _input_anchor_tps(ckpt) == 3175.2
+
+
+@patch("quark.experimental.torch.quant_perf.perfopt.service.collect_trace")
+@patch("quark.experimental.torch.quant_perf.perfopt.service.landing.load")
+def test_shape_sidecar_records_live_launches_of_triton_candidates(
+    mock_load,
+    mock_collect_trace,
+    tmp_path,
+    monkeypatch,
+):
+    monkeypatch.setenv("PYTHONPATH", "/overlay")
+    spec = _spec(tmp_path, tmp_path / "aiter")
+    quant = Path(spec.quant_ckpt_dir)
+    quant.mkdir(parents=True)
+    ckpt = Checkpoint.fresh(spec)
+    ckpt.state["quant_ckpt_dir"] = str(quant)
+    trace = tmp_path / "shape-sidecar.json.gz"
+    _write_trace(trace, [])
+    captured = {}
+
+    def fake_load(model_dir, sidecar_spec, profiler_dir):
+        captured["env"] = sidecar_spec.runtime_env
+        return MagicMock(port=19080)
+
+    mock_load.side_effect = fake_load
+    mock_collect_trace.return_value = trace
+    bottlenecks = [
+        {
+            "op_name": "kernel_unified_attention.kd",
+            "kernel_names": ["kernel_unified_attention.kd"],
+            "shape_cases": [[[64, 16, 256]]],
+        },
+        {"op_name": "triton_red_fused_4.kd", "shape_cases": [[[64, 2816]]]},
+    ]
+
+    OptimizationService(experience_store=None)._enrich_selected_kernel_shape_evidence(
+        bottlenecks,
+        spec,
+        ckpt,
+    )
+
+    evidence = Path(spec.session_dir) / "trace_shape_evidence"
+    env = captured["env"]
+    assert json.loads(env[CAPTURE_ENV]) == {
+        "kernels": ["kernel_unified_attention"],
+        "out": str(evidence / "launch_capture"),
+    }
+    assert env["PYTHONPATH"].split(os.pathsep) == [str(evidence / "launch_capture_hook"), "/overlay"]
+    assert (evidence / "launch_capture_hook" / "sitecustomize.py").is_file()
 
 
 @patch("quark.experimental.torch.quant_perf.perfopt.service.collect_trace")
@@ -223,9 +317,10 @@ def test_vendor_shape_sidecar_uses_eager_trace_selected_signatures(
         19080,
         profiler_dir=captured["profiler_dir"],
         isl=spec.isl,
-        osl=16,
+        osl=17,
         warmup_steps=2,
         profile_steps=32,
+        profile_concurrency=spec.bench_concurrency,
         extract_steady_state=False,
     )
     server.stop.assert_called_once()
@@ -330,6 +425,13 @@ def test_absolute_bottleneck_mode_never_loads_baseline_server(
 
     assert analysis.effective_mode == "absolute"
     assert analysis.candidates[0]["op_name"] == "slow_kernel.kd"
+    mock_collect_trace.assert_called_once_with(
+        19080,
+        profiler_dir=f"{spec.session_dir}/trace",
+        isl=spec.isl,
+        osl=spec.osl,
+        profile_concurrency=spec.bench_concurrency,
+    )
     mock_load.assert_not_called()
     server.stop.assert_called_once()
 
@@ -397,7 +499,8 @@ def test_unsupported_kernel_skips_preparation_on_resume(tmp_path, monkeypatch, k
         "quark.experimental.torch.quant_perf.workspace.manager.RepoWorkspaceManager.candidate", unexpected_preparation
     )
     monkeypatch.setattr(
-        "quark.experimental.torch.quant_perf.perfopt.knowledge_context.build_kernel_knowledge", unexpected_preparation
+        "quark.experimental.torch.quant_perf.perfopt.knowledge_context.build_optimization_knowledge",
+        unexpected_preparation,
     )
     monkeypatch.setattr("quark.experimental.torch.quant_perf.perfopt.service.run_geak", unexpected_preparation)
     service = OptimizationService(experience_store=None)

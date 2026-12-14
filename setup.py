@@ -2,6 +2,7 @@
 # Copyright (C) 2023, Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
 #
+import functools
 import os
 import platform
 import shutil
@@ -366,6 +367,35 @@ def get_extensions():
     return extensions
 
 
+# quark-eval is a git submodule at eval/ (its own repo, src layout) mounted into the wheel as ``quark.eval``.
+# Everything Quark needs to know about that lives here; see docs/source/eval/ for the glue list.
+EVAL_SRC = Path("eval") / "src"
+EVAL_PACKAGE = "quark_eval"
+
+
+# quark-eval is private, so a fork or a checkout without access to it has an empty eval/. That still installs, without
+# quark.eval. The jobs that build the wheels that get published set QUARK_REQUIRE_EVAL=1 (tools/packaging.{sh,ps1})
+# so that such a wheel can never ship without it.
+is_eval_required = string_to_bool(os.getenv('QUARK_REQUIRE_EVAL', 'false')) is True
+
+
+@functools.cache
+def get_eval_packages():
+    if not (EVAL_SRC / EVAL_PACKAGE / "__init__.py").is_file():
+        message = (
+            "eval/ is empty: quark-eval is a git submodule. Run `git submodule update --init eval` "
+            "to include quark.eval in this build."
+        )
+        if is_eval_required:
+            raise SystemExit(f"{message} QUARK_REQUIRE_EVAL is set, so this build cannot continue without it.")
+        logger.warning(f"{message} Continuing without quark.eval.")
+        return []
+    found = find_packages(
+        where=str(EVAL_SRC), include=[EVAL_PACKAGE, f"{EVAL_PACKAGE}.*"], exclude=["*.test", "*.test.*"]
+    )
+    return ["quark.eval" + name.removeprefix(EVAL_PACKAGE) for name in found]
+
+
 def get_package_data():
     package_data = {
         "quark": [
@@ -381,6 +411,11 @@ def get_package_data():
             "src/**/*",
             "include/**/*",
         ],
+        # The environment of each quark-cli recipe family (QUARK-681).
+        "quark.experimental.cli.subcommands": [
+            "**/pyproject.toml",
+            "**/uv.lock",
+        ],
         "quark.experimental.speculative_decoding.recipes": [
             "*.yaml",
         ],
@@ -389,10 +424,14 @@ def get_package_data():
             "CLAUDE.md",
             "README.md",
             "agent-instructions/*.md",
+            "skills/fusion/**/*",
             "evaluation/policies/*.json",
             "knowledge/records/**/*.yaml",
         ],
     }
+    # Each backend and engine ships the locked uv project its venv is built from.
+    for package in get_eval_packages():
+        package_data[package] = ["py.typed", "pyproject.toml", "uv.lock"]
     return package_data
 
 
@@ -500,14 +539,31 @@ def _get_torch_compile_tag(torch_version: str) -> str:
     return f"torch{major_minor}"
 
 
+def _rocm_wheel_version(torch_version: str, hip_version: str) -> str:
+    """ROCm ``major.minor`` for the wheel tag, e.g. ``"10.1"``.
+
+    Prefers the ROCm release in torch's own local version, which is what the wheel
+    indexes and CI accelerator keys are named after. AMD's Windows wheels
+    (``2.13.0+rocm10.1.0``) report HIP 7.16 in ``torch.version.hip``, so the HIP
+    version would tag them rocm716 instead of rocm101. Falls back to the HIP
+    version (``"7.0.51831-d4f7afc1c"`` -> ``"7.0"``) when torch has no
+    ``+rocmX.Y`` tag.
+    """
+    torch_local = torch_version.partition("+")[2].split(".")
+    if torch_local[0].startswith("rocm") and torch_local[0][4:].isdigit() and len(torch_local) > 1:
+        return f"{torch_local[0][4:]}.{torch_local[1]}"
+    return ".".join(hip_version.split("-", 1)[0].split(".")[:2])
+
+
 def get_accelerator_suffix() -> str:
     """Build the wheel local-version segment, e.g. ``+cu128.torch2.10``.
 
     Encodes the accelerator family (``cuXY`` / ``rocmXY`` / ``cpu``) and torch
     major.minor, dot-separated per PEP 440. Family comes from
     :func:`_accelerator_family` (auto-detected from torch or forced via
-    ``QUARK_ACCELERATOR``); GPU SDK version comes from ``torch.version.{hip,cuda}``
-    of the build-env torch -- the same torch ``_C`` is linked against, so the
+    ``QUARK_ACCELERATOR``); the GPU SDK version comes from the build-env torch
+    (its ``+rocmX.Y`` local version, else ``torch.version.hip``, or
+    ``torch.version.cuda``) -- the same torch ``_C`` is linked against, so the
     wheel tag and torch C++ ABI can't disagree. CPU builds carry an explicit
     ``cpu`` fragment mirroring torch's own ``+cpu`` tag.
 
@@ -522,8 +578,7 @@ def get_accelerator_suffix() -> str:
 
     parts: list[str] = []
     if family == "rocm" and HAS_TORCH and torch.version.hip:
-        # torch.version.hip = "7.0.51831-d4f7afc1c" -> major.minor "7.0"
-        rocm_ver = ".".join(torch.version.hip.split("-", 1)[0].split(".")[:2])
+        rocm_ver = _rocm_wheel_version(torch.__version__, torch.version.hip)
         parts.append("rocm" + rocm_ver.replace(".", ""))
     elif family == "cuda" and HAS_TORCH and torch.version.cuda:
         # torch.version.cuda is already in "X.Y" form for stable torch builds.
@@ -609,10 +664,14 @@ setup(
     # quark.contrib.llm_eval.test.test_dataset_names, which collides with the
     # source-tree copy at collection time ("import file mismatch"). Contrib tests
     # always run from the source checkout, so excluding them from the wheel is safe.
-    packages=find_packages(
-        include=["quark", "quark.*"],
-        exclude=["quark.contrib.dummy", "*.test", "*.test.*", "*.tests", "*.tests.*"],
-    ),
+    packages=[
+        *find_packages(
+            include=["quark", "quark.*"],
+            exclude=["quark.contrib.dummy", "*.test", "*.test.*", "*.tests", "*.tests.*"],
+        ),
+        *get_eval_packages(),
+    ],
+    package_dir={"quark.eval": str(EVAL_SRC / EVAL_PACKAGE)} if get_eval_packages() else {},
     ext_modules=ext_modules,
     include_package_data=True,
     package_data=get_package_data(),

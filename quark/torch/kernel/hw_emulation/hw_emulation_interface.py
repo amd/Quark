@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: MIT
 #
 
+from collections.abc import Callable
 from functools import partial
 from typing import Any
 
@@ -21,7 +22,9 @@ from quark.torch.kernel.float8_e5m3 import (
     float32_qdq_to_float8_e5m3_func,
 )
 from quark.torch.kernel.hw_emulation.extensions import kernel_ext
+from quark.torch.kernel.hw_emulation.gguf_formats import GgufBlockFormat, get_gguf_format
 from quark.torch.quantization.config.type import MX6, MX9, Dtype, QSchemeType
+from quark.torch.quantization.constants import GGUF_DTYPES
 from quark.torch.quantization.utils import (
     calculate_qmin_qmax,
     even_round,
@@ -30,6 +33,7 @@ from quark.torch.quantization.utils import (
     t_exponent,
 )
 from quark.torch.utils import QUARK_AWQ_MEMORY_OPTIMIZATION, TRITON_GPU_SUPPORTS_FP8, assert_no_nan
+from quark.torch.utils.numerics import e8m0_scale_to_float, is_e8m0_scale
 
 # impl_abstract renamed to register_fake in PyTorch 2.4
 # TODO: Remove this once we drop pytorch<=2.4 support.
@@ -332,6 +336,12 @@ def _(
     return torch.empty_like(inputs)
 
 
+# Version of the results of `scaled_fake_quantize_impl`, part of the cache key of `scaled_fake_quantize_compiled`:
+# bump it whenever they change, or a warm TorchInductor cache keeps serving the old ones.
+# 2: a floating per-channel or per-group zero point is added before rounding.
+SCALED_FAKE_QUANTIZE_VERSION = "2"
+
+
 @register_decomposition(torch.ops.quark.scaled_fake_quantize)
 def scaled_fake_quantize_impl(
     quant_dtype: str,
@@ -365,7 +375,7 @@ def scaled_fake_quantize_impl(
 
 
 quant_scope_lib.define(
-    'non_scaled_fake_quantize(Tensor input_tensor, str quant_dtype, str mx_element_dtype, SymInt axis, SymInt block_size, str scale_calculation_mode="even") -> Tensor'
+    'non_scaled_fake_quantize(Tensor input_tensor, str quant_dtype, str mx_element_dtype, SymInt axis, SymInt block_size, str scale_calculation_mode="even", Tensor? importance=None) -> Tensor'
 )
 
 
@@ -377,9 +387,10 @@ def non_scaled_fake_quantize(
     axis: int,
     block_size: int,
     scale_calculation_mode: str = "even",
+    importance: torch.Tensor | None = None,
 ) -> torch.Tensor:
     return non_scaled_fake_quantize_impl(
-        input_tensor, quant_dtype, mx_element_dtype, axis, block_size, scale_calculation_mode
+        input_tensor, quant_dtype, mx_element_dtype, axis, block_size, scale_calculation_mode, importance
     )
 
 
@@ -391,6 +402,7 @@ def _(
     axis: int,
     block_size: int,
     scale_calculation_mode: str = "even",
+    importance: torch.Tensor | None = None,
 ) -> torch.Tensor:
     return torch.empty_like(input_tensor)
 
@@ -403,14 +415,26 @@ def non_scaled_fake_quantize_impl(
     axis: int,
     block_size: int,
     scale_calculation_mode: str = "even",
+    importance: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if quant_dtype not in DTYPE_TO_NON_SCALED_FAKE_QUANTIZE_FUNCS:
         logger.error(f"Unsupported Quant Data Type: {quant_dtype}")  # pragma: no cover
+    _check_importance_is_supported(quant_dtype, importance)
 
     if quant_dtype == Dtype.mx.value:
         fake_quantize_func = partial(fake_quantize_mx, scale_calculation_mode=scale_calculation_mode)
     else:
         fake_quantize_func = DTYPE_TO_NON_SCALED_FAKE_QUANTIZE_FUNCS[quant_dtype]  # type: ignore[assignment]
+
+    if importance is not None:
+        return fake_quantize_func(
+            input_tensor=input_tensor,
+            quant_dtype=quant_dtype,
+            mx_element_dtype=mx_element_dtype,
+            axis=axis,
+            block_size=block_size,
+            importance=importance,
+        )
 
     return fake_quantize_func(
         input_tensor=input_tensor,
@@ -945,9 +969,16 @@ def fake_quantize_per_channel_affine(
     scale = torch.clamp(scale, min=scale_min)
     inv_scale = 1.0 / scale
 
-    # PyTorch uses `std::nearbyint(input_val * inv_scale) + zero_point`. This may yield different results than `std::nearbyint(input_val * inv_scale + zero_point)`, one needs to be extra careful here.
-    # Reference: https://github.com/pytorch/pytorch/issues/49779.
-    q_x = torch.clamp(torch.round(input * inv_scale) + zero_point, quant_min, quant_max)
+    # PyTorch picks the rounding order from the zero point's dtype (`_fake_quant_per_channel_cachemask_cpu_helper` in
+    # https://github.com/pytorch/pytorch/blob/v2.5.1/aten/src/ATen/native/quantized/cpu/kernels/QuantizedOpKernels.cpp), and the two orders give different results:
+    #  - integer zero point: `std::nearbyint(input_val * inv_scale) + zero_point` (round, then add);
+    #  - floating zero point: `std::lrintf(zero_point + input_val * inv_scale)` (add, then round).
+    # With a non-integer floating zero point the two orders differ for most elements, not only at .5 ties.
+    # The floating order is also the one used when quantizing weights for export (`real_quantize_int_per_group_affine`).
+    if zero_point.dtype.is_floating_point:
+        q_x = torch.clamp(torch.round(input * inv_scale + zero_point), quant_min, quant_max)
+    else:
+        q_x = torch.clamp(torch.round(input * inv_scale) + zero_point, quant_min, quant_max)
     qdq_x = (q_x - zero_point) * scale
     return qdq_x
 
@@ -1243,14 +1274,10 @@ def real_quantize_mx6_mx9(input_tensor: torch.Tensor, axis: int, block_size: int
     ``codes * 2 ** (block_exp - shift - quant_bit + 2)``, which reproduces
     :func:`fake_quantize_mx6_mx9` exactly.
 
-    The values are still float, so this is a layout change rather than a size reduction: a block
-    costs ``block_size + 2`` floats instead of the 12 bytes (MX6) or 18 bytes (MX9) the format
-    budgets for it. Nothing packs them yet, and export is not wired up either --
-    ``StaticNonScaledRealQuantizer.to_real_quantize_params`` asserts on ``mx_element_dtype``,
-    which the MX6/MX9 specs do not set; ``create_pack_method`` has no ``Pack_mx6``/``Pack_mx9``
-    and falls back to the identity ``PackMethod``; and ``Dtype.to_torch_packed_dtype`` still
-    reports mx6/mx9 as unserializable. Reaching this kernel today means calling
-    ``torch.ops.quark.non_scaled_real_quantize`` directly.
+    This is an intermediate layout. The Quark torch export packed layout stores ``block_exp`` as
+    signed int8 in byte 0 and ``sub_block_bits_packed`` in byte 1. MX9 then stores 16 signed int8
+    codes in bytes 2-17. MX6 stores 16 signed 5-bit two's-complement codes in bytes 2-11, with
+    code 0 occupying the least significant bits of the little-endian bitstream.
 
     Only finite inputs are meaningful: MX6/MX9 have no encoding for Inf or NaN, so those
     positions carry whatever the clamp produced. Real quantize runs on trained weights, where
@@ -1398,25 +1425,40 @@ def scaled_real_quantize_impl(
 
 
 quant_scope_lib.define(
-    "non_scaled_real_quantize(Tensor input_tensor, str quant_dtype, str mx_element_dtype, SymInt axis, SymInt block_size) -> Tensor"
+    "non_scaled_real_quantize(Tensor input_tensor, str quant_dtype, str mx_element_dtype, SymInt axis, SymInt block_size, Tensor? importance=None) -> Tensor"
 )
 
 
 @log_errors
 @impl(quant_scope_lib, "non_scaled_real_quantize", "CompositeExplicitAutograd")
 def non_scaled_real_quantize(
-    input_tensor: torch.Tensor, quant_dtype: str, mx_element_dtype: str, axis: int, block_size: int
+    input_tensor: torch.Tensor,
+    quant_dtype: str,
+    mx_element_dtype: str,
+    axis: int,
+    block_size: int,
+    importance: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    return non_scaled_real_quantize_impl(input_tensor, quant_dtype, mx_element_dtype, axis, block_size)
+    return non_scaled_real_quantize_impl(input_tensor, quant_dtype, mx_element_dtype, axis, block_size, importance)
 
 
 @register_decomposition(torch.ops.quark.non_scaled_real_quantize)
 def non_scaled_real_quantize_impl(
-    input_tensor: torch.Tensor, quant_dtype: str, mx_element_dtype: str, axis: int, block_size: int
+    input_tensor: torch.Tensor,
+    quant_dtype: str,
+    mx_element_dtype: str,
+    axis: int,
+    block_size: int,
+    importance: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    _check_importance_is_supported(quant_dtype, importance)
     # NOTE: `bfp16` also routes to `StaticNonScaledRealQuantizer` and is blocked by this same
     # dispatch; it is the intended next addition here once it grows a real-quantize kernel.
     if quant_dtype in DTYPE_TO_NON_SCALED_REAL_QUANTIZE_FUNCS:
+        if importance is not None:
+            return DTYPE_TO_NON_SCALED_REAL_QUANTIZE_FUNCS[quant_dtype](
+                input_tensor=input_tensor, axis=axis, block_size=block_size, importance=importance
+            )
         return DTYPE_TO_NON_SCALED_REAL_QUANTIZE_FUNCS[quant_dtype](
             input_tensor=input_tensor, axis=axis, block_size=block_size
         )
@@ -1504,12 +1546,15 @@ def real_quantize_fp8_e4m3(
     axis: int | None = None,
     qscheme: str | None = None,
     quant_dtype: str | None = None,
+    group_size: int | None = None,
     **kwargs: Any,
 ) -> torch.Tensor:
     if qscheme == QSchemeType.per_tensor.value:
         return real_quantize_fp8_e4m3_per_tensor_with_scale(inputs, scale)
     elif qscheme == QSchemeType.per_channel.value:
         return real_quantize_fp8_e4m3_per_channel_with_scale(inputs, scale, axis)
+    elif qscheme == QSchemeType.per_group.value:
+        return real_quantize_fp8_e4m3_per_group_with_scale(inputs, scale, axis, group_size)
     else:
         raise ValueError(f"Unsupported QuantSchema: {qscheme} for quant_dtype: {quant_dtype}")  # pragma: no cover
 
@@ -1520,12 +1565,15 @@ def real_quantize_fp8_e5m2(
     axis: int | None = None,
     qscheme: str | None = None,
     quant_dtype: str | None = None,
+    group_size: int | None = None,
     **kwargs: Any,
 ) -> torch.Tensor:
     if qscheme == QSchemeType.per_tensor.value:
         return real_quantize_fp8_e5m2_per_tensor_with_scale(inputs, scale)
     elif qscheme == QSchemeType.per_channel.value:
         return real_quantize_fp8_e5m2_per_channel_with_scale(inputs, scale, axis)
+    elif qscheme == QSchemeType.per_group.value:
+        return real_quantize_fp8_e5m2_per_group_with_scale(inputs, scale, axis, group_size)
     else:
         raise ValueError(f"Unsupported QuantSchema: {qscheme} for quant_dtype: {quant_dtype}")  # pragma: no cover
 
@@ -1707,6 +1755,50 @@ real_quantize_fp8_e5m2_per_channel_with_scale = partial(
 )
 
 
+def _real_quantize_per_group(
+    inputs: torch.Tensor,
+    scale: torch.Tensor,
+    axis: int,
+    group_size: int,
+    quantize_scaled: Callable[[torch.Tensor], torch.Tensor],
+) -> torch.Tensor:
+    """Real-quantize with one scale per group of ``group_size`` elements along ``axis``.
+
+    ``quantize_scaled`` maps the inputs divided by their scale (shape ``[-1, num_groups, group_size]``) to the
+    quantized values.
+    """
+    input_shape = list(inputs.shape)
+    input_shape[-1], input_shape[axis] = input_shape[axis], input_shape[-1]
+
+    eps = torch.finfo(torch.float32).eps
+    scale = scale.masked_fill(scale == 0.0, eps)
+
+    inputs, scale = prepare_inputs_per_group(inputs, scale, axis, group_size)
+
+    outputs = quantize_scaled(inputs / scale)
+
+    outputs = outputs.reshape(outputs.size(0), -1)
+    outputs = outputs[:, : input_shape[-1]].reshape(input_shape)
+    return outputs.transpose(axis, -1)
+
+
+def real_quantize_fp8_per_group_with_scale(
+    inputs: torch.Tensor, scale: torch.Tensor, axis: int, group_size: int, dtype: torch.dtype, max_value: Number
+) -> torch.Tensor:
+    """Real-quantize to FP8 with one scale per group of ``group_size`` elements along ``axis`` (e.g. MXFP8)."""
+    return _real_quantize_per_group(
+        inputs, scale, axis, group_size, lambda x: torch.clamp(x, min=-max_value, max=max_value).to(dtype)
+    )
+
+
+real_quantize_fp8_e4m3_per_group_with_scale = partial(
+    real_quantize_fp8_per_group_with_scale, dtype=torch.float8_e4m3fn, max_value=448
+)
+real_quantize_fp8_e5m2_per_group_with_scale = partial(
+    real_quantize_fp8_per_group_with_scale, dtype=torch.float8_e5m2, max_value=57344
+)
+
+
 def real_quantize_fp4_fp6_per_group(
     input_tensor: torch.Tensor,
     scale: torch.Tensor,
@@ -1715,32 +1807,19 @@ def real_quantize_fp4_fp6_per_group(
     quant_dtype: str | None,
     **kwargs: Any,
 ) -> torch.Tensor:
-    input_shape = list(input_tensor.shape)
-    input_shape[-1], input_shape[axis] = input_shape[axis], input_shape[-1]
-
     ebits, mbits, _ = get_dtype_params(quant_dtype)
-    eps = torch.finfo(torch.float32).eps
-    scale = scale.masked_fill(scale == 0.0, eps)
-
-    input_dtype = input_tensor.dtype
-
-    input_tensor, scale = prepare_inputs_per_group(input_tensor, scale, axis, group_size)
 
     max_exp = pow(2.0, ebits) - 1
     offset_exp = pow(2.0, ebits - 1) - 1
     quant_max = pow(2.0, max_exp - offset_exp) * (1 + (pow(2.0, mbits) - 1) / (pow(2.0, mbits)))
 
-    input_tensor = input_tensor / scale
-    output_tensor = torch.ops.quark.fake_quantize_to_low_precision_fp(
-        input_tensor.contiguous(), ebits, mbits, quant_max, 0
+    return _real_quantize_per_group(
+        input_tensor,
+        scale,
+        axis,
+        group_size,
+        lambda x: torch.ops.quark.fake_quantize_to_low_precision_fp(x.contiguous(), ebits, mbits, quant_max, 0),
     )
-
-    output_tensor = output_tensor.reshape(output_tensor.size(0), -1)
-    output_tensor = output_tensor[:, : input_shape[-1]].reshape(input_shape)
-
-    input_tensor = input_tensor.to(input_dtype)
-
-    return output_tensor.transpose(axis, -1)
 
 
 def _real_quantize_with_dtype_convert(inputs: torch.Tensor, quant_dtype: str) -> torch.Tensor:
@@ -1851,6 +1930,11 @@ def dequantize_fp8(
         num_block_rows, num_block_cols = scale.shape
         block_size = (M // num_block_rows, N // num_block_cols)
         return dequantize_fp8_per_block_impl(inputs, scale, block_size)
+    elif qscheme == QSchemeType.per_group.value:
+        # OCP MXFP8 (one scale per group of the reduction axis); the scale is already decoded to float.
+        if scale is None or axis is None:
+            raise ValueError("per_group FP8 dequantization requires a scale tensor and an axis")
+        return dequantize_fp8_per_group_with_scale(inputs, scale, axis)
     else:
         raise ValueError(f"Unsupported QuantSchema: {qscheme} for quant_dtype: {quant_dtype}")  # pragma: no cover
 
@@ -1945,6 +2029,25 @@ def dequantize_fp8_per_tensor_with_scale(inputs: torch.Tensor, scale: float) -> 
     return (inputs.to(torch.float32) * scale).contiguous()
 
 
+def dequantize_fp8_per_group_with_scale(inputs: torch.Tensor, scale: torch.Tensor, axis: int) -> torch.Tensor:
+    """Dequantize FP8 `inputs` quantized per group along `axis`, for example OCP MXFP8.
+
+    `scale` has the shape of `inputs` with `axis` divided by the group size, for example
+    (out_features, in_features // group_size) for axis = -1; the group size is recovered from the shapes.
+    """
+    inputs_transpose = torch.transpose(inputs, axis, -1)
+    inputs_shape = inputs_transpose.shape
+    num_groups = scale.shape[axis]
+    if inputs_shape[-1] % num_groups:
+        raise ValueError(
+            f"per_group FP8 dequantization: {inputs_shape[-1]} elements do not split into {num_groups} groups"
+        )
+    inputs_grouped = inputs_transpose.reshape(-1, num_groups, inputs_shape[-1] // num_groups)
+    scale_grouped = _prepare_scale_for_group_dequant(scale.to(torch.float32), axis, num_groups)
+    dequantized = inputs_grouped.to(torch.float32) * scale_grouped
+    return dequantized.reshape(inputs_shape).transpose(-1, axis).contiguous()
+
+
 def dequantize_fp8_per_channel_with_scale(inputs: torch.Tensor, scale: torch.Tensor, axis: int) -> torch.Tensor:
     if axis >= 0:
         for k in range(inputs.dim() - axis - 1):
@@ -1954,6 +2057,18 @@ def dequantize_fp8_per_channel_with_scale(inputs: torch.Tensor, scale: torch.Ten
             scale = scale.unsqueeze(-1)
     res = inputs.to(torch.float32) * scale.to(torch.float32)
     return res.contiguous()
+
+
+def fp8_block_scale_to_float32(scale: torch.Tensor) -> torch.Tensor:
+    """Return the float32 value of FP8 block scales.
+
+    MXFP8 checkpoints (e.g. MiniMax-M3) store UE8M0 scales as raw ``U8`` exponent bytes, which transformers keeps
+    as uint8 and its kernels read as ``2 ** (byte - 127)``; read as numbers they would scale the weight by ~1e5.
+    Byte 255 is UE8M0's NaN.
+    """
+    if is_e8m0_scale(scale):
+        return e8m0_scale_to_float(scale)
+    return scale.to(torch.float32)
 
 
 quant_scope_lib.define("dequantize_fp8_per_block(Tensor inputs, Tensor scale, int[] block_size) -> Tensor")
@@ -1998,6 +2113,7 @@ def dequantize_fp8_per_block_impl(
     """
     M, N = inputs.shape
     BM, BN = block_size
+    scale = fp8_block_scale_to_float32(scale)
 
     # Use scale shape to determine actual number of blocks
     # scale shape: (num_block_rows, num_block_cols)
@@ -2075,8 +2191,163 @@ def dequantize_fp4_fp6_per_group(
     return outputs.transpose(axis, -1).contiguous()
 
 
+def dequantize_mx6_mx9(
+    inputs: torch.Tensor,
+    scale: torch.Tensor | None = None,
+    zero_point: torch.Tensor | None = None,
+    axis: int | None = None,
+    group_size: int | None = None,
+    qscheme: str | None = None,
+    quant_dtype: str | None = None,
+    quant_bit: int = MX6.element_bits,
+    sub_block_size: int = MX6.k2,
+    **kwargs: Any,
+) -> torch.Tensor:
+    del scale, zero_point, qscheme, kwargs
+    if axis not in [-1, inputs.ndim - 1]:
+        raise NotImplementedError("MX6/MX9 dequantization currently supports ch_axis=-1 only.")
+    if group_size is None:
+        raise ValueError(f"{quant_dtype or 'MX6/MX9'} dequantization requires group_size")
+
+    input_shape = list(inputs.shape)
+    intermediate_values_per_block = group_size + 2
+    if input_shape[-1] % intermediate_values_per_block != 0:
+        raise ValueError(
+            "MX6/MX9 dequantization expects the last dimension to be a multiple of "
+            f"{intermediate_values_per_block}; got shape {tuple(input_shape)}."
+        )
+
+    num_blocks = input_shape[-1] // intermediate_values_per_block
+    blocks = inputs.reshape(-1, num_blocks, intermediate_values_per_block)
+    block_exp = blocks[:, :, 0:1].to(torch.float32)
+    sub_block_bits = blocks[:, :, 1:2].to(torch.int64)
+    codes = blocks[:, :, 2:].to(torch.float32)
+
+    code_index = torch.arange(group_size, device=inputs.device)
+    sub_block_index = code_index // sub_block_size
+    shifts = ((sub_block_bits >> sub_block_index) & 1).to(torch.float32)
+    scale = torch.pow(2.0, block_exp - shifts - quant_bit + 2)
+
+    input_shape[-1] = num_blocks * group_size
+    return (codes * scale).reshape(input_shape).to(inputs.dtype).contiguous()
+
+
 def _dequantize_with_dtype_convert(inputs: torch.Tensor, quant_dtype: str) -> torch.Tensor:
     return inputs
+
+
+def _check_importance_is_supported(quant_dtype: str, importance: torch.Tensor | None) -> None:
+    """
+    Reject an ``importance`` vector for a dtype that cannot use it, instead of silently dropping it.
+
+    :param str quant_dtype: Quantization data type, e.g. ``"gguf_q4_k"``.
+    :param Optional[torch.Tensor] importance: Per-input-channel importance (imatrix), or ``None``.
+    """
+    if importance is not None and quant_dtype not in _GGUF_DTYPE_VALUES:
+        raise ValueError(f"An importance vector is only supported by the GGUF dtypes, got quant_dtype={quant_dtype}.")
+
+
+def _get_gguf_format(quant_dtype: str, axis: int | None, ndim: int, block_size: int | None = None) -> GgufBlockFormat:
+    """
+    Return the GGML block format of ``quant_dtype`` after checking that the tensor is blocked along its last dimension.
+
+    :param str quant_dtype: GGUF data type, e.g. ``"gguf_q4_k"``.
+    :param Optional[int] axis: Axis along which the weights are grouped into blocks; only the last one is supported.
+    :param int ndim: Number of dimensions of the tensor.
+    :param Optional[int] block_size: Requested number of weights per block, checked against the format if given.
+        Default is ``None``.
+    :return: The block format.
+    :rtype: GgufBlockFormat
+    """
+    if axis not in [-1, ndim - 1]:
+        raise NotImplementedError(f"{quant_dtype} quantization supports ch_axis=-1 only, got ch_axis={axis}.")
+    gguf_format = get_gguf_format(quant_dtype.removeprefix("gguf_"))
+    if block_size is not None and block_size != gguf_format.block_size:
+        raise ValueError(f"{quant_dtype} uses blocks of {gguf_format.block_size} weights, got group_size={block_size}.")
+    return gguf_format
+
+
+def fake_quantize_gguf(
+    input_tensor: torch.Tensor,
+    axis: int,
+    block_size: int,
+    quant_dtype: str,
+    importance: torch.Tensor | None = None,
+    **kwargs: Any,
+) -> torch.Tensor:
+    """
+    Quantize ``input_tensor`` to a GGML block format and decode it back, with llama.cpp's own search and rounding.
+
+    :param torch.Tensor input_tensor: Tensor to quantize, blocked along its last dimension.
+    :param int axis: Blocking axis; must be the last dimension.
+    :param int block_size: Number of weights per block; must match the format.
+    :param str quant_dtype: GGUF data type, e.g. ``"gguf_q4_k"``.
+    :param Optional[torch.Tensor] importance: Per-input-channel importance (imatrix) of shape ``(K,)``, or one row per
+        leading matrix. ``None`` selects llama.cpp's unweighted path. Default is ``None``.
+    :return: The fake-quantized tensor, with the dtype and shape of ``input_tensor``.
+    :rtype: torch.Tensor
+    """
+    del kwargs
+    gguf_format = _get_gguf_format(quant_dtype, axis, input_tensor.ndim, block_size)
+    packed = gguf_format.quantize(input_tensor, importance)
+    return gguf_format.dequantize(packed).to(input_tensor.dtype)
+
+
+def real_quantize_gguf(
+    input_tensor: torch.Tensor,
+    axis: int,
+    block_size: int,
+    quant_dtype: str,
+    importance: torch.Tensor | None = None,
+    **kwargs: Any,
+) -> torch.Tensor:
+    """
+    Encode ``input_tensor`` into the raw ``uint8`` GGML blocks, laid out as in a GGUF file.
+
+    :param torch.Tensor input_tensor: Tensor to quantize, blocked along its last dimension.
+    :param int axis: Blocking axis; must be the last dimension.
+    :param int block_size: Number of weights per block; must match the format.
+    :param str quant_dtype: GGUF data type, e.g. ``"gguf_q4_k"``.
+    :param Optional[torch.Tensor] importance: Per-input-channel importance (imatrix) of shape ``(K,)``, or one row per
+        leading matrix. ``None`` selects llama.cpp's unweighted path. Default is ``None``.
+    :return: The blocks, of shape ``(..., K / block_size * type_size)``.
+    :rtype: torch.Tensor
+    """
+    del kwargs
+    gguf_format = _get_gguf_format(quant_dtype, axis, input_tensor.ndim, block_size)
+    return gguf_format.quantize(input_tensor, importance)
+
+
+def dequantize_gguf(
+    inputs: torch.Tensor,
+    scale: torch.Tensor | None = None,
+    zero_point: torch.Tensor | None = None,
+    axis: int | None = None,
+    group_size: int | None = None,
+    qscheme: str | None = None,
+    quant_dtype: str | None = None,
+    **kwargs: Any,
+) -> torch.Tensor:
+    """
+    Decode raw ``uint8`` GGML blocks to float32. The scales live inside the blocks, so ``scale``, ``zero_point``,
+    ``group_size`` and ``qscheme`` are unused and only kept for the common ``dequantize`` signature.
+
+    :param torch.Tensor inputs: Blocks produced by :func:`real_quantize_gguf`.
+    :param Optional[torch.Tensor] scale: Unused. Default is ``None``.
+    :param Optional[torch.Tensor] zero_point: Unused. Default is ``None``.
+    :param Optional[int] axis: Blocking axis; must be the last dimension. Default is ``None``.
+    :param Optional[int] group_size: Unused. Default is ``None``.
+    :param Optional[str] qscheme: Unused. Default is ``None``.
+    :param Optional[str] quant_dtype: GGUF data type, e.g. ``"gguf_q4_k"``. Default is ``None``.
+    :return: The decoded float32 tensor, of shape ``(..., K)``.
+    :rtype: torch.Tensor
+    """
+    del scale, zero_point, group_size, qscheme, kwargs
+    assert quant_dtype is not None
+    return _get_gguf_format(quant_dtype, axis, inputs.ndim).dequantize(inputs)
+
+
+_GGUF_DTYPE_VALUES = [gguf_dtype.value for gguf_dtype in GGUF_DTYPES]
 
 
 DTYPE_TO_DEQUANTIZE_FUNCS = {
@@ -2095,6 +2366,21 @@ DTYPE_TO_DEQUANTIZE_FUNCS = {
     Dtype.fp4.value: dequantize_fp4_fp6_per_group,
     Dtype.fp6_e2m3.value: dequantize_fp4_fp6_per_group,
     Dtype.fp6_e3m2.value: dequantize_fp4_fp6_per_group,
+    Dtype.mx6.value: partial(dequantize_mx6_mx9, quant_bit=MX6.element_bits, sub_block_size=MX6.k2),
+    Dtype.mx9.value: partial(dequantize_mx6_mx9, quant_bit=MX9.element_bits, sub_block_size=MX9.k2),
+    Dtype.gguf_q4_0.value: partial(dequantize_gguf, quant_dtype=Dtype.gguf_q4_0.value),
+    Dtype.gguf_q4_1.value: partial(dequantize_gguf, quant_dtype=Dtype.gguf_q4_1.value),
+    Dtype.gguf_q5_0.value: partial(dequantize_gguf, quant_dtype=Dtype.gguf_q5_0.value),
+    Dtype.gguf_q5_1.value: partial(dequantize_gguf, quant_dtype=Dtype.gguf_q5_1.value),
+    Dtype.gguf_q8_0.value: partial(dequantize_gguf, quant_dtype=Dtype.gguf_q8_0.value),
+    Dtype.gguf_q4_k.value: partial(dequantize_gguf, quant_dtype=Dtype.gguf_q4_k.value),
+    Dtype.gguf_q5_k.value: partial(dequantize_gguf, quant_dtype=Dtype.gguf_q5_k.value),
+    Dtype.gguf_q6_k.value: partial(dequantize_gguf, quant_dtype=Dtype.gguf_q6_k.value),
+    Dtype.gguf_iq4_nl.value: partial(dequantize_gguf, quant_dtype=Dtype.gguf_iq4_nl.value),
+    Dtype.gguf_iq4_xs.value: partial(dequantize_gguf, quant_dtype=Dtype.gguf_iq4_xs.value),
+    Dtype.gguf_iq2_xxs.value: partial(dequantize_gguf, quant_dtype=Dtype.gguf_iq2_xxs.value),
+    Dtype.gguf_iq2_xs.value: partial(dequantize_gguf, quant_dtype=Dtype.gguf_iq2_xs.value),
+    Dtype.gguf_iq2_s.value: partial(dequantize_gguf, quant_dtype=Dtype.gguf_iq2_s.value),
 }
 
 DTYPE_TO_FAKE_QUANTIZE_FUNCS = {
@@ -2124,6 +2410,19 @@ DTYPE_TO_NON_SCALED_FAKE_QUANTIZE_FUNCS = {
     Dtype.mx6.value: partial(fake_quantize_mx6_mx9, quant_bit=MX6.element_bits, sub_block_size=MX6.k2),
     Dtype.mx9.value: partial(fake_quantize_mx6_mx9, quant_bit=MX9.element_bits, sub_block_size=MX9.k2),
     Dtype.fp8_e5m3.value: fake_quantize_float8_e5m3,
+    Dtype.gguf_q4_0.value: partial(fake_quantize_gguf, quant_dtype=Dtype.gguf_q4_0.value),
+    Dtype.gguf_q4_1.value: partial(fake_quantize_gguf, quant_dtype=Dtype.gguf_q4_1.value),
+    Dtype.gguf_q5_0.value: partial(fake_quantize_gguf, quant_dtype=Dtype.gguf_q5_0.value),
+    Dtype.gguf_q5_1.value: partial(fake_quantize_gguf, quant_dtype=Dtype.gguf_q5_1.value),
+    Dtype.gguf_q8_0.value: partial(fake_quantize_gguf, quant_dtype=Dtype.gguf_q8_0.value),
+    Dtype.gguf_q4_k.value: partial(fake_quantize_gguf, quant_dtype=Dtype.gguf_q4_k.value),
+    Dtype.gguf_q5_k.value: partial(fake_quantize_gguf, quant_dtype=Dtype.gguf_q5_k.value),
+    Dtype.gguf_q6_k.value: partial(fake_quantize_gguf, quant_dtype=Dtype.gguf_q6_k.value),
+    Dtype.gguf_iq4_nl.value: partial(fake_quantize_gguf, quant_dtype=Dtype.gguf_iq4_nl.value),
+    Dtype.gguf_iq4_xs.value: partial(fake_quantize_gguf, quant_dtype=Dtype.gguf_iq4_xs.value),
+    Dtype.gguf_iq2_xxs.value: partial(fake_quantize_gguf, quant_dtype=Dtype.gguf_iq2_xxs.value),
+    Dtype.gguf_iq2_xs.value: partial(fake_quantize_gguf, quant_dtype=Dtype.gguf_iq2_xs.value),
+    Dtype.gguf_iq2_s.value: partial(fake_quantize_gguf, quant_dtype=Dtype.gguf_iq2_s.value),
 }
 
 # Consumed by `non_scaled_real_quantize_impl`. The scaled table below (`DTYPE_TO_REAL_QUANTIZE_FUNCS`)
@@ -2131,6 +2430,19 @@ DTYPE_TO_NON_SCALED_FAKE_QUANTIZE_FUNCS = {
 DTYPE_TO_NON_SCALED_REAL_QUANTIZE_FUNCS = {
     Dtype.mx6.value: partial(real_quantize_mx6_mx9, quant_bit=MX6.element_bits, sub_block_size=MX6.k2),
     Dtype.mx9.value: partial(real_quantize_mx6_mx9, quant_bit=MX9.element_bits, sub_block_size=MX9.k2),
+    Dtype.gguf_q4_0.value: partial(real_quantize_gguf, quant_dtype=Dtype.gguf_q4_0.value),
+    Dtype.gguf_q4_1.value: partial(real_quantize_gguf, quant_dtype=Dtype.gguf_q4_1.value),
+    Dtype.gguf_q5_0.value: partial(real_quantize_gguf, quant_dtype=Dtype.gguf_q5_0.value),
+    Dtype.gguf_q5_1.value: partial(real_quantize_gguf, quant_dtype=Dtype.gguf_q5_1.value),
+    Dtype.gguf_q8_0.value: partial(real_quantize_gguf, quant_dtype=Dtype.gguf_q8_0.value),
+    Dtype.gguf_q4_k.value: partial(real_quantize_gguf, quant_dtype=Dtype.gguf_q4_k.value),
+    Dtype.gguf_q5_k.value: partial(real_quantize_gguf, quant_dtype=Dtype.gguf_q5_k.value),
+    Dtype.gguf_q6_k.value: partial(real_quantize_gguf, quant_dtype=Dtype.gguf_q6_k.value),
+    Dtype.gguf_iq4_nl.value: partial(real_quantize_gguf, quant_dtype=Dtype.gguf_iq4_nl.value),
+    Dtype.gguf_iq4_xs.value: partial(real_quantize_gguf, quant_dtype=Dtype.gguf_iq4_xs.value),
+    Dtype.gguf_iq2_xxs.value: partial(real_quantize_gguf, quant_dtype=Dtype.gguf_iq2_xxs.value),
+    Dtype.gguf_iq2_xs.value: partial(real_quantize_gguf, quant_dtype=Dtype.gguf_iq2_xs.value),
+    Dtype.gguf_iq2_s.value: partial(real_quantize_gguf, quant_dtype=Dtype.gguf_iq2_s.value),
 }
 
 DTYPE_TO_REAL_QUANTIZE_FUNCS = {

@@ -23,6 +23,7 @@ def write_json_atomic(path: Path, value: Any) -> None:
     :param path: Destination JSON path.
     :param value: JSON-serializable value.
     """
+    path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path = path.with_suffix(f".tmp.{os.getpid()}.{uuid.uuid4().hex}")
     try:
         temporary_path.write_text(json.dumps(value, indent=2))

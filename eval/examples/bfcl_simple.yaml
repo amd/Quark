@@ -1,0 +1,28 @@
+# BFCL V4: `bfcl generate` writes responses, then `bfcl evaluate` grades them.
+# One quark-eval run. The model server is one you already started.
+# See docs/source/getting_started_bfcl.md.
+#
+# These two ids are a smoke test. The accuracy is for this subset only.
+api_version: quark-eval/v1
+services:
+  main:
+    engine:
+      type: api                       # a server you already run
+      url: http://127.0.0.1:8000/v1
+      # BFCL registry name (`bfcl models`). BFCL sends its own prompt to
+      # /v1/completions with model=Qwen/Qwen3-8B, so serve that name.
+      id: Qwen/Qwen3-8B-FC
+output_dir: ./out/bfcl_simple
+workloads:
+- backend: bfcl
+  service: main
+  tasks:
+  - simple_python
+  args:
+    temperature: 0.001
+    num-threads: 1
+    allow-overwrite: true
+    test_case_ids_to_generate:
+      simple_python:
+      - simple_python_0
+      - simple_python_1

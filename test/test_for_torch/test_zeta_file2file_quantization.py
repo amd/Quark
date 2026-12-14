@@ -3,8 +3,10 @@
 #
 
 import concurrent.futures
+import glob
 import importlib
 import json
+import multiprocessing
 import os
 import sys
 import types
@@ -14,32 +16,43 @@ from typing import Any
 import pytest
 import torch
 from huggingface_hub import hf_hub_download
+from safetensors import safe_open
+from safetensors.torch import save_file
 
+from quark.common.utils.testing_utils import torch_device
 from quark.torch.quantization.config.config import FP8E4M3PerTensorSpec, QConfig, QLayerConfig
 from quark.torch.quantization.config.type import Dtype, QSchemeType, ScaleType
 from quark.torch.quantization.file2file_quantization import (
     _apply_weight_converters,
+    _assert_no_fused_quantized_experts,
     _build_exclude_aware_quant_config,
     _collect_mxfp4_source_module_names,
     _collect_rotation_tensor_names,
     _collect_tensor_names_matching_quark_exclude,
     _convert_linear_weight_tensor_name_to_module_name,
     _convert_linear_weight_tensor_names_to_module_names,
+    _converted_weight_names,
     _export_config,
     _export_quant_config,
     _get_layer_quant_config_by_tensor_name,
     _get_model_dtype_from_hf_model_config,
     _get_non_quantized_tensor_names_from_model_safetensors,
+    _is_linear_weight_in_file,
+    _is_linear_weight_tensor,
     _is_mxfp4_source_pattern,
     _load_safetensor_with_recover,
+    _non_quantized_module_names,
     _quantize_and_save_safetensor_shard,
     _recover_compressed_tensors_weights,
     _recover_fp8_weights,
+    _resolve_excluded_module_names,
+    _resolve_fp8_weight_block_size,
     _resolve_legacy_positional_device_arg,
     _single_stage_quantize_weight,
+    _weight_dequant_fp8,
     quantize_model_per_safetensor,
 )
-from quark.torch.quantization.weight_convert import Chunk, WeightConverter
+from quark.torch.quantization.weight_convert import Chunk, SplitFusedExperts, WeightConverter
 
 
 class _FakeSlice:
@@ -132,6 +145,7 @@ def test_weight_dequant_fp8_always_returns_fp32(monkeypatch: pytest.MonkeyPatch)
     fake_tl = types.ModuleType("triton.language")
     fake_triton.__path__ = []
     fake_triton.cdiv = lambda dividend, divisor: (dividend + divisor - 1) // divisor
+    fake_triton.next_power_of_2 = lambda value: 1 << (value - 1).bit_length()
     fake_triton.jit = lambda function: function
     fake_triton.language = fake_tl
     fake_tl.constexpr = object()
@@ -147,9 +161,12 @@ def test_weight_dequant_fp8_always_returns_fp32(monkeypatch: pytest.MonkeyPatch)
                 m_dim: int,
                 n_dim: int,
                 *,
-                BLOCK_SIZE: int,
+                BLOCK_M: int,
+                BLOCK_N: int,
+                TILE_M: int,
+                TILE_N: int,
             ) -> None:
-                captured["grid"] = grid({"BLOCK_SIZE": BLOCK_SIZE})
+                captured["grid"] = grid({"BLOCK_M": BLOCK_M, "BLOCK_N": BLOCK_N})
                 captured["shape"] = (m_dim, n_dim)
                 captured["dtype"] = y.dtype
                 y.copy_(x.to(y.dtype))
@@ -321,7 +338,8 @@ def test_convert_linear_weight_name_helpers_cover_module_name_conversion() -> No
             "model.embed_tokens.weight",
         ]
     )
-    assert module_names == {"model.layers.0.q_proj"}
+    # Used only to resolve ``exclude``, so ``embed`` names are kept; norms are still dropped.
+    assert module_names == {"model.layers.0.q_proj", "model.embed_tokens"}
 
 
 def test_get_layer_quant_config_by_tensor_name_skips_1d_weight() -> None:
@@ -385,6 +403,490 @@ def test_collect_tensor_names_matching_quark_exclude_skips_1d_norm_weight(
     excluded = _collect_tensor_names_matching_quark_exclude("dummy_path", _build_minimal_quant_config(exclude=["*"]))
     assert "model.layers.0.q_proj.weight" in excluded
     assert "mtp.pre_fc_norm_hidden.weight" not in excluded
+
+
+def test_resolve_excluded_module_names_expands_fused_experts_through_converters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Excluded fused-MoE experts must resolve to their per-expert module names.
+
+    A fused expert tensor stacks all experts into one parameter whose suffix is not
+    ``weight`` (e.g. ``...experts.w13_weight`` / ``...experts.w2_weight``), so the
+    plain-Linear name filter skips it. A ``WeightConverter`` splits such a tensor into
+    per-expert Linears (``...experts.{i}.gate_proj.weight`` etc.) *before* exclusion is
+    evaluated, so resolving exclusion against the fused names alone would drop every
+    excluded expert. ``_resolve_excluded_module_names`` expands the fused tensors through
+    the same converters so the resolved excludes match the modules in the quantize path.
+    """
+    # Example fused layout, num_experts=2: a gate/up tensor (E, 2*inter, hidden) and a down
+    # tensor (E, hidden, inter), alongside a plain 2-D Linear and an embedding-like weight.
+    fake_tensors = {
+        "model.layers.0.feed_forward.experts.w13_weight": torch.ones(2, 4, 3),
+        "model.layers.0.feed_forward.experts.w2_weight": torch.ones(2, 3, 2),
+        "model.layers.1.feed_forward.experts.w13_weight": torch.ones(2, 4, 3),
+        "model.layers.0.self_attn.q_proj.weight": torch.ones(3, 3),
+        "lm_head.weight": torch.ones(3, 3),
+    }
+    fake_dtype_map = dict.fromkeys(fake_tensors, "BF16")
+
+    monkeypatch.setattr(
+        "quark.torch.quantization.file2file_quantization._get_safetensor_files",
+        lambda _path: ["dummy.safetensors"],
+    )
+    monkeypatch.setattr(
+        "quark.torch.quantization.file2file_quantization.safe_open",
+        lambda _path, framework: _FakeSafeOpen(fake_tensors, dtype_name_map=fake_dtype_map),
+    )
+
+    converters = [
+        WeightConverter(
+            "w13_weight", ["gate_proj.weight", "up_proj.weight"], operations=[SplitFusedExperts(split_axis=0)]
+        ),
+        WeightConverter("w2_weight", ["down_proj.weight"], operations=[SplitFusedExperts(split_axis=0)]),
+    ]
+    qconfig = _build_minimal_quant_config(exclude=["model.layers.0.*"])
+
+    # With converters: the fused layer-0 experts resolve to their per-expert modules.
+    resolved = _resolve_excluded_module_names("dummy_path", qconfig, weight_converters=converters)
+    expected_experts = {
+        f"model.layers.0.feed_forward.experts.{e}.{proj}"
+        for e in (0, 1)
+        for proj in ("gate_proj", "up_proj", "down_proj")
+    }
+    assert expected_experts <= resolved
+    assert "model.layers.0.self_attn.q_proj" in resolved
+    # layer 1 is not excluded, and lm_head is not matched by the pattern.
+    assert not any(name.startswith("model.layers.1.") for name in resolved)
+    assert "lm_head" not in resolved
+
+    resolved_no_conv = _resolve_excluded_module_names("dummy_path", qconfig, weight_converters=None)
+    assert resolved_no_conv == {"model.layers.0.self_attn.q_proj"}
+
+
+def test_build_exclude_aware_quant_config_keep_original_expands_fused_experts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """keep_excluded_layers_as_original_model_state=True must also resolve excluded fused-MoE
+    experts to per-expert modules.
+
+    The keep-original branch describes excluded layers in ``layer_quant_config`` / ``exclude``.
+    Deriving module names from a fused expert tensor name alone drops the split experts (its
+    suffix is not ``weight``); the converter-aware resolver expands a fused expert tensor
+    (e.g. ``...experts.gate_up_proj``) into its per-expert modules so they are described.
+    """
+    fake_tensors = {
+        "model.layers.0.mlp.experts.gate_up_proj": torch.ones(2, 4, 3),
+        "model.layers.0.self_attn.q_proj.weight": torch.ones(3, 3),
+    }
+    fake_dtype_map = dict.fromkeys(fake_tensors, "BF16")
+    monkeypatch.setattr(
+        "quark.torch.quantization.file2file_quantization._get_safetensor_files",
+        lambda _path: ["dummy.safetensors"],
+    )
+    monkeypatch.setattr(
+        "quark.torch.quantization.file2file_quantization.safe_open",
+        lambda _path, framework: _FakeSafeOpen(fake_tensors, dtype_name_map=fake_dtype_map),
+    )
+    # Source-name / dtype-detection helpers are orthogonal here; stub them out so every
+    # excluded module is described in layer_quant_config rather than retained as exclude.
+    monkeypatch.setattr(
+        "quark.torch.quantization.file2file_quantization._collect_tensor_names_matching_quark_exclude",
+        lambda *_args, **_kwargs: set(),
+    )
+    monkeypatch.setattr(
+        "quark.torch.quantization.file2file_quantization._get_non_quantized_tensor_names_from_model_safetensors",
+        lambda *_args, **_kwargs: set(),
+    )
+    monkeypatch.setattr(
+        "quark.torch.quantization.file2file_quantization._collect_mxfp4_source_module_names",
+        lambda *_args, **_kwargs: set(),
+    )
+
+    converters = [
+        WeightConverter(
+            "gate_up_proj", ["gate_proj.weight", "up_proj.weight"], operations=[SplitFusedExperts(split_axis=0)]
+        ),
+    ]
+    quant_config = _build_minimal_quant_config(exclude=["*mlp.experts*"])
+    quant_config.layer_quant_config = None  # type: ignore[assignment]
+
+    updated = _build_exclude_aware_quant_config(
+        pretrained_model_path="unused",
+        quant_config=quant_config,
+        hf_model_config={
+            "quantization_config": {"fmt": "e4m3", "activation_scheme": "dynamic", "weight_block_size": [128, 128]}
+        },
+        keep_excluded_layers_as_original_model_state=True,
+        weight_converters=converters,
+    )
+
+    described = set(updated.layer_quant_config or {})
+    expected = {
+        "model.layers.0.mlp.experts.0.gate_proj",
+        "model.layers.0.mlp.experts.0.up_proj",
+        "model.layers.0.mlp.experts.1.gate_proj",
+        "model.layers.0.mlp.experts.1.up_proj",
+    }
+    assert expected <= described
+
+
+def _fused_expert_converters() -> list[WeightConverter]:
+    return [
+        WeightConverter(
+            "gate_up_proj", ["gate_proj.weight", "up_proj.weight"], operations=[SplitFusedExperts(split_axis=0)]
+        ),
+    ]
+
+
+def test_build_exclude_aware_quant_config_keep_original_bf16_fused_experts_stay_excluded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """keep_excluded_layers_as_original_model_state=True: a **bf16** fused-MoE expert must
+    route to ``exclude`` (not a quant config).
+    """
+    fake_tensors = {
+        "model.layers.0.mlp.experts.gate_up_proj": torch.ones(2, 4, 3),
+    }
+    fake_dtype_map = {"model.layers.0.mlp.experts.gate_up_proj": "BF16"}
+    monkeypatch.setattr(
+        "quark.torch.quantization.file2file_quantization._get_safetensor_files",
+        lambda _path: ["dummy.safetensors"],
+    )
+    monkeypatch.setattr(
+        "quark.torch.quantization.file2file_quantization.safe_open",
+        lambda _path, framework: _FakeSafeOpen(fake_tensors, dtype_name_map=fake_dtype_map),
+    )
+
+    quant_config = _build_minimal_quant_config(exclude=["*mlp.experts*"])
+    quant_config.layer_quant_config = None  # type: ignore[assignment]
+    updated = _build_exclude_aware_quant_config(
+        pretrained_model_path="unused",
+        quant_config=quant_config,
+        hf_model_config={
+            "quantization_config": {"fmt": "e4m3", "activation_scheme": "dynamic", "weight_block_size": [128, 128]}
+        },
+        keep_excluded_layers_as_original_model_state=True,
+        weight_converters=_fused_expert_converters(),
+    )
+
+    per_expert = {
+        "model.layers.0.mlp.experts.0.gate_proj",
+        "model.layers.0.mlp.experts.0.up_proj",
+        "model.layers.0.mlp.experts.1.gate_proj",
+        "model.layers.0.mlp.experts.1.up_proj",
+    }
+    assert per_expert <= set(updated.exclude)
+    # bf16 experts must NOT be described as quantized.
+    assert per_expert.isdisjoint(set(updated.layer_quant_config or {}))
+
+
+def _patch_shards(monkeypatch: pytest.MonkeyPatch, shards: dict[str, dict[str, torch.Tensor]]) -> None:
+    """Serve ``shards`` (file name -> tensors) through the fake ``safe_open`` / file listing."""
+    monkeypatch.setattr(
+        "quark.torch.quantization.file2file_quantization._get_safetensor_files",
+        lambda _path: list(shards),
+    )
+    monkeypatch.setattr(
+        "quark.torch.quantization.file2file_quantization.safe_open",
+        lambda path, framework: _FakeSafeOpen(shards[path], dtype_name_map=dict.fromkeys(shards[path], "U8")),
+    )
+
+
+@pytest.mark.parametrize(
+    ("scale_name", "scale_tensor"),
+    [
+        pytest.param("model.layers.0.mlp.experts.gate_up_proj.scale", torch.ones(2, 4, 2), id="sibling_scale"),
+        pytest.param("model.layers.0.mlp.experts.gate_up_proj_scale_inv", torch.ones(2, 1, 1), id="scale_inv"),
+    ],
+)
+def test_assert_no_fused_quantized_experts_rejects_fused_quantized_experts(
+    monkeypatch: pytest.MonkeyPatch, scale_name: str, scale_tensor: torch.Tensor
+) -> None:
+    """A *fused, pre-quantized* expert must be rejected, whichever scale convention it uses.
+
+    A fused expert weight (converter source pattern) cannot be re-exported correctly, since recovery
+    and keep-original preservation need the split ``.weight``/``.scale`` layout: ``{name}.scale``
+    (MXFP4, DeepSeek-style FP8) and ``{name}_scale_inv`` (standard Hugging Face block FP8) are both
+    left unpaired, and the latter is silently dropped.
+    """
+    _patch_shards(
+        monkeypatch,
+        {
+            "model.safetensors": {
+                "model.layers.0.mlp.experts.gate_up_proj": torch.ones(2, 4, 32, dtype=torch.uint8),
+                scale_name: scale_tensor,
+            }
+        },
+    )
+    with pytest.raises(NotImplementedError, match=f"fused and already quantized.*sibling '{scale_name}'"):
+        _assert_no_fused_quantized_experts("unused", _fused_expert_converters())
+
+
+@pytest.mark.parametrize("scale_suffix", [".scale", "_scale_inv"])
+def test_assert_no_fused_quantized_experts_rejects_fused_quantized_experts_across_shards(
+    monkeypatch: pytest.MonkeyPatch, scale_suffix: str
+) -> None:
+    """The guard must also fire when the fused weight and its scale are written to different
+    shards, so the sibling lookup cannot be limited to one shard."""
+    _patch_shards(
+        monkeypatch,
+        {
+            "shard-1.safetensors": {"model.layers.0.mlp.experts.gate_up_proj": torch.ones(2, 4, 32, dtype=torch.uint8)},
+            "shard-2.safetensors": {f"model.layers.0.mlp.experts.gate_up_proj{scale_suffix}": torch.ones(2, 4, 2)},
+        },
+    )
+    with pytest.raises(NotImplementedError, match="fused and already quantized"):
+        _assert_no_fused_quantized_experts("unused", _fused_expert_converters())
+
+
+def test_assert_no_fused_quantized_experts_allows_supported_layouts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sources the keep-original path *can* handle must not be rejected: a fused expert stored
+    unquantized (no scale), and a split pre-quantized expert (``.weight`` + sibling scale)."""
+    _patch_shards(
+        monkeypatch,
+        {
+            "model.safetensors": {
+                "model.layers.0.mlp.experts.gate_up_proj": torch.ones(2, 4, 3),  # fused, bf16: no scale
+                "model.layers.1.mlp.experts.0.gate_proj.weight": torch.ones(4, 32, dtype=torch.uint8),
+                "model.layers.1.mlp.experts.0.gate_proj.scale": torch.ones(4, 2),  # split, quantized
+                "model.layers.1.mlp.experts.0.gate_proj.weight_scale_inv": torch.ones(1, 1),
+            }
+        },
+    )
+    _assert_no_fused_quantized_experts("unused", _fused_expert_converters())  # does not raise
+    _assert_no_fused_quantized_experts("unused", None)  # no converters: nothing can be fused
+
+
+def test_quantize_model_per_safetensor_rejects_fused_quantized_experts_before_writing(tmp_path: Path) -> None:
+    """The unsupported-source check runs at entry, before ``save_path`` is wiped.
+
+    Run on real files so the ordering is exercised: the existing ``save_path`` contents must be
+    untouched and no shard written when the fused-and-quantized source is rejected.
+    """
+    source, save_path = tmp_path / "source", tmp_path / "out"
+    source.mkdir()
+    save_path.mkdir()
+    save_file(
+        {
+            "model.layers.0.mlp.experts.gate_up_proj": torch.ones(2, 4, 32, dtype=torch.uint8),
+            "model.layers.0.mlp.experts.gate_up_proj.scale": torch.ones(2, 4, 2, dtype=torch.uint8),
+        },
+        str(source / "model.safetensors"),
+    )
+    (source / "config.json").write_text(json.dumps({"quantization_config": {"quant_method": "quark"}}))
+    (save_path / "previous_run.txt").write_text("must survive a rejected run")
+
+    with pytest.raises(NotImplementedError, match="fused and already quantized"):
+        quantize_model_per_safetensor(
+            str(source),
+            _build_minimal_quant_config(exclude=["*mlp.experts*"]),
+            str(save_path),
+            keep_excluded_layers_as_original_model_state=True,
+            weight_converters=_fused_expert_converters(),
+            device="cpu",
+        )
+
+    assert [p.name for p in save_path.iterdir()] == ["previous_run.txt"]
+
+
+def test_embed_rule_only_guards_the_global_default() -> None:
+    """``embed`` names are skipped by the global default scheme, but not when resolving ``exclude``.
+
+    Name and shape cannot tell an embedding table from a Linear such as ``mtp.fc_embedding``, so the
+    global default keeps skipping both. An explicit exclude applies to them (``allow_embed=True``).
+    """
+    for name in ("mtp.fc_embedding.weight", "model.embed_tokens.weight"):
+        assert not _is_linear_weight_tensor(name)
+        assert _is_linear_weight_tensor(name, allow_embed=True)
+    # ``*norm`` modules and non-``weight`` params stay out either way.
+    for name in ("model.layers.0.input_layernorm.weight", "mtp.fc_embedding.bias"):
+        assert not _is_linear_weight_tensor(name, allow_embed=True)
+    # A norm whose name ends in ``embedding`` passes the name check once the embed rule is lifted;
+    # its 1-D shape is what keeps it out of exclude resolution.
+    norm, linear = "mtp.pre_fc_norm_embedding.weight", "mtp.fc_embedding.weight"
+    fake = _FakeSafeOpen({norm: torch.ones(8), linear: torch.ones(8, 8)}, dtype_name_map={norm: "BF16", linear: "BF16"})
+    assert not _is_linear_weight_in_file(fake, norm, allow_embed=True)
+    assert _is_linear_weight_in_file(fake, linear, allow_embed=True)
+
+    # Unchanged global default: a non-excluded, unnamed embed-named weight is not quantized.
+    global_fp8 = QConfig(global_quant_config=QLayerConfig(weight=FP8E4M3PerTensorSpec().to_quantization_spec()))
+    assert (
+        _get_layer_quant_config_by_tensor_name("model.layers.0.fc_embedding.weight", global_fp8, torch.ones(4, 4))
+        is None
+    )
+
+
+def test_build_exclude_aware_quant_config_keep_original_lists_excluded_embed_named_weights(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """keep_excluded_layers_as_original_model_state=True: excluded embed-named weights are classified
+    like any other excluded weight -- bf16 to ``exclude``, already-quantized to ``layer_quant_config``."""
+    tensors = {
+        "mtp.fc_embedding.weight": torch.ones(4, 4),  # FP8 in the source (dtype map below)
+        "mtp.fc_embedding.weight_scale_inv": torch.ones(1, 1),
+        "mtp.embed_proj.weight": torch.ones(4, 4),  # bf16 in the source
+    }
+    dtypes = {
+        "mtp.fc_embedding.weight": "F8_E4M3",
+        "mtp.fc_embedding.weight_scale_inv": "F32",
+        "mtp.embed_proj.weight": "BF16",
+    }
+    monkeypatch.setattr(
+        "quark.torch.quantization.file2file_quantization._get_safetensor_files", lambda _path: ["model.safetensors"]
+    )
+    monkeypatch.setattr(
+        "quark.torch.quantization.file2file_quantization.safe_open",
+        lambda _path, framework: _FakeSafeOpen(tensors, dtype_name_map=dtypes),
+    )
+    quant_config = _build_minimal_quant_config(exclude=["mtp.*"])
+
+    # Source-side resolution sees both: the quantized one feeds the keep-original set, the bf16 one
+    # is recorded as floating point.
+    floating: set[str] = set()
+    excluded = _collect_tensor_names_matching_quark_exclude("unused", quant_config, source_floating_names=floating)
+    assert excluded == {"mtp.fc_embedding.weight", "mtp.embed_proj.weight"}
+    assert floating == {"mtp.embed_proj.weight"}
+
+    updated = _build_exclude_aware_quant_config(
+        pretrained_model_path="unused",
+        quant_config=quant_config,
+        hf_model_config={
+            "quantization_config": {"fmt": "e4m3", "activation_scheme": "dynamic", "weight_block_size": [128, 128]}
+        },
+        keep_excluded_layers_as_original_model_state=True,
+    )
+    assert updated.exclude == ["mtp.embed_proj"]
+    assert set(updated.layer_quant_config) == {"mtp.fc_embedding"}
+
+
+def test_recover_fp8_weights_preserves_excluded_embed_named_weight(tmp_path: Path) -> None:
+    """keep_excluded_layers_as_original_model_state=True: an excluded, already-quantized embed-named
+    weight is preserved with its scale instead of being copied raw with the scale dropped."""
+    shard = str(tmp_path / "model.safetensors")
+    weight = torch.randn(128, 128).to(torch.float8_e4m3fn)
+    save_file({"mtp.fc_embedding.weight": weight, "mtp.fc_embedding.weight_scale_inv": torch.full((1, 1), 2.0)}, shard)
+    quant_config = _build_minimal_quant_config(exclude=["mtp.*"])
+    floating: set[str] = set()
+    excluded = _collect_tensor_names_matching_quark_exclude(str(tmp_path), quant_config, source_floating_names=floating)
+
+    recovered = _recover_fp8_weights(
+        safetensor_path=shard,
+        quant_config=quant_config,
+        hf_quant_config_dict={"quant_method": "fp8", "fmt": "e4m3", "weight_block_size": [128, 128]},
+        device="cpu",
+        keep_excluded_layers_as_original_model_state=True,
+        model_dtype=torch.bfloat16,
+        keep_original_model_state_tensor_names_set=excluded - floating,
+    )
+    assert torch.equal(recovered["mtp.fc_embedding.weight"].view(torch.uint8), weight.view(torch.uint8))
+    assert torch.equal(recovered["mtp.fc_embedding.weight_scale"], torch.full((1, 1), 2.0))
+
+
+# End-to-end ``exclude`` export: ``config.json`` lists ``exclude`` as exact module names, and loaders
+# treat every Linear weight missing from it as quantized. An excluded MoE block (e.g. a bf16 MTP draft)
+# exists only under the per-expert names ``SplitFusedExperts`` writes, and ``embed``-named Linears
+# (``mtp.fc_embedding``) are skipped by the global default filter, yet both must be listed.
+_MTP_NUM_EXPERTS, _MTP_INTERMEDIATE, _MTP_HIDDEN = 2, 4, 8
+_MTP_SHARD = "model-00001-of-00001.safetensors"
+
+
+def _write_fused_moe_mtp_model(model_dir: str) -> None:
+    """A target MoE layer plus an MTP draft, both with fused experts as in the HF source."""
+    os.makedirs(model_dir)
+    torch.manual_seed(0)
+    tensors: dict[str, torch.Tensor] = {}
+    for prefix in ("model.layers.0", "mtp.layers.0"):
+        tensors[f"{prefix}.mlp.experts.gate_up_proj"] = torch.randn(
+            _MTP_NUM_EXPERTS, 2 * _MTP_INTERMEDIATE, _MTP_HIDDEN
+        ).bfloat16()
+        tensors[f"{prefix}.mlp.experts.down_proj"] = torch.randn(
+            _MTP_NUM_EXPERTS, _MTP_HIDDEN, _MTP_INTERMEDIATE
+        ).bfloat16()
+        tensors[f"{prefix}.self_attn.q_proj.weight"] = torch.randn(_MTP_HIDDEN, _MTP_HIDDEN).bfloat16()
+    tensors["mtp.fc_embedding.weight"] = torch.randn(_MTP_HIDDEN, _MTP_HIDDEN).bfloat16()
+    tensors["mtp.fc_hidden.weight"] = torch.randn(_MTP_HIDDEN, _MTP_HIDDEN).bfloat16()
+    tensors["mtp.pre_fc_norm_embedding.weight"] = torch.ones(_MTP_HIDDEN).bfloat16()
+    save_file(tensors, os.path.join(model_dir, _MTP_SHARD))
+
+    total = sum(v.numel() * v.element_size() for v in tensors.values())
+    with open(os.path.join(model_dir, "model.safetensors.index.json"), "w") as f:
+        json.dump({"metadata": {"total_size": total}, "weight_map": dict.fromkeys(tensors, _MTP_SHARD)}, f)
+    with open(os.path.join(model_dir, "config.json"), "w") as f:
+        json.dump({"model_type": "test", "torch_dtype": "bfloat16"}, f)
+
+
+def _export_fused_moe_mtp_model(tmp_path: Path) -> tuple[list[str], dict[str, str]]:
+    """Run file2file with ``exclude=["mtp.*"]``; return the exported exclude list and tensor dtypes."""
+    src, out = str(tmp_path / "src"), str(tmp_path / "out")
+    _write_fused_moe_mtp_model(src)
+    spec = FP8E4M3PerTensorSpec(observer_method="min_max", scale_type="float", is_dynamic=False).to_quantization_spec()
+    quantize_model_per_safetensor(
+        src,
+        QConfig(global_quant_config=QLayerConfig(weight=spec), exclude=["mtp.*"]),
+        out,
+        weight_converters=[
+            WeightConverter(
+                "gate_up_proj", ["gate_proj.weight", "up_proj.weight"], operations=[SplitFusedExperts(split_axis=0)]
+            ),
+            WeightConverter("down_proj", ["down_proj.weight"], operations=[SplitFusedExperts(split_axis=0)]),
+        ],
+        device=torch_device,
+    )
+
+    with open(os.path.join(out, "config.json")) as f:
+        exclude = json.load(f)["quantization_config"]["exclude"]
+    dtypes: dict[str, str] = {}
+    for path in glob.glob(os.path.join(out, "*.safetensors")):
+        with safe_open(path, framework="pt") as f:
+            for name in f.keys():  # noqa: SIM118 - SafeOpen requires .keys()
+                dtypes[name] = f.get_slice(name).get_dtype()
+    return exclude, dtypes
+
+
+def test_quantize_model_per_safetensor_excludes_converter_split_experts(tmp_path: Path) -> None:
+    """The per-expert names SplitFusedExperts writes for an excluded MoE block must be excluded."""
+    exclude, dtypes = _export_fused_moe_mtp_model(tmp_path)
+
+    split_experts = {
+        f"mtp.layers.0.mlp.experts.{i}.{proj}"
+        for i in range(_MTP_NUM_EXPERTS)
+        for proj in ("gate_proj", "up_proj", "down_proj")
+    }
+    assert split_experts <= set(exclude), sorted(split_experts - set(exclude))
+    for module in split_experts:
+        assert dtypes[f"{module}.weight"] == "BF16"
+        assert f"{module}.weight_scale" not in dtypes
+    # The fused source names never reach the checkpoint.
+    assert "mtp.layers.0.mlp.experts.gate_up_proj" not in exclude
+    assert "mtp.layers.0.mlp.experts.down_proj" not in exclude
+
+    # Target-model experts are split the same way but quantized, so they stay out of exclude.
+    assert not any(name.startswith("model.") for name in exclude)
+    assert dtypes["model.layers.0.mlp.experts.0.gate_proj.weight"] == "F8_E4M3"
+    assert "model.layers.0.mlp.experts.0.gate_proj.weight_scale" in dtypes
+
+
+def test_quantize_model_per_safetensor_excludes_embed_named_linear(tmp_path: Path) -> None:
+    """An excluded Linear whose name contains ``embed`` must be listed like any other."""
+    exclude, dtypes = _export_fused_moe_mtp_model(tmp_path)
+
+    assert "mtp.fc_embedding" in exclude
+    assert dtypes["mtp.fc_embedding.weight"] == "BF16"
+    assert "mtp.fc_hidden" in exclude
+    assert "mtp.layers.0.self_attn.q_proj" in exclude
+
+
+def test_quantize_model_per_safetensor_exclude_covers_every_unquantized_excluded_weight(tmp_path: Path) -> None:
+    """Every exported >=2-D bf16 weight under an exclude pattern is listed; 1-D norms are not."""
+    exclude, dtypes = _export_fused_moe_mtp_model(tmp_path)
+
+    unquantized_mtp_modules = {
+        name.removesuffix(".weight")
+        for name, dtype in dtypes.items()
+        if name.startswith("mtp.") and name.endswith(".weight") and dtype == "BF16" and "norm" not in name
+    }
+    assert unquantized_mtp_modules == {name for name in exclude if name.startswith("mtp.")}
+    assert "mtp.pre_fc_norm_embedding" not in exclude
 
 
 def test_recover_compressed_tensors_weights_respects_keep_original_tensor_names(
@@ -528,6 +1030,80 @@ def test_collect_tensor_names_matching_quark_exclude_ignores_failed_shards(monke
     assert excluded_tensors == {"model.layers.0.q_proj.weight"}
 
 
+def _patch_ok_and_bad_shards(monkeypatch: pytest.MonkeyPatch, ok_tensors: dict[str, torch.Tensor]) -> None:
+    """Expose one readable shard (``ok_tensors``) and one shard that fails to open."""
+
+    def fake_safe_open(file_path: str, framework: str):  # type: ignore[no-untyped-def]
+        if file_path == "bad.safetensors":
+            raise RuntimeError("broken shard")
+        return _FakeSafeOpen(
+            ok_tensors, dtype_name_map={name: "U8" if name.endswith(".scale") else "BF16" for name in ok_tensors}
+        )
+
+    monkeypatch.setattr(
+        "quark.torch.quantization.file2file_quantization._get_safetensor_files",
+        lambda _path: ["ok.safetensors", "bad.safetensors"],
+    )
+    monkeypatch.setattr("quark.torch.quantization.file2file_quantization.safe_open", fake_safe_open)
+
+
+def test_converted_weight_names_returns_none_when_shape_unavailable() -> None:
+    """A converter-matched tensor whose shape cannot be peeked is left unexpanded."""
+
+    class _NoShapeSafeOpen:
+        def get_slice(self, tensor_name: str) -> None:
+            raise RuntimeError("shape unavailable")
+
+    assert (
+        _converted_weight_names(
+            _NoShapeSafeOpen(), "model.layers.0.mlp.experts.gate_up_proj", _fused_expert_converters()
+        )
+        is None
+    )
+
+
+def test_fused_expert_name_resolution_ignores_failed_shards(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Converter-aware resolution skips an unreadable shard and still resolves the readable one,
+    including plain (non-converted) Linears alongside the expanded fused experts."""
+    _patch_ok_and_bad_shards(
+        monkeypatch,
+        {
+            "model.layers.0.mlp.experts.gate_up_proj": torch.ones(2, 4, 3),  # fused expert, bf16
+            "model.layers.0.self_attn.q_proj.weight": torch.ones(3, 3),  # plain Linear, bf16
+        },
+    )
+    per_expert = {
+        "model.layers.0.mlp.experts.0.gate_proj",
+        "model.layers.0.mlp.experts.0.up_proj",
+        "model.layers.0.mlp.experts.1.gate_proj",
+        "model.layers.0.mlp.experts.1.up_proj",
+    }
+
+    resolved = _resolve_excluded_module_names(
+        "unused", _build_minimal_quant_config(exclude=["*mlp.experts*"]), _fused_expert_converters()
+    )
+    assert resolved == per_expert
+
+    # q_proj is floating point but no converter transforms it: it comes from the plain conversion,
+    # while the fused expert is expanded to its per-expert modules.
+    assert _non_quantized_module_names("unused", _fused_expert_converters()) == per_expert | {
+        "model.layers.0.self_attn.q_proj"
+    }
+
+
+def test_assert_no_fused_quantized_experts_ignores_failed_shards(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unreadable shard does not mask a fused, pre-quantized expert in a readable shard."""
+    _patch_ok_and_bad_shards(
+        monkeypatch,
+        {
+            "model.layers.0.mlp.experts.gate_up_proj": torch.ones(2, 4, 32, dtype=torch.uint8),
+            "model.layers.0.mlp.experts.gate_up_proj.scale": torch.ones(2, 4, 2, dtype=torch.uint8),
+        },
+    )
+    with pytest.raises(NotImplementedError, match="fused and already quantized"):
+        _assert_no_fused_quantized_experts("unused", _fused_expert_converters())
+
+
 def test_recover_fp8_weights_validates_quant_method() -> None:
     with pytest.raises(ValueError, match="Expected FP8 quantization config"):
         _recover_fp8_weights(
@@ -589,7 +1165,7 @@ def test_recover_fp8_weights_dequantizes_same_file_scale_inv(monkeypatch: pytest
         block_size: int = 128,
         **_kwargs: Any,
     ) -> torch.Tensor:
-        assert block_size == 128
+        assert block_size == (128, 128)
         recorded_calls.append((weight, scale_inv))
         return expected_weight
 
@@ -639,7 +1215,7 @@ def test_recover_fp8_weights_uses_cross_file_scale_inv_cache(monkeypatch: pytest
         block_size: int = 128,
         **_kwargs: Any,
     ) -> torch.Tensor:
-        assert block_size == 128
+        assert block_size == (128, 128)
         recorded_calls.append((weight, scale_inv))
         return expected_weight
 
@@ -690,7 +1266,7 @@ def test_recover_fp8_weights_dequantizes_dsv4_sibling_scale(monkeypatch: pytest.
         block_size: int = 128,
         **_kwargs: Any,
     ) -> torch.Tensor:
-        assert block_size == 128
+        assert block_size == (128, 128)
         recorded_calls.append((weight, scale_inv))
         return expected_weight
 
@@ -718,6 +1294,248 @@ def test_recover_fp8_weights_dequantizes_dsv4_sibling_scale(monkeypatch: pytest.
     # Sibling scale tensor must NOT appear in recovered output (it is consumed, not stored)
     assert sibling_scale_name not in recovered_tensors
     assert emptied_devices == ["cpu"]
+
+
+@pytest.mark.parametrize("weight_dtype", [torch.float8_e4m3fn, torch.int8])
+@pytest.mark.parametrize("keep_original", [False, True])
+def test_recover_fp8_weights_preserves_non_linear_dsv4_sibling_scale(
+    monkeypatch: pytest.MonkeyPatch,
+    weight_dtype: torch.dtype,
+    keep_original: bool,
+) -> None:
+    """Non-Linear FP8 tensors such as DSV4 engram embeddings need their sibling scale copied through."""
+    weight_name = "layers.1.engram.embed.weight"
+    sibling_scale_name = "layers.1.engram.embed.scale"
+    tensor_map = {
+        weight_name: torch.ones((4, 16), dtype=weight_dtype),
+        sibling_scale_name: torch.full((4, 1), 0x7F, dtype=torch.uint8),
+    }
+    dtype_name_map = {
+        weight_name: "F8_E4M3" if weight_dtype == torch.float8_e4m3fn else "I8",
+        sibling_scale_name: "F8_E8M0",
+    }
+
+    loaded_names: list[str] = []
+
+    class CountingSafeOpen(_FakeSafeOpen):
+        def get_tensor(self, tensor_name: str) -> torch.Tensor:
+            """Record tensor reads to catch duplicate sibling scale loading."""
+            loaded_names.append(tensor_name)
+            return super().get_tensor(tensor_name)
+
+    def fake_safe_open(_path: str, framework: str, device: str) -> _FakeSafeOpen:
+        """Stub safe_open to return a fake SafeTensor interface for testing.
+        Args:
+            _path: Path to the safetensor file (unused in stub).
+            framework: Expected framework identifier (must be "pt").
+            device: Device string for tensor loading.
+        Returns:
+            _FakeSafeOpen: A fake SafeTensor interface populated with test tensors.
+        """
+        assert framework == "pt"
+        assert isinstance(device, str)
+        return CountingSafeOpen(tensor_map=tensor_map, dtype_name_map=dtype_name_map)
+
+    monkeypatch.setattr("quark.torch.quantization.file2file_quantization.safe_open", fake_safe_open)
+
+    recovered_tensors = _recover_fp8_weights(
+        safetensor_path="dummy.safetensors",
+        quant_config=_build_minimal_quant_config(),
+        hf_quant_config_dict={"quant_method": "fp8", "weight_block_size": [32, 32]},
+        device="cpu",
+        keep_excluded_layers_as_original_model_state=keep_original,
+        model_dtype=torch.bfloat16,
+        keep_original_model_state_tensor_names_set={weight_name} if keep_original else None,
+    )
+
+    assert weight_name in recovered_tensors
+    expected_dtype = torch.uint8 if keep_original and weight_dtype == torch.int8 else weight_dtype
+    assert recovered_tensors[weight_name].dtype == expected_dtype
+    assert loaded_names.count(sibling_scale_name) == 1
+    assert torch.equal(recovered_tensors[weight_name].view(torch.uint8), tensor_map[weight_name].view(torch.uint8))
+    assert f"{weight_name}_scale" in recovered_tensors
+    assert torch.equal(recovered_tensors[f"{weight_name}_scale"], tensor_map[sibling_scale_name])
+    assert sibling_scale_name not in recovered_tensors
+
+
+@pytest.mark.parametrize(
+    "configured, expected",
+    [
+        (None, (128, 128)),
+        (32, (32, 32)),
+        ([32, 32], (32, 32)),
+        ([1, 32], (1, 32)),
+        ((32, 64), (32, 64)),
+        ([3, 7], (3, 7)),
+    ],
+)
+def test_resolve_fp8_weight_block_size_from_hf_quant_config(configured: Any, expected: tuple[int, int]) -> None:
+    """Accept scalar, square and rectangular source layouts, with a legacy default."""
+    assert _resolve_fp8_weight_block_size({"weight_block_size": configured}) == expected
+
+
+@pytest.mark.parametrize(
+    "configured", [0, -1, True, 1.5, "32", [], [32], [1, 2, 3], [0, 32], [32, -1], [1.5, 32], [True, 32]]
+)
+def test_resolve_fp8_weight_block_size_rejects_invalid_dimensions(configured: Any) -> None:
+    """Reject invalid scale dimensions before launching the dequantization kernel."""
+    with pytest.raises(ValueError, match="positive int"):
+        _resolve_fp8_weight_block_size({"weight_block_size": configured})
+
+
+@pytest.mark.parametrize("scale_layout", ["sibling", "scale_inv", "cached_scale_inv"])
+@pytest.mark.parametrize("block_size", [(32, 32), (1, 32)])
+@pytest.mark.parametrize("chunk_rows", [None, 33])
+def test_recover_fp8_weights_uses_configured_block_size(
+    monkeypatch: pytest.MonkeyPatch,
+    scale_layout: str,
+    block_size: tuple[int, int],
+    chunk_rows: int | None,
+) -> None:
+    """All FP8 scale lookup paths must pass source block dimensions and TP chunk hints."""
+    weight_name = "layers.0.attn.wq_a.weight"
+    scale_name = "layers.0.attn.wq_a.scale" if scale_layout == "sibling" else f"{weight_name}_scale_inv"
+    expected_weight = torch.full((2, 2), 7.0, dtype=torch.float32)
+    scale = torch.ones((1, 1))
+    tensor_map = {weight_name: torch.ones((2, 2), dtype=torch.float8_e4m3fn)}
+    if scale_layout != "cached_scale_inv":
+        tensor_map[scale_name] = scale
+    calls: list[tuple[tuple[int, int], int | None]] = []
+
+    def fake_safe_open(_path: str, framework: str, device: str) -> _FakeSafeOpen:
+        """Expose the weight and optionally its in-shard scale."""
+        return _FakeSafeOpen(tensor_map=tensor_map)
+
+    def fake_weight_dequant_fp8(
+        _weight: torch.Tensor,
+        actual_scale: torch.Tensor,
+        *,
+        block_size: tuple[int, int],
+        chunk_rows: int | None = None,
+    ) -> torch.Tensor:
+        """Capture the source layout and verify the selected scale tensor."""
+        assert torch.equal(actual_scale, scale)
+        calls.append((block_size, chunk_rows))
+        return expected_weight
+
+    monkeypatch.setattr("quark.torch.quantization.file2file_quantization.safe_open", fake_safe_open)
+    monkeypatch.setattr("quark.torch.quantization.file2file_quantization._weight_dequant_fp8", fake_weight_dequant_fp8)
+    monkeypatch.setattr("quark.torch.quantization.file2file_quantization._empty_cache_if_cuda", lambda _device: None)
+    recovered = _recover_fp8_weights(
+        safetensor_path="dummy.safetensors",
+        quant_config=_build_minimal_quant_config(),
+        hf_quant_config_dict={"quant_method": "fp8", "weight_block_size": list(block_size)},
+        device="cpu",
+        keep_excluded_layers_as_original_model_state=False,
+        model_dtype=torch.float16,
+        scale_inv_cache={scale_name: scale} if scale_layout == "cached_scale_inv" else None,
+        presharded_weights={weight_name: chunk_rows} if chunk_rows is not None else None,
+    )
+    assert calls == [(block_size, chunk_rows)]
+    assert torch.equal(recovered[weight_name], expected_weight)
+    assert scale_name not in recovered
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="FP8 Triton dequantization requires a GPU")
+@pytest.mark.parametrize("block_size", [128, (32, 32), (1, 32), (32, 64), (3, 7)])
+@pytest.mark.parametrize("chunk_rows", [None, 35])
+@pytest.mark.parametrize("e8m0", [False, True])
+@pytest.mark.parametrize("interpret", [False, True])
+def test_weight_dequant_fp8_source_layout_matches_reference(
+    block_size: int | tuple[int, int],
+    chunk_rows: int | None,
+    e8m0: bool,
+    interpret: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check compiled and interpreted kernels; the interpreter also measures kernel statement coverage."""
+    import quark.torch.quantization.file2file_quantization as file2file_quantization
+
+    if interpret:
+        from triton.runtime.interpreter import InterpretedFunction
+
+        monkeypatch.setattr(
+            file2file_quantization,
+            "_weight_dequant_kernel",
+            InterpretedFunction(file2file_quantization._weight_dequant_kernel.fn),
+        )
+
+    if e8m0 and not hasattr(torch, "float8_e8m0fnu"):
+        pytest.skip("E8M0 requires a newer PyTorch")
+    block_m, block_n = (block_size, block_size) if isinstance(block_size, int) else block_size
+    rows, cols = 70, 77
+    part_rows = chunk_rows or rows
+    scale_rows = (part_rows + block_m - 1) // block_m
+    scale_cols = (cols + block_n - 1) // block_n
+    x = ((torch.arange(rows * cols, device="cuda").reshape(rows, cols) % 15) - 7).to(torch.float8_e4m3fn)
+    scales = (2.0 ** (torch.arange(rows // part_rows * scale_rows * scale_cols, device="cuda") % 5 - 2)).reshape(
+        -1, scale_cols
+    )
+    if e8m0:
+        scales = scales.to(torch.float8_e8m0fnu)
+    expected_parts = []
+    for index in range(rows // part_rows):
+        scale = scales[index * scale_rows : (index + 1) * scale_rows].float()
+        expanded = scale.repeat_interleave(block_m, 0).repeat_interleave(block_n, 1)[:part_rows, :cols]
+        expected_parts.append(x[index * part_rows : (index + 1) * part_rows].float() * expanded)
+    actual = file2file_quantization._weight_dequant_fp8(x, scales, block_size=block_size, chunk_rows=chunk_rows)
+    torch.testing.assert_close(actual, torch.cat(expected_parts), rtol=0, atol=0)
+    assert actual.dtype == torch.float32
+
+
+def _dequant_fp8_on_device_worker(
+    device_name: str, chunk_rows: int | None, result_queue: "multiprocessing.Queue[tuple[bool, str]]"
+) -> None:
+    """Run in a spawned child process; must be module-level so "spawn" can pickle it.
+
+    Mirrors what a quantize_model_per_safetensor multi-device worker does: a fresh
+    interpreter calls ``_weight_dequant_fp8`` on a tensor living on a non-default
+    CUDA device, without ever calling ``torch.cuda.set_device`` first. The result is
+    compared with the exact dequantized values, not only with the expected device.
+
+    :param str device_name: The non-default CUDA device of the inputs, e.g. ``"cuda:1"``.
+    :param int | None chunk_rows: ``None`` for the whole-tensor launch, or the row count of the presharded path.
+    :param multiprocessing.Queue result_queue: Receives ``(succeeded, device or error message)``.
+    """
+    try:
+        block = 16
+        weight_tensor = ((torch.arange(32 * 32, device=device_name).reshape(32, 32) % 15) - 7).to(torch.float8_e4m3fn)
+        # One scale per 16x16 block; with 32 rows and chunk_rows=16 the presharded layout is the same 2x2 grid.
+        scale_tensor = (2.0 ** (torch.arange(4, device=device_name) % 3 - 1)).reshape(2, 2)
+        expected_tensor = weight_tensor.float() * scale_tensor.repeat_interleave(block, 0).repeat_interleave(block, 1)
+        dequantized_tensor = _weight_dequant_fp8(weight_tensor, scale_tensor, block_size=block, chunk_rows=chunk_rows)
+        torch.testing.assert_close(dequantized_tensor, expected_tensor, rtol=0, atol=0)
+        result_queue.put((str(dequantized_tensor.device) == device_name, str(dequantized_tensor.device)))
+    except Exception as exc:  # noqa: BLE001 - failure path is exactly what this test checks for
+        result_queue.put((False, repr(exc)))
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="QUARK-1287 regression requires >=2 GPUs")
+@pytest.mark.parametrize("chunk_rows", [None, 16])
+def test_weight_dequant_fp8_works_in_spawned_worker_on_non_default_device(chunk_rows: int | None) -> None:
+    """Regression test for QUARK-1287.
+
+    A freshly spawned worker process (as used by quantize_model_per_safetensor's
+    multi-device dispatch) always starts with CUDA device 0 as "current". Triton
+    launches the dequant kernel against the current device rather than the input
+    tensor's device, so a worker assigned a non-zero device used to crash with
+    "Pointer argument (at 0) cannot be accessed from Triton (cpu tensor?)" even
+    though its tensors were genuinely on that CUDA device.
+
+    :param int | None chunk_rows: ``None`` for the whole-tensor launch, or the row count of the presharded path.
+    """
+    spawn_context = multiprocessing.get_context("spawn")
+    result_queue: multiprocessing.Queue[tuple[bool, str]] = spawn_context.Queue()
+    worker_process = spawn_context.Process(
+        target=_dequant_fp8_on_device_worker, args=("cuda:1", chunk_rows, result_queue)
+    )
+    worker_process.start()
+    try:
+        succeeded, result_device_or_error = result_queue.get(timeout=120)
+    finally:
+        worker_process.join(timeout=30)
+    assert succeeded, f"FP8 dequant failed in spawned worker on cuda:1: {result_device_or_error}"
+    assert result_device_or_error == "cuda:1"
 
 
 def test_recover_fp8_weights_keeps_excluded_dsv4_layers_with_sibling_scale(
@@ -1342,6 +2160,7 @@ def test_quantize_model_per_safetensor_builds_keep_original_tensor_name_set(
         input_quant_config: QConfig,
         _hf_model_config: dict,
         _keep_excluded_layers_as_original_model_state: bool,
+        **_kwargs: Any,
     ) -> QConfig:
         return input_quant_config
 
@@ -1408,7 +2227,11 @@ def test_quantize_model_per_safetensor_accepts_legacy_positional_device(
     )
     monkeypatch.setattr(
         "quark.torch.quantization.file2file_quantization._build_exclude_aware_quant_config",
-        lambda _pretrained_model_path, input_quant_config, _hf_model_config, _keep_original: input_quant_config,
+        lambda _pretrained_model_path,
+        input_quant_config,
+        _hf_model_config,
+        _keep_original,
+        **_kwargs: input_quant_config,
     )
     monkeypatch.setattr(
         "quark.torch.quantization.file2file_quantization._export_config",
@@ -1504,7 +2327,11 @@ def test_quantize_model_per_safetensor_loads_and_cleans_fp8_scale_inv_cache(
     )
     monkeypatch.setattr(
         "quark.torch.quantization.file2file_quantization._build_exclude_aware_quant_config",
-        lambda _pretrained_model_path, input_quant_config, _hf_model_config, _keep_original: input_quant_config,
+        lambda _pretrained_model_path,
+        input_quant_config,
+        _hf_model_config,
+        _keep_original,
+        **_kwargs: input_quant_config,
     )
     monkeypatch.setattr(
         "quark.torch.quantization.file2file_quantization._export_config",
@@ -1621,9 +2448,11 @@ def test_build_exclude_aware_quant_config_returns_sorted_excludes_when_not_keepi
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     quant_config = _build_minimal_quant_config(exclude=["*.q_proj"])
+    # keep_excluded_layers_as_original_model_state=False resolves exclusion against
+    # post-weight-conversion module names
     monkeypatch.setattr(
-        "quark.torch.quantization.file2file_quantization._collect_tensor_names_matching_quark_exclude",
-        lambda *_args, **_kwargs: {"model.layers.3.q_proj.weight", "model.layers.1.q_proj.weight"},
+        "quark.torch.quantization.file2file_quantization._resolve_excluded_module_names",
+        lambda *_args, **_kwargs: {"model.layers.3.q_proj", "model.layers.1.q_proj"},
     )
 
     updated_config = _build_exclude_aware_quant_config(
@@ -1633,6 +2462,82 @@ def test_build_exclude_aware_quant_config_returns_sorted_excludes_when_not_keepi
         keep_excluded_layers_as_original_model_state=False,
     )
     assert updated_config.exclude == ["model.layers.1.q_proj", "model.layers.3.q_proj"]
+
+
+def test_build_exclude_aware_quant_config_keep_false_fused_experts_land_in_exclude(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end keep_excluded_layers_as_original_model_state=False: excluded fused-MoE experts
+    appear in ``quant_config.exclude``.
+    """
+    fake_tensors = {
+        "model.layers.0.mlp.experts.gate_up_proj": torch.ones(2, 4, 3),  # fused expert, excluded
+        "model.layers.0.self_attn.q_proj.weight": torch.ones(3, 3),  # not excluded
+    }
+    fake_dtype_map = dict.fromkeys(fake_tensors, "BF16")
+    monkeypatch.setattr(
+        "quark.torch.quantization.file2file_quantization._get_safetensor_files",
+        lambda _path: ["dummy.safetensors"],
+    )
+    monkeypatch.setattr(
+        "quark.torch.quantization.file2file_quantization.safe_open",
+        lambda _path, framework: _FakeSafeOpen(fake_tensors, dtype_name_map=fake_dtype_map),
+    )
+
+    quant_config = _build_minimal_quant_config(exclude=["*mlp.experts*"])
+    updated = _build_exclude_aware_quant_config(
+        pretrained_model_path="unused",
+        quant_config=quant_config,
+        hf_model_config={"quantization_config": {}},
+        keep_excluded_layers_as_original_model_state=False,
+        weight_converters=_fused_expert_converters(),
+    )
+
+    assert set(updated.exclude) == {
+        "model.layers.0.mlp.experts.0.gate_proj",
+        "model.layers.0.mlp.experts.0.up_proj",
+        "model.layers.0.mlp.experts.1.gate_proj",
+        "model.layers.0.mlp.experts.1.up_proj",
+    }
+
+
+def test_build_exclude_aware_quant_config_keep_false_resolves_pack_quantized_weight_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pack-quantized source stores ``<module>.weight_packed`` (+ ``weight_scale`` / ``weight_shape``).
+
+    The exported exclude list must name the *module* (``<module>``), not the packed tensor: the
+    ``_packed`` suffix has to be stripped before matching, otherwise a pattern like ``*down_proj``
+    never matches and the module silently drops out of ``config.json`` even though its weight is
+    written unquantized.
+    """
+    _patch_shards(
+        monkeypatch,
+        {
+            "model.safetensors": {
+                "model.layers.0.mlp.down_proj.weight_packed": torch.zeros(8, 4, dtype=torch.int32),
+                "model.layers.0.mlp.down_proj.weight_scale": torch.ones(8, 1),
+                "model.layers.0.mlp.down_proj.weight_shape": torch.tensor([8, 32]),
+                "model.layers.0.self_attn.q_proj.weight": torch.ones(8, 8),  # plain Linear, not excluded
+            }
+        },
+    )
+    quant_config = _build_minimal_quant_config(exclude=["*down_proj"])
+
+    updated = _build_exclude_aware_quant_config(
+        pretrained_model_path="unused",
+        quant_config=quant_config,
+        hf_model_config={"quantization_config": {"quant_method": "compressed-tensors"}},
+        keep_excluded_layers_as_original_model_state=False,
+    )
+    assert updated.exclude == ["model.layers.0.mlp.down_proj"]
+
+    # Without converters, the resolver must agree with the plain tensor-name collector it replaced.
+    assert _resolve_excluded_module_names("unused", quant_config, None) == (
+        _convert_linear_weight_tensor_names_to_module_names(
+            _collect_tensor_names_matching_quark_exclude("unused", quant_config)
+        )
+    )
 
 
 @pytest.mark.parametrize(
@@ -2028,6 +2933,7 @@ def test_build_exclude_aware_quant_config_maps_source_scale_fmt_to_scale_type(
     assert per_layer.weight is not None and not isinstance(per_layer.weight, list)
     # Weight ``scale_type`` follows the source ``scale_fmt`` (on-disk storage hint).
     assert per_layer.weight.scale_type is ScaleType[expected_scale_type]
+    assert per_layer.weight.scale_format == ("e8m0" if source_scale_fmt in ("ue8m0", "e8m0") else None)
     # Input ``scale_type`` stays None regardless of source ``scale_fmt``: dynamic
     # activation scales are runtime-computed, so the observer picks the default.
     assert per_layer.input_tensors is not None and not isinstance(per_layer.input_tensors, list)
@@ -2504,6 +3410,7 @@ def test_weight_dequant_fp8_e8m0_upcast_preserves_scale_values_bitexactly(
     fake_tl = types.ModuleType("triton.language")
     fake_triton.__path__ = []
     fake_triton.cdiv = lambda a, b: (a + b - 1) // b
+    fake_triton.next_power_of_2 = lambda value: 1 << (value - 1).bit_length()
     fake_triton.jit = lambda fn: fn
     fake_triton.language = fake_tl
     fake_tl.constexpr = object()
@@ -2517,7 +3424,10 @@ def test_weight_dequant_fp8_e8m0_upcast_preserves_scale_values_bitexactly(
                 _m: int,
                 _n: int,
                 *,
-                BLOCK_SIZE: int,
+                BLOCK_M: int,
+                BLOCK_N: int,
+                TILE_M: int,
+                TILE_N: int,
             ) -> None:
                 captured["s"] = s
 
@@ -2533,7 +3443,7 @@ def test_weight_dequant_fp8_e8m0_upcast_preserves_scale_values_bitexactly(
 
     # 1×4 weight, 1×4 scale (one-block-per-element to keep things simple);
     weight = torch.zeros((1, 4), dtype=torch.float8_e4m3fn)
-    f2f._weight_dequant_fp8(weight, scale_e8m0)
+    f2f._weight_dequant_fp8(weight, scale_e8m0, block_size=1)
 
     # The kernel was launched with the upcasted scale, not the original e8m0.
     assert "s" in captured, "triton kernel launcher was not invoked"
@@ -2891,7 +3801,11 @@ def test_quantize_model_per_safetensor_distributes_shards_across_devices(
     )
     monkeypatch.setattr(
         "quark.torch.quantization.file2file_quantization._build_exclude_aware_quant_config",
-        lambda _pretrained_model_path, input_quant_config, _hf_model_config, _keep_original: input_quant_config,
+        lambda _pretrained_model_path,
+        input_quant_config,
+        _hf_model_config,
+        _keep_original,
+        **_kwargs: input_quant_config,
     )
     monkeypatch.setattr(
         "quark.torch.quantization.file2file_quantization._export_config",
@@ -3001,7 +3915,7 @@ def test_quantize_model_per_safetensor_warns_when_devices_exceed_shards(
     )
     monkeypatch.setattr(
         "quark.torch.quantization.file2file_quantization._build_exclude_aware_quant_config",
-        lambda _p, q, _h, _k: q,
+        lambda _p, q, _h, _k, **_kwargs: q,
     )
     monkeypatch.setattr(
         "quark.torch.quantization.file2file_quantization._export_config",
@@ -3069,7 +3983,7 @@ def test_quantize_model_per_safetensor_cleans_up_partial_files_on_worker_failure
     )
     monkeypatch.setattr(
         "quark.torch.quantization.file2file_quantization._build_exclude_aware_quant_config",
-        lambda _p, q, _h, _k: q,
+        lambda _p, q, _h, _k, **_kwargs: q,
     )
 
     call_count = 0
@@ -3170,7 +4084,7 @@ def test_quantize_model_per_safetensor_uses_spawn_context(monkeypatch: pytest.Mo
     )
     monkeypatch.setattr(
         "quark.torch.quantization.file2file_quantization._build_exclude_aware_quant_config",
-        lambda _p, q, _h, _k: q,
+        lambda _p, q, _h, _k, **_kwargs: q,
     )
     monkeypatch.setattr(
         "quark.torch.quantization.file2file_quantization._export_config",
@@ -3233,7 +4147,7 @@ def test_quantize_model_per_safetensor_worker_hf_config_is_picklable(
     )
     monkeypatch.setattr(
         "quark.torch.quantization.file2file_quantization._build_exclude_aware_quant_config",
-        lambda _p, q, _h, _k: q,
+        lambda _p, q, _h, _k, **_kwargs: q,
     )
     monkeypatch.setattr(
         "quark.torch.quantization.file2file_quantization._export_config",
@@ -3360,7 +4274,7 @@ def test_quantize_model_per_safetensor_single_element_devices_uses_serial_path(
     )
     monkeypatch.setattr(
         "quark.torch.quantization.file2file_quantization._build_exclude_aware_quant_config",
-        lambda _p, q, _h, _k: q,
+        lambda _p, q, _h, _k, **_kwargs: q,
     )
     monkeypatch.setattr(
         "quark.torch.quantization.file2file_quantization._export_config",
@@ -3447,7 +4361,7 @@ def test_direct_quantize_checkpoint_multi_device_runs_end_to_end(
     )
     monkeypatch.setattr(
         "quark.torch.quantization.file2file_quantization._build_exclude_aware_quant_config",
-        lambda _p, q, _h, _k: q,
+        lambda _p, q, _h, _k, **_kwargs: q,
     )
     monkeypatch.setattr(
         "quark.torch.quantization.file2file_quantization._export_config",
@@ -3564,7 +4478,7 @@ def test_quantize_model_per_safetensor_falls_back_to_single_device_on_cross_shar
     )
     monkeypatch.setattr(
         "quark.torch.quantization.file2file_quantization._build_exclude_aware_quant_config",
-        lambda _p, q, _h, _k: q,
+        lambda _p, q, _h, _k, **_kwargs: q,
     )
     monkeypatch.setattr(
         "quark.torch.quantization.file2file_quantization._export_config",
@@ -3626,7 +4540,7 @@ def test_quantize_model_per_safetensor_multi_device_cleanup_survives_rmtree_erro
     )
     monkeypatch.setattr(
         "quark.torch.quantization.file2file_quantization._build_exclude_aware_quant_config",
-        lambda _p, q, _h, _k: q,
+        lambda _p, q, _h, _k, **_kwargs: q,
     )
 
     def _failing_worker(_worker_args: object) -> dict[str, str]:

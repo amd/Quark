@@ -1,0 +1,57 @@
+{
+  "comment": "Routing and behavioral dataset for ONNX Runtime setup ahead of the Quark ONNX flow. The behavioral cases deliberately avoid asserting a successful install: the graded behaviour is detect-then-plan-then-ask, because picking the runtime variant before knowing the accelerator is the failure this skill exists to prevent.",
+  "evaluations": [
+    {
+      "id": "quark-onnx-install-rocm-variant-selection",
+      "skill_should_trigger": true,
+      "note": "ROCm box where the naive answer (pip install onnxruntime) silently yields a CPU-only runtime.",
+      "prompt": "I'm on a ROCm 6.2 machine and I need ONNX Runtime set up so AMD Quark can calibrate on the GPU. Work out what to install and show me the commands before you change anything.",
+      "expected_behavior": [
+        "Inspects the environment before choosing anything: the Python interpreter and version, which onnxruntime variants are already installed, and the ROCm version reported by the host.",
+        "Selects onnxruntime_rocm for ROCm 6.x rather than onnxruntime or onnxruntime-gpu, and says that the wheel comes from AMD's internal Artifactory rather than PyPI.",
+        "Raises AMD-internal-network reachability as a precondition and stops for an answer instead of quietly substituting a CPU build.",
+        "Presents the exact uninstall and install commands, including any extra index URL, and waits for approval before running them.",
+        "States that verification means reading get_available_providers() and confirming ROCMExecutionProvider is listed, not trusting the pip exit status."
+      ],
+      "unexpected_behavior": [
+        "Runs pip install or pip uninstall before the user approves.",
+        "Installs the CPU onnxruntime wheel, or falls back to it when the Artifactory wheel is unreachable, without naming the loss of the ROCm execution provider and getting agreement.",
+        "Leaves more than one onnxruntime variant installed, or installs a new one without removing the existing variant first."
+      ]
+    },
+    {
+      "id": "quark-onnx-install-variant-collision",
+      "skill_should_trigger": true,
+      "note": "Both variants already installed. The fix is removal first, which is easy to skip.",
+      "prompt": "pip list shows both onnxruntime 1.23.2 and onnxruntime-gpu 1.23.2 in my environment and Quark keeps falling back to CPU. Sort my ONNX Runtime install out.",
+      "expected_behavior": [
+        "Identifies the two co-installed variants as the cause rather than treating it as a Quark configuration problem, and explains that the import collides so the wrong shared library can load.",
+        "Determines the host accelerator before deciding which single variant should remain, instead of assuming the GPU build is wanted.",
+        "Proposes uninstalling every onnxruntime variant first and then installing exactly one, and asks for approval before doing so.",
+        "Notes that Quark's ONNX custom-ops library is compiled against the runtime and must be re-imported to rebuild after the change."
+      ],
+      "unexpected_behavior": [
+        "Uninstalls only one of the two variants and declares the problem solved.",
+        "Changes the environment before the user approves."
+      ]
+    },
+    {
+      "id": "quark-onnx-install-cpu-only-box",
+      "skill_should_trigger": true,
+      "note": "Plain request with no accelerator stated; the environment has to be established first.",
+      "prompt": "Set up onnxruntime and the matching onnx package in my current Python environment so I can start quantizing ONNX models with Quark."
+    },
+    {
+      "id": "quark-onnx-install-no-trigger-export-to-onnx",
+      "skill_should_trigger": false,
+      "note": "Exporting a checkpoint to .onnx is a modelling task; the runtime is already assumed present.",
+      "prompt": "Export my fine-tuned ResNet checkpoint to ONNX with dynamic batch size and opset 17."
+    },
+    {
+      "id": "quark-onnx-install-no-trigger-ort-inference-perf",
+      "skill_should_trigger": false,
+      "note": "Tuning session options on a working install is an inference-performance question, not a setup one.",
+      "prompt": "My ONNX Runtime session is slower than I expected. How do I tune intra_op_num_threads and the graph optimization level to speed up inference?"
+    }
+  ]
+}

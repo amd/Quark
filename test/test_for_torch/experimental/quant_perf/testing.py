@@ -6,9 +6,59 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
+from argparse import Namespace
 from collections.abc import Mapping
 from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+
+def make_spec(tmp_path: Path, **overrides):
+    from quark.experimental.torch.quant_perf.session.spec import Spec
+
+    values = dict(
+        model_dir="original",
+        base_model="original",
+        framework="vllm",
+        gpu_type="mi350x",
+        gpu_arch="MI350X",
+        isl=128,
+        osl=128,
+        quant_strategy=None,
+        session_dir=str(tmp_path),
+    )
+    return Spec(**{**values, **overrides})
+
+
+@pytest.fixture(name="mock_vllm_parser")
+def mock_vllm_parser(monkeypatch):
+    """Declare exact native-parser inputs/results while exercising Quark's callers."""
+    from quark.experimental.torch.mix_precision import vllm_args
+
+    results = {}
+
+    def parse_args(args):
+        key = tuple(args)
+        assert key in results, f"Undeclared vLLM arguments: {args!r}"
+        result = results[key]
+        if isinstance(result, Exception):
+            raise result
+        return Namespace(**result)
+
+    parser = Mock(spec=["parse_args"], parse_args=Mock(side_effect=parse_args))
+    monkeypatch.setattr(vllm_args, "_load_vllm_engine_cli_parser", Mock(return_value=parser))
+    monkeypatch.setattr(
+        vllm_args, "_parse_selected", Mock(side_effect=lambda python, env, args: json.dumps(vars(parse_args(args))))
+    )
+
+    def configure(*cases):
+        results.update((tuple(args), result) for args, result in cases)
+        return parser
+
+    return configure
 
 
 def run_git(repo: Path, *args: str) -> str:

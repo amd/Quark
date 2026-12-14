@@ -37,7 +37,11 @@ class KnowledgeRenderer:
             for match in matches:
                 lines.extend(_render_match(match))
         if bundle.session_dead_ends:
-            lines.append("### Previously rejected in this session")
+            lines.append(
+                "### Fusion execution history (invalid execution is not a measured rejection)"
+                if any(row.get("optimization_kind") == "fusion" for row in bundle.session_dead_ends)
+                else "### Previously rejected in this session"
+            )
             for row in bundle.session_dead_ends[:5]:
                 lines.append(f"- {row}")
         if bundle.required_checks:

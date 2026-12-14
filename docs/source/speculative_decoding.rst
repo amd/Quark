@@ -34,20 +34,6 @@ public adapter and generic domain-manifest workflow.
 For EAGLE-4, use the :doc:`Qwen3.5-4B Quick Start <eagle4_quick_start>` as the small entry point and the
 :doc:`Qwen3.8-27B Best Recipe <eagle4_best_recipe>` for the full-size draft, with its optional second stage.
 
-Quark also provides an experimental block-draft recipe for a local BF16
-Qwen3-4B target: the :doc:`DSpark Qwen3-4B Quick Start
-<dspark_qwen3_4b_quick_start>` and the :doc:`DFlash2 Qwen3-4B Quick Start
-<dflash2_qwen3_4b_quick_start>`. Each trains a cold-start draft with TorchSpec and
-serves it with vLLM for non-thinking traffic at a fixed K=7, that is, seven
-proposed tokens per verification step, so its AL is not comparable with the
-EAGLE-3 range above. Both are evaluated on Spec-Bench by default against their own
-autoregressive baseline; DFlash2 is an open-source full-attention recipe. The
-:doc:`DSpark Qwen3.8-27B Best Recipe <dspark_qwen3_8_27b_best_recipe>` applies
-the DSpark pipeline to the hybrid ``Qwen/Qwen3.8-27B`` target with the whole
-Tulu 3 SFT mixture. The :doc:`DFlash2 Qwen3.8-27B Best
-Recipe <dflash2_qwen3_8_27b_best_recipe>` applies the DFlash2 pipeline to a
-local BF16 Qwen3.8-27B target.
-
 .. toctree::
    :hidden:
    :maxdepth: 1
@@ -55,9 +41,5 @@ local BF16 Qwen3.8-27B target.
    EAGLE-3 <eagle3>
    Qwen3-8B Quick Start <eagle3_quick_start>
    Large-Model Best Recipe <eagle3_best_recipe>
-   DSpark Qwen3-4B Quick Start <dspark_qwen3_4b_quick_start>
-   DSpark Qwen3.8-27B Best Recipe <dspark_qwen3_8_27b_best_recipe>
-   DFlash2 Qwen3-4B Quick Start <dflash2_qwen3_4b_quick_start>
-   DFlash2 Qwen3.8-27B Best Recipe <dflash2_qwen3_8_27b_best_recipe>
    EAGLE-4 Qwen3.5-4B Quick Start <eagle4_quick_start>
    EAGLE-4 Qwen3.8-27B Best Recipe <eagle4_best_recipe>

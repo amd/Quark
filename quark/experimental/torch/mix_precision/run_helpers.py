@@ -13,13 +13,29 @@ from typing import Any
 
 import torch
 
-from .config import ConfigEvalResult, HardwareTarget, SearchResult, get_partition_mode, normalize_quant_mode
-from .model_loading import _transformers_output_recorder_compatibility
+from quark.experimental.torch.roofline import RooflineCalculator, RooflineScenario, theoretical_speedup
+from quark.experimental.torch.roofline.model import ModelPerfMeta
+
+from .config import (
+    ConfigEvalResult,
+    HardwareTarget,
+    RooflineMetrics,
+    SearchResult,
+    get_partition_mode,
+    normalize_quant_mode,
+)
+from .model_loading import _isolate_vllm_configs, _transformers_output_recorder_compatibility
 from .moe_backend import split_moe_backend_args
+from .utils import categorize_layers, create_qconfig_from_quant_config
+from .vllm_args import VllmArgs, parse_vllm_args
 
 logger = logging.getLogger(__name__)
 
-_TP_FLAG_ALIASES = ("--tensor-parallel-size", "--tensor_parallel_size", "--tp", "-tp")
+# Display the concurrency sweep separately from the representative search point.
+ROOFLINE_BATCH_SIZES: tuple[int, ...] = (4, 8, 16, 32, 64, 128, 256)
+ROOFLINE_SCORE_BATCH: int = 128
+ROOFLINE_ISL: int = 8192
+ROOFLINE_OSL: int = 1024
 
 
 @dataclass(frozen=True)
@@ -28,12 +44,13 @@ class _HardwareSearchPolicy:
 
     gpu_type: str
     anchor_mode: str
+    other_layer_mode: str = "native"
 
 
 _HARDWARE_SEARCH_POLICIES: dict[HardwareTarget, _HardwareSearchPolicy] = {
     HardwareTarget.MI300: _HardwareSearchPolicy(gpu_type="mi300x", anchor_mode="ptpc_fp8"),
     HardwareTarget.MI325: _HardwareSearchPolicy(gpu_type="mi325x", anchor_mode="ptpc_fp8"),
-    HardwareTarget.MI355: _HardwareSearchPolicy(gpu_type="mi355x", anchor_mode="mxfp4"),
+    HardwareTarget.MI355: _HardwareSearchPolicy(gpu_type="mi355x", anchor_mode="mxfp4", other_layer_mode="ptpc_fp8"),
 }
 
 
@@ -45,42 +62,25 @@ def _get_hardware_search_policy(hardware: HardwareTarget | str) -> _HardwareSear
 
 
 def extract_tp_from_vllm_args(vllm_cli_args: list[str]) -> int:
-    """Pull the tensor-parallel degree out of vLLM passthrough args.
-
-    Recognises ``--tensor-parallel-size N``, ``--tp N``, ``-tp N`` and
-    their ``=``-joined forms. Returns ``1`` when no TP flag is present
-    or the value is unparseable — matches vLLM's own default so callers
-    that use the result (e.g. the per-op roofline tok/s estimate)
-    don't silently inflate their numbers.
-    """
-    for i, tok in enumerate(vllm_cli_args):
-        for alias in _TP_FLAG_ALIASES:
-            if tok == alias and i + 1 < len(vllm_cli_args):
-                try:
-                    return max(int(vllm_cli_args[i + 1]), 1)
-                except ValueError:
-                    return 1
-            if tok.startswith(alias + "="):
-                try:
-                    return max(int(tok.split("=", 1)[1]), 1)
-                except ValueError:
-                    return 1
-    return 1
+    """Use the native parser's TP value for resource and roofline calculations."""
+    return int(parse_vllm_args(vllm_cli_args).get("tensor_parallel_size", 1))
 
 
+@_isolate_vllm_configs()
 def load_transformers_model(
     model_path: str,
     *,
     torch_dtype: str | torch.dtype = "auto",
     device_map: str | None = None,
+    trust_remote_code: bool = True,
 ) -> torch.nn.Module:
-    """Load a HuggingFace model via Quark's get_model helper."""
-    from quark.torch.utils.llm import create_model_skeleton, get_model
-
+    """Load a Hugging Face model or a metadata-only skeleton for search."""
     if device_map == "meta":
+        from quark.experimental.torch.roofline.model import load_model_skeleton
+
         # QConfig probing needs logical layer shapes, not packed checkpoint
         # storage (e.g. DeepSeek V4's FP4 experts inside HF FP8Experts).
-        return create_model_skeleton(model_path, trust_remote_code=True, attn_implementation="eager")
+        return load_model_skeleton(model_path, trust_remote_code=trust_remote_code)
 
     if isinstance(torch_dtype, torch.dtype):
         dtype_map = {
@@ -94,6 +94,8 @@ def load_transformers_model(
     else:
         data_type = torch_dtype
 
+    from quark.torch.utils.llm import get_model
+
     with _transformers_output_recorder_compatibility():
         model, _ = get_model(
             model_path,
@@ -102,33 +104,9 @@ def load_transformers_model(
             multi_gpu=False,
             multi_device=False,
             attn_implementation="eager",
-            trust_remote_code=True,
+            trust_remote_code=trust_remote_code,
         )
     return model
-
-
-def _load_vllm_engine_cli_parser() -> Any:
-    try:
-        from vllm.utils.argparse_utils import FlexibleArgumentParser
-    except ImportError:
-        from vllm.utils import FlexibleArgumentParser
-
-    try:
-        from vllm.engine.arg_utils import AsyncEngineArgs as VllmEngineArgs
-    except ImportError:
-        from vllm.engine.arg_utils import EngineArgs as VllmEngineArgs
-
-    import argparse as _argparse
-
-    parser = FlexibleArgumentParser(add_help=False)
-    maybe_parser = VllmEngineArgs.add_cli_args(parser)
-    if maybe_parser is not None:
-        parser = maybe_parser
-
-    for action in parser._actions:
-        if action.dest != "help":
-            action.default = _argparse.SUPPRESS
-    return parser
 
 
 def _validate_moe_backend(vllm_cli_args: list[str]) -> list[str]:
@@ -138,27 +116,13 @@ def _validate_moe_backend(vllm_cli_args: list[str]) -> list[str]:
 
 
 def resolve_search_memory_args(args: list[str], override: float | None = None) -> tuple[list[str], float]:
-    """Separate search memory from vLLM args: phase override > passthrough > 0.75.
-
-    Search needs headroom outside vLLM's KV budget for fake-quantization and
-    calibration. This default does not apply to serving or formal evaluation.
-    """
-    remaining = []
-    memory = "0.75"
-    tokens = iter(args)
-    for token in tokens:
-        flag, separator, value = token.partition("=")
-        if flag.replace("_", "-") == "--gpu-memory-utilization":
-            memory = value if separator else next(tokens, "")
-        else:
-            remaining.append(token)
-    try:
-        utilization = float(memory) if override is None else float(override)
-        if not 0 < utilization <= 1:
-            raise ValueError
-    except ValueError as error:
-        raise ValueError("search gpu-memory-utilization must be finite and in (0, 1]") from error
-    return remaining, utilization
+    """Search memory: phase override > explicit native argument > 0.75."""
+    engine_args, _ = split_moe_backend_args(args)
+    values = parse_vllm_args(engine_args)
+    utilization = float(values.get("gpu_memory_utilization", 0.75) if override is None else override)
+    if not 0 < utilization <= 1:
+        raise ValueError("search gpu-memory-utilization must be finite and in (0, 1]")
+    return list(args), utilization
 
 
 def is_out_of_memory(error: BaseException) -> bool:
@@ -184,20 +148,8 @@ def build_vllm_engine_kwargs(vllm_cli_args: list[str], llm_cls: type) -> dict[st
     """Parse extra vLLM CLI args and return kwargs suitable for LLM()."""
 
     vllm_cli_args, memory = resolve_search_memory_args(vllm_cli_args)
-    if not vllm_cli_args:
-        return {
-            "trust_remote_code": True,
-            "enforce_eager": True,
-            "gpu_memory_utilization": memory,
-        }
-
     vllm_cli_args = _validate_moe_backend(vllm_cli_args)
-    parser = _load_vllm_engine_cli_parser()  # type: ignore[no-untyped-call]
-    namespace, remaining = parser.parse_known_args(vllm_cli_args)
-    if remaining:
-        raise ValueError("Unsupported vLLM engine args for LLM(): " + " ".join(remaining))
-
-    kwargs = vars(namespace)
+    kwargs = VllmArgs(vllm_cli_args).resolve(required={"enforce_eager": True})
     llm_signature = inspect.signature(llm_cls.__init__)
     accepts_var_kwargs = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in llm_signature.parameters.values())
     if not accepts_var_kwargs:
@@ -213,17 +165,15 @@ def build_vllm_engine_kwargs(vllm_cli_args: list[str], llm_cls: type) -> dict[st
                 + ", ".join(f"--{name.replace('_', '-')}" for name in unsupported)
             )
 
-    kwargs["trust_remote_code"] = True
-    kwargs["enforce_eager"] = True
     kwargs["gpu_memory_utilization"] = memory
     return kwargs
 
 
 def extend_vllm_server_cmd(cmd: list[str], vllm_cli_args: list[str]) -> None:
     """Append validated vLLM args and enforce eager execution."""
-    cmd.extend(_validate_moe_backend(vllm_cli_args))
-    if "--enforce-eager" not in vllm_cli_args:
-        cmd.append("--enforce-eager")
+    VllmArgs(_validate_moe_backend(vllm_cli_args)).resolve(required={"enforce_eager": True})
+    cmd.extend(vllm_cli_args)
+    cmd.append("--enforce-eager")
 
 
 # ---------------------------------------------------------------------------
@@ -266,6 +216,8 @@ def _render_results_table_lines(
     metric_name: str,
     best_config: dict[str, str] | None,
     partitions: list[str],
+    *,
+    score_batch: int = ROOFLINE_SCORE_BATCH,
 ) -> list[str]:
     """Render the accuracy results table (one config per row, by rank)."""
     if not sorted_results:
@@ -276,10 +228,19 @@ def _render_results_table_lines(
         raw = res.metrics.get(metric_name, "")
         metric_str = f"{float(raw):.4f}" if isinstance(raw, int | float) else str(raw)
         modes = [normalize_quant_mode(str(res.config.get(f"{p}_mode", "native"))) for p in partitions]
-        is_best = best_config is not None and res.config == best_config
-        rows.append([str(res.rank), metric_str, *modes, "YES" if is_best else "NO"])
+        is_best = res.rank != 0 and best_config is not None and res.config == best_config
+        speedup = res.roofline.theoretical_speedup if res.roofline is not None else None
+        rows.append(
+            [
+                str(res.rank),
+                metric_str,
+                *modes,
+                f"{speedup:.3f}x" if speedup is not None else "—",
+                "YES" if is_best else "NO",
+            ]
+        )
 
-    headers = ["Rank", metric_name, *partitions, "is_best_config"]
+    headers = ["Rank", metric_name, *partitions, f"Theo speedup@bs{score_batch}", "is_best_config"]
     widths = [max(len(h), max((len(r[i]) for r in rows), default=0)) + 2 for i, h in enumerate(headers)]
 
     def fmt_row(cells: list[str]) -> str:
@@ -364,16 +325,6 @@ def _render_metric_dot_plot(
     return chart_lines
 
 
-# Batch sizes (continuous-batching concurrency) the roofline is swept over.
-# Mirrors the InferenceX 397B MXFP4 sglang test case
-# (``qwen3.5-fp4-mi355x-sglang``: conc-start=4, conc-end=256) expanded with
-# the default geometric step size of 2.
-ROOFLINE_BATCH_SIZES: tuple[int, ...] = (4, 8, 16, 32, 64, 128, 256)
-
-# Batch size used for roofline scoring during search (single representative value).
-ROOFLINE_SCORE_BATCH: int = 128
-
-
 def compute_roofline_scores(
     configs: list[Any],
     *,
@@ -391,26 +342,26 @@ def compute_roofline_scores(
     Returns a list parallel to ``configs``; returns [0.0, ...] if roofline
     meta cannot be loaded.
     """
-    from .perf_roofline import compute_perf_score, load_model_perf_meta_from_model
-
-    meta = load_model_perf_meta_from_model(model, exclude_patterns=exclude_patterns)
-    if meta is None:
-        logger.warning("roofline scoring: cannot load model meta; scores default to 0")
+    if not configs:
+        return []
+    results = [
+        ConfigEvalResult(config=cfg, metrics={}, relative_change={}, is_valid=True, rank=index + 1)
+        for index, cfg in enumerate(configs)
+    ]
+    tps = _compute_roofline_tps_by_batch(
+        results,
+        model_path=None,
+        model=model,
+        gpu_type=gpu_type,
+        num_gpus=num_gpus,
+        exclude_patterns=exclude_patterns,
+        batch_sizes=(ROOFLINE_SCORE_BATCH,),
+        isl=isl,
+        osl=osl,
+    )
+    if not tps:
         return [0.0] * len(configs)
-
-    raw = []
-    for cfg in configs:
-        score = compute_perf_score(
-            meta,
-            cfg,
-            gpu_type=gpu_type,
-            num_gpus=num_gpus,
-            batch=ROOFLINE_SCORE_BATCH,
-            isl=isl,
-            osl=osl,
-        )
-        raw.append(score.peak_tok_per_sec)
-
+    raw = [tps[index + 1][ROOFLINE_SCORE_BATCH] for index in range(len(configs))]
     lo, hi = min(raw), max(raw)
     if hi == lo:
         return [1.0] * len(raw)
@@ -430,6 +381,54 @@ def _render_simple_table(headers: list[str], rows: list[list[str]]) -> list[str]
     return [sep, fmt(headers), sep, *[fmt(r) for r in rows], sep]
 
 
+def _with_original_model(
+    results: list[ConfigEvalResult],
+    *,
+    metrics: dict[str, Any] | None = None,
+    roofline: RooflineMetrics | None = None,
+) -> list[ConfigEvalResult]:
+    """Prepend a reference row without inserting it into the search space."""
+    candidates = [row for row in results if row.rank != 0]
+    original = next((row for row in results if row.rank == 0), None)
+    if original is None:
+        original = ConfigEvalResult(
+            config={key: "native" for row in candidates for key in row.config if key.endswith("_mode")},
+            metrics=dict(metrics or {}),
+            relative_change={},
+            is_valid=True,
+            rank=0,
+            roofline=roofline,
+        )
+    return [original, *candidates]
+
+
+def _attach_roofline_metrics(
+    results: list[ConfigEvalResult],
+    roofline_tps: dict[int, dict[int, float]],
+    prefill_scores: dict[int, Any],
+    *,
+    score_batch: int,
+) -> dict[int, RooflineMetrics]:
+    """Retain absolute ceilings and baseline ratios in serializable results."""
+    baseline_tps = roofline_tps.get(0, {}).get(score_batch)
+    baseline_prefill = getattr(prefill_scores.get(0), "prefill_tok_per_sec", None)
+    metrics_by_rank = {}
+    for row in results:
+        decode_tps = roofline_tps.get(row.rank)
+        if decode_tps is None:
+            row.roofline = None
+            continue
+        prefill_tps = getattr(prefill_scores.get(row.rank), "prefill_tok_per_sec", None)
+        row.roofline = RooflineMetrics(
+            decode_tok_per_sec=dict(decode_tps),
+            theoretical_speedup=theoretical_speedup(decode_tps.get(score_batch), baseline_tps),
+            prefill_tok_per_sec=prefill_tps if prefill_tps is not None and prefill_tps > 0 else None,
+            prefill_theoretical_speedup=theoretical_speedup(prefill_tps, baseline_prefill),
+        )
+        metrics_by_rank[row.rank] = row.roofline
+    return metrics_by_rank
+
+
 def compute_and_display_roofline(
     configs: list[Any],
     *,
@@ -439,8 +438,10 @@ def compute_and_display_roofline(
     exclude_patterns: list[str] | None,
     score_batch: int = ROOFLINE_SCORE_BATCH,
     batch_sizes: tuple[int, ...] = ROOFLINE_BATCH_SIZES,
-    isl: int = 8192,
-    osl: int = 1024,
+    isl: int = ROOFLINE_ISL,
+    osl: int = ROOFLINE_OSL,
+    roofline_results: dict[int, RooflineMetrics] | None = None,
+    roofline_meta: ModelPerfMeta | None = None,
 ) -> list[float]:
     """Compute the per-op decode roofline for every candidate config, log
     summary and operator detail tables, and return normalized [0, 1] scores
@@ -458,16 +459,20 @@ def compute_and_display_roofline(
 
     Returns ``[0.0, ...]`` when the model meta cannot be loaded.
     """
+    if roofline_results is not None:
+        roofline_results.clear()
     if not configs:
         return []
 
     # Wrap the candidate configs as rank-ordered results (rank = idx + 1) so we
     # can reuse the verified tok/s computation + renderer. Metrics are empty —
     # this runs before any eval.
-    results = [
-        ConfigEvalResult(config=cfg, metrics={}, relative_change={}, is_valid=True, rank=i + 1)
-        for i, cfg in enumerate(configs)
-    ]
+    results = _with_original_model(
+        [
+            ConfigEvalResult(config=cfg, metrics={}, relative_change={}, is_valid=True, rank=i + 1)
+            for i, cfg in enumerate(configs)
+        ]
+    )
 
     # Score the roofline over the display batches plus the scoring batch (so the
     # score column is always available even if score_batch ∉ batch_sizes).
@@ -483,6 +488,7 @@ def compute_and_display_roofline(
         isl=isl,
         osl=osl,
         model=model,
+        roofline_meta=roofline_meta,
         exclude_patterns=exclude_patterns,
         score_details=score_details,
         prefill_scores=prefill_scores,
@@ -490,6 +496,13 @@ def compute_and_display_roofline(
     if not roofline_tps:
         logger.warning("roofline scoring: cannot load model meta; scores default to 0")
         return [0.0] * len(configs)
+
+    metrics_by_rank = _attach_roofline_metrics(results, roofline_tps, prefill_scores, score_batch=score_batch)
+    if roofline_results is not None:
+        roofline_results.update(metrics_by_rank)
+    logger.info(
+        "Rank 0 is the original model; theoretical speedup = candidate tok/s / original tok/s at the same workload."
+    )
 
     # ── Table 1: tok/s per config per batch (identical to the end-of-run table) ──
     logger.info("")
@@ -534,22 +547,26 @@ def compute_and_display_roofline(
         "op-mem",
         "op-cmp",
         "selected",
+        "Theo speedup",
         "score",
     ]
     rows2: list[list[str]] = []
-    for i, cfg in enumerate(configs):
-        detail = score_details.get((i + 1, score_batch))
+    for res in results:
+        cfg = res.config
+        detail = score_details.get((res.rank, score_batch))
+        speedup = metrics_by_rank[res.rank].theoretical_speedup
         rows2.append(
             [
-                str(i + 1),
+                str(res.rank),
                 *[normalize_quant_mode(str(cfg.get(f"{p}_mode", "native"))) for p in partitions],
-                f"{raw_score[i]:.1f}",
+                f"{roofline_tps[res.rank][score_batch]:.1f}",
                 f"{detail.aggregate_memory_tok_per_sec:.1f}" if detail is not None else "—",
                 f"{detail.op_roofline_tok_per_sec:.1f}" if detail is not None and detail.uses_op_model else "—",
                 f"{detail.mem_tok_per_sec:.1f}" if detail is not None else "—",
                 (f"{detail.compute_tok_per_sec:.1f}" if detail is not None and detail.compute_tok_per_sec > 0 else "—"),
                 str(detail.selected_source) if detail is not None else "unknown",
-                f"{scores[i]:.4f}",
+                f"{speedup:.3f}x" if speedup is not None else "—",
+                f"{scores[res.rank - 1]:.4f}" if res.rank > 0 else "reference",
             ]
         )
     for line in _render_simple_table(headers2, rows2):
@@ -570,22 +587,27 @@ def compute_and_display_roofline(
     return scores
 
 
-def _find_roofline_start_config(
+def _find_hardware_start_config(
     configs: list[Any],
-    scores: list[float],
+    scores: list[float] | None,
     anchor_mode: str,
+    *,
+    other_layer_mode: str = "native",
 ) -> int:
     """Return the hardware anchor, with deterministic user-config fallbacks.
 
-    The preferred anchor quantizes only the routed-MoE partition (or dense MLP
-    for a non-MoE model) with ``anchor_mode``. If ``--search_configs`` removes
-    that mode, use the fastest available anchor-partition-only candidate. If no
-    such candidate exists, start from the lowest roofline score in the actual
-    search space instead of silently assuming index zero has the desired semantics.
+    Routed MoE uses ``anchor_mode``; other layer partitions use
+    ``other_layer_mode``. Shared experts, KV cache and attention operations
+    remain native. When other layers stay native, dense models use
+    ``anchor_mode`` for their MLP. If ``--search_configs`` removes the
+    requested recipe, prefer an available anchor-partition-only candidate.
+    Roofline scores select the fastest anchor or, if no anchor exists, the
+    lowest-score config. Without scores, preserve candidate order within these
+    fallbacks.
     """
     if not configs:
-        raise ValueError("roofline search requires at least one candidate config")
-    if len(configs) != len(scores):
+        raise ValueError("hardware search requires at least one candidate config")
+    if scores is not None and len(configs) != len(scores):
         raise ValueError(f"config/score length mismatch: {len(configs)} configs, {len(scores)} scores")
 
     if any("routed_moe_mode" in cfg for cfg in configs):
@@ -595,38 +617,50 @@ def _find_roofline_start_config(
     else:
         anchor_partition = "mlp"  # Legacy externally supplied configs.
 
-    def is_anchor_only(cfg: Any, mode: str | None = None) -> bool:
+    preferred_mode = (
+        anchor_mode if anchor_partition == "routed_moe" or other_layer_mode == "native" else other_layer_mode
+    )
+    fixed_modes = {"shared_expert_mode", "kv_cache_mode", "attention_mode"}
+
+    def matches_recipe(cfg: Any, mode: str | None = None, layer_mode: str = "native") -> bool:
+        anchor_key = f"{anchor_partition}_mode"
         partition_mode = get_partition_mode(cfg, anchor_partition)
-        if mode is not None and partition_mode != normalize_quant_mode(mode):
+        if (
+            mode is not None
+            and (anchor_key in cfg or layer_mode == "native")
+            and partition_mode != normalize_quant_mode(mode)
+        ):
             return False
         if mode is None and partition_mode == "native":
             return False
-        anchor_key = f"{anchor_partition}_mode"
         return all(
-            key == anchor_key or not key.endswith("_mode") or normalize_quant_mode(str(value)) == "native"
+            key == anchor_key
+            or not key.endswith("_mode")
+            or normalize_quant_mode(str(value)) == ("native" if key in fixed_modes else layer_mode)
             for key, value in cfg.items()
         )
 
-    preferred = [i for i, cfg in enumerate(configs) if is_anchor_only(cfg, anchor_mode)]
+    preferred = [i for i, cfg in enumerate(configs) if matches_recipe(cfg, preferred_mode, other_layer_mode)]
     if preferred:
-        return max(preferred, key=lambda i: (scores[i], i))
+        return max(preferred, key=lambda i: (scores[i], i)) if scores is not None else preferred[0]
 
-    anchor_only = [i for i, cfg in enumerate(configs) if is_anchor_only(cfg)]
+    anchor_only = [i for i, cfg in enumerate(configs) if matches_recipe(cfg)]
     if anchor_only:
-        fallback = max(anchor_only, key=lambda i: (scores[i], i))
+        fallback = max(anchor_only, key=lambda i: (scores[i], i)) if scores is not None else anchor_only[0]
         logger.warning(
-            "Preferred roofline anchor (%s=%s, others=native) is unavailable; "
+            "Preferred hardware anchor (%s=%s, other layers=%s, shared/KV/attention=native) is unavailable; "
             "using anchor-only candidate idx=%d instead: %s",
             anchor_partition,
-            anchor_mode,
+            preferred_mode,
+            other_layer_mode,
             fallback,
             configs[fallback],
         )
         return fallback
 
-    fallback = min(range(len(configs)), key=lambda i: (scores[i], i))
+    fallback = min(range(len(configs)), key=lambda i: (scores[i], i)) if scores is not None else 0
     logger.warning(
-        "No feed-forward-only roofline anchor is available; using lowest-score candidate idx=%d: %s",
+        "No feed-forward-only hardware anchor is available; using fallback candidate idx=%d: %s",
         fallback,
         configs[fallback],
     )
@@ -668,23 +702,30 @@ def _next_roofline_candidate(
     visited: set[int],
     current_idx: int,
     move_higher: bool,
-    allow_direction_fallback: bool,
-) -> int | None:
-    """Return the next candidate while preserving locality across direction changes."""
+    is_valid: bool,
+) -> tuple[int | None, bool]:
+    """Find a valid fallback, then search higher scores without reversing again.
+
+    The initial result chooses the direction. While descending, the first valid
+    result or exhaustion of lower neighbours switches the direction to higher.
+    Return the direction with the candidate so later invalid results cannot
+    cause another reversal.
+    """
+    move_higher = move_higher or is_valid
     next_idx = _next_roofline_neighbor(
         scores=scores,
         visited=visited,
         current_idx=current_idx,
         move_higher=move_higher,
     )
-    if next_idx is not None or not allow_direction_fallback:
-        return next_idx
+    if next_idx is not None or move_higher:
+        return next_idx, move_higher
     return _next_roofline_neighbor(
         scores=scores,
         visited=visited,
         current_idx=current_idx,
-        move_higher=not move_higher,
-    )
+        move_higher=True,
+    ), True
 
 
 def _should_stop_search_early(
@@ -721,6 +762,7 @@ def _compute_roofline_tps_by_batch(
     isl: int,
     osl: int,
     model: object | None = None,
+    roofline_meta: ModelPerfMeta | None = None,
     exclude_patterns: list[str] | None = None,
     score_details: dict[tuple[int, int], Any] | None = None,
     prefill_scores: dict[int, Any] | None = None,
@@ -728,30 +770,44 @@ def _compute_roofline_tps_by_batch(
     """Score each evaluated config with the per-op decode roofline at
     every batch size.
 
-    ``model`` supplies exact Linear shapes, packed expert Parameters and dtype
-    information while honouring ``exclude_patterns``. ``model_path`` is kept
-    for diagnostics/backward-compatible call signatures; this helper does not
-    reload the checkpoint.
+    ``roofline_meta`` reuses prepared geometry while ``model`` supplies the
+    original QConfig layer identities. Candidates use the standard QConfig
+    builder and resolve once for all batches. A caller can instead supply
+    ``model_path`` to create a structural model on meta.
 
     Returns a ``rank -> {batch -> tok/s}`` map; returns ``{}`` when the
     model meta can't be loaded (so the caller can degrade silently and
     omit the table rather than render bogus values).
     """
-    from .perf_roofline import (
-        compute_perf_score,
-        load_model_perf_meta_from_model,
-    )
+    if model is None and model_path:
+        from quark.torch.utils.llm import preprocess_for_quantization
 
-    meta = None
-    if model is not None:
-        meta = load_model_perf_meta_from_model(model, exclude_patterns=exclude_patterns)
-    if meta is None:
+        model = load_transformers_model(model_path, device_map="meta", trust_remote_code=False)
+        preprocess_for_quantization(model, reload=True)
+    if model is None or getattr(model, "config", None) is None:
         logger.warning(
             "roofline: cannot load model meta (model=%s, path=%s); table omitted.",
             type(model).__name__ if model is not None else None,
             model_path,
         )
         return {}
+    meta = roofline_meta or getattr(model, "roofline_meta", None)
+    if meta is None and hasattr(model, "roofline_meta"):
+        logger.warning("roofline: prepared geometry is unavailable; table omitted.")
+        return {}
+    if meta is None:
+        labels = {
+            name: partition
+            for partition, names in categorize_layers(model, exclude_patterns=[]).items()
+            for name in names
+        }
+        calculator = RooflineCalculator.from_model(model, layer_partitions=labels)
+    else:
+        calculator = RooflineCalculator(meta)
+    meta = calculator.metadata
+    logger.info(
+        "Roofline backend: standard Quark QConfig; precision resolved by full layer name before operator aggregation."
+    )
     logger.debug(
         "roofline meta (native GiB): self_attn=%.2f linear_attn=%.2f mlp_dense=%.2f "
         "moe_expert=%.2f shared_expert=%.2f other=%.2f",
@@ -763,18 +819,29 @@ def _compute_roofline_tps_by_batch(
         meta.other_bytes_native / 2**30,
     )
     out: dict[int, dict[int, float]] = {}
-    for res in sorted_results:
+    for res in _with_original_model(sorted_results):
+        qconfig = (
+            None
+            if res.rank == 0
+            else create_qconfig_from_quant_config(
+                model,
+                res.config,
+                exclude_patterns=exclude_patterns,
+            )
+        )
+        resolved = calculator.resolve_config(qconfig)
         per_batch: dict[int, float] = {}
         for batch_index, batch in enumerate(batch_sizes):
-            score = compute_perf_score(
-                meta,
-                res.config,
-                gpu_type=gpu_type,
-                num_gpus=num_gpus,
-                batch=batch,
-                isl=isl,
-                osl=osl,
-                include_prefill=prefill_scores is not None and batch_index == 0,
+            score = calculator.score(
+                resolved,
+                RooflineScenario(
+                    gpu_type=gpu_type,
+                    num_gpus=num_gpus,
+                    batch_size=batch,
+                    isl=isl,
+                    osl=osl,
+                    include_prefill=prefill_scores is not None and batch_index == 0,
+                ),
             )
             per_batch[batch] = score.peak_tok_per_sec
             if score_details is not None:
@@ -793,8 +860,11 @@ def _render_prefill_roofline_table_lines(
     if not sorted_results or not prefill_scores:
         return []
     rows: list[list[str]] = []
-    for res in sorted_results:
+    baseline_tps = getattr(prefill_scores.get(0), "prefill_tok_per_sec", None)
+    results = _with_original_model(sorted_results) if 0 in prefill_scores else sorted_results
+    for res in results:
         score = prefill_scores.get(res.rank)
+        speedup = theoretical_speedup(getattr(score, "prefill_tok_per_sec", None), baseline_tps)
         rows.append(
             [
                 str(res.rank),
@@ -810,10 +880,11 @@ def _render_prefill_roofline_table_lines(
                     else "—"
                 ),
                 str(score.prefill_bound_kind) if score is not None else "unknown",
+                f"{speedup:.3f}x" if speedup is not None else "—",
             ]
         )
     return _render_simple_table(
-        ["Rank", "Op tok/s", "Memory-only tok/s", "Aggregate compute tok/s", "Bound"],
+        ["Rank", "Op tok/s", "Memory-only tok/s", "Aggregate compute tok/s", "Bound", "Theo speedup"],
         rows,
     )
 
@@ -867,12 +938,17 @@ def _render_roofline_table_lines(
         return []
 
     rows: list[list[str]] = []
-    for res in sorted_results:
+    results = _with_original_model(sorted_results) if 0 in roofline_tps else sorted_results
+    for res in results:
         per_batch = roofline_tps.get(res.rank, {})
         cells = [str(res.rank)]
         for batch in batch_sizes:
             tps = per_batch.get(batch)
-            cells.append(f"{tps:.1f}" if isinstance(tps, int | float) and tps > 0 else "—")
+            speedup = theoretical_speedup(tps, roofline_tps.get(0, {}).get(batch))
+            cell = f"{tps:.1f}" if isinstance(tps, int | float) and tps > 0 else "—"
+            if speedup is not None:
+                cell += f" ({speedup:.3f}x)"
+            cells.append(cell)
         rows.append(cells)
 
     headers = ["Rank", *[f"bs={b}" for b in batch_sizes]]
@@ -893,8 +969,9 @@ def display_results(
     gpu_type: str | None = None,
     num_gpus: int = 1,
     batch_sizes: tuple[int, ...] = ROOFLINE_BATCH_SIZES,
-    isl: int = 8192,
-    osl: int = 1024,
+    isl: int = ROOFLINE_ISL,
+    osl: int = ROOFLINE_OSL,
+    score_batch: int = ROOFLINE_SCORE_BATCH,
     model: object | None = None,
     exclude_patterns: list[str] | None = None,
 ) -> None:
@@ -909,33 +986,78 @@ def display_results(
     """
     baseline_metric = result.baseline_metrics.get(metric_name, "N/A")
     logger.info(f"Original model {metric_name}: {_format_metric(baseline_metric)}")
+    if result.roofline_context.get("method") == "profile_roofline":
+        # Recomputing analytical scores here would overwrite the search evidence.
+        rows = _with_original_model(
+            result.all_results, metrics=result.baseline_metrics, roofline=result.baseline_roofline
+        )
+        logger.info("Profile-guided decode predictions; profile=%s", result.roofline_context.get("profile_path"))
+        for row in rows:
+            metrics = row.roofline
+            logger.info(
+                "Rank %d: accuracy=%s, valid=%s, predicted_speedup=%s, decode_tok/s=%s",
+                row.rank,
+                row.metrics,
+                row.is_valid,
+                metrics.predicted_speedup if metrics else None,
+                metrics.decode_tok_per_sec if metrics else None,
+            )
+        return
     if result.all_results:
         sorted_results = sorted(result.all_results, key=lambda r: r.rank)
-        partitions = _get_result_partitions(sorted_results[0].config)
-        for line in _render_results_table_lines(
-            sorted_results,
-            metric_name,
-            result.best_config,
-            partitions,
-        ):
-            logger.info(line)
-
+        display_rows = _with_original_model(
+            sorted_results, metrics=result.baseline_metrics, roofline=result.baseline_roofline
+        )
+        roofline_tps: dict[int, dict[int, float]] = {}
+        prefill_scores: dict[int, Any] = {}
         if gpu_type and (model is not None or model_path):
-            prefill_scores: dict[int, Any] = {}
             roofline_tps = _compute_roofline_tps_by_batch(
-                sorted_results,
+                display_rows,
                 model_path=model_path,
                 gpu_type=gpu_type,
                 num_gpus=num_gpus,
-                batch_sizes=batch_sizes,
+                batch_sizes=tuple(sorted(set(batch_sizes) | {score_batch})),
                 isl=isl,
                 osl=osl,
                 model=model,
                 exclude_patterns=exclude_patterns,
                 prefill_scores=prefill_scores,
             )
+            metrics_by_rank = _attach_roofline_metrics(
+                display_rows, roofline_tps, prefill_scores, score_batch=score_batch
+            )
+            result.baseline_roofline = metrics_by_rank.get(0)
+            result.roofline_context = {
+                "gpu_type": gpu_type,
+                "num_gpus": num_gpus,
+                "score_batch": score_batch,
+                "isl": isl,
+                "osl": osl,
+            }
+        logger.info("Rank 0 is the original model (reference only; excluded from candidate ranking).")
+        if result.roofline_context:
+            logger.info(
+                "Theoretical speedup = decode candidate tok/s / original tok/s; "
+                "gpu=%s x %s, batch=%s, isl=%s, osl=%s. This is a roofline projection.",
+                result.roofline_context.get("gpu_type"),
+                result.roofline_context.get("num_gpus"),
+                result.roofline_context.get("score_batch"),
+                result.roofline_context.get("isl"),
+                result.roofline_context.get("osl"),
+            )
+        partitions = _get_result_partitions(sorted_results[0].config)
+        for line in _render_results_table_lines(
+            display_rows,
+            metric_name,
+            result.best_config,
+            partitions,
+            score_batch=score_batch,
+        ):
+            logger.info(line)
+
+        if roofline_tps:
             roofline_lines = _render_roofline_table_lines(
-                sorted_results,
+                display_rows,
                 roofline_tps,
                 batch_sizes,
             )
@@ -947,7 +1069,7 @@ def display_results(
                 )
                 for line in roofline_lines:
                     logger.info(line)
-            prefill_lines = _render_prefill_roofline_table_lines(sorted_results, prefill_scores)
+            prefill_lines = _render_prefill_roofline_table_lines(display_rows, prefill_scores)
             if prefill_lines:
                 logger.info("")
                 logger.info(

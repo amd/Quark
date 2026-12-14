@@ -26,7 +26,7 @@ Beyond an installed Quark (from this branch) + PyTorch/transformers, the example
 scripts need a few extra packages:
 
 ```bash
-pip install peft "lm-eval>=0.4" datasets   # + trl only for --use_qad_trainer (QADSFTTrainer)
+pip install peft "lm-eval>=0.4" datasets
 ```
 
 - `peft` — LoRA adapters and loading the Quark-native export with an adapter
@@ -133,7 +133,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 python train_qad_2bit_fullweight.py \
   --max_steps 60000 --warmup_steps 2000 --lr 5e-6 \
   --kd_mode output --kd_loss_type jsd --kd_temperature 1.2 --kd_alpha 0.85 \
   --learned_scales --scale_lr_mult 10.0 \
-  --log_loss_breakdown --logging_steps 25 --save_steps 2500 --eval_every 2500
+  --logging_steps 25 --save_steps 2500 --eval_every 2500
 ```
 
 ### QwQ-32B — 5 GPUs
@@ -155,7 +155,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3,4 python train_qad_2bit_fullweight.py \
   --max_steps 15000 --warmup_steps 500 --lr 5e-6 \
   --kd_mode output --kd_loss_type jsd --kd_temperature 1.2 --kd_alpha 0.85 \
   --learned_scales --scale_lr_mult 10.0 \
-  --log_loss_breakdown --logging_steps 25 --save_steps 2500 --eval_every 2500
+  --logging_steps 25 --save_steps 2500 --eval_every 2500
 ```
 
 The parameterized `run_qad_2bit.sh` wraps this (env-driven `STUDENT_DIR`,

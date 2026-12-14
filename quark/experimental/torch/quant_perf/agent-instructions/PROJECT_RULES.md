@@ -11,9 +11,10 @@ an immediate system-safety or data-loss risk, and report the reason promptly.
 
 ## Use the Managed Pipeline
 
-Run quantization, mixed-precision search, accuracy evaluation, throughput
-benchmarking, kernel optimization, and final reporting through the
-`quark-quant-perf` CLI and Quant-Perf Orchestrator.
+Run a Quant-Perf session's requested stages, including quantization,
+mixed-precision search, accuracy evaluation, throughput benchmarking, kernel
+optimization, and final reporting, through the `quark-quant-perf` CLI and
+Quant-Perf Orchestrator.
 
 Do not replace pipeline stages with custom GSM8K or throughput scripts, and do
 not substitute proxy metrics for the required measurements. Treat `cli.py` as
@@ -21,23 +22,10 @@ the source of truth for CLI options and defaults.
 
 ## Maintain Dynamic Run Status
 
-For every multi-stage Quant-Perf workflow, create and continuously update the
-available native task or plan list. Keep it through parameter corrections,
-status requests, background waits, context compaction, and resume.
-
-Keep the command in a managed terminal or tool session and retain its process
-handle and session directory. Before launch, show all applicable top-level
-tasks derived from the resolved run intent, including conditional tasks that
-may later be marked skipped. Do not use one universal lifecycle checklist for
-every performance mode.
-
-Poll active work at bounded intervals and refresh the plan when the observed
-stage, detail, attempt, candidate, or result changes. Also refresh before each
-status response, wait, or yield, and rebuild it from session evidence after
-context compaction or resume. Add runtime-specific candidate, retry, repair,
-and kernel subtasks only when command output, `state.json`, `progress.json`, or
-produced artifacts show that they exist. Keep exactly one task in progress and
-do not replace the native list with only a Markdown checklist.
+For every multi-stage run, follow the Plan and Monitor and summarize sections
+of the canonical [Quant-Perf skill](../../../../../skills/quark-torch-quant-perf/SKILL.md).
+They define conversation progress, native task tools, monitoring, and resume;
+the linked progress display guide owns layout, status labels, and metrics.
 
 ## Use Descriptive Names
 

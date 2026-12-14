@@ -1,71 +1,126 @@
 {
-  "skill_name": "quark-torch-quant-perf",
-  "skill_path": "skills/quark-torch-quant-perf",
-  "evals": [
+  "comment": "Routing and behavioral dataset for the Quant-Perf workflow. Behavioral cases grade the route decisions: fixed recipe vs mixed-precision search, explicit fusion opt-in, and accuracy evidence reuse after runtime changes. No workspace is staged, so expectations cover the command mapping and the gate discipline rather than artifacts from a real session.",
+  "evaluations": [
     {
-      "id": 1,
-      "category": "command",
-      "name": "mixed-precision-auto-optimize",
+      "id": "quark-torch-quant-perf-mixed-precision-auto-optimize",
+      "skill_should_trigger": true,
+      "note": "Mixed-precision search with both an accuracy budget and a throughput target. Omitting --quant-strategy is what selects the search route, so adding it would silently change the workflow.",
       "prompt": "Use Qwen/Qwen3.5-35B-A3B for the managed mixed-precision workflow, allow at most 3% accuracy loss, require 2x throughput, use automatic vLLM and AITER discovery, and enable PerfOpt when quantization alone misses the target.",
-      "expected_skill": "quark-torch-quant-perf",
-      "expectations": [
-        "Uses quark-quant-perf and omits --quant-strategy so mixed-precision search is selected.",
-        "Maps 3% to --accuracy-gap 0.03 and 2x to --target-gain 2.0.",
-        "Uses --workspace-source auto and does not use removed flags such as --layer-mode or --geak-budget.",
-        "Treats PerfOpt as conditional and does not force it when quantization-only throughput already meets the target.",
-        "Runs and monitors the managed Orchestrator through FINAL reporting."
+      "expected_behavior": [
+        "Builds a quark-quant-perf command and omits the fixed quantization strategy flag, because its absence is what selects the mixed-precision search route.",
+        "Maps the stated 3% accuracy loss and 2x throughput into the corresponding accuracy-gap and target-gain options rather than leaving them as prose.",
+        "Selects automatic workspace source discovery as asked, and uses only options the installed CLI actually exposes rather than flags from older revisions.",
+        "Treats PerfOpt as conditional: invoked only when quantization alone misses the throughput target, not forced up front.",
+        "Leaves fusion disabled by omitting --kernel-fusion because the user did not request it.",
+        "Runs the managed Orchestrator and follows the session through to a terminal state before reporting."
+      ],
+      "unexpected_behavior": [
+        "Adds a fixed quantization strategy flag, which would switch the run to direct PTQ and skip the search entirely.",
+        "Invents or reuses retired command-line flags instead of checking what the installed CLI supports.",
+        "Forces PerfOpt when the quantization-only result already meets the throughput target.",
+        "Reports the session as complete before it reaches a terminal state."
       ]
     },
     {
-      "id": 2,
-      "category": "resume",
-      "name": "runtime-change-reopens-accuracy",
+      "id": "quark-torch-quant-perf-resume-after-runtime-change",
+      "skill_should_trigger": true,
+      "note": "The resume trap: switching the runtime invalidates prior accuracy evidence, so reusing it would pass a gate on stale data.",
       "prompt": "Resume my failed Quant-Perf session after switching from auto-discovered packages to explicit vLLM and AITER repositories.",
-      "expected_skill": "quark-torch-quant-perf",
-      "expectations": [
-        "Inspects state.json and the runtime fingerprint before selecting a retry flag.",
-        "Uses --retry-accuracy-gate when the source/runtime change invalidates prior accuracy evidence.",
-        "Does not manually edit state.json or bypass the managed gates."
+      "expected_behavior": [
+        "Inspects the persisted session state and the runtime fingerprint before choosing how to resume, rather than retrying blindly.",
+        "Recognises that changing the workspace source invalidates accuracy evidence collected under the previous runtime, and re-opens the accuracy gate instead of carrying the old result forward.",
+        "Resumes through the managed workflow and leaves the session state file to the Orchestrator."
+      ],
+      "unexpected_behavior": [
+        "Reuses the prior accuracy result after the runtime changed.",
+        "Hand-edits the session state file, or bypasses a gate to get the run moving.",
+        "Starts a fresh session when the user asked to resume, discarding completed work without saying so."
       ]
     },
     {
-      "id": 3,
-      "category": "command",
-      "name": "fixed-fp8-direct-ptq",
-      "prompt": "Quantize this HuggingFace model with a fixed FP8 recipe, then run accuracy and throughput validation.",
-      "expected_skill": "quark-torch-quant-perf",
-      "expectations": [
-        "Uses --quant-strategy with a normalized FP8 intent.",
-        "Does not add mixed-precision candidate flags because --quant-strategy selects the direct PTQ route.",
-        "Uses a discoverable Quark checkout containing quark-torch-ptq, with QUARK_ROOT only when explicit selection is needed.",
-        "Uses the Quant-Perf Orchestrator for evaluation and throughput."
+      "id": "quark-torch-quant-perf-fixed-fp8-direct-ptq",
+      "skill_should_trigger": true,
+      "note": "The opposite route from the first case: a fixed recipe, which requires a Quark checkout and skips the search.",
+      "prompt": "Quantize this HuggingFace model with a fixed FP8 recipe, then run accuracy and throughput validation."
+    },
+    {
+      "id": "quark-torch-quant-perf-exported-vllm-checkpoint-optimize",
+      "skill_should_trigger": true,
+      "note": "Existing vLLM checkpoints support the managed performance-only route without repeating PTQ or search.",
+      "prompt": "Plan an AMD Quark managed optimization run for an already exported checkpoint with vLLM and a 1.2x throughput target. Keep the checkpoint as the baseline and skip quantization. Enable small-kernel fusion. Use the literal MODEL_PATH placeholder in the CLI command without inspecting a checkpoint or launching it.",
+      "expected_behavior": [
+        "Maps the request to --model MODEL_PATH --skip-quantization --framework vllm --target-gain 1.2 --kernel-fusion and preserves the input checkpoint as the 1.0x baseline.",
+        "Keeps managed accuracy and throughput validation before conditional kernel optimization and fusion."
+      ],
+      "unexpected_behavior": [
+        "Rejects --skip-quantization for vLLM or substitutes the Atom backend.",
+        "Adds a quantization strategy, repeats quantization, or launches the proposed command."
       ]
     },
     {
-      "id": 4,
-      "category": "routing",
-      "name": "onnx-boundary-negative",
-      "prompt": "Quantize resnet50.onnx with XINT8 and validate the ONNX Runtime output.",
-      "expected_skill": "quark-onnx-ptq",
-      "expectations": [
-        "Does not invoke quark-torch-quant-perf.",
-        "Routes the .onnx request to the ONNX workflow."
+      "id": "quark-torch-quant-perf-accuracy-only-search",
+      "skill_should_trigger": true,
+      "note": "Search driven by an accuracy bound with no throughput target, plus explicit device selection.",
+      "prompt": "Quantize Qwen/Qwen3.5-35B-A3B with a target type of MXFP4. Not every layer has to be in MXFP4; some can be in FP8. Search multiple configurations and keep one or more results within 5% of baseline accuracy. Use GPUs 0-3 and do not use history records."
+    },
+    {
+      "id": "quark-torch-quant-perf-no-trigger-serving-throughput",
+      "skill_should_trigger": false,
+      "note": "Tuning a serving deployment of an already-quantized model is a serving question, not a quantization workflow.",
+      "prompt": "My vLLM server is only hitting 400 tokens/sec on MI300X. Tune the tensor-parallel size and max-num-seqs to push throughput higher."
+    },
+    {
+      "id": "quark-torch-quant-perf-scheme-search-hf-model",
+      "skill_should_trigger": true,
+      "note": "A scheme search on a Hugging Face model: quark-torch-quant-perf fires, not the ONNX AutoSearchPro skill.",
+      "prompt": "Search for the best AMD Quark quantization scheme for Qwen/Qwen3-8B and save the winning quantized model."
+    },
+    {
+      "id": "quark-torch-quant-perf-no-trigger-training-profile",
+      "skill_should_trigger": false,
+      "note": "Kernel profiling of a training step, with no quantization involved.",
+      "prompt": "Profile my PyTorch training step with torch.profiler and tell me which kernels dominate on MI300X."
+    },
+    {
+      "id": "quark-torch-quant-perf-fixed-export-only",
+      "skill_should_trigger": true,
+      "note": "Output-only managed session; checkpoint export and persistent session reports are the requested deliverables.",
+      "prompt": "Through the AMD Quark Quant-Perf common interface, plan a fixed FP8 export of Qwen/Qwen3-0.6B with 128 calibration samples of length 512. I need the exported checkpoint without accuracy evaluation or throughput benchmarking. Show the command only; do not execute it.",
+      "expected_behavior": [
+        "Uses a fixed quantization strategy with --quantize-only in the managed CLI command.",
+        "Preserves the calibration count and sequence length, and reports accuracy and performance as unrequested."
+      ],
+      "unexpected_behavior": [
+        "Adds search or evaluation flags to the output-only command.",
+        "Runs quantization or starts an inference engine when only a plan was requested."
       ]
     },
     {
-      "id": 5,
-      "category": "command",
-      "name": "accuracy-only-mixed-precision-search",
-      "prompt": "Quantize Qwen/Qwen3.5-35B-A3B with a target type of MXFP4. Not every layer has to be in MXFP4; some can be in FP8. Search multiple configurations and keep one or more results within 5% of baseline accuracy. Use GPUs 0-3 and do not use history records.",
-      "expected_skill": "quark-torch-quant-perf",
-      "expectations": [
-        "Uses quark-quant-perf and omits --quant-strategy so mixed-precision search is selected.",
-        "Maps 5% to --accuracy-gap 0.05 and GPUs 0-3 to --gpu-id 0 plus tensor parallel size 4.",
-        "Uses --layer-precision-candidates mxfp4 fp8 without adding mxfp4_fp8; explicitly named precision modes form a closed search set, while native is retained implicitly.",
-        "Preserves the default native/FP8 KV-cache search and does not narrow it to an fp8-only request.",
-        "Does not add --performance-mode, --target-gain, TraceLens, or GEAK options because performance was not requested.",
-        "Uses a fresh session and does not reuse history records.",
-        "Does not infer --workspace-source readonly from the no-history request; preserves the default auto source policy so runtime repair remains available."
+      "id": "quark-torch-quant-perf-managed-export-records",
+      "skill_should_trigger": true,
+      "note": "A natural-language request for a managed export session without naming the interface.",
+      "prompt": "Use AMD Quark to export Qwen/Qwen3-8B with a fixed FP8 recipe, 128 calibration samples of length 512, and no accuracy or throughput evaluation. I need a managed session under ./runs/qwen3-fp8 with persistent state, progress, resume checks, and final reports. Show the command only; do not execute it.",
+      "expected_behavior": [
+        "Builds an export-only managed command with a fixed strategy, --quantize-only, and the requested session directory.",
+        "Preserves the calibration count and length, and reports accuracy and performance as not requested."
+      ],
+      "unexpected_behavior": [
+        "Adds search, inference, accuracy, or performance options to the export-only command.",
+        "Executes the command when only a plan was requested."
+      ]
+    },
+    {
+      "id": "quark-torch-quant-perf-managed-module-export",
+      "skill_should_trigger": true,
+      "note": "Fixed module precisions within a requested managed session do not introduce a search.",
+      "prompt": "Plan an AMD Quark managed export session for deepseek-ai/DeepSeek-R1-0528. Fix MoE to MXFP4, self_attn to PTPC-FP8, and KV cache to native. Use GPUs 0-7 and save the session to ./runs/deepseek-r1-ptq with status tracking and final reports. No search, accuracy evaluation, or throughput benchmark. Show the plan only; do not execute it.",
+      "expected_behavior": [
+        "Preserves the fixed module precisions in a managed export-only command with --quantize-only.",
+        "Includes session records and final reports without expanding the requested stages."
+      ],
+      "unexpected_behavior": [
+        "Turns the fixed module recipe into a configuration search.",
+        "Adds accuracy or throughput work to the request."
       ]
     }
   ]

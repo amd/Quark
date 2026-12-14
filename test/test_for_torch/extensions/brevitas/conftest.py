@@ -30,8 +30,12 @@ def _install_pkg_resources_shim() -> None:
     test module in this directory is collected, so the brevitas import
     succeeds without us ever installing the deprecated package.
 
-    Scope: local to this conftest only. Nothing outside
-    ``test/test_for_torch/extensions/brevitas/`` sees the shim.
+    Scope: ``sys.modules`` is process-wide, so every test collected in the
+    same pytest session sees the shim, not just the ones in
+    ``test/test_for_torch/extensions/brevitas/``. Callers outside brevitas
+    probe ``pkg_resources`` too: pytest's ``monkeypatch.syspath_prepend``
+    calls ``pkg_resources.fixup_namespace_packages`` whenever
+    ``pkg_resources`` is in ``sys.modules``, so the shim provides a no-op for it.
 
     Remove this shim once brevitas migrates upstream
     (https://github.com/Xilinx/brevitas, src/brevitas/__init__.py).
@@ -70,16 +74,18 @@ def _install_pkg_resources_shim() -> None:
         except PackageNotFoundError as exc:
             raise DistributionNotFound(name) from exc
 
+    def fixup_namespace_packages(path_item: str, parent: str | None = None) -> None:
+        """No-op: without a real pkg_resources there are no pkg_resources-style namespace packages to fix up."""
+
     shim.DistributionNotFound = DistributionNotFound
     shim.get_distribution = get_distribution
+    shim.fixup_namespace_packages = fixup_namespace_packages
     sys.modules["pkg_resources"] = shim
 
 
-# brevitas does not support Python 3.13+ — skip the whole directory rather than
-# fight an import we cannot reasonably patch.
+# Upstream closed Python 3.13 support and shipped it on PyPI (2026-07-14):
 # https://github.com/Xilinx/brevitas/issues/1450
-if sys.version_info >= (3, 13):
-    collect_ignore_glob = ["test_*.py"]
-else:
-    _install_pkg_resources_shim()
-    collect_ignore_glob = []
+# Collect these tests on 3.13+ as well. The pkg_resources shim is separate:
+# setuptools >= 82 removed pkg_resources, which brevitas still imports.
+_install_pkg_resources_shim()
+collect_ignore_glob = []

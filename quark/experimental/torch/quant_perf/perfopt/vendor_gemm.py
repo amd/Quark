@@ -2,12 +2,14 @@
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
 #
-"""Optional deterministic vendor GEMM tuning before source-level GEAK work.
+"""Optional deterministic vendor GEMM tuning before source-level kernel work.
 
-The backend follows the useful parts of Hyperloom's Forge integration:
-measured shapes in, isolated artifacts out, runtime environment as a candidate,
-and no trust in microbenchmarks until Quark Quant-Perf performs its own accuracy and
-production-throughput validation.
+GEMMs that aiter's tuned-GEMM tables dispatch are tuned with aiter's own
+tuners on the shapes the server reported untuned (see ``aiter_gemm``); the
+other vendor-library GEMMs selected from the trace go to Hyperloom's Kernel
+Forge. Both follow the same contract: measured shapes in, isolated artifacts
+out, runtime environment as a candidate, and no trust in microbenchmarks until
+Quark Quant-Perf performs its own accuracy and production-throughput validation.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -28,9 +31,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from quark.experimental.torch.quant_perf.runtime.resources import configure_gpu_visibility
 from quark.experimental.torch.quant_perf.session.spec import Spec
 
-VENDOR_TUNER_CAPABILITY_VERSION = 4
+VENDOR_TUNER_CAPABILITY_VERSION = 5
 _TUNABLEOP_SHAPE_RE = re.compile(
     r"^(?:nn|nt|tn|tt)_(\d+)_(\d+)_(\d+)(?:_|$)",
     re.IGNORECASE,
@@ -124,6 +128,10 @@ def vendor_result_needs_run(
     if not result:
         return True
     if int(result.get("capability_version") or 0) < (VENDOR_TUNER_CAPABILITY_VERSION):
+        return True
+    from quark.experimental.torch.quant_perf.perfopt.aiter_gemm import AITER_GEMM_TUNER_VERSION
+
+    if int(result.get("tuner_version") or 0) < AITER_GEMM_TUNER_VERSION:
         return True
     return (
         result.get("status") == "failed" and bool(result.get("retryable")) and int(result.get("attempt_count") or 0) < 2
@@ -230,21 +238,34 @@ def extract_gemm_shapes(
     return [{"M": m, "N": n, "K": k, "weight": weights[(m, n, k)]} for m, n, k in sorted(weights)]
 
 
+def _module_available(name: str) -> bool:
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ModuleNotFoundError, ValueError):
+        return False
+
+
 def resolve_forge_command() -> list[str] | None:
-    """Resolve the optional Forge GEMM tuner without making it a dependency."""
+    """Resolve the optional Forge GEMM tuner without making it a dependency.
+
+    Hyperloom ships Forge as ``kernelforge gemm-tune``; the standalone
+    ``forge-gemm-tune`` entry point is still accepted.
+    """
     override = os.environ.get("QUARK_QUANT_PERF_FORGE_GEMM_TUNE", "").strip()
     if override.lower() in {"0", "off", "false", "disabled"}:
         return None
     if override:
-        return [override]
+        return shlex.split(override)
     executable = shutil.which("forge-gemm-tune")
     if executable:
         return [executable]
-    try:
-        if importlib.util.find_spec("forge_gemm_tune") is not None:
-            return [sys.executable, "-m", "forge_gemm_tune.cli"]
-    except (ModuleNotFoundError, ValueError):
-        pass
+    executable = shutil.which("kernelforge")
+    if executable:
+        return [executable, "gemm-tune"]
+    if _module_available("forge_gemm_tune"):
+        return [sys.executable, "-m", "forge_gemm_tune.cli"]
+    if _module_available("kernelforge"):
+        return [sys.executable, "-m", "kernelforge.cli", "gemm-tune"]
     return None
 
 
@@ -330,7 +351,13 @@ def _candidate_from_result(
     if str(result.get("micro_decision") or "").lower() != "candidate":
         return []
     tuner_rows = [row for row in (result.get("tuners_run") or []) if isinstance(row, dict)]
-    best_speedup = float(result.get("best_speedup") or 1.0)
+    # Current Forge releases report the speedup per tuner only.
+    tuner_speedups = [
+        float(row["best_micro_speedup"])
+        for row in tuner_rows
+        if row.get("candidate") and isinstance(row.get("best_micro_speedup"), int | float)
+    ]
+    best_speedup = float(result.get("best_speedup") or max(tuner_speedups, default=1.0))
     tunableop_evidence = _tunableop_evidence(
         tuner_rows,
         best_speedup,
@@ -492,6 +519,9 @@ def _run_forge_lane(
             lane.precision,
             spec.quant_ckpt_dir,
         )
+    env = {**os.environ, **dict(getattr(spec, "runtime_env", {}) or {})}
+    # Forge runs its own TP-only workload, independently of the inference engine.
+    configure_gpu_visibility(env, getattr(spec, "gpu_id", 0), spec.tp)
     cmd = [
         *command,
         "run",
@@ -517,7 +547,7 @@ def _run_forge_lane(
         str(timeout_s),
         "--skip-gpu-check",
         "--gpu-ids",
-        ",".join(str(getattr(spec, "gpu_id", 0) + index) for index in range(spec.tp)),
+        env["ROCR_VISIBLE_DEVICES"],
     ]
     if lane.tuner:
         cmd.extend(["--tuner", lane.tuner])
@@ -527,11 +557,6 @@ def _run_forge_lane(
         cmd.extend(["--shapes-json", str(shapes_path)])
     elif untuned_csv:
         cmd.extend(["--untuned-csv", untuned_csv])
-    env = {
-        **os.environ,
-        **dict(getattr(spec, "runtime_env", {}) or {}),
-        "ROCR_VISIBLE_DEVICES": ",".join(str(getattr(spec, "gpu_id", 0) + index) for index in range(spec.tp)),
-    }
     try:
         process = subprocess.run(
             cmd,
@@ -581,7 +606,17 @@ def _run_forge_lane(
     }
 
 
-def run_vendor_gemm_tuning(
+def tuning_status(candidates: list[dict[str, Any]], lane_results: list[dict[str, Any]]) -> str:
+    if candidates:
+        return "candidate"
+    if any(row.get("status") == "failed" for row in lane_results):
+        return "failed"
+    if lane_results and all(row.get("status") == "skipped" for row in lane_results):
+        return "skipped"
+    return "no_improvement"
+
+
+def run_forge_gemm_tuning(
     bottlenecks: list[dict[str, Any]],
     spec: Spec,
     run_dir: str | Path,
@@ -589,7 +624,7 @@ def run_vendor_gemm_tuning(
     timeout_s: int = 1800,
     attempt_count: int = 1,
 ) -> dict[str, Any]:
-    """Run Forge when available and return untrusted runtime-env candidates."""
+    """Run Forge on trace-selected vendor GEMMs and return untrusted runtime-env candidates."""
     run_dir = Path(run_dir).resolve()
     run_dir.mkdir(parents=True, exist_ok=True)
     command = resolve_forge_command()
@@ -599,6 +634,7 @@ def run_vendor_gemm_tuning(
             "reason": "tuner_unavailable",
             "candidates": [],
             "lanes": [],
+            "backend": "forge",
             "retryable": False,
             "attempt_count": attempt_count,
             "capability_version": VENDOR_TUNER_CAPABILITY_VERSION,
@@ -712,17 +748,9 @@ def run_vendor_gemm_tuning(
     (run_dir / "model_view_manifest.json").write_text(json.dumps(model_view, indent=2))
 
     candidates = [candidate for lane_result in lane_results for candidate in lane_result.get("candidates") or []]
-    if candidates:
-        status = "candidate"
-    elif any(row.get("status") == "failed" for row in lane_results):
-        status = "failed"
-    elif lane_results and all(row.get("status") == "skipped" for row in lane_results):
-        status = "skipped"
-    else:
-        status = "no_improvement"
     reasons = list(dict.fromkeys(str(row.get("reason") or "") for row in lane_results if row.get("reason")))
     normalized = {
-        "status": status,
+        "status": tuning_status(candidates, lane_results),
         "reason": "; ".join(reasons),
         "candidates": candidates,
         "lanes": lane_results,
@@ -735,3 +763,106 @@ def run_vendor_gemm_tuning(
     }
     (run_dir / "quark_quant_perf_result.json").write_text(json.dumps(normalized, indent=2))
     return normalized
+
+
+def dispatched_by_aiter(bottleneck: dict[str, Any], spec: Spec) -> bool:
+    """Whether aiter's tuned-GEMM tables select the kernel behind a vendor GEMM bottleneck."""
+    if spec.framework == "atom":
+        # Atom runs its linear layers through aiter's GEMM dispatch, which may pick hipBLASLt kernels.
+        return True
+    evidence = " ".join(
+        str(value)
+        for value in (
+            bottleneck.get("op_name"),
+            bottleneck.get("parent_op_name"),
+            *(bottleneck.get("kernel_names") or []),
+        )
+        if value
+    ).lower()
+    return "aiter" in evidence
+
+
+def run_vendor_gemm_tuning(
+    bottlenecks: list[dict[str, Any]],
+    spec: Spec,
+    run_dir: str | Path,
+    *,
+    timeout_s: int = 1800,
+    attempt_count: int = 1,
+) -> dict[str, Any]:
+    """Tune aiter-dispatched GEMMs with aiter's tuners and other vendor GEMMs with Forge.
+
+    The aiter tuners take the shapes the server logged as missing from aiter's
+    tuned-GEMM tables, so they run without a trace-selected vendor bottleneck.
+    Forge only receives the trace-selected vendor GEMMs aiter does not dispatch.
+    """
+    from quark.experimental.torch.quant_perf.perfopt.aiter_gemm import AITER_GEMM_TUNER_VERSION, run_aiter_gemm_tuning
+
+    run_dir = Path(run_dir).resolve()
+    run_dir.mkdir(parents=True, exist_ok=True)
+    aiter_owned = [bottleneck for bottleneck in bottlenecks if dispatched_by_aiter(bottleneck, spec)]
+    forge_owned = [bottleneck for bottleneck in bottlenecks if not dispatched_by_aiter(bottleneck, spec)]
+    aiter_result = run_aiter_gemm_tuning(
+        spec,
+        run_dir / "aiter",
+        timeout_s=max(timeout_s, 3600),
+        attempt_count=attempt_count,
+    )
+    forge_result = (
+        run_forge_gemm_tuning(
+            forge_owned,
+            spec,
+            run_dir / "forge",
+            timeout_s=timeout_s,
+            attempt_count=attempt_count,
+        )
+        if forge_owned
+        else {"status": "skipped", "reason": "", "candidates": [], "lanes": [], "backend": "forge"}
+    )
+
+    aiter_candidates = list(aiter_result.get("candidates") or [])
+    aiter_env = {key for candidate in aiter_candidates for key in candidate.get("runtime_env") or {}}
+    forge_candidates = []
+    lane_results = [{**row, "backend": "aiter"} for row in aiter_result.get("lanes") or []]
+    for row in forge_result.get("lanes") or []:
+        # A retained Forge table would replace the aiter table validated under the same variable.
+        lane_candidates = list(row.get("candidates") or [])
+        kept = [candidate for candidate in lane_candidates if not aiter_env & set(candidate.get("runtime_env") or {})]
+        conflict = sorted(
+            {key for candidate in lane_candidates for key in aiter_env & set(candidate.get("runtime_env") or {})}
+        )
+        if conflict and not kept:
+            row = {**row, "status": "skipped", "reason": "aiter_table_conflict:" + ",".join(conflict)}
+        forge_candidates.extend(kept)
+        lane_results.append({**row, "candidates": kept, "backend": "forge"})
+    lane_results.extend(
+        {
+            "lane": "forge",
+            "backend": "forge",
+            "status": "skipped",
+            "reason": "aiter_dispatched_gemm",
+            "kernel": str(bottleneck.get("op_name") or ""),
+            "retryable": False,
+            "candidates": [],
+        }
+        for bottleneck in aiter_owned
+    )
+
+    candidates = [*aiter_candidates, *forge_candidates]
+    reasons = list(dict.fromkeys(str(row.get("reason") or "") for row in lane_results if row.get("reason")))
+    combined = {
+        "status": tuning_status(candidates, lane_results),
+        "reason": "; ".join(reasons),
+        "candidates": candidates,
+        "lanes": lane_results,
+        "aiter": aiter_result,
+        "forge": forge_result,
+        "backend": "aiter+forge",
+        "scope": "aiter_server_reported+forge_trace_selected",
+        "retryable": bool(aiter_result.get("retryable") or forge_result.get("retryable")),
+        "attempt_count": attempt_count,
+        "capability_version": VENDOR_TUNER_CAPABILITY_VERSION,
+        "tuner_version": AITER_GEMM_TUNER_VERSION,
+    }
+    (run_dir / "quark_quant_perf_result.json").write_text(json.dumps(combined, indent=2))
+    return combined

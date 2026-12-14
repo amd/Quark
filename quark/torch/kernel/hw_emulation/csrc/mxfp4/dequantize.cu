@@ -29,6 +29,14 @@ void dq_uint8_mxfp4_to_half_impl(
     inp.get_device() == out.get_device(),
     "Expected inp and out to be on the same device"
   );
+  STD_TORCH_CHECK(
+    group_size == MXFP4_GROUP_SIZE,
+    "Expected group_size=32 in dq_uint8_mxfp4_to_half!"
+  );
+  STD_TORCH_CHECK(
+    inp.is_contiguous(),
+    "Expected dq_uint8_mxfp4_to_half input to be contiguous!"
+  );
 
   // Each thread produces OUTPUTS_PER_THREAD elements, so `numel` must be
   // divisible by `OUTPUTS_PER_THREAD * block_size`. Pick the largest valid
@@ -37,6 +45,9 @@ void dq_uint8_mxfp4_to_half_impl(
   constexpr int kBlockSizeSmall = 64;
 
   int64_t numel = out.numel();
+  if (numel == 0) {
+    return;
+  }
   int block_size;
 
   if (numel % (OUTPUTS_PER_THREAD * kBlockSizeLarge) == 0) {
@@ -60,15 +71,6 @@ void dq_uint8_mxfp4_to_half_impl(
 
   dim3 dimGrid(grid_size, 1, 1);
   dim3 dimBlock(block_size, 1, 1);  // < 1024: we are good!
-
-  STD_TORCH_CHECK(
-    group_size == MXFP4_GROUP_SIZE,
-    "Expected group_size=32 in dq_uint8_mxfp4_to_half!"
-  );
-  STD_TORCH_CHECK(
-    inp.is_contiguous(),
-    "Expected dq_uint8_mxfp4_to_half input to be contiguous!"
-  );
 
   const cudaStream_t stream = getCurrentStream();
 

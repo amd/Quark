@@ -7,7 +7,7 @@
 Tests for quark.torch.quantization.inverse_quantizer module.
 
 Covers:
-- CompressedLinearInverseQuantizer  (compressed-tensors FP8 + INT4 models, >=0.15)
+- CompressedLinearInverseQuantizer  (compressed-tensors FP8 + INT4 models, >=0.19)
 - FP8LinearInverseQuantizer         (transformers FP8Linear models)
 - Public API functions: create_inverse_quantizer, is_prequantized_linear,
   dequantize_prequantized_to_linear
@@ -34,8 +34,8 @@ from safetensors.torch import save_file
 from torch.utils.data import DataLoader
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from quark.common.utils.import_utils import is_transformers_version_higher_or_equal
-from quark.common.utils.testing_utils import TEST_WITH_EXTENSIVE, require_torch_cuda, torch_device
+from quark.common.utils.import_utils import is_accelerate_available, is_transformers_version_higher_or_equal
+from quark.common.utils.testing_utils import require_torch_cuda, torch_device
 from quark.torch import LLMTemplate, ModelQuantizer, export_safetensors
 from quark.torch.export.safetensors import _find_missing_weights_from_source
 from quark.torch.quantization import OCP_MXFP4Spec
@@ -47,13 +47,14 @@ from quark.torch.quantization.inverse_quantizer import (
     create_inverse_quantizer,
     dequantize_prequantized_to_linear,
     is_prequantized_linear,
+    restore_non_fp8_block_quantized_linears,
 )
 from quark.torch.quantization.nn.modules.quantize_linear import QuantLinear
 from quark.torch.utils.llm.model_preparation import get_model
 
 FP8_LINEAR_MODEL_ID = "Qwen/Qwen3-0.6B-FP8"
 COMPRESSED_FP8_MODEL_ID = "RedHatAI/Llama-3.2-1B-Instruct-FP8-dynamic"
-COMPRESSED_INT4_MODEL_ID = "RedHatAI/Qwen2.5-0.5B-quantized.w4a16"
+COMPRESSED_INT4_MODEL_ID = "RedHatAI/Qwen3-4B-quantized.w4a16"
 
 
 def _find_first_prequantized_module(model: nn.Module) -> nn.Module | None:
@@ -211,6 +212,26 @@ def test_regular_module_rejected() -> None:
         dequantize_prequantized_to_linear(linear)
 
 
+def test_create_inverse_quantizer_rejects_old_compressed_tensors_version() -> None:
+    """compressed-tensors<0.19 is unsupported: a compressed-tensors module raises ImportError."""
+    compressed = nn.Linear(64, 64)
+    compressed.quantization_status = types.SimpleNamespace(value="compressed")
+    with (
+        patch("quark.torch.quantization.inverse_quantizer.is_package_lower_or_equal", return_value=True),
+        pytest.raises(ImportError, match="compressed-tensors>=0.19"),
+    ):
+        create_inverse_quantizer(compressed)
+
+
+def test_create_inverse_quantizer_old_compressed_tensors_only_affects_compressed_modules() -> None:
+    """An old compressed-tensors install doesn't make create_inverse_quantizer reject other module types."""
+    with (
+        patch("quark.torch.quantization.inverse_quantizer.is_package_lower_or_equal", return_value=True),
+        pytest.raises(ValueError, match="Unsupported module type"),
+    ):
+        create_inverse_quantizer(nn.Linear(64, 64))
+
+
 def test_missing_scale_attributes() -> None:
     """Constructors raise when required scale attributes are missing."""
 
@@ -227,10 +248,169 @@ def test_missing_scale_attributes() -> None:
         FP8LinearInverseQuantizer(FakeNoScale())
 
 
+@pytest.mark.parametrize("block_size", [(1, 32), (128, 128)])
+def test_fp8_linear_reads_uint8_scales_as_ue8m0(block_size: tuple[int, int]) -> None:
+    """MXFP8 checkpoints (e.g. MiniMax-M3) keep UE8M0 scales as raw uint8 exponent bytes: 2 ** (byte - 127)."""
+
+    class FP8Linear(nn.Module):
+        def __init__(self, scale: torch.Tensor) -> None:
+            super().__init__()
+            generator = torch.Generator().manual_seed(0)
+            weight = (torch.randn(256, 256, generator=generator) * 100).to(torch.float8_e4m3fn)
+            self.weight = nn.Parameter(weight.to(torch_device), requires_grad=False)
+            self.weight_scale_inv = nn.Parameter(scale.to(torch_device), requires_grad=False)
+            self.block_size = list(block_size)
+
+    shape = (256 // block_size[0], 256 // block_size[1])
+    exponent_bytes = torch.randint(110, 122, shape, generator=torch.Generator().manual_seed(1), dtype=torch.uint8)
+    true_scale = torch.exp2(exponent_bytes.float() - 127).to(torch_device)
+
+    module = FP8Linear(exponent_bytes)
+    inverse = FP8LinearInverseQuantizer(module)
+
+    expected = module.weight.float() * true_scale.repeat_interleave(block_size[0], 0).repeat_interleave(
+        block_size[1], 1
+    )
+    torch.testing.assert_close(inverse.dequantize(module.weight).float(), expected)
+    # The same weight with float32 scales dequantizes identically.
+    fp32_inverse = FP8LinearInverseQuantizer(FP8Linear(true_scale))
+    torch.testing.assert_close(fp32_inverse.dequantize(module.weight).float(), expected)
+
+
+@pytest.mark.parametrize("shape", [(256, 256), (255, 256)])
+def test_dequantize_fp8_per_block_decodes_uint8_scales(shape: tuple[int, int]) -> None:
+    """Callers of the op that bypass the inverse quantizer (e.g. ``FP8ExpertLinear``) read uint8 scales right too,
+    including the padded path for shapes that are not a multiple of the block."""
+    from quark.torch.kernel.hw_emulation.hw_emulation_interface import fp8_block_scale_to_float32
+
+    generator = torch.Generator().manual_seed(0)
+    weight = (torch.randn(*shape, generator=generator) * 100).to(torch.float8_e4m3fn).to(torch_device)
+    blocks = (-(-shape[0] // 128), shape[1] // 32)
+    exponent_bytes = torch.randint(110, 122, blocks, generator=generator, dtype=torch.uint8).to(torch_device)
+    true_scale = torch.exp2(exponent_bytes.float() - 127)
+
+    actual = torch.ops.quark.dequantize_fp8_per_block(weight, exponent_bytes, [128, 32])
+    expected = torch.ops.quark.dequantize_fp8_per_block(weight, true_scale, [128, 32])
+    torch.testing.assert_close(actual, expected)
+    assert torch.isnan(fp8_block_scale_to_float32(torch.tensor([255], dtype=torch.uint8))).all()
+
+
 def test_base_class_dequantize_not_implemented() -> None:
     """InverseWeightQuantizer.dequantize raises NotImplementedError."""
     with pytest.raises(NotImplementedError):
         InverseWeightQuantizer().dequantize(torch.randn(4, 4))
+
+
+def _misconverted_fp8_linear(weight: torch.Tensor, bias: torch.Tensor | None) -> nn.Module:
+    """An ``FP8Linear`` as transformers leaves it when the layer name misses the checkpoint's
+    skip-list: the high-precision checkpoint weight next to a ``weight_scale_inv`` that was never loaded."""
+    from transformers.integrations.finegrained_fp8 import FP8Linear
+
+    out_features, in_features = weight.shape
+    module = FP8Linear(in_features, out_features, block_size=(1, 32), has_bias=bias is not None)
+    module.weight = nn.Parameter(weight.clone(), requires_grad=False)
+    if bias is not None:
+        module.bias = nn.Parameter(bias.clone(), requires_grad=False)
+    with torch.no_grad():
+        module.weight_scale_inv.normal_()
+    return module
+
+
+def _misconverted_fp8_expert_linear(weight: torch.Tensor) -> nn.Module:
+    from quark.torch.utils.llm.module_replacement import FP8ExpertLinear
+
+    out_features, in_features = weight.shape
+    return FP8ExpertLinear(weight.clone(), torch.randn(out_features, in_features // 32), (1, 32), None)
+
+
+class _ToyVisionTextModel(nn.Module):
+    def __init__(self, weight: torch.Tensor, bias: torch.Tensor, expert_weight: torch.Tensor) -> None:
+        super().__init__()
+        self.vision_proj = _misconverted_fp8_linear(weight, bias)
+        self.expert = _misconverted_fp8_expert_linear(expert_weight)
+
+
+def test_restore_non_fp8_block_quantized_linears_restores_misconverted_layers() -> None:
+    """FP8Linear / FP8ExpertLinear holding bf16 weights become nn.Linear with the same weight and no scale."""
+    weight = torch.randn(32, 64, dtype=torch.bfloat16)
+    bias = torch.randn(32, dtype=torch.bfloat16)
+    expert_weight = torch.randn(16, 64, dtype=torch.bfloat16)
+    model = _ToyVisionTextModel(weight, bias, expert_weight)
+
+    assert restore_non_fp8_block_quantized_linears(model) == 2
+
+    for name, expected_weight, expected_bias in (
+        ("vision_proj", weight, bias),
+        ("expert", expert_weight, None),
+    ):
+        restored = model.get_submodule(name)
+        assert type(restored) is nn.Linear
+        assert not is_prequantized_linear(restored)
+        assert torch.equal(restored.weight.view(torch.uint8), expected_weight.view(torch.uint8))
+        if expected_bias is None:
+            assert restored.bias is None
+        else:
+            assert torch.equal(restored.bias, expected_bias)
+
+    assert not any("weight_scale_inv" in key for key in model.state_dict())
+
+    x = torch.randn(2, 64, dtype=torch.bfloat16)
+    torch.testing.assert_close(model.vision_proj(x), nn.functional.linear(x, weight, bias))
+
+
+def test_restore_non_fp8_block_quantized_linears_keeps_real_fp8_layers() -> None:
+    """FP8Linear holding genuine FP8 weights is left untouched."""
+    from transformers.integrations.finegrained_fp8 import FP8Linear
+
+    model = nn.Sequential(FP8Linear(64, 32, block_size=(1, 32)))
+    fp8_module = model[0]
+
+    assert restore_non_fp8_block_quantized_linears(model) == 0
+    assert model[0] is fp8_module
+    assert model[0].weight.dtype == torch.float8_e4m3fn
+
+
+@pytest.mark.skipif(not is_accelerate_available(), reason="accelerate is required")
+def test_restore_non_fp8_block_quantized_linears_carries_over_accelerate_hook() -> None:
+    from accelerate.hooks import AlignDevicesHook, add_hook_to_module
+
+    model = nn.Sequential(_misconverted_fp8_linear(torch.randn(32, 64, dtype=torch.bfloat16), None))
+    add_hook_to_module(model[0], AlignDevicesHook(execution_device="cpu", io_same_device=True))
+
+    restore_non_fp8_block_quantized_linears(model)
+
+    assert type(model[0]) is nn.Linear
+    assert isinstance(model[0]._hf_hook, AlignDevicesHook)
+    assert model[0]._hf_hook.execution_device == "cpu"
+
+
+def test_fp8_inverse_quantizer_rejects_non_fp8_weight() -> None:
+    """Dequantizing a bf16 weight would multiply it by an unloaded scale, so it must raise."""
+    module = _misconverted_fp8_linear(torch.randn(32, 64, dtype=torch.bfloat16), None)
+    inv = create_inverse_quantizer(module)
+    assert isinstance(inv, FP8LinearInverseQuantizer)
+
+    with pytest.raises(ValueError, match="restore_non_fp8_block_quantized_linears"):
+        inv.dequantize(module.weight)
+    with pytest.raises(ValueError, match="restore_non_fp8_block_quantized_linears"):
+        dequantize_prequantized_to_linear(module)
+
+
+def test_model_state_fingerprint_is_stable_after_restore() -> None:
+    """Two loads differing only in unloaded weight_scale_inv contents hash identically after restore."""
+    from quark.experimental.torch.mixed_precision_planner.fingerprints import model_state_fingerprint
+
+    weight = torch.randn(32, 64, dtype=torch.bfloat16)
+    bias = torch.randn(32, dtype=torch.bfloat16)
+    expert_weight = torch.randn(16, 64, dtype=torch.bfloat16)
+    first = _ToyVisionTextModel(weight, bias, expert_weight)
+    second = _ToyVisionTextModel(weight, bias, expert_weight)
+    assert not torch.equal(first.vision_proj.weight_scale_inv, second.vision_proj.weight_scale_inv)
+
+    restore_non_fp8_block_quantized_linears(first)
+    restore_non_fp8_block_quantized_linears(second)
+
+    assert model_state_fingerprint(first) == model_state_fingerprint(second)
 
 
 def _snapshot_download_or_skip(model_id: str) -> str:
@@ -245,7 +425,8 @@ def _snapshot_download_or_skip(model_id: str) -> str:
     except huggingface_hub.errors.LocalEntryNotFoundError:
         pytest.skip(
             f"Model {model_id} is not in the local HF cache and outgoing traffic is disabled "
-            "(HF_HUB_OFFLINE). Pre-cache the model to run this test."
+            "(HF_HUB_OFFLINE). Seed it with the 'Seed HF model cache' workflow to run this test "
+            "(CONTRIBUTING.md, 'Models and datasets in CI: the shared offline cache')."
         )
 
 
@@ -263,10 +444,6 @@ def _dir_size_bytes(path: str) -> int:
     "model_id",
     [
         "amd-quark/Kimi-K2.5-2-layers-tiny",
-        pytest.param(
-            "moonshotai/Kimi-K2.6",
-            marks=pytest.mark.skipif(not TEST_WITH_EXTENSIVE, reason="set QUARK_EXTENSIVE_TEST=1 to enable"),
-        ),
     ],
 )
 def test_kimi_k25_quantize_export(model_id: str) -> None:
@@ -512,3 +689,20 @@ def test_find_missing_weights_does_not_restore_compressed_tensors_artifacts(tmp_
         "model.layers.0.mlp.down_proj.weight_zero_point",
     ):
         assert artifact not in missing, f"{artifact} must not be restored into the export"
+
+
+def test_fp8_inverse_quantizer_decodes_ue8m0_scales() -> None:
+    """MXFP8 FP8Linear: UE8M0 scale bytes are decoded to 2 ** (byte - 127) before dequantizing."""
+
+    class FakeMXFP8Linear(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.weight = nn.Parameter(torch.ones(2, 64).to(torch.float8_e4m3fn), requires_grad=False)
+            self.weight_scale_inv = nn.Parameter(
+                torch.tensor([[120, 127], [130, 0]], dtype=torch.uint8), requires_grad=False
+            )
+            self.block_size = [1, 32]
+
+    inverse = FP8LinearInverseQuantizer(FakeMXFP8Linear())
+    assert inverse.scale.dtype == torch.float32
+    assert torch.equal(inverse.scale, torch.tensor([[2.0**-7, 1.0], [8.0, 2.0**-127]]))

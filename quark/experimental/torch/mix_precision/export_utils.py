@@ -13,8 +13,6 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from quark.torch import export_safetensors
-
 
 def _matches_vllm_pattern(layer_name: str, pattern: str) -> bool:
     """Follow vLLM QuarkConfig's ordered substring/glob rule matching."""
@@ -105,8 +103,10 @@ def _add_vllm_quantization_aliases(quant_config: dict[str, Any], tensor_names: I
     return result
 
 
-def export_safetensors_for_vllm(model: Any, export_dir: str) -> None:
+def export_safetensors_for_vllm(model: Any, export_dir: str, *, native_layers: Iterable[str] = ()) -> None:
     """Validate fused configs, export, then adapt this checkpoint's metadata."""
+    from quark.torch import export_safetensors
+
     quant_config = getattr(model, "quant_config", None)
     if quant_config is not None:
         # Reject known conflicts before packing/writing potentially large weights.
@@ -134,5 +134,8 @@ def export_safetensors_for_vllm(model: Any, export_dir: str) -> None:
             with safe_open(shard, framework="pt", device="cpu") as tensors:
                 tensor_names.extend(tensors.keys())
 
+    # Core quantization keeps matched quantizable names; runtime implementations
+    # may build these native weight owners as Linear modules instead.
+    quant_config["exclude"] = list(dict.fromkeys([*(quant_config.get("exclude") or []), *native_layers]))
     config["quantization_config"] = _add_vllm_quantization_aliases(quant_config, tensor_names)
     config_path.write_text(json.dumps(config, indent=2) + "\n")

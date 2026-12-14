@@ -4,6 +4,7 @@
 #
 
 import os
+from collections import Counter
 
 import numpy as np
 import onnx
@@ -198,10 +199,15 @@ def fold_quantizers_for_bias(model_path: str) -> None:
     # get the graph
     graph = model.graph
     name_to_initializer = {init.name: init for init in graph.initializer}
+    tensor_consumers: dict[str, int] = {}
+    for node in graph.node:
+        for tensor in node.input:
+            tensor_consumers[tensor] = tensor_consumers.get(tensor, 0) + 1
     input_0_to_dequnt_node = {
         node.input[0]: node for node in graph.node if node.op_type == "DequantizeLinear"
     }  # DequantizeLinear
     input_2_to_conv_node = {node.input[2]: node for node in graph.node if node.op_type in target_conv}  # Conv
+    graph_outputs = {out.name for out in graph.output}
 
     # Step1: find the demand QuantizeLinear node
     """
@@ -229,6 +235,11 @@ def fold_quantizers_for_bias(model_path: str) -> None:
             input_0_to_dequnt_node[output_node_name].op_type != "DequantizeLinear"
         ):
             continue
+        # The QuantizeLinear output must be private to that DequantizeLinear. With more than
+        # one consumer, Step2 rewires only the DequantizeLinear it finds first and then deletes
+        # the QuantizeLinear, leaving the others reading a tensor nothing produces.
+        if tensor_consumers.get(output_node_name, 0) != 1 or output_node_name in graph_outputs:
+            continue
         dequant_outnode = input_0_to_dequnt_node[output_node_name]
         x_zero_point_name = dequant_outnode.input[2]
         if x_zero_point_name not in name_to_initializer:
@@ -251,7 +262,7 @@ def fold_quantizers_for_bias(model_path: str) -> None:
         return
     removed_nodes = []
     remove_fp32_bias_name = []
-    for node in target_bias_quant_node:
+    for idx, node in enumerate(target_bias_quant_node):
         q_node = node
 
         # find the next DequantizeLinear node
@@ -277,13 +288,14 @@ def fold_quantizers_for_bias(model_path: str) -> None:
         q = np.round(x / y_scale + y_zero_point).astype(np.int32)
         np.clip(q, -(2**31), 2**31 - 1, out=q)
 
-        # A new bias
-        new_initer_bias_name = input_bias_name + "_int32"
+        # A new bias, named per target: call sites of a reused module can quantize with
+        # different scales, so a shared fp32 bias folds to a different int32 value at each.
+        new_initer_bias_name = f"{input_bias_name}_int32_{idx}"
         folded_bias_initializer = numpy_helper.from_array(q, name=new_initer_bias_name)
         graph.initializer.append(folded_bias_initializer)
         dq_node.input[0] = new_initer_bias_name
         # A new zp
-        new_initer_zp_name = input_bias_name + "_zp_int32"
+        new_initer_zp_name = f"{input_bias_name}_zp_int32_{idx}"
         y_zero_point = y_zero_point.astype(np.int32)
         int32_zp_initializer = numpy_helper.from_array(y_zero_point, name=new_initer_zp_name)
         graph.initializer.append(int32_zp_initializer)
@@ -294,8 +306,12 @@ def fold_quantizers_for_bias(model_path: str) -> None:
 
     for node in removed_nodes:
         graph.node.remove(node)
-    for each_init_name in remove_fp32_bias_name:
-        graph.initializer.remove(name_to_initializer[each_init_name])
+    # Remove each fp32 bias once, and only when every node that read it was folded away.
+    # A shared bias still referenced by a non-folded node is kept to avoid a dangling input.
+    folded_per_bias = Counter(remove_fp32_bias_name)
+    for each_init_name in dict.fromkeys(remove_fp32_bias_name):
+        if folded_per_bias[each_init_name] >= tensor_consumers.get(each_init_name, 0):
+            graph.initializer.remove(name_to_initializer[each_init_name])
 
     bias_quant_node_num = len(target_bias_quant_node)
     model_simp = slim(model)

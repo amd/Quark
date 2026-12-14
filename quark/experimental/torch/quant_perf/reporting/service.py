@@ -26,22 +26,32 @@ from pathlib import Path
 from typing import Any
 
 from quark.experimental.torch.quant_perf import __version__ as quant_perf_version
+from quark.experimental.torch.quant_perf.evaluation.gate import has_finite_measurements
+from quark.experimental.torch.quant_perf.llm.usage import summarize_usage
 from quark.experimental.torch.quant_perf.perfopt.bottleneck_analysis import (
     bottleneck_analysis_from_state,
 )
+from quark.experimental.torch.quant_perf.reporting.evaluation import accuracy_diagnostics, render_accuracy_diagnostics
+from quark.experimental.torch.quant_perf.reporting.llm_usage import render_usage_markdown, render_usage_summary
+from quark.experimental.torch.quant_perf.runtime.backends import validation_runtime_env_for_spec
+from quark.experimental.torch.quant_perf.runtime.compatibility import EXECUTION_PACKAGES
+from quark.experimental.torch.quant_perf.runtime.resources import configure_gpu_visibility
 from quark.experimental.torch.quant_perf.session.progress import read_progress
 from quark.experimental.torch.quant_perf.session.spec import DeployPackage, Spec
 
 BREAKDOWN_SCHEMA_VERSION = "quark.quant_perf.session_breakdown.v5"
 FINAL_SCHEMA_VERSION = "quark.quant_perf.final.v5"
-EXPORTER_VERSION = "quark-quant-perf-reporting-2.1.0"
+EXPORTER_VERSION = "quark-quant-perf-reporting-2.2.0"
 
 _STOP_REASON_EXPLANATIONS = {
     "success": "The run completed successfully and satisfied its terminal criteria.",
+    "fusion_pending": "Fusion validation needs further repair; the attempt and its consumed budget are preserved.",
     "performance_failed": "The run stopped because throughput measurement could not be completed.",
     "perf_below_target": "The run completed, but the validated final gain remained below the target.",
     "accuracy_failed": "The run stopped because the quantized model did not pass the accuracy gate.",
     "base_unhealthy": "The run stopped because the unquantized baseline was not healthy in the framework.",
+    "compatibility_blocked": "The run stopped because required model support could not be verified.",
+    "execution_failed": "The run stopped because a required execution stage failed.",
 }
 
 
@@ -120,15 +130,69 @@ def _model_info(model_dir: str) -> dict[str, Any]:
         "num_hidden_layers": text.get("num_hidden_layers"),
         "num_attention_heads": text.get("num_attention_heads"),
         "num_key_value_heads": text.get("num_key_value_heads"),
-        "num_experts": text.get("num_experts") or text.get("num_local_experts"),
+        "num_experts": text.get("num_experts") or text.get("num_local_experts") or text.get("n_routed_experts"),
         "num_experts_per_tok": text.get("num_experts_per_tok"),
         "torch_dtype": text.get("torch_dtype") or cfg.get("torch_dtype"),
     }
 
 
+def _render_search_roofline_table(search: dict[str, Any]) -> list[str]:
+    """Render persisted search accuracy and its selected roofline scoring method."""
+    context = search.get("roofline_context") or {}
+    baseline = search.get("baseline_roofline")
+    if not context or not baseline:
+        return []
+    profile_guided = context.get("method") == "profile_roofline" or baseline.get("source") == "profile_roofline"
+    speedup_field = "predicted_speedup" if profile_guided else "theoretical_speedup"
+    description = "profile-guided predicted" if profile_guided else "theoretical"
+    column = "Predicted speedup" if profile_guided else "Theo speedup"
+
+    def speedup_text(metrics: dict[str, Any] | None) -> str:
+        value = (metrics or {}).get(speedup_field)
+        return f"{value:.3f}x" if isinstance(value, int | float) else "—"
+
+    lines = [
+        "",
+        f"Search accuracy and {description} decode speedup (GPU `{context.get('gpu_type')}` x "
+        f"`{context.get('num_gpus')}`, batch `{context.get('score_batch')}`, "
+        f"ISL `{context.get('isl')}`, OSL `{context.get('osl')}`). "
+        "Speedup is candidate roofline tok/s / original roofline tok/s, not measured throughput. "
+        "Rank 0 is a reference and does not participate in candidate selection.",
+        "",
+        f"| Rank | Configuration | Search metrics | {column} | Selected |",
+        "|---:|---|---|---:|---|",
+        f"| 0 | native (original model) | `{search.get('baseline_metrics') or {}}` | "
+        f"{speedup_text(baseline)} | reference |",
+    ]
+    for row in sorted(search.get("all_results") or [], key=lambda item: item.get("rank", 0)):
+        selected = "YES" if row.get("config") == search.get("winner") else "NO"
+        lines.append(
+            f"| {row.get('rank')} | `{row.get('config')}` | `{row.get('metrics') or {}}` | "
+            f"{speedup_text(row.get('roofline'))} | {selected} |"
+        )
+    if profile_guided:
+        lines.extend(
+            [
+                "",
+                "Profile scoring scales original measured GEMM times by target/native ideal-time ratios. "
+                "Target-checkpoint measured times do not enter this prediction. "
+                "Target backend dispatch and additional quantization overhead remain assumptions. "
+                "Unattributed compiled work stays fixed. "
+                "Rank is the original candidate number, not performance order.",
+                f"Baseline profile: `{context.get('profile_path')}`; artifact ID: `{context.get('profile_id')}`.",
+            ]
+        )
+    return lines
+
+
 def _accepted_accuracy(attempts: list[dict[str, Any]]) -> dict[str, Any]:
-    passed = [a for a in attempts if a.get("passed")]
-    return dict((passed or attempts)[-1]) if attempts else {}
+    measured = [a for a in attempts if has_finite_measurements(a.get("baseline"), a.get("quantized"))]
+    passed = [a for a in measured if a.get("passed")]
+    return dict((passed or measured)[-1]) if measured else {}
+
+
+def _accuracy_status(attempt: dict[str, Any]) -> str:
+    return "passed" if attempt.get("passed") else "failed" if attempt else "not_evaluated"
 
 
 def _candidate_configs(search_state: dict[str, Any]) -> list[dict[str, Any]]:
@@ -141,62 +205,45 @@ def _candidate_configs(search_state: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _reproduction(spec: Spec, state: dict[str, Any]) -> dict[str, Any]:
     """Build copy-ready commands from the persisted run specification."""
+    if spec.quantize_only:
+        return {"commands": {"original": list((state.get("invocation") or {}).get("argv") or spec.invocation_argv)}}
+    from quark.experimental.torch.quant_perf.runtime.inference import get_backend
+
     session_dir = str(Path(spec.session_dir).resolve())
     quant_ckpt = str(state.get("quant_ckpt_dir") or spec.quant_ckpt_dir)
-    runtime_env = {
-        **dict((state.get("invocation") or {}).get("env") or {}),
-        **dict((state.get("performance_runtime") or {}).get("runtime_env") or {}),
-        **dict(spec.runtime_env),
-        "VLLM_PLUGINS": "",
-        "ROCR_VISIBLE_DEVICES": ",".join(str(spec.gpu_id + index) for index in range(spec.tp)),
-    }
+    # Reproduce with the validated environment: perfopt-only runs must not reuse
+    # FlyDSL binaries cached before the retained patches were applied.
+    runtime_env = validation_runtime_env_for_spec(
+        spec,
+        {
+            **dict((state.get("invocation") or {}).get("env") or {}),
+            **dict((state.get("performance_runtime") or {}).get("runtime_env") or {}),
+            **dict(state.get("retained_runtime_env") or {}),
+            **dict(spec.runtime_env),
+            "VLLM_PLUGINS": "",
+        },
+    )
+    configure_gpu_visibility(
+        runtime_env, spec.gpu_id, int(get_backend(spec.framework).resources(spec)["local_gpu_count"])
+    )
     runtime_python = spec.runtime_python or "python3"
     effective_utilization = float(
         (state.get("performance_runtime") or {}).get(
             "effective_gpu_memory_utilization",
-            spec.vllm_gpu_memory_utilization,
+            spec.inference_gpu_memory_utilization,
         )
     )
-    serve_script = (
-        "from quark.experimental.torch.quant_perf.landing.vllm_adapter "
-        "import start_vllm_server; "
-        "start_vllm_server("
-        f"model_dir={quant_ckpt!r}, "
-        f"tp={spec.tp!r}, "
-        f"port={spec.server_port!r}, "
-        f"kv_cache_scheme={spec.vllm_kv_cache_dtype!r}, "
-        f"extra_args={spec.vllm_passthrough_args!r}, "
-        f"gpu_id={spec.gpu_id!r}, "
-        f"python_exe={runtime_python!r}, "
-        f"runtime_env={runtime_env!r}"
-        ").wait()"
-    )
-    benchmark_script = (
-        "import json; "
-        "from quark.experimental.torch.quant_perf.evaluation.throughput "
-        "import measure_throughput; "
-        "result = measure_throughput("
-        f"{quant_ckpt!r}, "
-        f"gpu_id={spec.gpu_id!r}, "
-        f"isl={spec.isl!r}, "
-        f"osl={spec.osl!r}, "
-        f"tp={spec.tp!r}, "
-        f"concurrency={spec.bench_concurrency!r}, "
-        f"gpu_memory_utilization={effective_utilization!r}, "
-        f"moe_backend={spec.vllm_moe_backend!r}, "
-        f"trust_remote_code={spec.vllm_trust_remote_code!r}, "
-        f"max_num_seqs={spec.vllm_max_num_seqs!r}, "
-        f"kv_cache_dtype={spec.vllm_kv_cache_dtype!r}, "
-        f"runtime_python={runtime_python!r}, "
-        f"runtime_env={runtime_env!r}"
-        "); "
-        "print(json.dumps(result.to_dict(), indent=2))"
+    scripts = get_backend(spec.framework).reproduction(
+        spec,
+        quant_ckpt,
+        runtime_env=runtime_env,
+        gpu_memory_utilization=effective_utilization,
     )
     return {
         "environment": runtime_env,
         "commands": {
             "original": list((state.get("invocation") or {}).get("argv") or spec.invocation_argv),
-            "serve": [runtime_python, "-c", serve_script],
+            "serve": [runtime_python, "-c", scripts["serve"]],
             "evaluate": [
                 "quark-quant-perf",
                 "eval",
@@ -205,7 +252,7 @@ def _reproduction(spec: Spec, state: dict[str, Any]) -> dict[str, Any]:
                 "--session-dir",
                 "<new-eval-session>",
             ],
-            "benchmark": [runtime_python, "-c", benchmark_script],
+            "benchmark": [runtime_python, "-c", scripts["benchmark"]],
         },
         "replace_before_running": [
             "`<new-eval-session>` with a writable output directory.",
@@ -219,26 +266,53 @@ def _final_performance(state: dict[str, Any]) -> dict[str, Any]:
     measurements = list(state.get("performance_measurements") or [])
     quant_only_rows = [row for row in measurements if row.get("role") == "quant_only"]
     quant_only = dict(quant_only_rows[-1]) if quant_only_rows else dict(measurements[-1]) if measurements else {}
-    final_rows = [row for row in measurements if row.get("role") == "final_abba"]
+    final_rows = [row for row in measurements if row.get("role") in {"final_abba", "final_fusion_abba"}]
     authoritative = dict(final_rows[-1]) if final_rows else quant_only
-    baseline = authoritative.get(
-        "baseline_tps",
-        quant_only.get("baseline_tps", state.get("baseline_tps")),
+    baseline: Any = authoritative.get("baseline_tps")
+    quantized: Any = quant_only.get("quantized_tps")
+    final_tps: Any = authoritative.get("final_tps", authoritative.get("quantized_tps"))
+    gain = quant_only_gain = None
+    if has_finite_measurements(baseline, final_tps) and baseline > 0 and final_tps > 0:
+        gain = authoritative.get("gain")
+        gain = gain if has_finite_measurements(gain) else final_tps / baseline
+    quant_baseline: Any = quant_only.get("baseline_tps")
+    if has_finite_measurements(quant_baseline, quantized) and quant_baseline > 0 and quantized > 0:
+        quant_only_gain = quant_only.get("quant_only_gain", quant_only.get("gain"))
+        quant_only_gain = quant_only_gain if has_finite_measurements(quant_only_gain) else quantized / quant_baseline
+    # A recorded final fusion-stack gate that did not pass leaves the final
+    # gain unverified, even if an earlier cumulative receipt reported one.
+    gate = state.get("final_fusion_gate") or {}
+    final_stack_verification = (
+        None
+        if not gate
+        else "passed"
+        if gate.get("passed") is True
+        else "failed"
+        if gate.get("comparable") is True
+        else "inconclusive"
     )
-    quantized = quant_only.get("quantized_tps", state.get("quant_tps"))
-    final_tps = authoritative.get("final_tps", authoritative.get("quantized_tps", quantized))
-    gain = authoritative.get("gain")
-    if gain is None and baseline and final_tps:
-        gain = final_tps / baseline
     return {
-        "baseline_tps": baseline,
-        "quantized_tps": quantized,
-        "final_tps": final_tps,
-        "quant_only_gain": quant_only.get("quant_only_gain", quant_only.get("gain", gain)),
+        "baseline_tps": baseline if has_finite_measurements(baseline) else None,
+        "quantized_tps": quantized if has_finite_measurements(quantized) else None,
+        "final_tps": final_tps if has_finite_measurements(final_tps) else None,
+        "quant_only_gain": quant_only_gain,
         "final_gain": gain,
         "measurement_role": authoritative.get("role"),
         "measurement_attempt": authoritative.get("attempt"),
+        "measured_multiplier": authoritative.get(
+            "fusion_multiplier", final_tps / baseline if baseline and final_tps else None
+        ),
+        "aggregate_gain_is_product": authoritative.get("aggregate_gain_is_product", False),
+        "measurement_attribution": authoritative.get("attribution", "session baseline -> final stack"),
+        "final_stack_verification": final_stack_verification,
     }
+
+
+def _performance_status(state: dict[str, Any]) -> str:
+    status = state.get("performance_status")
+    if status in {"not_requested", "measurement_failed"}:
+        return status
+    return "measured" if _final_performance(state)["final_gain"] is not None else "not_evaluated"
 
 
 def _capability_summary(state: dict[str, Any]) -> dict[str, Any]:
@@ -252,23 +326,17 @@ def _capability_summary(state: dict[str, Any]) -> dict[str, Any]:
     search_result = search_state.get("result") or {}
     return {
         "quantization_search": {
-            "status": "completed" if state.get("quant_ckpt_dir") else "not_completed",
-            "attempts": int(
-                search_result.get("total_configs_evaluated") or len(search_state.get("candidate_queue") or [])
-            ),
+            "status": "completed" if search_state.get("status") == "completed" else "not_completed",
+            "attempts": int(search_result.get("total_configs_evaluated") or 0),
         },
         "accuracy_gate": {
-            "status": "passed" if any(a.get("passed") for a in accuracy) else "not_passed",
+            "status": "not_requested"
+            if (state.get("run_spec") or {}).get("quantize_only")
+            else _accuracy_status(_accepted_accuracy(accuracy)),
             "attempts": len(accuracy),
         },
         "performance_benchmark": {
-            "status": (
-                performance_status
-                if performance_status in {"not_requested", "measured", "measurement_failed"}
-                else "completed"
-                if perf or state.get("quant_tps")
-                else "not_completed"
-            ),
+            "status": _performance_status(state),
             "attempts": len(perf),
         },
         "kernel_optimization": {
@@ -288,6 +356,9 @@ def _capability_summary(state: dict[str, Any]) -> dict[str, Any]:
             "status": (
                 "completed"
                 if any(row.get("status") == "fixed" for row in repairs)
+                and (state.get("baseline_runtime_health") or {}).get("status") == "healthy"
+                else "stage_verified"
+                if any(row.get("status") == "fixed" for row in repairs)
                 else "not_fixed"
                 if repairs
                 else "not_attempted"
@@ -306,7 +377,7 @@ def _active_retained_patches(
         paths = [
             str(entry.get("patch"))
             for entry in stack
-            if (entry.get("kind") == "patch" and entry.get("active") and entry.get("patch"))
+            if (entry.get("kind") in {"patch", "fusion"} and entry.get("active") and entry.get("patch"))
         ]
     else:
         paths = list(package.applied_patches or [])
@@ -325,6 +396,19 @@ def _source_files(session_dir: Path) -> dict[str, str]:
         "kernel_source_resolution": (session_dir / "kernel_source_resolution.json"),
         "knowledge_audit": session_dir / "knowledge" / "query_audit.jsonl",
         "llm_calls": session_dir / "llm_calls.jsonl",
+        "llm_usage": session_dir / "llm_usage.jsonl",
+        "llm_pricing": session_dir / "llm_pricing.json",
+        **{
+            name: session_dir / name
+            for name in (
+                "model_analysis.json",
+                "quant_plan.json",
+                "run_manifest.yaml",
+                "ptq_command.json",
+                "ptq_result.json",
+            )
+            if (session_dir / name).is_file()
+        },
     }
     return {key: str(path) for key, path in candidates.items()}
 
@@ -380,6 +464,17 @@ def build_session_breakdown(
     progress = read_progress(session_dir) or {}
     attempts = list(state.get("accuracy_attempts") or [])
     accepted_accuracy = _accepted_accuracy(attempts)
+    final_accuracy = dict(accepted_accuracy)
+    reference = state.get("baseline_reference") or {}
+    if (
+        final_accuracy.get("baseline") is None
+        and reference.get("source") == "measured"
+        and has_finite_measurements(reference.get("score"))
+        and reference.get("profile_hash")
+        and reference.get("profile_hash") == (state.get("eval_profile") or {}).get("profile_hash")
+        and reference.get("gsm8k_num_samples") == spec.gsm8k_num_samples
+    ):
+        final_accuracy["baseline"] = reference["score"]
     final_perf = _final_performance(state)
     final_gain = final_perf.get("final_gain")
     quant_only_gain = final_perf.get("quant_only_gain")
@@ -388,6 +483,30 @@ def build_session_breakdown(
     provenance = _data_provenance(source_files)
     warnings = list(progress.get("warnings") or [])
     warnings.extend(state.get("report_warnings") or [])
+    runtime = dict(state.get("runtime_inventory") or {})
+    identity = (state.get("day0") or {}).get("runtime_identity") or {}
+    if identity.get("packages"):
+        runtime = {
+            **runtime,
+            "packages": {
+                **runtime.get("packages", {}),
+                **{name: package for name, package in identity["packages"].items() if name in EXECUTION_PACKAGES},
+            },
+            "initial_inventory": runtime,
+        }
+    elif identity.get("probe_error"):
+        warnings.append(f"Execution runtime identity unavailable; showing initial inventory: {identity['probe_error']}")
+    try:
+        tensor_parallel_size = None if spec.quantize_only else spec.tp
+        reproduction = _reproduction(spec, state)
+    except Exception as error:
+        tensor_parallel_size = None
+        reproduction = {
+            "status": "unavailable",
+            "reason": str(error),
+            "commands": {"original": list((state.get("invocation") or {}).get("argv") or spec.invocation_argv)},
+        }
+        warnings.append(f"Runtime reproduction unavailable: {error}")
     terminal_stage = state.get("terminal_stage") or state.get("stage") or ""
     package_dict = asdict(package)
     knowledge_queries = list(state.get("knowledge_audit") or [])
@@ -399,9 +518,21 @@ def build_session_breakdown(
 
     search_state = state.get("mix_precision_search") or {}
     search_result = search_state.get("result") or {}
+    simulation_status = (
+        "evaluated"
+        if any(
+            has_finite_measurements(*(row.get("metrics") or {}).values())
+            for row in search_result.get("all_results") or []
+        )
+        else "not_evaluated"
+    )
     performance_mode = spec.effective_performance_mode
     performance_target_met = (
-        bool(final_gain is not None and final_gain >= spec.target_gain)
+        bool(
+            final_gain is not None
+            and final_gain >= spec.target_gain
+            and final_perf.get("final_stack_verification") in (None, "passed")
+        )
         if performance_mode == "optimize" and spec.target_gain is not None
         else None
     )
@@ -427,7 +558,7 @@ def build_session_breakdown(
             "gpu_type": spec.gpu_type,
             "gpu_arch": spec.gpu_arch,
             "gpu_id": spec.gpu_id,
-            "tp": spec.tp,
+            "tp": tensor_parallel_size,
             "isl": spec.isl,
             "osl": spec.osl,
             "benchmark_concurrency": spec.bench_concurrency,
@@ -449,12 +580,14 @@ def build_session_breakdown(
                 "gsm8k_samples": spec.gsm8k_num_samples,
                 "workspace_source": spec.workspace_source,
                 "session_runtime": dict(state.get("session_runtime") or {}),
+                "inference_engines": dict(spec.runtime.inference_engines),
                 "runtime_origin_evidence": dict(state.get("runtime_origin_evidence") or {}),
             },
         },
         "model_info": _model_info(spec.base_model),
         "invocation": dict(state.get("invocation") or {"spec": spec.to_dict()}),
-        "reproduction": _reproduction(spec, state),
+        "reproduction": reproduction,
+        "day0": _compatibility_summary(state),
         "repositories": {
             "framework": _repo_snapshot(spec.framework_source_repo, state, "fw"),
             "kernel": _repo_snapshot(spec.kernel_source_repo, state, "kernel"),
@@ -465,9 +598,12 @@ def build_session_breakdown(
             "attempts": list(state.get("recovery_attempts") or []),
             "baseline_reference": dict(state.get("baseline_reference") or {}),
             "baseline_runtime_health": dict(state.get("baseline_runtime_health") or {}),
+            "baseline_measurements": list(state.get("baseline_measurements") or []),
             "performance_runtime": dict(state.get("performance_runtime") or {}),
         },
         "quantization_search": {
+            "simulation_status": simulation_status,
+            "export_route": dict(search_state.get("export") or {}) if state.get("quant_ckpt_dir") else {},
             "path": state.get("path"),
             "winner": state.get("best_candidate"),
             "status": search_state.get("status"),
@@ -475,6 +611,8 @@ def build_session_breakdown(
             "api": search_state.get("api"),
             "config": dict(search_state.get("config") or {}),
             "baseline_metrics": dict(search_result.get("baseline_metrics") or {}),
+            "baseline_roofline": search_result.get("baseline_roofline"),
+            "roofline_context": dict(search_result.get("roofline_context") or {}),
             "all_results": list(search_result.get("all_results") or []),
             "total_configs_evaluated": int(search_result.get("total_configs_evaluated") or 0),
             "total_configs_available": int(search_result.get("total_configs_available") or 0),
@@ -485,13 +623,16 @@ def build_session_breakdown(
             "quant_checkpoint": state.get("quant_ckpt_dir"),
         },
         "accuracy": {
+            "status": "not_requested" if spec.quantize_only else _accuracy_status(accepted_accuracy),
             "attempts": attempts,
             "accepted": accepted_accuracy,
             "threshold": spec.accuracy_gap,
             "profile": dict(state.get("eval_profile") or {}),
+            "diagnostics": accuracy_diagnostics(Path(spec.session_dir)),
         },
         "evaluation_protocols": {
             "search_eval": {
+                "status": simulation_status,
                 "evaluator": "quark_fakequant",
                 "authoritative": False,
                 "task": (
@@ -503,6 +644,7 @@ def build_session_breakdown(
                 "max_new_tokens": (search_state.get("config") or {}).get("eval_max_new_tokens"),
             },
             "real_accuracy_gate": {
+                "status": _accuracy_status(accepted_accuracy),
                 "evaluator": "lm_eval_vllm_exported_checkpoint",
                 "authoritative": True,
                 "task": (state.get("eval_profile") or {}).get("task"),
@@ -513,14 +655,16 @@ def build_session_breakdown(
             },
         },
         "performance": {
-            "status": state.get("performance_status") or "not_completed",
+            "status": _performance_status(state),
             "measurements": list(state.get("performance_measurements") or []),
             "validation_policy": dict(state.get("performance_validation") or {}),
             "vendor_gemm_tuning": dict(state.get("vendor_gemm_tuning") or {}),
             "vendor_shape_evidence": dict(state.get("vendor_shape_evidence") or {}),
+            "geak_e2e": dict(state.get("geak_e2e") or {}),
             "final": final_perf,
             "target_gain": spec.target_gain,
             "target_met": performance_target_met,
+            "kernel_fusion": dict(state.get("kernel_fusion") or {}),
         },
         "capability_summary": _capability_summary(state),
         "phase_timeline": list(state.get("phase_timeline") or []),
@@ -532,6 +676,7 @@ def build_session_breakdown(
             "experience_capture": dict(state.get("experience_capture") or {}),
         },
         "llm_calls": llm_calls,
+        "llm_usage": summarize_usage(session_dir),
         "change_ledger": list(state.get("change_ledger") or []),
         "retain_trials": list(state.get("retain_trials") or []),
         "patch_bundle": dict(state.get("patch_bundle") or {}),
@@ -547,7 +692,7 @@ def build_session_breakdown(
         "final": {
             "status": package.status,
             "terminal_stage": terminal_stage,
-            "accuracy": accepted_accuracy,
+            "accuracy": final_accuracy,
             "performance": final_perf,
             "target_met": performance_target_met,
             "retained_patches": retained,
@@ -558,7 +703,7 @@ def build_session_breakdown(
             "quant_perf": quant_perf_version,
             "reporting": EXPORTER_VERSION,
             "python": platform.python_version(),
-            "runtime": dict(state.get("runtime_inventory") or {}),
+            "runtime": runtime,
         },
         "warnings": list(dict.fromkeys(str(w) for w in warnings if w)),
         "source_files": source_files,
@@ -589,7 +734,10 @@ def build_final_summary(breakdown: dict[str, Any]) -> dict[str, Any]:
         "generated_at_utc": _utc_now(),
         "session": breakdown.get("session") or {},
         "workload": breakdown.get("workload") or {},
+        "day0": breakdown.get("day0") or {},
         "quantization": {
+            "simulation_status": search.get("simulation_status", "not_evaluated"),
+            "export_route": search.get("export_route") or {},
             "winner": search.get("winner"),
             "candidates": _candidate_configs(search),
             "checkpoint": search.get("quant_checkpoint"),
@@ -599,6 +747,7 @@ def build_final_summary(breakdown: dict[str, Any]) -> dict[str, Any]:
             "total_configs_available": search.get("total_configs_available"),
         },
         "accuracy": {
+            "status": (breakdown.get("accuracy") or {}).get("status", "not_evaluated"),
             "baseline": accuracy.get("baseline"),
             "quantized": accuracy.get("quantized"),
             "gap": accuracy.get("gap"),
@@ -612,6 +761,8 @@ def build_final_summary(breakdown: dict[str, Any]) -> dict[str, Any]:
             "settings_source": profile.get("settings_source"),
             "source_reference": profile.get("source_reference"),
             "artifacts": dict(accuracy.get("artifacts") or {}),
+            "diagnostics": (breakdown.get("accuracy") or {}).get("diagnostics", []),
+            "baseline_measurements": (breakdown.get("recovery_details") or {}).get("baseline_measurements", []),
         },
         "evaluation_protocols": (breakdown.get("evaluation_protocols") or {}),
         "performance": {
@@ -619,6 +770,7 @@ def build_final_summary(breakdown: dict[str, Any]) -> dict[str, Any]:
             "status": performance_summary.get("status"),
             "target_gain": performance_summary.get("target_gain"),
             "target_met": performance_summary.get("target_met"),
+            "kernel_fusion": performance_summary.get("kernel_fusion") or {},
         },
         "optimization": {
             "kernels_attempted": kernel_cap.get("attempts", 0),
@@ -640,6 +792,11 @@ def build_final_summary(breakdown: dict[str, Any]) -> dict[str, Any]:
                 "source"
             ),
         },
+        "llm_usage": {
+            key: value
+            for key, value in (breakdown.get("llm_usage") or {}).items()
+            if key not in {"usage", "invocations", "reported_costs"}
+        },
         "repositories": breakdown.get("repositories") or {},
         "reproduction": breakdown.get("reproduction") or {},
         "versions": breakdown.get("versions") or {},
@@ -658,6 +815,85 @@ def _fmt(value: Any, digits: int = 4) -> str:
     return str(value)
 
 
+def _compatibility_summary(state: dict[str, Any]) -> dict[str, Any]:
+    """Keep report facts compact; detailed preparation and manifests remain external."""
+    day0 = state.get("day0") or {}
+
+    def select_fields(record: dict[str, Any], *names: str) -> dict[str, Any]:
+        return {name: record[name] for name in names if name in record}
+
+    preparation = (state.get("mix_precision_search") or {}).get("preparation") or {}
+    summary = {
+        **select_fields(day0, "resolution", "independent_export_error"),
+        "support": {
+            name: select_fields(value, "status", "reason", "evidence")
+            for name, value in (day0.get("support") or {}).items()
+        },
+        "enabled": bool((state.get("run_spec") or {}).get("day0_support", False)),
+        "checkpoint_adaptation": dict(state.get("checkpoint_adaptation") or {}),
+        "preparation": select_fields(preparation, "path", "sha256", "metadata_source", "export_route"),
+        "attempts": [
+            select_fields(
+                attempt, "consumer", "implementation", "tag", "status", "reason", "manifest_path", "verification"
+            )
+            for attempt in day0.get("attempts") or []
+        ],
+        "artifacts": [
+            select_fields(
+                artifact,
+                "path",
+                "role",
+                "selection_status",
+                "simulation_score",
+                "recipe",
+                "validation",
+                "export_route",
+                "load_validation",
+                "accuracy_validation",
+            )
+            for artifact in state.get("quantization_artifacts") or []
+        ],
+    }
+    return {key: value for key, value in summary.items() if value}
+
+
+def _render_day0(day0: dict[str, Any]) -> list[str]:
+    if not day0:
+        return []
+    lines = ["", "## Model and Framework Compatibility", ""]
+    lines.append(f"- Day 0 support enabled: `{bool(day0.get('enabled', False))}`.")
+    for name, evidence in (day0.get("support") or {}).items():
+        lines.append(
+            f"- {name}: `{evidence.get('status', 'unknown')}` ({evidence.get('reason') or 'see structured evidence'})."
+        )
+    preparation_route = (day0.get("preparation") or {}).get("export_route")
+    adaptation = day0.get("checkpoint_adaptation") or {}
+    if adaptation:
+        lines.append(
+            f"- Checkpoint adaptation: `{adaptation.get('status')}`; data=`{adaptation.get('path') or 'not accepted'}`."
+        )
+    if preparation_route:
+        lines.append(f"- Preparation export route: `{preparation_route}`.")
+    artifacts = day0.get("artifacts") or []
+    if artifacts:
+        lines.extend(["", "Independent artifacts:", ""])
+        for artifact in artifacts:
+            lines.append(
+                f"- `{artifact.get('path')}`: role=`{artifact.get('role')}`, "
+                f"selection=`{artifact.get('selection_status')}`, "
+                f"export route=`{artifact.get('export_route') or 'not_evaluated'}`, "
+                f"load=`{(artifact.get('load_validation') or {}).get('status', 'not_evaluated')}`, "
+                f"accuracy=`{(artifact.get('accuracy_validation') or {}).get('status', 'not_evaluated')}`, "
+                f"simulation=`{'evaluated' if has_finite_measurements(artifact.get('simulation_score')) else 'not_evaluated'}`."
+            )
+    resolution = day0.get("resolution") or {}
+    if resolution.get("status") in {"unsupported", "unknown"}:
+        lines.extend(
+            ["", "Resume the original session with `--retry-compatibility` after resolving the recorded failure."]
+        )
+    return lines
+
+
 def render_final_markdown(final: dict[str, Any]) -> str:
     session = final.get("session") or {}
     accuracy = final.get("accuracy") or {}
@@ -672,11 +908,18 @@ def render_final_markdown(final: dict[str, Any]) -> str:
         performance_summary = "- Performance: `not_requested`."
     elif performance_status == "measurement_failed":
         performance_summary = "- Performance: throughput measurement failed."
+    elif performance_status == "not_evaluated":
+        performance_summary = "- Performance: `not_evaluated`."
     else:
         performance_summary = (
             f"- Final gain: `{_fmt(perf.get('final_gain'))}x` "
             f"(target `{_fmt(perf.get('target_gain'))}x`, met={perf.get('target_met')})."
         )
+        if perf.get("final_stack_verification") not in (None, "passed"):
+            performance_summary += (
+                f" Final fusion-stack verification: `{perf.get('final_stack_verification')}`; "
+                "this gain comes from an earlier fusion receipt and is not verified for the final stack."
+            )
     lines = [
         f"# Quark Quant-Perf Final Report — {session.get('session_id') or '(unknown)'}",
         "",
@@ -688,6 +931,8 @@ def render_final_markdown(final: dict[str, Any]) -> str:
         f"(reason `{quant.get('termination_reason') or 'none'}`, "
         f"evaluated `{quant.get('total_configs_evaluated') or 0}`/"
         f"`{quant.get('total_configs_available') or 0}`).",
+        f"- Simulation score: `{quant.get('simulation_status') or 'not_evaluated'}`.",
+        f"- Real exported accuracy: `{accuracy.get('status') or 'not_evaluated'}`.",
         f"- Accuracy gap: `{_fmt(accuracy.get('gap'))}` "
         f"(threshold `{_fmt(accuracy.get('threshold'))}`, passed={accuracy.get('passed')}).",
         f"- Accuracy profile: `{accuracy.get('profile_id') or 'unknown'}` "
@@ -696,6 +941,8 @@ def render_final_markdown(final: dict[str, Any]) -> str:
         f"`{accuracy.get('prompting_strategy') or 'unknown'}` "
         f"(source `{accuracy.get('settings_source') or 'unknown'}`).",
         performance_summary,
+        *render_accuracy_diagnostics(accuracy.get("diagnostics", [])),
+        f"- Winner export route: `{quant.get('export_route') or 'not_evaluated'}`.",
         f"- Retained kernel patches: `{opt.get('patches_retained', 0)}`.",
         f"- Recovery attempts: `{(final.get('recovery') or {}).get('attempt_count', 0)}`.",
         f"- Runtime: vLLM `{(runtime_packages.get('vllm') or {}).get('version') or 'unknown'}`, "
@@ -709,12 +956,31 @@ def render_final_markdown(final: dict[str, Any]) -> str:
         "|---|---:|",
         f"| Baseline GSM8K | {_fmt(accuracy.get('baseline'))} |",
         f"| Quantized GSM8K | {_fmt(accuracy.get('quantized'))} |",
-        f"| Baseline TPS | {_fmt(perf.get('baseline_tps'))} |",
+        f"| Measurement baseline TPS | {_fmt(perf.get('baseline_tps'))} |",
         f"| Final TPS | {_fmt(perf.get('final_tps'))} |",
+        f"| Direct measured multiplier | {_fmt(perf.get('measured_multiplier'))}x |",
         f"| Final gain | {_fmt(perf.get('final_gain'))}x |",
         f"| Kernel attempts | {opt.get('kernels_attempted', 0)} |",
         f"| Retained patches | {opt.get('patches_retained', 0)} |",
     ]
+    lines.extend(_render_day0(final.get("day0") or {}))
+    fusion = perf.get("kernel_fusion") or {}
+    if fusion:
+        lines.extend(["", f"Kernel fusion: **{fusion.get('status')}**. {fusion.get('reason', '')}"])
+        if fusion.get("artifacts_dir"):
+            lines.append(f"Fusion evidence directory: `{fusion['artifacts_dir']}`.")
+    if perf.get("measurement_role") == "final_fusion_abba":
+        lines.extend(
+            [
+                "",
+                f"Measurement scope: {perf.get('measurement_attribution')}. "
+                + (
+                    "Aggregate final gain combines earlier-stage gain with the directly measured multiplier in this scope."
+                    if perf.get("aggregate_gain_is_product")
+                    else "Final gain is this directly measured fusion multiplier."
+                ),
+            ]
+        )
     lines.extend(["", "## Repository Versions", ""])
     repositories = final.get("repositories") or {}
     if repositories:
@@ -768,6 +1034,7 @@ def render_final_markdown(final: dict[str, Any]) -> str:
     if warnings:
         lines.extend(["", "## Data Quality Notes", ""])
         lines.extend(f"- {w}" for w in warnings[:10])
+    lines.extend(render_usage_summary(final.get("llm_usage") or {}))
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -806,6 +1073,7 @@ def render_session_markdown(breakdown: dict[str, Any]) -> str:
             f"`{repo.get('work_branch') or ''}` | "
             f"`{repo.get('head') or ''}` | {repo.get('worktree_dirty')} |"
         )
+    lines.extend(_render_day0(breakdown.get("day0") or {}))
     runtime = (breakdown.get("versions") or {}).get("runtime") or {}
     accelerator = runtime.get("accelerator") or {}
     lines.extend(
@@ -813,6 +1081,15 @@ def render_session_markdown(breakdown: dict[str, Any]) -> str:
             "",
             "## Runtime Environment",
             "",
+            *(
+                [
+                    "Torch, Transformers, vLLM, Quark and AITER describe the execution runtime; "
+                    "other host, tool and package details describe the initial process.",
+                    "",
+                ]
+                if runtime.get("initial_inventory")
+                else []
+            ),
             f"- Python: `{runtime.get('python') or 'unknown'}`",
             f"- Platform: `{runtime.get('platform') or 'unknown'}`",
             f"- ROCm: `{accelerator.get('rocm') or 'unknown'}`",
@@ -834,8 +1111,10 @@ def render_session_markdown(breakdown: dict[str, Any]) -> str:
             "",
             "## Quantization Search",
             "",
+            f"- Winner export route: `{(breakdown.get('quantization_search') or {}).get('export_route') or 'not_evaluated'}`",
             f"- Winner: `{(breakdown.get('quantization_search') or {}).get('winner')}`",
             f"- Status: `{(breakdown.get('quantization_search') or {}).get('status') or 'unknown'}`",
+            f"- Simulation score: `{(breakdown.get('quantization_search') or {}).get('simulation_status') or 'not_evaluated'}`",
             f"- Termination reason: "
             f"`{(breakdown.get('quantization_search') or {}).get('termination_reason') or 'none'}`",
             f"- Candidates evaluated: `{(breakdown.get('quantization_search') or {}).get('total_configs_evaluated') or 0}`",
@@ -855,13 +1134,16 @@ def render_session_markdown(breakdown: dict[str, Any]) -> str:
             f"`{entry.get('search_metrics') or {}}` | "
             f"{entry.get('status') or 'unknown'} |"
         )
+    lines.extend(_render_search_roofline_table(breakdown.get("quantization_search") or {}))
     lines.extend(
         [
             "",
             "## Accuracy",
             "",
+            f"- Real exported accuracy: `{(breakdown.get('accuracy') or {}).get('status') or 'not_evaluated'}`",
             f"- Profile: `{((breakdown.get('accuracy') or {}).get('profile') or {}).get('profile_id') or 'unknown'}`",
             f"- Profile hash: `{((breakdown.get('accuracy') or {}).get('profile') or {}).get('profile_hash') or 'unknown'}`",
+            *render_accuracy_diagnostics((breakdown.get("accuracy") or {}).get("diagnostics", [])),
             "",
             "| Attempt | Baseline | Quantized | Gap | Passed |",
             "|---:|---:|---:|---:|---|",
@@ -1056,6 +1338,7 @@ def render_session_markdown(breakdown: dict[str, Any]) -> str:
     if warnings:
         lines.extend(["", "## Data Quality Notes", ""])
         lines.extend(f"- {w}" for w in warnings)
+    lines.extend(render_usage_summary(breakdown.get("llm_usage") or {}))
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -1064,7 +1347,7 @@ def write_final_artifacts(
     state: dict[str, Any],
     package: DeployPackage,
 ) -> dict[str, str]:
-    """Atomically write the four FINAL-stage artifacts and return their paths."""
+    """Atomically write FINAL-stage artifacts and return their paths."""
     session_dir = Path(spec.session_dir).resolve()
     reports_dir = session_dir / "reports"
     breakdown_path = session_dir / "session_breakdown.json"
@@ -1075,6 +1358,8 @@ def write_final_artifacts(
     paths = {
         "final_json": str(final_json_path),
         "final_md": str(final_md_path),
+        "llm_usage_json": str(reports_dir / "llm_usage.json"),
+        "llm_usage_md": str(reports_dir / "llm_usage.md"),
         "session_breakdown_json": str(breakdown_path),
         "session_report_md": str(session_md_path),
     }
@@ -1118,6 +1403,8 @@ def write_final_artifacts(
         final_json_path,
         json.dumps(final, indent=2, sort_keys=True, default=str),
     )
+    _atomic_write_text(reports_dir / "llm_usage.json", json.dumps(breakdown["llm_usage"], indent=2, sort_keys=True))
+    _atomic_write_text(reports_dir / "llm_usage.md", render_usage_markdown(breakdown["llm_usage"]))
     _atomic_write_text(final_md_path, render_final_markdown(final))
     _atomic_write_text(session_md_path, render_session_markdown(breakdown))
     return paths

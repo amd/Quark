@@ -4,21 +4,29 @@
 #
 from __future__ import annotations
 
+import fnmatch
+from dataclasses import replace
 from typing import Any, cast
 
 import torch.nn as nn
 
 from quark.common.utils.log import ScreenLogger
 from quark.torch.export.main_export.quant_config_parser import get_layer_quant_config
-from quark.torch.quantization.config.algo_configs import get_algo_config, get_supported_algorithm_types
+from quark.torch.quantization.config.algo_configs import (
+    get_algo_config,
+    get_supported_algorithm_types,
+    has_layout_independent_default,
+)
 from quark.torch.quantization.config.config import (
     AlgoConfig,
     AmdFP4Spec,
+    Bfloat16Spec,
     BFP16Spec,
     FP4PerGroupSpec,
     FP8E4M3PerChannelSpec,
     FP8E4M3PerTensorSpec,
     FP8E5M3PerTensorSpec,
+    GgufSpec,
     Int4PerChannelSpec,
     Int4PerGroupSpec,
     Int8PerTensorSpec,
@@ -27,6 +35,8 @@ from quark.torch.quantization.config.config import (
     OCP_MXFP4Spec,
     OCP_MXFP6E2M3Spec,
     OCP_MXFP6E3M2Spec,
+    OCP_MXFP8E4M3Spec,
+    OCP_MXFP8E5M2Spec,
     ProgressiveSpec,
     QConfig,
     QLayerConfig,
@@ -34,10 +44,89 @@ from quark.torch.quantization.config.config import (
     Uint4PerChannelSpec,
     Uint4PerGroupSpec,
 )
-from quark.torch.quantization.config.type import MX6, MX9
+from quark.torch.quantization.config.gguf_recipe import (
+    SUPPORTED_RECIPES,
+    GgufModelShape,
+    GgufTensorNames,
+    build_gguf_recipe_plan,
+)
+from quark.torch.quantization.config.type import MX6, MX9, Dtype
+from quark.torch.quantization.constants import MODEL_LEVEL_GGUF_DTYPES
 from quark.torch.quantization.weight_convert import SplitFusedExperts, WeightConverter
+from quark.torch.utils import FUSED_MOE_ALGORITHMS, QUARK_FUSED_MOE_ALGO
 
 logger = ScreenLogger(__name__)
+
+_UNFUSED_EXPERT_PROJECTIONS = {"gate_proj", "up_proj", "down_proj"}
+_FUSED_EXPERT_PROJECTIONS = {"gate_up_proj", "down_proj"}
+
+
+def _is_routed_experts_prefix(prefix: str) -> bool:
+    # A shared expert block (e.g. GLM-5's `mlp.shared_experts`) is a plain MLP, not a packed expert tensor.
+    return prefix.endswith("experts") and not prefix.endswith("shared_experts")
+
+
+def _validate_expert_layout(modules: list[str]) -> None:
+    layouts: dict[str, dict[str, set[str]]] = {"fused": {}, "unfused": {}}
+    for module in modules:
+        if ".*." in module:
+            prefix, projection = module.rsplit(".*.", 1)
+            if _is_routed_experts_prefix(prefix) and projection in _UNFUSED_EXPERT_PROJECTIONS:
+                layouts["unfused"].setdefault(prefix, set()).add(projection)
+        else:
+            prefix, _, projection = module.rpartition(".")
+            if _is_routed_experts_prefix(prefix) and projection in _FUSED_EXPERT_PROJECTIONS:
+                layouts["fused"].setdefault(prefix, set()).add(projection)
+
+    if layouts["fused"] and layouts["unfused"]:
+        raise ValueError("MoE algorithm config cannot mix fused and unfused expert patterns.")
+
+    layout = "fused" if layouts["fused"] else "unfused"
+    required = _FUSED_EXPERT_PROJECTIONS if layout == "fused" else _UNFUSED_EXPERT_PROJECTIONS
+    if not layouts[layout]:
+        raise ValueError("MoE algorithm config has no expert patterns.")
+    for prefix, projections in layouts[layout].items():
+        if missing := required - projections:
+            raise ValueError(f"MoE algorithm config for '{prefix}' is missing {sorted(missing)}.")
+
+
+def rewrite_expert_modules_for_fused(modules: list[str]) -> list[str]:
+    """Rewrite per-expert globs to packed expert tensor names."""
+    rewritten: list[str] = []
+    for module in modules:
+        if module.endswith(("experts.*.gate_proj", "experts.*.up_proj")):
+            fused_name = f"{module.rsplit('.*.', 1)[0]}.gate_up_proj"
+            if fused_name not in rewritten:
+                rewritten.append(fused_name)
+        elif module.endswith("experts.*.down_proj"):
+            rewritten.append(f"{module.rsplit('.*.', 1)[0]}.down_proj")
+        else:
+            rewritten.append(module)
+    return rewritten
+
+
+def resolve_fused_moe_algo_configs(
+    algorithm: list[str],
+    model_type: str,
+    algo_configs: dict[str, AlgoConfig | None],
+) -> dict[str, AlgoConfig]:
+    """Return cloned GPTQ-family configs with packed expert module names, or raise."""
+    requested = {name.lower() for name in algorithm}
+    unsupported = sorted(requested - FUSED_MOE_ALGORITHMS)
+    if unsupported:
+        raise ValueError(f"QUARK_FUSED_MOE_ALGO=1 only supports {sorted(FUSED_MOE_ALGORITHMS)}, not {unsupported}.")
+    if model_type == "gpt_oss":
+        raise ValueError("Model type 'gpt_oss' has no fused MoE expert path.")
+
+    fused_algo_configs: dict[str, AlgoConfig] = {}
+    for algorithm_name in requested:
+        algo_config = algo_configs.get(algorithm_name)
+        if algo_config is None or not hasattr(algo_config, "inside_layer_modules"):
+            raise ValueError(f"No {algorithm_name} MoE configuration is available for '{model_type}'.")
+        _validate_expert_layout(algo_config.inside_layer_modules)
+        rewritten_modules = rewrite_expert_modules_for_fused(algo_config.inside_layer_modules)
+        fused_algo_configs[algorithm_name] = replace(algo_config, **{"inside_layer_modules": rewritten_modules})
+    return fused_algo_configs
 
 
 class QuantizationScheme:
@@ -197,6 +286,32 @@ class MXFP6E2M3Scheme(QuantizationScheme):
         return QLayerConfig(weight=spec, input_tensors=spec_dynamic)
 
 
+class MXFP8E4M3Scheme(QuantizationScheme):
+    """Scheme for MXFP8E4M3 quantization."""
+
+    def __init__(self) -> None:
+        pass
+
+    @property
+    def config(self) -> QLayerConfig:
+        spec = OCP_MXFP8E4M3Spec(ch_axis=-1, is_dynamic=False).to_quantization_spec()
+        spec_dynamic = OCP_MXFP8E4M3Spec(ch_axis=-1, is_dynamic=True).to_quantization_spec()
+        return QLayerConfig(weight=spec, input_tensors=spec_dynamic)
+
+
+class MXFP8E5M2Scheme(QuantizationScheme):
+    """Scheme for MXFP8E5M2 quantization."""
+
+    def __init__(self) -> None:
+        pass
+
+    @property
+    def config(self) -> QLayerConfig:
+        spec = OCP_MXFP8E5M2Spec(ch_axis=-1, is_dynamic=False).to_quantization_spec()
+        spec_dynamic = OCP_MXFP8E5M2Spec(ch_axis=-1, is_dynamic=True).to_quantization_spec()
+        return QLayerConfig(weight=spec, input_tensors=spec_dynamic)
+
+
 class MXFP4_MXFP6E2M3Scheme(QuantizationScheme):
     """Scheme for MXFP4 weight and MXFP6E2M3 activation input quantization."""
 
@@ -271,6 +386,22 @@ class BFP16Scheme(QuantizationScheme):
         return QLayerConfig(weight=spec, input_tensors=spec)
 
 
+class BF16Scheme(QuantizationScheme):
+    """Scheme that stores selected weights as plain bfloat16.
+
+    The weight spec only changes the dtype, so no scale is produced. In file-to-file mode, the
+    selected weights of a pre-quantized source checkpoint are dequantized and written as bfloat16;
+    with ``keep_excluded_layers_as_original_model_state``, excluded layers keep their source format.
+    """
+
+    def __init__(self) -> None:
+        pass
+
+    @property
+    def config(self) -> QLayerConfig:
+        return QLayerConfig(weight=Bfloat16Spec().to_quantization_spec())
+
+
 class MXFP4_FP8Scheme(QuantizationScheme):
     """Scheme for MXFP4 weight and FP8 activation input quantization."""
 
@@ -296,7 +427,7 @@ class PTPCFP8Scheme(QuantizationScheme):
     @property
     def config(self) -> QLayerConfig:
         weight_spec = FP8E4M3PerChannelSpec(is_dynamic=False, ch_axis=0).to_quantization_spec()
-        input_spec = FP8E4M3PerChannelSpec(is_dynamic=True, ch_axis=1).to_quantization_spec()
+        input_spec = FP8E4M3PerChannelSpec(is_dynamic=True, ch_axis=1, per_token=True).to_quantization_spec()
         return QLayerConfig(weight=weight_spec, input_tensors=input_spec)
 
 
@@ -346,6 +477,18 @@ class AmdFP4GlobalScaleScheme(QuantizationScheme):
             second_stage=FP8E5M3PerTensorSpec(observer_method="min_max", is_dynamic=False, scale_type="float32"),
         ).to_quantization_spec()
         return QLayerConfig(weight=weight_spec, input_tensors=input_spec)
+
+
+class GgufWeightOnlyScheme(QuantizationScheme):
+    """Scheme for llama.cpp GGUF block-format weight-only quantization."""
+
+    def __init__(self, dtype: Dtype):
+        self.dtype = dtype
+
+    @property
+    def config(self) -> QLayerConfig:
+        weight_spec = GgufSpec(dtype=self.dtype).to_quantization_spec()
+        return QLayerConfig(weight=weight_spec)
 
 
 class INT4_FP8Scheme(QuantizationScheme):
@@ -425,6 +568,8 @@ class QuantizationSchemeCollection:
         self._schemes["mxfp4_weight_only"] = MXFP4WeightOnlyScheme()
         self._schemes["mxfp6_e3m2"] = MXFP6E3M2Scheme()
         self._schemes["mxfp6_e2m3"] = MXFP6E2M3Scheme()
+        self._schemes["mxfp8_e4m3"] = MXFP8E4M3Scheme()
+        self._schemes["mxfp8_e5m2"] = MXFP8E5M2Scheme()
         self._schemes["mxfp4_mxfp6_e2m3"] = MXFP4_MXFP6E2M3Scheme()
         self._schemes["mxfp4_fp8"] = MXFP4_FP8Scheme()
 
@@ -442,6 +587,10 @@ class QuantizationSchemeCollection:
         # BFP16 quantization schemes
         self._schemes["bfp16"] = BFP16Scheme()
 
+        # Plain bfloat16 weights. Not a quantization format: file-to-file mode uses it to
+        # dequantize the selected pre-quantized weights of a source checkpoint.
+        self._schemes["bf16"] = BF16Scheme()
+
         # Block-scale schemes
         # NVFP4: FP4 with group_size=16 and FP8 E4M3 per-group scale.
         self._schemes["nvfp4"] = FP4Block16ScaleE4M3Scheme()
@@ -449,6 +598,10 @@ class QuantizationSchemeCollection:
         self._schemes["fp4_block16_scale_e4m3"] = self._schemes["nvfp4"]
         self._schemes["amdfp4_global16"] = AmdFP4GlobalScaleScheme(group_size=16)  # E5M3 global scale, group_size=16
         self._schemes["amdfp4_global32"] = AmdFP4GlobalScaleScheme(group_size=32)  # E5M3 global scale, group_size=32
+
+        # GGUF weight-only schemes
+        for gguf_dtype in MODEL_LEVEL_GGUF_DTYPES:
+            self._schemes[gguf_dtype.value] = GgufWeightOnlyScheme(dtype=gguf_dtype)
 
         # TODO: add later the following (names to be defined) that do not involve a global scale:
         # fp4_block16, with E8M0 scale.
@@ -554,6 +707,32 @@ class LLMTemplate:
             - mx9
             - bfp16
             - int4_fp8
+            - gguf_q4_0
+            - gguf_q4_1
+            - gguf_q5_0
+            - gguf_q5_1
+            - gguf_q8_0
+            - gguf_q4_k
+            - gguf_q5_k
+            - gguf_q6_k
+            - gguf_iq4_nl
+            - gguf_iq4_xs
+            - gguf_iq2_xxs
+            - gguf_iq2_xs
+            - gguf_iq2_s
+        - The composite GGUF recipes (llama.cpp file types) supported by :py:meth:`get_gguf_recipe_config` are:
+            - q4_k_m
+            - q4_k_s
+            - q4_0
+            - q4_1
+            - iq4_nl
+            - iq4_xs
+            - q5_k_m
+            - q5_k_s
+            - q5_0
+            - q5_1
+            - q6_k
+            - q8_0
         - The quantization algorithms supported by the template are:
             - awq
             - gptq
@@ -599,6 +778,10 @@ class LLMTemplate:
     # before any of them exist. Call `get_supported_algorithm_types()` at the point of use instead.
     _SUPPORTED_KV_CACHE_SCHEMES = ["fp8"]
     _SUPPORTED_ATTENTION_SCHEMES = ["fp8"]
+    # Composite GGUF recipes. A scheme maps to a single `QLayerConfig`, whereas a recipe assigns a different GGUF dtype
+    # per tensor and therefore depends on the shape of the model. They are produced by `get_gguf_recipe_config`, not by
+    # `get_config`.
+    _SUPPORTED_GGUF_RECIPES = [*SUPPORTED_RECIPES]
 
     def __init__(
         self,
@@ -614,7 +797,8 @@ class LLMTemplate:
         self.model_type = model_type
         self.kv_layers_name = kv_layers_name
         self.q_layer_name = q_layer_name
-        self.exclude_layers_name = exclude_layers_name
+        # A copy, so the shared default and the caller's list are never the template's own.
+        self.exclude_layers_name = list(exclude_layers_name)
         # Model-specific gate/up projection layer names for shared scale groups.
         self.gate_up_layers_name = gate_up_layers_name if gate_up_layers_name is not None else ["gate_proj", "up_proj"]
         # Pre-quantization checkpoint transformations applied only on the file-to-file path.
@@ -737,10 +921,13 @@ class LLMTemplate:
             - deepseek_v3
             - deepseek_v32
             - deepseek_v4
+            - deepseek_v41
             - deepseek_vl_v2
+            - exaone
             - gemma2
             - gemma3
             - gemma3_text
+            - gemma4
             - gemma4_unified
             - glm4_moe
             - glm4_moe_lite
@@ -764,6 +951,7 @@ class LLMTemplate:
             - mixtral
             - mllama
             - muse_glimmer
+            - muse_spark
             - olmo
             - opt
             - phi
@@ -851,6 +1039,161 @@ class LLMTemplate:
         """Get list of supported quantization schemes."""
         return cls._SUPPORTED_SCHEMES
 
+    @classmethod
+    def get_supported_gguf_recipes(cls) -> list[str]:
+        """
+        Get the GGUF recipe catalog, usable with :py:meth:`get_gguf_recipe_config`.
+
+        Recipe construction checks the model type and shape; listing a recipe does not imply that every template
+        supports it.
+
+        :return: Supported recipe names.
+        :rtype: list[str]
+        """
+        return list(cls._SUPPORTED_GGUF_RECIPES)
+
+    def get_gguf_recipe_config(
+        self,
+        recipe: str,
+        model_config: Any,
+        *,
+        has_imatrix: bool = False,
+        model: nn.Module | None = None,
+        tensor_names: GgufTensorNames | None = None,
+        exclude_layers: list[str] | None = None,
+        **kwargs: Any,
+    ) -> QConfig:
+        """
+        Create the mixed-precision configuration of a llama.cpp composite recipe (``llama-quantize`` file type).
+
+        A recipe such as ``q4_k_m`` is not a single quantization format: llama.cpp assigns a GGUF type per tensor
+        depending on its role (``attn_v``, ``ffn_down``, ``output``, ...), on the layer index and on the shape of the
+        model. This method computes those types and returns the equivalent Quark configuration, so that exporting the
+        quantized model produces the same per-tensor types as ``llama-quantize --<recipe>``.
+
+        The alignment is per-tensor-type: the encoded blocks also depend on the importance matrix, if any, given
+        through ``imatrix_apply``.
+
+        :param str recipe: One of the names returned by :py:meth:`get_supported_gguf_recipes`.
+        :param model_config: Model configuration, as a transformers ``PretrainedConfig``, a parsed ``config.json``
+            dictionary, or a module exposing one as ``.config``.
+        :param bool has_imatrix: Whether an importance matrix is used, as ``llama-quantize --imatrix`` does. Defaults
+            to ``False``; pass ``True`` when the configuration also runs ``imatrix_apply``. It only changes the
+            ``ffn_down`` type of the ``q4_0``, ``q5_0``, ``iq4_nl`` and ``iq4_xs`` recipes.
+        :param Optional[nn.Module] model: Defaults to ``None``. When given, each pattern of the recipe is checked
+            against this model, so a naming mismatch fails loudly instead of silently assigning the wrong type.
+        :param Optional[GgufTensorNames] tensor_names: Defaults to ``None``. Module-name patterns of the tensors, for
+            architectures that do not follow the Llama/Qwen naming convention.
+        :param Optional[List[str]] exclude_layers: Layers to exclude from quantization. Defaults to the exclusions of
+            the template (``self.exclude_layers_name``, e.g. the vision tower of ``gemma3``) except those matching the
+            output projection, which the recipe assigns a type of its own (Q6_K, or Q8_0 for the ``q8_0`` recipe),
+            followed by the exclusions of the recipe itself.
+        :param kwargs: Forwarded to :py:meth:`get_config`, for example ``algorithm``. ``scheme`` and ``layer_config``
+            are determined by the recipe, and ``kv_cache_scheme`` and ``attention_scheme`` are not supported: they
+            would replace the GGUF types of the attention weights, and a GGUF file cannot store them.
+        :raises ValueError: If the recipe is unknown, if a tensor has no compatible GGUF block type, or if one of the
+            parameters above is given.
+        :raises NotImplementedError: For architectures whose extra llama.cpp rules are not implemented, such as Falcon
+            and mixture-of-experts models.
+
+        Example:
+
+        .. code-block:: python
+
+            from quark.torch import LLMTemplate
+
+            template = LLMTemplate.get("llama")
+            config = template.get_gguf_recipe_config("q4_k_m", model.config, model=model)
+        """
+        if recipe not in LLMTemplate._SUPPORTED_GGUF_RECIPES:
+            raise ValueError(
+                f"Unsupported GGUF recipe: {recipe}. Supported recipes: "
+                f"{', '.join(LLMTemplate._SUPPORTED_GGUF_RECIPES)}."
+            )
+        for reserved_parameter in ("scheme", "layer_config"):
+            if reserved_parameter in kwargs:
+                raise ValueError(f"`{reserved_parameter}` is determined by the GGUF recipe and cannot be overridden.")
+        for unsupported_parameter in ("kv_cache_scheme", "attention_scheme"):
+            if kwargs.get(unsupported_parameter) is not None:
+                raise ValueError(
+                    f"`{unsupported_parameter}` cannot be combined with a GGUF recipe: it would replace the per-layer "
+                    "GGUF types that the recipe gives to the attention weights, and a GGUF file cannot store a "
+                    "quantized KV cache or attention output."
+                )
+
+        shape = GgufModelShape.from_model_config(model_config)
+        plan = build_gguf_recipe_plan(recipe, shape, has_imatrix=has_imatrix, tensor_names=tensor_names)
+
+        template_exclude: list[str] = []
+        if exclude_layers is not None:
+            effective_exclude = exclude_layers
+        else:
+            output_pattern = (tensor_names if tensor_names is not None else GgufTensorNames()).output
+            for pattern in self.exclude_layers_name:
+                if not (fnmatch.fnmatch(output_pattern, pattern) or fnmatch.fnmatch(pattern, output_pattern)):
+                    template_exclude.append(pattern)
+            effective_exclude = template_exclude + [
+                pattern for pattern in plan.exclude if pattern not in template_exclude
+            ]
+        if model is not None:
+            # The template's exclusions cover every variant of its model type (e.g. checkpoints without a vision tower).
+            self._check_recipe_patterns_match(
+                model, plan.layer_dtypes, effective_exclude, optional_exclude=tuple(template_exclude)
+            )
+
+        logger.info(
+            f"Building the GGUF recipe '{recipe}' for a {shape.model_type} model: base type "
+            f"{plan.base_dtype.value}, {len(plan.layer_dtypes)} per-tensor overrides."
+        )
+        return self.get_config(
+            scheme=plan.base_dtype.value,
+            layer_config={pattern: dtype.value for pattern, dtype in plan.layer_dtypes.items()},
+            exclude_layers=effective_exclude,
+            **kwargs,
+        )
+
+    @staticmethod
+    def _check_recipe_patterns_match(
+        model: nn.Module,
+        layer_dtypes: dict[str, Dtype],
+        exclude: list[str],
+        *,
+        optional_exclude: tuple[str, ...] = (),
+    ) -> None:
+        """
+        Check that every recipe pattern matches a quantizable module, and every exclusion a module or parameter.
+
+        :param nn.Module model: Model to inspect.
+        :param dict[str, Dtype] layer_dtypes: Required quantizable module patterns.
+        :param list[str] exclude: Excluded module or parameter patterns.
+        :param tuple[str, ...] optional_exclude: Exclusions of optional branches (vision, MTP). Defaults to ``()``.
+        :raises ValueError: If a required pattern has no matching target.
+        """
+        quantizable_module_names = []
+        excluded_target_names = []
+        for module_name, module in model.named_modules():
+            excluded_target_names.append(module_name)
+            if isinstance(module, nn.Linear | nn.Embedding):
+                quantizable_module_names.append(module_name)
+            for parameter_name, parameter in module.named_parameters(recurse=False):
+                excluded_target_names.append(f"{module_name}.{parameter_name}" if module_name else parameter_name)
+        unmatched = []
+        for pattern in layer_dtypes:
+            if not any(fnmatch.fnmatch(module_name, pattern) for module_name in quantizable_module_names):
+                unmatched.append(pattern)
+        # Routers can own raw parameters rather than nn.Linear children, so exclusions also check parameter owners.
+        for pattern in exclude:
+            if pattern not in optional_exclude and not any(
+                fnmatch.fnmatch(target_name, pattern) for target_name in excluded_target_names
+            ):
+                unmatched.append(pattern)
+        if unmatched:
+            raise ValueError(
+                f"The GGUF recipe patterns {unmatched} match no quantizable module or excluded parameter of the model. "
+                "Check the module names, and pass `tensor_names=GgufTensorNames(...)` for an architecture that names its "
+                "tensors differently."
+            )
+
     def get_config(
         self,
         scheme: str,
@@ -863,6 +1206,7 @@ class LLMTemplate:
         exclude_layers: list[str] | None = None,
         algo_configs: dict[str, AlgoConfig] | None = None,
         shared_scale_groups: list[list[str]] | None = None,
+        weight_scale_groups: list[str] | None = None,
     ) -> QConfig:
         """
         Create a quantization configuration based on the provided parameters.
@@ -877,6 +1221,7 @@ class LLMTemplate:
         :param Optional[List[str]] exclude_layers: List of layer names to exclude from quantization.
         :param Optional[Dict[str, AlgoConfig]] algo_configs: Dictionary of algorithm names to their configurations.
         :param Optional[List[List[str]]] shared_scale_groups: Groups of layer name suffixes that should share the global-scale observer. Each inner list represents a group of parallel layer suffixes (e.g. ``["q_proj", "k_proj", "v_proj"]``). If ``None``, the default for the scheme is used. Pass ``[]`` to disable.
+        :param Optional[List[str]] weight_scale_groups: File-to-file only. ``fnmatch`` globs selecting the member weights of sharded weights (``<module>.shard_<i>.weight``) that must share one per-tensor scale, exported once as ``<module>.weight_scale``. High-precision source weights and per-tensor schemes only.
 
         Example:
 
@@ -889,7 +1234,15 @@ class LLMTemplate:
         """
         # Check if the scheme is supported
         if scheme not in LLMTemplate._SUPPORTED_SCHEMES:
+            if scheme in LLMTemplate._SUPPORTED_GGUF_RECIPES:
+                raise ValueError(
+                    f"'{scheme}' is a composite llama.cpp recipe, not a quantization scheme: it assigns a different "
+                    "GGUF dtype per tensor, which depends on the shape of the model. Use "
+                    f"`template.get_gguf_recipe_config('{scheme}', model_config)` instead."
+                )
             raise ValueError(f"Unsupported quantization scheme: {scheme}")
+        if QUARK_FUSED_MOE_ALGO and not algorithm:
+            raise ValueError("QUARK_FUSED_MOE_ALGO=1 requires gptq, gptaq, or qronos.")
         # Check if the algorithm is supported
         if algorithm:
             if isinstance(algorithm, str):
@@ -918,10 +1271,13 @@ class LLMTemplate:
         config = QConfig(
             global_quant_config=global_config,
             min_kv_scale=min_kv_scale,
-            exclude=self.exclude_layers_name if exclude_layers is None else exclude_layers,
-            kv_cache_group=self.kv_layers_name,
+            # Copies: the config is the caller's to edit (e.g. ``config.exclude.append(...)``), which
+            # must not change this template and every config it makes afterwards.
+            exclude=list(self.exclude_layers_name if exclude_layers is None else exclude_layers),
+            kv_cache_group=list(self.kv_layers_name) if self.kv_layers_name is not None else None,
             shared_scale_groups=shared_scale_groups,
             sync_moe_expert_input_amax=sync_moe_expert_input_amax,
+            weight_scale_groups=weight_scale_groups or [],
         )
         # Apply algorithm if specified
         if algorithm:
@@ -959,7 +1315,7 @@ class LLMTemplate:
         """
         if scheme not in ("nvfp4", "fp4_block16_scale_e4m3"):
             return [], False
-        return [["q_proj", "k_proj", "v_proj"], self.gate_up_layers_name], True
+        return [["q_proj", "k_proj", "v_proj"], list(self.gate_up_layers_name)], True
 
     def _set_algorithm(
         self, config: QConfig, algorithm: str | list[str], algo_configs: dict[str, AlgoConfig] | None = None
@@ -972,6 +1328,11 @@ class LLMTemplate:
         if algo_configs:
             for algo_name, algo_cfg in algo_configs.items():
                 effective_algo_config[algo_name.lower()] = algo_cfg
+
+        if QUARK_FUSED_MOE_ALGO:
+            effective_algo_config.update(
+                resolve_fused_moe_algo_configs(algorithm, self.model_type, effective_algo_config)
+            )
 
         supported_algorithms = get_supported_algorithm_types()
 
@@ -991,6 +1352,13 @@ class LLMTemplate:
                 # before any contributed algorithm can register. Resolve its per-model default
                 # now. Only for a *missing* key: an entry that is present and `None` means the
                 # algorithm has no default for this architecture, which is the error below.
+                effective_algo_config[algorithm_name] = get_algo_config(algorithm_name, self.model_type)
+            elif effective_algo_config[algorithm_name] is None and has_layout_independent_default(algorithm_name):
+                # The exception: `__init__` seeds `None` for every algorithm, so a template built directly
+                # holds `None` for one whose default it never looked up. A default written for a built-in
+                # template's layout may not fit one built directly, and taking it would run the algorithm
+                # on modules that are not there, so that stays the error below. A default that names no
+                # module of the model fits any layout, and is taken.
                 effective_algo_config[algorithm_name] = get_algo_config(algorithm_name, self.model_type)
 
             if effective_algo_config[algorithm_name] is None:
@@ -1127,10 +1495,33 @@ DEFAULT_TEMPLATES = {
             "mtp.*",
         ],
     },
+    "deepseek_v41": {
+        "kv_layers_name": ["*wkv"],
+        "q_layer_name": ["*wq_a", "*wq_b"],
+        "exclude_layers_name": [
+            "*attn*",
+            "embed",
+            "*head*",
+            "*ffn.gate*",
+            "hc_*",
+            "*engram*",
+            "*vision*",
+            "*aligner*",
+            "*main_proj*",
+        ],
+    },
     "deepseek_vl_v2": {
         "kv_layers_name": ["*k_proj", "*v_proj"],
         "q_layer_name": ["*q_proj"],
         "exclude_layers_name": ["lm_head", "model.sam_model*", "model.vision_model*", "model.projector*"],
+    },
+    # EXAONE-3.5 keeps its decoder at transformer.h. ExaoneAttentionBlock wraps the real
+    # projections, so they are attn.attention.{q,k,v,out}_proj. The MLP is SwiGLU:
+    # silu(c_fc_0) * c_fc_1, then c_proj.
+    "exaone": {
+        "kv_layers_name": ["*k_proj", "*v_proj"],
+        "q_layer_name": "*q_proj",
+        "exclude_layers_name": ["lm_head"],
     },
     "gemma2": {
         "kv_layers_name": ["*k_proj", "*v_proj"],
@@ -1160,6 +1551,13 @@ DEFAULT_TEMPLATES = {
             "*multi_modal_projector*",
             "*lm_head",
             "*router.proj",
+            # per_layer_input_gate [256, hidden] / per_layer_projection [hidden, 256]: the
+            # 256-dim is too small for per-group quantization (e.g. only 4 groups at
+            # group_size=64), causing PPL to explode (E4B uint4 grp64: 28.94 -> 118.57).
+            # These layers account for only ~0.54% of total parameters, so the compression
+            # benefit of quantizing them is negligible.
+            "*per_layer_input_gate*",
+            "*per_layer_projection*",
         ],
         # gemma4 (MoE) stores experts as fused tensors:
         #   gate_up_proj: (num_experts, 2*intermediate, hidden)
@@ -1397,6 +1795,38 @@ DEFAULT_TEMPLATES = {
         "kv_layers_name": ["*language_model.*k_proj", "*language_model.*v_proj"],
         "q_layer_name": "*language_model.*q_proj",
         "exclude_layers_name": ["*vision_tower*", "*vision_adapter*", "*vision_projection*", "lm_head"],
+    },
+    "muse_spark": {
+        # "*self_attn." keeps the vision tower's attn.k_proj / v_proj out
+        "kv_layers_name": ["*self_attn.k_proj", "*self_attn.v_proj"],
+        "q_layer_name": "*self_attn.q_proj",
+        "exclude_layers_name": [
+            "lm_head",
+            "*self_attn*",
+            "*mlp.gate",
+            "*mlp.pre_expert_proj",
+            "*mlp.post_expert_proj",
+            "*vision_tower*",
+            "*vision_adapter*",
+            "*vision_projection*",
+            "*audio_tower*",
+            # layers 0 and 61 unquantized, matching meta's official quantization recommendation
+            "model.language_model.layers.0.*",
+            "model.language_model.layers.61.*",
+        ],
+        # Experts are stored fused (mlp.experts.gate_up_proj / down_proj)
+        "f2f_weight_converters": [
+            WeightConverter(
+                "gate_up_proj",
+                ["gate_proj.weight", "up_proj.weight"],
+                operations=[SplitFusedExperts(split_axis=0)],
+            ),
+            WeightConverter(
+                "down_proj",
+                ["down_proj.weight"],
+                operations=[SplitFusedExperts(split_axis=0)],
+            ),
+        ],
     },
     "olmo": {
         "kv_layers_name": ["*k_proj", "*v_proj"],

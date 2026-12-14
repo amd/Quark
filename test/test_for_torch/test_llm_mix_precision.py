@@ -17,7 +17,7 @@ from copy import deepcopy
 from importlib.machinery import ModuleSpec
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, create_autospec
 
 import pytest
 import torch
@@ -254,9 +254,23 @@ class TestMixPrecisionPublicApi:
             ("evaluation", TimeoutError("sample_tokens timed out"), True, True),
             ("evaluation", RuntimeError("unsupported candidate"), False, False),
             (None, None, True, True),
+            ("shutdown", RuntimeError("shutdown failed"), False, True),
+            ("environment", RuntimeError("environment close failed"), False, True),
+            ("restoration", RuntimeError("environment restoration failed"), False, True),
+            ("callback_and_shutdown", KeyboardInterrupt("interrupted"), False, True),
+            ("calibration_and_shutdown", torch.OutOfMemoryError("allocation failed"), False, True),
         ],
     )
-    def test_search_progress_and_failures(self, monkeypatch, failure_phase, error, cleanup_fails, aborts):
+    @pytest.mark.parametrize(
+        "roofline_method,scoring_available",
+        [("op_roofline", True), ("profile_roofline", True), ("op_roofline", False)],
+    )
+    def test_search_progress_and_failures(
+        self, monkeypatch, failure_phase, error, cleanup_fails, aborts, roofline_method, scoring_available
+    ):
+        import json
+        import os
+
         from quark.experimental.torch.mix_precision import quantizer as quantizer_module
         from quark.experimental.torch.mix_precision.config import MixPrecisionConfig
 
@@ -268,6 +282,26 @@ class TestMixPrecisionPublicApi:
         roofline_inputs = []
         evaluated_modes = []
         progress = []
+        shutdown_error = None
+        if failure_phase == "shutdown":
+            shutdown_error = error
+        elif failure_phase in {"callback_and_shutdown", "calibration_and_shutdown"}:
+            shutdown_error = RuntimeError("secondary shutdown failed")
+        shutdown = MagicMock(side_effect=shutdown_error)
+        monkeypatch.setattr(quantizer_module, "_shutdown_search_engine", shutdown)
+        environment = MagicMock()
+        environment.__exit__.side_effect = error if failure_phase == "environment" else None
+        monkeypatch.setattr(quantizer_module, "search_moe_backend_environment", lambda *_: environment)
+        monkeypatch.setenv("QUANT_CFG", "before-search")
+        if failure_phase == "restoration":
+            setenv = type(os.environ).__setitem__
+
+            def restore(environ, key, value):
+                if key == "QUANT_CFG" and value == "before-search":
+                    raise error
+                return setenv(environ, key, value)
+
+            monkeypatch.setattr(type(os.environ), "__setitem__", restore)
 
         class _FakeSearcher:
             def __init__(self, **_kwargs):
@@ -294,12 +328,12 @@ class TestMixPrecisionPublicApi:
                 if cleanup_fails and evaluated_modes and (failure_phase != "evaluation" or len(evaluated_modes) == 2):
                     raise torch.OutOfMemoryError("cleanup failed")
 
-            def collective_rpc(self, method, args=()):
+            def collective_rpc(self, method, args=(), kwargs=None):
                 if method == "quark_search_moe_backend_report":
                     return [{"selected": "triton", "records": [], "layers": [], "probes": []}]
                 if method == "requantize_with_config":
                     evaluated_modes.append(args[0]["mlp_mode"])
-                    if failure_phase == "calibration":
+                    if failure_phase in {"calibration", "calibration_and_shutdown"}:
                         raise error
                     return [True]
                 if method == "reset_to_original":
@@ -308,13 +342,26 @@ class TestMixPrecisionPublicApi:
 
         def _compute_roofline(candidate_configs, **_kwargs):
             roofline_inputs.extend(candidate_configs)
-            return [0.1, 0.6, 1.0]
+            return [0.1, 0.6, 1.0] if scoring_available else None
 
         vllm_stub = types.ModuleType("vllm")
         vllm_stub.LLM = _FakeLLM
         monkeypatch.setitem(sys.modules, "vllm", vllm_stub)
         monkeypatch.setattr(quantizer_module, "ConfigSearcher", _FakeSearcher)
-        monkeypatch.setattr(quantizer_module, "load_transformers_model", lambda *_args, **_kwargs: object())
+
+        class MockModel(nn.Module):
+            pass
+
+        model = MockModel()
+        from quark.experimental.torch.roofline.model import ModelPerfMeta
+
+        model.config = SimpleNamespace(architectures=["MockModel"], to_dict=lambda: {"model_type": "mock"})
+        monkeypatch.setattr(
+            "quark.experimental.torch.roofline.model.load_model_metadata",
+            lambda *_args, **_kwargs: ModelPerfMeta(2, 1, 8, 1, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        )
+        load_model = MagicMock(return_value=model)
+        monkeypatch.setattr(quantizer_module, "load_transformers_model", load_model)
         monkeypatch.setattr(quantizer_module, "_file_to_file_memory_reason", lambda _: None)
         monkeypatch.setattr(quantizer_module, "_preprocess_qconfig_model", lambda _model: None)
         monkeypatch.setattr(quantizer_module, "categorize_layers", lambda *_args, **_kwargs: {"mlp": set()})
@@ -324,6 +371,16 @@ class TestMixPrecisionPublicApi:
             lambda *_args, **_kwargs: None,
         )
         monkeypatch.setattr(quantizer_module, "compute_and_display_roofline", _compute_roofline)
+        profile_context = {"method": "profile_roofline", "profile_id": "baseline-profile", "score_batch": 64}
+
+        def score_profile_candidates(candidate_configs, **kwargs):
+            assert kwargs["runtime_args"] == []
+            return _compute_roofline(candidate_configs), {}, profile_context
+
+        monkeypatch.setattr(
+            "quark.experimental.torch.mix_precision.profile_roofline.score_profile_candidates",
+            score_profile_candidates,
+        )
         monkeypatch.setattr(quantizer_module, "extract_tp_from_vllm_args", lambda _args: 1)
         monkeypatch.setattr(quantizer_module, "build_vllm_engine_kwargs", lambda *_args, **_kwargs: {})
         monkeypatch.setattr(
@@ -341,25 +398,73 @@ class TestMixPrecisionPublicApi:
         monkeypatch.setattr(quantizer_module.MixPrecisionQuantizer, "_evaluate", evaluate)
 
         quantizer = quantizer_module.MixPrecisionQuantizer(
-            MixPrecisionConfig(hardware="mi355", max_configs=2, early_stop=False, skip_baseline_eval=True)
+            MixPrecisionConfig(
+                hardware="mi355",
+                max_configs=2,
+                early_stop=False,
+                skip_baseline_eval=True,
+                roofline_method=roofline_method,
+            )
         )
+        preparation = json.loads(json.dumps(quantizer.prepare_search("model")))
+        if roofline_method == "profile_roofline":
+            assert preparation["roofline_context"] == profile_context
+
+        def callback(snapshot):
+            progress.append(snapshot)
+            if failure_phase == "callback_and_shutdown":
+                raise error
+
         if aborts:
-            with pytest.raises(RuntimeError) as caught:
-                quantizer.search("model", progress_callback=progress.append)
+            with pytest.raises(KeyboardInterrupt if isinstance(error, KeyboardInterrupt) else RuntimeError) as caught:
+                if failure_phase == "shutdown":
+                    # A caller's active exception must not hide a shutdown failure.
+                    try:
+                        raise ValueError("unrelated caller error")
+                    except ValueError:
+                        quantizer.search("model", progress_callback=callback, prepared_search=preparation)
+                else:
+                    quantizer.search("model", progress_callback=callback, prepared_search=preparation)
+            shutdown.assert_called_once()
+            environment.__exit__.assert_called_once()
+            if failure_phase != "restoration":
+                assert os.environ["QUANT_CFG"] == "before-search"
+            assert quantizer.result is None
             assert str(error or "cleanup failed") in str(caught.value)
             if error is not None:
-                assert caught.value.__cause__ is error
+                assert (
+                    caught.value is error if isinstance(error, KeyboardInterrupt) else caught.value.__cause__ is error
+                )
             if isinstance(error, TimeoutError):
                 from quark.experimental.torch.mix_precision.run_helpers import is_out_of_memory
 
                 assert not is_out_of_memory(caught.value)
-            assert len(evaluated_modes) == (2 if failure_phase == "evaluation" else 1)
+            assert len(evaluated_modes) == (
+                2 if failure_phase in {"evaluation", "shutdown", "environment", "restoration"} else 1
+            )
+            assert quantizer._search_cleanup_failed == (shutdown_error is not None)
+            if shutdown_error is not None:
+                with pytest.raises(RuntimeError, match="cleanup"):
+                    quantizer.export_config({}, "unused")
+                with pytest.raises(RuntimeError, match="cleanup"):
+                    quantizer.search("model")
+                if failure_phase != "shutdown":
+                    assert "secondary shutdown failed" in " ".join(error.__notes__)
+                    assert quantizer.search_failure_phase != "engine shutdown"
             return
 
-        result = quantizer.search("model", progress_callback=progress.append)
+        result = quantizer.search("model", progress_callback=callback, prepared_search=preparation)
+        shutdown.assert_called_once()
+        environment.__exit__.assert_called_once()
+        assert os.environ["QUANT_CFG"] == "before-search"
 
+        if roofline_method == "profile_roofline":
+            assert result.roofline_context == profile_context
+            assert all(snapshot.roofline_context == profile_context for snapshot in progress)
+        assert result.resolved_hf_trust_remote_code is True
+        assert all(snapshot.resolved_hf_trust_remote_code is True for snapshot in progress)
         assert roofline_inputs == configs
-        assert evaluated_modes == ["mxfp4", "fp8"]
+        assert evaluated_modes == ["ptpc_fp8", "fp8"]
         assert result.total_configs_available == 3
         if error is not None:
             assert result.total_configs_evaluated == 1
@@ -367,17 +472,97 @@ class TestMixPrecisionPublicApi:
         assert result.total_configs_evaluated == 2
         assert [snapshot.total_configs_evaluated for snapshot in progress] == [1, 2]
         assert [len(snapshot.all_results) for snapshot in progress] == [1, 2]
-        assert progress[0].best_config == configs[2]
+        assert progress[0].best_config == configs[0]
         assert progress[0].all_results is not result.all_results
+
+
+class TestSearchEngineShutdown:
+    @pytest.mark.parametrize("supports_timeout", [True, False])
+    @pytest.mark.skipif(sys.platform != "linux", reason="local vLLM worker process lifecycle requires Linux")
+    def test_shutdown_confirms_owned_process_exit(self, monkeypatch, caplog, supports_timeout):
+        import subprocess
+
+        from quark.experimental.torch.mix_precision.quantizer import _shutdown_search_engine
+
+        class MPClient:
+            pass
+
+        class CoreEngineProcManager:
+            pass
+
+        clients = SimpleNamespace(InprocClient=MPClient, MPClient=MPClient)
+        managers = SimpleNamespace(
+            CoreEngineProcManager=CoreEngineProcManager, CoreEngineActorManager=type("Actor", (), {})
+        )
+        monkeypatch.setitem(sys.modules, "vllm.v1.engine.core_client", clients)
+        monkeypatch.setitem(sys.modules, "vllm.v1.engine.utils", managers)
+        core = MPClient()
+        core.shutdown = create_autospec((lambda timeout=None: None) if supports_timeout else (lambda: None))
+        manager = CoreEngineProcManager()
+        manager.processes = []
+        core.resources = SimpleNamespace(engine_manager=manager)
+        parallel = SimpleNamespace(
+            distributed_executor_backend="uni",
+            nnodes=1,
+            data_parallel_size=1,
+            data_parallel_size_local=1,
+            data_parallel_external_lb=False,
+            data_parallel_hybrid_lb=False,
+        )
+        llm = SimpleNamespace(
+            llm_engine=SimpleNamespace(engine_core=core, vllm_config=SimpleNamespace(parallel_config=parallel))
+        )
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        manager.processes = [
+            SimpleNamespace(pid=proc.pid, join=lambda timeout: proc.wait(timeout=timeout)),
+            SimpleNamespace(pid=None),
+        ]
+        try:
+            with pytest.raises(TimeoutError, match="exit"):
+                _shutdown_search_engine(llm, timeout=0.01)
+            core.shutdown.assert_called_once_with(**({"timeout": 0.01} if supports_timeout else {}))
+            assert proc.poll() is None  # The helper observes workers; it must not signal them.
+            core.shutdown.side_effect = lambda **_: proc.kill()
+            _shutdown_search_engine(llm, timeout=2)
+            assert proc.poll() is not None
+            core.shutdown.side_effect = None
+            _shutdown_search_engine(llm, timeout=0.01)  # Already exited and unstarted workers are safe.
+        finally:
+            proc.kill()
+            proc.wait(timeout=5)
+
+        monkeypatch.setenv("QUARK_SEARCH_ENGINE_SHUTDOWN_TIMEOUT_SECONDS", "0.25")
+        monkeypatch.setenv("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "0.5")
+        parallel.distributed_executor_backend = "ray"
+        _shutdown_search_engine(llm)
+        core.shutdown.assert_called_with(**({"timeout": 0.25} if supports_timeout else {}))
+        assert "exit is unverified" in caplog.text
+        core.resources.engine_manager = None
+        parallel.distributed_executor_backend = "external_launcher"
+        caplog.clear()
+        _shutdown_search_engine(llm)
+        assert "exit is unverified" in caplog.text
+        core.shutdown.side_effect = RuntimeError("shutdown failed")
+        parallel.distributed_executor_backend = None
+        with pytest.raises(RuntimeError, match="Unsupported") as caught:
+            _shutdown_search_engine(llm)
+        assert "shutdown failed" in " ".join(caught.value.__notes__)
+        core.resources.engine_manager = manager
+        parallel.distributed_executor_backend = "uni"
+        core.shutdown.reset_mock()
+        core.shutdown.side_effect = TypeError("shutdown failed")
+        with pytest.raises(TypeError, match="shutdown failed"):
+            _shutdown_search_engine(llm)
+        core.shutdown.assert_called_once_with(**({"timeout": 0.25} if supports_timeout else {}))
 
 
 class TestMixPrecisionExportBest:
     @staticmethod
-    def _make_quantizer(best_config):
+    def _make_quantizer(best_config, *, file2file=False):
         from quark.experimental.torch.mix_precision import MixPrecisionConfig, MixPrecisionQuantizer
         from quark.experimental.torch.mix_precision.config import SearchResult
 
-        quantizer = MixPrecisionQuantizer(MixPrecisionConfig())
+        quantizer = MixPrecisionQuantizer(MixPrecisionConfig(file2file_quantization=file2file))
         quantizer.model_path = "/models/test-model"
         quantizer.result = SearchResult(
             best_config=best_config,
@@ -391,49 +576,30 @@ class TestMixPrecisionExportBest:
         )
         return quantizer
 
-    def test_file_to_file_export_is_used_for_calibration_free_config(self, monkeypatch, tmp_path):
+    @pytest.mark.parametrize("explicit_flag", [False, True])
+    def test_file_to_file_export_is_used_for_calibration_free_config(self, monkeypatch, tmp_path, explicit_flag):
         best_config = {
-            "self_attn_mode": "native",
+            "self_attn_mode": "native" if explicit_flag else "ptpc_fp8",
             "mlp_mode": "mxfp4",
             "kv_cache_mode": "native",
             "attention_mode": "native",
         }
-        quantizer = self._make_quantizer(best_config)
+        quantizer = self._make_quantizer(best_config, file2file=not explicit_flag)
         file_to_file_export = MagicMock()
         standard_export = MagicMock()
         monkeypatch.setattr(quantizer, "_export_best_file_to_file", file_to_file_export)
         monkeypatch.setattr(quantizer, "_export_best_standard", standard_export)
 
         destination = tmp_path / "export"
-        result = quantizer.export_best(str(destination), file2file_quantization=True)
+        result = quantizer.export_best(str(destination), file2file_quantization=explicit_flag)
 
         assert result == destination
         file_to_file_export.assert_called_once_with("/models/test-model", best_config, destination)
         standard_export.assert_not_called()
 
-    def test_config_enables_file_to_file_export_without_repeating_flag(self, monkeypatch, tmp_path):
-        best_config = {
-            "self_attn_mode": "ptpc_fp8",
-            "mlp_mode": "mxfp4",
-            "kv_cache_mode": "native",
-            "attention_mode": "native",
-        }
-        quantizer = self._make_quantizer(best_config)
-        quantizer.config.file2file_quantization = True
-        file_to_file_export = MagicMock()
-        standard_export = MagicMock()
-        monkeypatch.setattr(quantizer, "_export_best_file_to_file", file_to_file_export)
-        monkeypatch.setattr(quantizer, "_export_best_standard", standard_export)
-
-        destination = tmp_path / "export"
-        quantizer.export_best(str(destination))
-
-        file_to_file_export.assert_called_once_with("/models/test-model", best_config, destination)
-        standard_export.assert_not_called()
-
-    @pytest.mark.parametrize("has_compatible_result", [False, True])
-    def test_required_file_to_file_export_reuses_only_compatible_results(
-        self, monkeypatch, tmp_path, caplog, has_compatible_result
+    @pytest.mark.parametrize("outcome", ["success", "export_failed", "no_candidate", "exact_recipe"])
+    def test_required_file_to_file_export_uses_only_evaluated_compatible_candidates(
+        self, monkeypatch, tmp_path, outcome
     ):
         best_config = {
             "self_attn_mode": "native",
@@ -443,28 +609,42 @@ class TestMixPrecisionExportBest:
         }
         quantizer = self._make_quantizer(best_config)
         compatible = {**best_config, "mlp_mode": "mxfp4"}
-        if has_compatible_result:
-            quantizer.result.all_results = [SimpleNamespace(config=compatible, is_valid=True)]
-        file_to_file_export = MagicMock()
+        quantizer.result.all_results = [
+            SimpleNamespace(config={**compatible, "self_attn_mode": "mxfp4"}, is_valid=True),
+            SimpleNamespace(config=compatible, is_valid=outcome != "no_candidate"),
+            SimpleNamespace(config={**compatible, "mlp_mode": "fp8"}, is_valid=False),
+            SimpleNamespace(config=best_config, is_valid=True),
+        ]
+        if outcome == "no_candidate":
+            quantizer.result.all_results = quantizer.result.all_results[1:]
+        file_to_file_export = MagicMock(
+            side_effect=RuntimeError("export failed") if outcome == "export_failed" else None
+        )
         standard_export = MagicMock()
         monkeypatch.setattr(quantizer, "_export_best_file_to_file", file_to_file_export)
         monkeypatch.setattr(quantizer, "_export_best_standard", standard_export)
-        caplog.set_level("WARNING", logger="quark.experimental.torch.mix_precision.quantizer")
-
         destination = tmp_path / "export"
-        if has_compatible_result:
+        if outcome == "success":
             assert quantizer.export_best(str(destination), file2file_quantization=True) == destination
-            file_to_file_export.assert_called_once_with("/models/test-model", compatible, destination)
             assert quantizer.result.best_config == compatible
         else:
-            with pytest.raises(RuntimeError, match="compatible"):
-                quantizer.export_best(str(destination), file2file_quantization=True)
+            reason = {"export_failed": "export failed", "no_candidate": "compatible", "exact_recipe": "calibration"}
+            with pytest.raises(RuntimeError, match=reason[outcome]):
+                if outcome == "exact_recipe":
+                    quantizer.export_config(best_config, str(destination), file2file_quantization=True)
+                else:
+                    quantizer.export_best(str(destination), file2file_quantization=True)
+            assert quantizer.result.best_config == best_config
+        if outcome in {"success", "export_failed"}:
+            file_to_file_export.assert_called_once_with("/models/test-model", compatible, destination)
+        else:
             file_to_file_export.assert_not_called()
         standard_export.assert_not_called()
-        assert "requires calibration" in caplog.text
 
-    def test_traditional_export_remains_the_default(self, monkeypatch, tmp_path):
+    @pytest.mark.parametrize("resolved_trust", [True, False])
+    def test_traditional_export_remains_the_default(self, monkeypatch, tmp_path, resolved_trust):
         from quark.experimental.torch.mix_precision import quantizer as quantizer_module
+        from quark.experimental.torch.mix_precision.utils import DEFAULT_EXCLUDE_PATTERNS
 
         best_config = {
             "self_attn_mode": "native",
@@ -473,31 +653,37 @@ class TestMixPrecisionExportBest:
             "attention_mode": "native",
         }
         quantizer = self._make_quantizer(best_config)
+        quantizer.resolved_hf_trust_remote_code = resolved_trust
         file_to_file_export = MagicMock()
-        model = object()
+        model = nn.Module()
         load_model = MagicMock(return_value=model)
         export_order = []
+        preprocess = MagicMock(side_effect=lambda *_args: export_order.append("preprocess"))
         tokenizer = SimpleNamespace(
             save_pretrained=MagicMock(side_effect=lambda *_args: export_order.append("tokenizer"))
         )
         load_tokenizer = MagicMock(return_value=tokenizer)
         quantized_model = object()
         frozen_model = object()
-        apply_config = MagicMock(return_value=quantized_model)
+        apply_config = MagicMock(side_effect=lambda **_kwargs: export_order.append("apply") or quantized_model)
         freeze = MagicMock(return_value=frozen_model)
-        export_safetensors = MagicMock(side_effect=lambda *_args: export_order.append("model"))
+        export_safetensors = MagicMock(side_effect=lambda *_args, **_kwargs: export_order.append("model"))
         monkeypatch.setattr(quantizer, "_export_best_file_to_file", file_to_file_export)
-        monkeypatch.setattr(quantizer, "_load_preprocessed_export_model", load_model)
-        monkeypatch.setattr(quantizer_module.AutoTokenizer, "from_pretrained", load_tokenizer)
+        monkeypatch.setattr(quantizer_module, "load_transformers_model", load_model)
+        monkeypatch.setattr("quark.torch.utils.llm.preprocess_for_quantization", preprocess)
+        monkeypatch.setattr("transformers.AutoTokenizer.from_pretrained", load_tokenizer)
         monkeypatch.setattr(quantizer_module, "apply_quant_config", apply_config)
-        monkeypatch.setattr(quantizer_module.ModelQuantizer, "freeze", freeze)
+        monkeypatch.setattr("quark.torch.quantization.api.ModelQuantizer.freeze", freeze)
         monkeypatch.setattr(quantizer_module, "export_safetensors", export_safetensors)
 
         destination = tmp_path / "export"
         quantizer.export_best(str(destination))
 
         file_to_file_export.assert_not_called()
-        load_model.assert_called_once_with("/models/test-model", device_map="auto")
+        load_model.assert_called_once_with(
+            "/models/test-model", torch_dtype="auto", device_map="auto", trust_remote_code=resolved_trust
+        )
+        preprocess.assert_called_once_with(model)
         load_tokenizer.assert_called_once_with("/models/test-model", trust_remote_code=True)
         apply_config.assert_called_once_with(
             model=model,
@@ -506,13 +692,13 @@ class TestMixPrecisionExportBest:
             num_calib_samples=quantizer.config.num_calib_samples,
             calib_seq_len=quantizer.config.calib_seq_len,
             hardware=quantizer.config.hardware_target,
-            exclude_patterns=quantizer.config.exclude_patterns,
+            exclude_patterns=DEFAULT_EXCLUDE_PATTERNS,
             min_kv_scale=quantizer.config.min_kv_scale,
         )
         freeze.assert_called_once_with(quantized_model)
-        export_safetensors.assert_called_once_with(frozen_model, str(destination))
+        export_safetensors.assert_called_once_with(frozen_model, str(destination), native_layers=())
         tokenizer.save_pretrained.assert_called_once_with(str(destination))
-        assert export_order == ["tokenizer", "model"]
+        assert export_order == ["preprocess", "apply", "tokenizer", "model"]
 
     def test_preprocessed_export_model_warns_when_preprocessing_is_skipped(self, monkeypatch, caplog):
         from quark.experimental.torch.mix_precision import quantizer as quantizer_module
@@ -521,7 +707,7 @@ class TestMixPrecisionExportBest:
         load_model = MagicMock(return_value=model)
         preprocess = MagicMock(side_effect=ValueError("unsupported model"))
         monkeypatch.setattr(quantizer_module, "load_transformers_model", load_model)
-        monkeypatch.setattr(quantizer_module, "preprocess_for_quantization", preprocess)
+        monkeypatch.setattr("quark.torch.utils.llm.preprocess_for_quantization", preprocess)
         caplog.set_level("WARNING", logger="quark.experimental.torch.mix_precision.quantizer")
 
         result = quantizer_module.MixPrecisionQuantizer._load_preprocessed_export_model(
@@ -529,11 +715,16 @@ class TestMixPrecisionExportBest:
         )
 
         assert result is model
-        load_model.assert_called_once_with("/models/test-model", torch_dtype="auto", device_map="meta")
+        load_model.assert_called_once_with(
+            "/models/test-model", torch_dtype="auto", device_map="meta", trust_remote_code=True
+        )
         preprocess.assert_called_once_with(model)
         assert "preprocess_for_quantization skipped: unsupported model" in caplog.text
 
-    def test_file_to_file_export_builds_qconfig_and_uses_model_weight_converters(self, monkeypatch, tmp_path):
+    @pytest.mark.parametrize("quantized_source", [False, True])
+    def test_file_to_file_export_builds_qconfig_and_preserves_source_state(
+        self, monkeypatch, tmp_path, quantized_source
+    ):
         from quark.experimental.torch.mix_precision import quantizer as quantizer_module
 
         best_config = {
@@ -544,22 +735,26 @@ class TestMixPrecisionExportBest:
         }
         quantizer = self._make_quantizer(best_config)
         model = nn.Module()
-        model.config = SimpleNamespace(model_type="qwen3_5_moe")
-        load_model = MagicMock(return_value=model)
+        model_type = "llama" if quantized_source else "qwen3_5_moe"
+        model.config = SimpleNamespace(model_type=model_type)
         qconfig = SimpleNamespace(exclude=["model.layers.*.mlp.experts.*.gate_proj"])
         create_qconfig = MagicMock(return_value=qconfig)
-        converters = [object(), object()]
-        template = SimpleNamespace(f2f_weight_converters=converters)
+        converters = None if quantized_source else [object(), object()]
         direct_quantize_checkpoint = MagicMock()
         model_quantizer = MagicMock(return_value=SimpleNamespace(direct_quantize_checkpoint=direct_quantize_checkpoint))
-        resolve_source = MagicMock(return_value=("/resolved/test-model", {"model_type": "qwen3_5_moe"}))
+        source_config = {"model_type": model_type}
+        if quantized_source:
+            source_config["quantization_config"] = {"quant_method": "quark"}
+        resolve_source = MagicMock(return_value=("/resolved/test-model", source_config))
         reconcile_excludes = MagicMock()
         monkeypatch.setattr(quantizer_module, "_resolve_file_to_file_source", resolve_source)
         monkeypatch.setattr(quantizer_module, "_reconcile_converted_file_to_file_excludes", reconcile_excludes)
-        monkeypatch.setattr(quantizer, "_load_preprocessed_export_model", load_model)
+        monkeypatch.setattr(quantizer, "_load_search_metadata", MagicMock(return_value=(model, model, "transformers")))
         monkeypatch.setattr(quantizer_module, "create_qconfig_from_quant_config", create_qconfig)
-        monkeypatch.setattr(quantizer_module.LLMTemplate, "list_available", MagicMock(return_value=["qwen3_5_moe"]))
-        monkeypatch.setattr(quantizer_module.LLMTemplate, "get", MagicMock(return_value=template))
+        monkeypatch.setattr(
+            "quark.experimental.torch.mix_precision.checkpoint_adapter.resolve_checkpoint_layout",
+            MagicMock(return_value=(source_config, converters, {})),
+        )
         monkeypatch.setattr(quantizer_module, "ModelQuantizer", model_quantizer)
 
         destination = tmp_path / "export"
@@ -567,7 +762,7 @@ class TestMixPrecisionExportBest:
 
         assert result == destination
         resolve_source.assert_called_once_with("/models/test-model")
-        load_model.assert_called_once_with("/resolved/test-model", device_map="meta")
+        quantizer._load_search_metadata.assert_called_once_with("/resolved/test-model", metadata_source="checkpoint")
         create_qconfig.assert_called_once_with(
             model=model,
             config=best_config,
@@ -579,45 +774,17 @@ class TestMixPrecisionExportBest:
             pretrained_model_path="/resolved/test-model",
             save_path=str(destination),
             weight_converters=converters,
-            keep_excluded_layers_as_original_model_state=False,
+            keep_excluded_layers_as_original_model_state=quantized_source,
         )
-        reconcile_excludes.assert_called_once_with(
-            source_dir="/resolved/test-model",
-            destination=destination,
-            exclude_patterns=qconfig.exclude,
-            keep_original_quantized_state=False,
-        )
-
-    def test_file_to_file_export_preserves_excluded_state_for_quantized_source(self, monkeypatch, tmp_path):
-        from quark.experimental.torch.mix_precision import quantizer as quantizer_module
-
-        best_config = {"self_attn_mode": "native", "mlp_mode": "mxfp4"}
-        quantizer = self._make_quantizer(best_config)
-        model = nn.Module()
-        model.config = SimpleNamespace(model_type="llama")
-        direct_quantize_checkpoint = MagicMock()
-        monkeypatch.setattr(
-            quantizer_module,
-            "_resolve_file_to_file_source",
-            MagicMock(
-                return_value=(
-                    "/resolved/test-model",
-                    {"quantization_config": {"quant_method": "quark"}},
-                )
-            ),
-        )
-        monkeypatch.setattr(quantizer, "_load_preprocessed_export_model", MagicMock(return_value=model))
-        monkeypatch.setattr(quantizer_module, "create_qconfig_from_quant_config", MagicMock(return_value=object()))
-        monkeypatch.setattr(quantizer_module.LLMTemplate, "list_available", MagicMock(return_value=[]))
-        monkeypatch.setattr(
-            quantizer_module,
-            "ModelQuantizer",
-            MagicMock(return_value=SimpleNamespace(direct_quantize_checkpoint=direct_quantize_checkpoint)),
-        )
-
-        quantizer.export_best(str(tmp_path / "export"), file2file_quantization=True)
-
-        assert direct_quantize_checkpoint.call_args.kwargs["keep_excluded_layers_as_original_model_state"] is True
+        if quantized_source:
+            reconcile_excludes.assert_not_called()
+        else:
+            reconcile_excludes.assert_called_once_with(
+                source_dir="/resolved/test-model",
+                destination=destination,
+                exclude_patterns=qconfig.exclude,
+                keep_original_quantized_state=False,
+            )
 
     def test_file_to_file_source_resolves_hub_id_and_validates_safetensors(self, monkeypatch, tmp_path):
         from quark.experimental.torch.mix_precision import quantizer as quantizer_module
@@ -1058,7 +1225,8 @@ class TestResolvePartitionSourceWeightBitwidths:
         }
         assert _resolve_partition_source_weight_bitwidths(model, str(tmp_path), partition_layers) == {"routed_moe": 4}
 
-    def test_kimi_k3_compressed_tensors_filters_only_packed_experts(self):
+    @pytest.mark.parametrize("dict_config", [False, True])
+    def test_kimi_k3_compressed_tensors_filters_only_packed_experts(self, dict_config):
         from quark.experimental.torch.mix_precision.quantizer import (
             _resolve_partition_source_weight_bitwidths,
             _resolve_source_weight_bitwidths_by_layer,
@@ -1075,9 +1243,10 @@ class TestResolvePartitionSourceWeightBitwidths:
             ],
         }
         model = SimpleNamespace(
-            config=SimpleNamespace(
-                quantization_config=None,
-                text_config=SimpleNamespace(quantization_config=quantization_config),
+            config={"quantization_config": None, "text_config": {"quantization_config": quantization_config}}
+            if dict_config
+            else SimpleNamespace(
+                quantization_config=None, text_config=SimpleNamespace(quantization_config=quantization_config)
             )
         )
         partition_layers = {
@@ -1164,14 +1333,15 @@ class TestRooflineNavigation:
         )
 
     @pytest.mark.parametrize(
-        ("current_idx", "move_higher", "expected_idx"),
-        [(3, True, 2), (0, False, 1)],
+        ("current_idx", "move_higher", "is_valid", "expected"),
+        [(3, True, False, (None, True)), (0, False, False, (1, True)), (1, False, True, (2, True))],
     )
-    def test_full_sweep_falls_back_to_nearest_neighbor_in_opposite_direction(
+    def test_direction_switches_only_from_lower_to_higher(
         self,
         current_idx,
         move_higher,
-        expected_idx,
+        is_valid,
+        expected,
     ):
         from quark.experimental.torch.mix_precision.run_helpers import _next_roofline_candidate
 
@@ -1181,46 +1351,225 @@ class TestRooflineNavigation:
                 visited={current_idx},
                 current_idx=current_idx,
                 move_higher=move_higher,
-                allow_direction_fallback=True,
+                is_valid=is_valid,
             )
-            == expected_idx
+            == expected
         )
 
-    def test_early_stop_does_not_fall_back_to_opposite_direction(self):
-        from quark.experimental.torch.mix_precision.run_helpers import _next_roofline_candidate
 
-        assert (
-            _next_roofline_candidate(
-                scores=[0.1, 0.2, 0.3, 0.4],
-                visited={3},
-                current_idx=3,
-                move_higher=True,
-                allow_direction_fallback=False,
-            )
-            is None
+class TestRooflineSearchOrder:
+    @pytest.mark.parametrize(
+        ("start_idx", "valid_indices", "max_configs", "expected_order", "expected_best"),
+        [
+            (5, {5, 7}, 5, [5, 6, 7, 8, 9], 7),
+            (5, {4, 7}, 5, [5, 4, 6, 7, 8], 7),
+            (5, {3, 8}, 6, [5, 4, 3, 6, 7, 8], 8),
+            (5, {6, 19}, None, [5, 4, 3, 2, 1, 0, *range(6, 20)], 19),
+            (5, set(), None, [5, 4, 3, 2, 1, 0, *range(6, 20)], None),
+            (5, {5, 19}, None, list(range(5, 20)), 19),
+            (19, {19}, None, [19], 19),
+            (19, {18}, None, [19, 18], 18),
+            (5, {4}, 1, [5], None),
+        ],
+    )
+    def test_search_preserves_direction_and_selects_best_valid_result(
+        self, monkeypatch, start_idx, valid_indices, max_configs, expected_order, expected_best
+    ):
+        result, attempted, configs = self._run_search(monkeypatch, start_idx, valid_indices, max_configs)
+
+        assert attempted == expected_order
+        assert result.total_configs_available == 20
+        assert result.total_configs_evaluated == len(expected_order)
+        assert result.best_config == (configs[expected_best] if expected_best is not None else None)
+        assert [row.rank for row in result.all_results] == [index + 1 for index in expected_order]
+
+    def test_search_uses_roofline_order_and_visits_equal_scores(self, monkeypatch):
+        result, attempted, configs = self._run_search(
+            monkeypatch, 4, {1, 5}, None, scores=[0.9, 0.3, 0.7, 0.1, 0.5, 0.7]
         )
+
+        assert attempted == [4, 1, 2, 5, 0]
+        assert result.best_config == configs[5]
+
+    def test_candidate_error_after_valid_start_does_not_reverse_direction(self, monkeypatch):
+        result, attempted, configs = self._run_search(monkeypatch, 5, {5, 7}, 3, error_indices={6})
+
+        assert attempted == [5, 6, 7]
+        assert result.total_configs_evaluated == 2
+        assert result.best_config == configs[7]
+
+    def test_explicit_early_stop_still_stops_at_accuracy_frontier(self, monkeypatch):
+        result, attempted, configs = self._run_search(monkeypatch, 5, {5, 7}, None, early_stop=True)
+
+        assert attempted == [5, 6]
+        assert result.best_config == configs[5]
+
+    @staticmethod
+    def _run_search(
+        monkeypatch, start_idx, valid_indices, max_configs, *, scores=None, error_indices=(), early_stop=False
+    ):
+        from quark.experimental.torch.mix_precision import quantizer as quantizer_module
+        from quark.experimental.torch.mix_precision.checkpoint_metadata import CheckpointMetadata
+        from quark.experimental.torch.mix_precision.config import MixPrecisionConfig
+
+        scores = list(range(20)) if scores is None else scores
+        configs = [{"dense_mlp_mode": "ptpc_fp8", "candidate_id": str(index)} for index in range(len(scores))]
+        attempted = []
+
+        class FakeLLM:
+            current_idx = None
+
+            def __init__(self, **kwargs):
+                pass
+
+            def collective_rpc(self, method, args=(), **kwargs):
+                if method == "requantize_with_config":
+                    self.current_idx = int(args[0]["candidate_id"])
+                    attempted.append(self.current_idx)
+                elif method == "reset_to_original":
+                    self.current_idx = None
+                else:
+                    raise AssertionError(f"Unexpected RPC method: {method}")
+                return [True]
+
+        def evaluate(_self, llm, _metric_name):
+            if llm.current_idx is None:
+                return 1.0
+            if llm.current_idx in error_indices:
+                raise RuntimeError("unsupported candidate")
+            return 0.99 if llm.current_idx in valid_indices else 0.5
+
+        vllm_stub = types.ModuleType("vllm")
+        vllm_stub.LLM = FakeLLM
+        monkeypatch.setitem(sys.modules, "vllm", vllm_stub)
+        shutdown = MagicMock()
+        monkeypatch.setattr(quantizer_module, "_shutdown_search_engine", shutdown)
+        monkeypatch.setattr(quantizer_module, "build_vllm_engine_kwargs", lambda *_args: {})
+        monkeypatch.setattr(quantizer_module, "display_results", lambda *_args, **_kwargs: None)
+        monkeypatch.setattr(
+            quantizer_module,
+            "create_qconfig_from_quant_config",
+            lambda *, config, **_kwargs: SimpleNamespace(to_dict=lambda: dict(config)),
+        )
+        monkeypatch.setattr(quantizer_module.MixPrecisionQuantizer, "_evaluate", evaluate)
+        monkeypatch.setattr(quantizer_module.MixPrecisionQuantizer, "_reset_runtime_caches", lambda *_args: None)
+        monkeypatch.setattr(
+            quantizer_module.MixPrecisionQuantizer, "_refresh_search_moe_backend_report", lambda *_args: None
+        )
+        quantizer = quantizer_module.MixPrecisionQuantizer(
+            MixPrecisionConfig(eval_metrics=["gsm8k"], max_configs=max_configs, early_stop=early_stop)
+        )
+        preparation = {
+            "model_path": "/mock-model",
+            "request": quantizer._search_request(),
+            "source_stamp": [],
+            "metadata": CheckpointMetadata("/mock-model", {}, {}, (), None, False).to_dict(),
+            "source_weight_bitwidth_by_layer": None,
+            "input_runtime_args": [],
+            "runtime_args": [],
+            "configs": configs,
+            "scores": scores,
+            "roofline_results": {},
+            "start_index": start_idx,
+            "resolved_hf_trust_remote_code": True,
+            "export_route": {"file2file": False, "reason": ""},
+            "moe_backend_resolution": {
+                "requested": "auto",
+                "selected": "triton",
+                "reason": "test",
+                "model_type": "mock",
+                "source_weight_mode": None,
+                "requires_weight_requantization": False,
+                "target_modes": (),
+            },
+        }
+        result = quantizer.search("/mock-model", prepared_search=preparation)
+        shutdown.assert_called_once()
+        return result, attempted, configs
 
 
 class TestHardwareRooflinePolicy:
     @pytest.mark.parametrize(
-        ("hardware", "gpu_type", "anchor_mode"),
+        ("hardware", "gpu_type", "anchor_mode", "other_layer_mode"),
         [
-            ("mi300", "mi300x", "ptpc_fp8"),
-            ("mi325", "mi325x", "ptpc_fp8"),
-            ("mi355", "mi355x", "mxfp4"),
+            ("mi300", "mi300x", "ptpc_fp8", "native"),
+            ("mi325", "mi325x", "ptpc_fp8", "native"),
+            ("mi355", "mi355x", "mxfp4", "ptpc_fp8"),
         ],
     )
-    def test_policy_selects_hardware_gpu_and_anchor(self, hardware, gpu_type, anchor_mode):
+    def test_policy_selects_hardware_gpu_and_anchor(self, hardware, gpu_type, anchor_mode, other_layer_mode):
         from quark.experimental.torch.mix_precision.run_helpers import _get_hardware_search_policy
 
         policy = _get_hardware_search_policy(hardware)
 
         assert policy.gpu_type == gpu_type
         assert policy.anchor_mode == anchor_mode
+        assert policy.other_layer_mode == other_layer_mode
+
+    @pytest.mark.parametrize(
+        "expected_layers",
+        [
+            {
+                "linear_attn": "ptpc_fp8",
+                "self_attn": "ptpc_fp8",
+                "dense_mlp": "ptpc_fp8",
+                "routed_moe": "mxfp4",
+                "shared_expert": "native",
+            },
+            {"self_attn": "ptpc_fp8", "routed_moe": "mxfp4", "shared_expert": "native"},
+            {"self_attn": "ptpc_fp8", "dense_mlp": "ptpc_fp8"},
+            {"self_attn": "ptpc_fp8"},
+        ],
+    )
+    def test_mi355_start_preserves_experts_and_outputs_with_ptpc_other_layers(self, expected_layers):
+        from quark.experimental.torch.mix_precision.config import ModuleSearchConfig
+        from quark.experimental.torch.mix_precision.run_helpers import (
+            _find_hardware_start_config,
+            _get_hardware_search_policy,
+        )
+        from quark.experimental.torch.mix_precision.searcher import ConfigSearcher
+
+        searcher = ConfigSearcher(
+            ModuleSearchConfig(layer_modes=["native", "ptpc_fp8", "mxfp4"]),
+            hardware="mi355",
+            available_partitions=set(expected_layers),
+        )
+        configs = searcher.generate_sorted_configs()
+        policy = _get_hardware_search_policy("mi355")
+        index = _find_hardware_start_config(
+            configs,
+            list(range(len(configs))),
+            policy.anchor_mode,
+            other_layer_mode=policy.other_layer_mode,
+        )
+
+        assert configs[index] == {
+            **{f"{partition}_mode": mode for partition, mode in expected_layers.items()},
+            "kv_cache_mode": "native",
+            "attention_mode": "native",
+        }
+
+    def test_changed_starting_policy_rejects_saved_preparation(self, monkeypatch):
+        from quark.experimental.torch.mix_precision import MixPrecisionConfig, MixPrecisionQuantizer
+
+        quantizer = MixPrecisionQuantizer(MixPrecisionConfig(hardware="mi355"))
+        stale_request = quantizer._search_request()
+        stale_request["roofline_search_policy"]["other_layer_mode"] = "native"
+        monkeypatch.setattr(
+            "quark.experimental.torch.mix_precision.checkpoint_metadata.checkpoint_source_stamp", lambda _: []
+        )
+        preparation = {
+            "model_path": "/model",
+            "source_stamp": [],
+            "request": stale_request,
+            "input_runtime_args": [],
+        }
+        with pytest.raises(ValueError, match="Prepared search does not match"):
+            quantizer.prepare_search("/model", prepared_search=preparation, require_match=True)
 
     @pytest.mark.parametrize(("anchor_mode", "expected_idx"), [("ptpc_fp8", 0), ("mxfp4", 1)])
     def test_finds_hardware_mlp_only_anchor(self, anchor_mode, expected_idx):
-        from quark.experimental.torch.mix_precision.run_helpers import _find_roofline_start_config
+        from quark.experimental.torch.mix_precision.run_helpers import _find_hardware_start_config
 
         configs = [
             {
@@ -1243,10 +1592,11 @@ class TestHardwareRooflinePolicy:
             },
         ]
 
-        assert _find_roofline_start_config(configs, [0.2, 0.6, 1.0], anchor_mode) == expected_idx
+        assert _find_hardware_start_config(configs, [0.2, 0.6, 1.0], anchor_mode) == expected_idx
 
-    def test_missing_preferred_mode_uses_fastest_allowed_mlp_only_candidate(self):
-        from quark.experimental.torch.mix_precision.run_helpers import _find_roofline_start_config
+    @pytest.mark.parametrize("other_layer_mode", ["native", "ptpc_fp8"])
+    def test_missing_preferred_mode_uses_fastest_allowed_mlp_only_candidate(self, other_layer_mode):
+        from quark.experimental.torch.mix_precision.run_helpers import _find_hardware_start_config
 
         configs = [
             {"self_attn_mode": "native", "mlp_mode": "fp8"},
@@ -1254,17 +1604,17 @@ class TestHardwareRooflinePolicy:
             {"self_attn_mode": "fp8", "mlp_mode": "fp8"},
         ]
 
-        assert _find_roofline_start_config(configs, [0.4, 0.7, 1.0], "mxfp4") == 1
+        assert _find_hardware_start_config(configs, [0.4, 0.7, 1.0], "mxfp4", other_layer_mode=other_layer_mode) == 1
 
     def test_missing_mlp_candidate_uses_lowest_roofline_score(self):
-        from quark.experimental.torch.mix_precision.run_helpers import _find_roofline_start_config
+        from quark.experimental.torch.mix_precision.run_helpers import _find_hardware_start_config
 
         configs = [
             {"self_attn_mode": "fp8", "kv_cache_mode": "native"},
             {"self_attn_mode": "ptpc_fp8", "kv_cache_mode": "native"},
         ]
 
-        assert _find_roofline_start_config(configs, [0.9, 0.1], "mxfp4") == 1
+        assert _find_hardware_start_config(configs, [0.9, 0.1], "mxfp4") == 1
 
 
 class TestRooflineEarlyStop:
@@ -1318,18 +1668,42 @@ class TestRooflineEarlyStop:
         )
 
 
+from test_for_torch.experimental.quant_perf.testing import mock_vllm_parser as _mock_vllm_parser  # noqa: E402, F401
+
+
 class TestVllmMoeBackendArgs:
+    @pytest.mark.parametrize(
+        "args,expected",
+        [([], False), (["--trust-remote-code"], True), (["--trust-remote-code", "--no-trust-remote-code"], False)],
+    )
+    def test_search_preserves_native_trust(self, args, expected, mock_vllm_parser):
+        mock_vllm_parser((args, {"trust_remote_code": expected}))
+        from quark.experimental.torch.mix_precision.run_helpers import build_vllm_engine_kwargs
+
+        class Engine:
+            def __init__(self, **kwargs):
+                pass
+
+        assert build_vllm_engine_kwargs(args, Engine).get("trust_remote_code", False) is expected
+
     @pytest.mark.parametrize(
         "args,expected",
         [([], 0.75), (["--gpu-memory-utilization", "0.8"], 0.8), (["--gpu_memory_utilization=0.65"], 0.65)],
     )
-    def test_search_memory_default_and_explicit_value(self, args, expected):
+    def test_search_memory_default_and_explicit_value(self, args, expected, mock_vllm_parser):
+        mock_vllm_parser((args, {"gpu_memory_utilization": expected}))
         from quark.experimental.torch.mix_precision.run_helpers import build_vllm_engine_kwargs
 
         assert build_vllm_engine_kwargs(args, object)["gpu_memory_utilization"] == expected
 
     @pytest.mark.parametrize("value", ["0", "-0.1", "1.01", "nan", "inf", "invalid", ""])
-    def test_search_rejects_invalid_memory_utilization(self, value):
+    def test_search_rejects_invalid_memory_utilization(self, value, mock_vllm_parser):
+        result = (
+            ValueError("invalid --gpu-memory-utilization")
+            if value in ("invalid", "")
+            else {"gpu_memory_utilization": float(value)}
+        )
+        mock_vllm_parser(([f"--gpu-memory-utilization={value}"], result))
         from quark.experimental.torch.mix_precision.run_helpers import build_vllm_engine_kwargs
 
         with pytest.raises(ValueError, match="gpu.memory.utilization"):
@@ -1896,6 +2270,40 @@ def _make_w4a8_moe_module() -> nn.Module:
     module.w13_weight_scale_2 = torch.ones(2, 4)
     module.w2_weight_scale_2 = torch.ones(2, 4)
     return module
+
+
+def test_nvfp4_moe_inverse_uses_loaded_per_expert_scales():
+    from quark.experimental.torch.plugin.vllm_inverse_quantizer import create_vllm_moe_inverse_quantizers
+
+    module = type("RoutedExperts", (nn.Module,), {})()
+    module.quant_method = type("CompressedTensorsW4A4Nvfp4MoEMethod", (), {})()
+    module.quant_method.nvfp4_backend = SimpleNamespace(value="EMULATION")
+    module.params_dtype = torch.bfloat16
+    nibbles = torch.arange(16, dtype=torch.uint8)
+    packed = (nibbles[::2] | (nibbles[1::2] << 4)).repeat(2)
+    for prefix in ("w13", "w2"):
+        setattr(module, prefix + "_weight", packed.expand(2, 4, 16).contiguous())
+        setattr(module, prefix + "_weight_scale", torch.tensor([1.0, 2.0]).expand(2, 4, 2).to(torch.float8_e4m3fn))
+        setattr(module, prefix + "_weight_scale_2", torch.tensor([0.25, 0.5]))
+    for prefix, inverse in zip(("w13", "w2"), create_vllm_moe_inverse_quantizers(module), strict=True):
+        decoded = inverse.dequantize(getattr(module, prefix + "_weight"))
+        values = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6]).repeat(2)
+        expected = values * torch.tensor([1.0, 2.0]).repeat_interleave(16)
+        expected = expected * torch.tensor([0.25, 0.5]).view(2, 1, 1)
+        expected = expected.expand(2, 4, 32)
+        torch.testing.assert_close(decoded.float(), expected, rtol=0, atol=0)
+
+
+def test_mxfp8_linear_inverse_decodes_e8m0_blocks():
+    from quark.experimental.torch.plugin.vllm_inverse_quantizer import create_inverse_quantizer_for_vllm_linear
+
+    module = _make_fp8_linear_module()
+    module.quant_method = type("ModelOptMxFp8LinearMethod", (), {})()
+    module.weight = nn.Parameter(torch.ones((2, 64), dtype=torch.float8_e4m3fn), requires_grad=False)
+    module.weight_scale_inv = torch.tensor([[126, 128], [128, 126]], dtype=torch.uint8)
+    decoded = create_inverse_quantizer_for_vllm_linear(module).dequantize(module.weight)
+    expected = torch.tensor([[0.5, 2.0], [2.0, 0.5]]).repeat_interleave(32, dim=-1)
+    torch.testing.assert_close(decoded.float(), expected, rtol=0, atol=0)
 
 
 # ---------------------------------------------------------------------------
@@ -2795,6 +3203,14 @@ class TestFilterSupportedInitKwargs:
 
 
 class TestAdaptLayerPatternsForVllm:
+    @pytest.mark.parametrize("projection", ["in_proj_qkv", "in_proj_z", "in_proj_qkvz"])
+    def test_linear_attention_fusion_is_complete_and_idempotent(self, projection, vllm_plugin):
+        name = f"model.layers.0.linear_attn.{projection}"
+        target = "model.layers.0.linear_attn.in_proj_qkvz"
+        aliases = vllm_plugin.adapt_layer_patterns_for_vllm(name, include_fallbacks=False)
+        assert aliases[0] == target
+        assert vllm_plugin.adapt_layer_patterns_for_vllm(target, include_fallbacks=False)[0] == target
+
     def test_q_proj_maps_to_qkv_proj(self):
         from quark.experimental.torch.plugin.vllm_plugin import adapt_layer_patterns_for_vllm
 
@@ -3187,17 +3603,115 @@ class TestVllmAvailableFlag:
     def test_new_vllm_selects_moe_runner(self, vllm_plugin):
         assert vllm_plugin.vllm_moe_runner is vllm_plugin.vllm_fused_moe_layer.MoERunner
 
-    def test_registration_maps_moe_runner_to_quant_wrapper(self, monkeypatch, vllm_plugin):
+    @pytest.mark.parametrize("custom_forward", [False, True])
+    @pytest.mark.parametrize("prequantized", [False, True])
+    def test_linear_subclass_preserves_layout(self, monkeypatch, vllm_plugin, custom_forward, prequantized):
+        from quark.experimental.torch.mix_precision.config import get_layer_config
+
+        layer_map = {}
+        monkeypatch.setattr(vllm_plugin.model_transformation, "LAYER_TO_QUANT_LAYER_MAP", layer_map)
+        base = type("QKVParallelLinear", (vllm_plugin.vllm_linear.QKVParallelLinear,), {})
+        methods = {"forward": lambda self, x: x} if custom_forward else {}
+        source_type = type("GroupedQKVProjection", (base,), methods)
+        source = source_type()
+        TestQuantVLLMPrequantizedLinear._populate_linear_attrs(source)
+        source.hidden_size, source.head_size = 32, 2
+        source.total_num_heads, source.total_num_kv_heads = 2, 1
+        source.output_sizes = source.output_partition_sizes = [4, 2, 2, 2, 2]
+        dtype = torch.float8_e4m3fn if prequantized else torch.bfloat16
+        source.weight = nn.Parameter(torch.ones((12, 32), dtype=dtype), requires_grad=False)
+        if prequantized:
+            source.weight_scale_inv = torch.full((12, 1), 127, dtype=torch.uint8)
+            source.quant_method = type("ModelOptMxFp8LinearMethod", (), {})()
+        vllm_plugin.register_vllm_quantization_plugins(nn.Sequential(source))
+        assert (source_type in layer_map) == (not custom_forward)
+        if custom_forward:
+            return
+        wrapper = layer_map[source_type].from_float(source, get_layer_config("ptpc_fp8"), device=torch.device("cpu"))
+        assert wrapper.output_sizes == source.output_sizes
+        assert wrapper.output_partition_sizes == source.output_partition_sizes
+        assert isinstance(wrapper, source_type)
+        assert wrapper._source_module is source
+        assert wrapper.weight is source.weight
+        assert wrapper._parameters is not source._parameters
+        assert wrapper._buffers is not source._buffers
+        assert wrapper._modules is not source._modules
+        assert not source._modules
+        assert wrapper.to_float_module() is source
+
+    @pytest.mark.parametrize("modern", [False, True])
+    def test_registration_matches_moe_weight_owner_and_subclass(self, monkeypatch, vllm_plugin, modern):
         layer_map = {}
         monkeypatch.setattr(vllm_plugin.model_transformation, "LAYER_TO_QUANT_LAYER_MAP", layer_map)
         monkeypatch.setattr(vllm_plugin, "_install_alias_preserving_layer_replacement_patch", lambda: None)
         monkeypatch.setattr(vllm_plugin, "_install_quark_moe_a2_patch", lambda: None)
         monkeypatch.setattr(vllm_plugin, "_install_quark_kv_cache_calib_patch", lambda: None)
 
-        vllm_plugin.register_vllm_quantization_plugins()
+        fused_class = vllm_plugin.vllm_fused_moe_layer.FusedMoE
+        layer_type = vllm_plugin.vllm_moe_runner if modern else type("TransformersMoE", (fused_class,), {})
+        layer = layer_type()
+        holder = nn.Module() if modern else layer
+        holder.w13_weight = nn.Parameter(torch.ones(2, 4, 4))
+        holder.w2_weight = nn.Parameter(torch.ones(2, 4, 4))
+        if modern:
+            layer.routed_experts = holder
+            monkeypatch.setattr(vllm_plugin.vllm_fused_moe_layer, "FusedMoE", lambda **kwargs: None)
+        else:
+            layer.runner = vllm_plugin.vllm_moe_runner()
+        model = nn.Sequential(layer)
+        vllm_plugin.register_vllm_quantization_plugins(model)
+        expected = vllm_plugin.QuantVLLMMoERunner if modern else vllm_plugin.QuantVLLMFusedMoE
+        assert layer_map[layer_type] is expected
+        assert (vllm_plugin.vllm_moe_runner in layer_map) is modern
+        assert (fused_class in layer_map) is (not modern)
+        if modern:
+            assert type(holder) not in layer_map
+        else:
+            layer_map[layer_type] = nn.Module
+            vllm_plugin.register_vllm_quantization_plugins(model)
+            assert layer_map[layer_type] is nn.Module
 
-        assert layer_map[vllm_plugin.vllm_moe_runner] is vllm_plugin.QuantVLLMMoERunner
-        assert vllm_plugin.vllm_fused_moe_layer.FusedMoE not in layer_map
+
+@pytest.mark.parametrize("pattern", [None, "model.layers.0.mlp.gate", "model.layers.0.mlp.gate.weight"])
+def test_functional_router_stays_native_unless_explicitly_requested(vllm_plugin, pattern):
+    from quark.experimental.torch.mix_precision.config import get_layer_config
+    from quark.experimental.torch.plugin.fakequant_worker import _bind_source_configs_for_vllm
+    from quark.torch.quantization.config.config import QConfig
+
+    layer = get_layer_config("ptpc_fp8")
+    config = QConfig(global_quant_config=layer, layer_quant_config={pattern: layer} if pattern else {})
+    inventory = [("model.layers.0.mlp.gate.weight", ())]
+    if pattern:
+        with pytest.raises(ValueError, match="Functional source projection"):
+            _bind_source_configs_for_vllm(config, {}, inventory)
+    else:
+        assert _bind_source_configs_for_vllm(config, {}, inventory) == ({}, set())
+
+
+@pytest.mark.parametrize("pad,fail", [(None, False), ("existing-pad", False), (None, True)])
+def test_static_calibration_preserves_tokenizer_padding(monkeypatch, pad, fail):
+    from types import SimpleNamespace
+
+    from quark.experimental.torch.mix_precision import switcher
+    from quark.torch.quantization.api import ModelQuantizer
+
+    tokenizer = SimpleNamespace(pad_token=pad, eos_token="eos")
+    model = nn.Linear(4, 4)
+
+    def dataloader(**kwargs):
+        assert kwargs["tokenizer"].pad_token == (pad or "eos")
+        if fail:
+            raise ValueError("calibration failed")
+        return []
+
+    monkeypatch.setattr("quark.torch.utils.llm.data_preparation.get_calib_dataloader", dataloader)
+    monkeypatch.setattr(ModelQuantizer, "quantize_model", lambda self, value, *args: value)
+    if fail:
+        with pytest.raises(ValueError, match="calibration failed"):
+            switcher.apply_quant_config(model, {"dense_mlp_mode": "fp8"}, tokenizer=tokenizer)
+    else:
+        assert switcher.apply_quant_config(model, {"dense_mlp_mode": "fp8"}, tokenizer=tokenizer) is model
+    assert tokenizer.pad_token == pad
 
 
 class TestAliasPreservingLayerReplacement:
@@ -3395,6 +3909,163 @@ class TestAliasPreservingLayerReplacement:
 
 
 class TestVllmAliasConfigResolution:
+    @pytest.mark.parametrize(
+        "packed,policy",
+        [
+            ("in_proj_qkvz", "quantized"),
+            ("custom_qz", "quantized"),
+            ("custom_qz", "excluded"),
+            ("custom_qz", "native"),
+            ("custom_qz", "weight_limited"),
+            ("custom_qz", "all_native"),
+        ],
+    )
+    def test_declared_fusion_without_weight_mapper(self, packed, policy, vllm_plugin):
+        from quark.experimental.torch.mix_precision.config import get_layer_config
+        from quark.experimental.torch.plugin.fakequant_worker import _adapt_config_for_vllm
+        from quark.torch.quantization.config.config import QConfig, QLayerConfig
+
+        model = nn.Module()
+        setattr(model, packed, nn.Linear(8, 8))
+        model.in_proj_qkvz = nn.Linear(8, 8)  # Declarations override this static target for custom_qz.
+        model.packed_modules_mapping = {packed: ["in_proj_qkv", "in_proj_z"]}
+        recipe = get_layer_config("mxfp4")
+        sources = ["in_proj_qkv", "in_proj_z"]
+        config = QConfig(global_quant_config=recipe, exclude=[])
+        if policy in {"excluded", "all_native"}:
+            config.exclude = sources if policy == "all_native" else ["in_proj_z"]
+        elif policy in {"native", "weight_limited"}:
+            config.layer_quant_config["in_proj_z"] = (
+                QLayerConfig() if policy == "native" else dataclasses.replace(recipe, weight=None)
+            )
+        inventory = [(name, ("torch.nn.modules.linear.Linear",)) for name in sources]
+        if policy in {"excluded", "native", "weight_limited"}:
+            with pytest.raises(ValueError, match="cannot express source recipes"):
+                _adapt_config_for_vllm(model, config, inventory)
+        else:
+            expected, _ = _adapt_config_for_vllm(model, config, inventory)
+            assert expected == ({} if policy == "all_native" else {packed: recipe})
+
+    def test_exact_and_declared_target_conflict_is_rejected(self, vllm_plugin):
+        from quark.experimental.torch.mix_precision.config import get_layer_config
+        from quark.experimental.torch.plugin.fakequant_worker import _bind_source_configs_for_vllm
+        from quark.torch.quantization.config.config import QConfig
+
+        modules = {f"block.{name}": nn.Linear(8, 8) for name in ("custom_qkv", "qkv_proj", "q_proj")}
+        inventory = [("block.q_proj", ("torch.nn.modules.linear.Linear",))]
+        with pytest.raises(ValueError, match="Contradictory"):
+            _bind_source_configs_for_vllm(
+                QConfig(global_quant_config=get_layer_config("fp8")),
+                modules,
+                inventory,
+                packed_modules_mapping={"custom_qkv": ["q_proj", "k_proj", "v_proj"]},
+            )
+
+    def test_known_inactive_member_cannot_move_to_another_group(self, vllm_plugin):
+        from quark.experimental.torch.mix_precision.config import get_layer_config
+        from quark.experimental.torch.plugin.fakequant_worker import _bind_source_configs_for_vllm
+        from quark.torch.quantization.config.config import QConfig
+
+        modules = {f"block{i}.in_proj_qkvz": nn.Linear(8, 8) for i in (0, 1)}
+        inventory = [(f"block0.{p}", ("torch.nn.modules.linear.Linear",)) for p in ("in_proj_qkv", "in_proj_z")]
+        mapper = SimpleNamespace(
+            apply_list=lambda names: [n.replace("block0.in_proj_z", "block1.in_proj_z") for n in names]
+        )
+        with pytest.raises(ValueError, match="Incomplete fused source mapping"):
+            _bind_source_configs_for_vllm(
+                QConfig(global_quant_config=get_layer_config("mxfp4"), exclude=["block0.in_proj_z"]),
+                modules,
+                inventory,
+                mapper,
+                {"in_proj_qkvz": ["in_proj_qkv", "in_proj_z"]},
+            )
+
+    @pytest.mark.parametrize("packed_exists", [False, True])
+    def test_ordinary_binding_preserves_an_unfused_source_projection(self, packed_exists, vllm_plugin):
+        from quark.experimental.torch.mix_precision.config import get_layer_config
+        from quark.experimental.torch.plugin.fakequant_worker import _bind_source_configs_for_vllm
+        from quark.torch.quantization.config.config import QConfig
+
+        name = "model.layers.0.self_attn.q_proj"
+        recipe = get_layer_config("fp8")
+        modules = {name: nn.Linear(8, 8)}
+        if packed_exists:
+            modules["model.layers.0.self_attn.qkv_proj"] = nn.Linear(8, 8)
+        assert _bind_source_configs_for_vllm(
+            QConfig(global_quant_config=recipe),
+            modules,
+            [(name, ("torch.nn.modules.linear.Linear",))],
+            packed_modules_mapping={"absent_optional_packed": ["q_proj", "k_proj", "v_proj"]},
+        ) == (dict.fromkeys(modules, recipe), set())
+
+    def test_worker_uses_prepared_native_inventory(self, monkeypatch, vllm_plugin):
+        from quark.experimental.torch.mix_precision.checkpoint_metadata import CheckpointMetadata
+        from quark.experimental.torch.plugin.fakequant_worker import QuarkFakeQuantWorker
+
+        model = nn.Module()
+        model.proj = nn.Linear(8, 8)
+        model.pos_embed = nn.Embedding(8, 8)
+        model.hf_to_vllm_mapper = SimpleNamespace(apply_list=lambda names: names)
+        metadata = CheckpointMetadata(
+            "source",
+            {},
+            {"mlp": {"proj"}},
+            ("pos_embed",),
+            None,
+            False,
+            module_types={"proj": ("torch.nn.modules.linear.Linear",)},
+        )
+        monkeypatch.setattr(
+            CheckpointMetadata, "from_checkpoint", lambda *a, **kw: pytest.fail("Must reuse preparation")
+        )
+        worker = SimpleNamespace(_get_base_model=lambda: model)
+        assert QuarkFakeQuantWorker.validate_source_bindings(worker, "source", source_metadata=metadata.to_dict())
+
+    @pytest.mark.parametrize("use_mapper", [False, True])
+    @pytest.mark.parametrize("complete", [False, True])
+    def test_declared_weight_mapping_preserves_physical_layer_recipes(self, use_mapper, complete, vllm_plugin):
+        from quark.experimental.torch.mix_precision.config import get_layer_config
+        from quark.experimental.torch.plugin.fakequant_worker import _adapt_config_for_vllm
+        from quark.torch.quantization.config.config import QConfig
+
+        model = nn.Module()
+        model.model = nn.Module()
+        model.model.layers = nn.ModuleList([nn.Module() for _ in range(3)])
+        for layer in model.model.layers:
+            layer.mlp = nn.Module()
+            layer.mlp.fused_proj = nn.Linear(8, 8, bias=False)
+        # Physical layer 0 executes twice; physical layer 1 is execution 2.
+        model.model.layers[1].mlp.fused_proj = model.model.layers[0].mlp.fused_proj
+        model.native = nn.Linear(8, 8, bias=False)
+        sources = [f"checkpoint.layers.{i}.mlp.{p}" for i in range(2) for p in ("gate_proj", "up_proj")]
+        targets = [f"model.layers.{i}.mlp.fused_proj" for i in range(3)]
+        model.hf_to_vllm_mapper = SimpleNamespace(
+            apply_list=lambda names: [
+                name.replace("checkpoint.", "model.").replace("layers.1.", "layers.2.")
+                if complete
+                else name.replace("checkpoint.", "model.")
+                for name in names
+            ]
+        )
+        model.packed_modules_mapping = {"fused_proj": ["gate_proj", "up_proj"]}
+        recipe = get_layer_config("fp8")
+        other = get_layer_config("mxfp4")
+        config = QConfig(global_quant_config=recipe, layer_quant_config=dict.fromkeys(sources[2:], other), exclude=[])
+        inventory = [(name, ("torch.nn.modules.linear.Linear",)) for name in sources]
+        inventory.append(("native", ()))
+        if not use_mapper or not complete:
+            with pytest.raises(
+                ValueError, match="No source mapping" if use_mapper else "No quantizable runtime mapping"
+            ):
+                _adapt_config_for_vllm(model, config, inventory, use_model_weight_name_mapper=use_mapper)
+            return
+
+        expected, kv = _adapt_config_for_vllm(model, config, inventory, use_model_weight_name_mapper=True)
+        assert expected == {targets[0]: recipe, targets[1]: recipe, targets[2]: other}
+        assert kv == set()
+        assert config.layer_quant_config == expected
+        assert "native" in config.exclude
+
     @staticmethod
     def _runtime_model():
         model = nn.Module()
@@ -3409,9 +4080,9 @@ class TestVllmAliasConfigResolution:
 
     @pytest.mark.parametrize("native", [False, True])
     @pytest.mark.parametrize("projection_mode", ["fp8", "mxfp4"])
-    @pytest.mark.parametrize("reverse_alias_order", [False, True])
+    @pytest.mark.parametrize("source_inventory", [False, True])
     def test_source_projection_controls_all_runtime_aliases(
-        self, native, projection_mode, reverse_alias_order, vllm_plugin
+        self, native, projection_mode, source_inventory, vllm_plugin
     ):
         from quark.experimental.torch.mix_precision.config import get_layer_config
         from quark.experimental.torch.plugin.fakequant_worker import _adapt_config_for_vllm
@@ -3431,16 +4102,17 @@ class TestVllmAliasConfigResolution:
             exclude=[projection_name] if native else [],
         )
 
-        _adapt_config_for_vllm(model, config)
+        inventory = [(name, ("torch.nn.modules.linear.Linear",)) for name in (projection_name, "other")]
+        binding = _adapt_config_for_vllm(model, config, source_modules=inventory if source_inventory else None)
         module_configs = {}
         named_modules = dict(model.named_modules(remove_duplicate=False))
-        if reverse_alias_order:
+        if source_inventory:
             named_modules = dict(reversed(named_modules.items()))
         setup_config_per_layer(config, named_modules, module_configs)
 
         aliases = [name for name, module in named_modules.items() if module is model.mlp.routed_expert_down_proj]
         assert len(aliases) == 4
-        assert "other" not in module_configs
+        assert ("other" in module_configs) == source_inventory
 
         # Exercise actual replacement, including exclusion propagation and rebinding.
         from quark.torch.quantization import model_transformation
@@ -3457,6 +4129,23 @@ class TestVllmAliasConfigResolution:
         else:
             assert isinstance(replaced, QuantLinear)
             assert all(module_configs[alias] == projection_config for alias in aliases)
+            if source_inventory:
+                from quark.experimental.torch.plugin.fakequant_worker import _validate_bound_source_configs
+
+                class Wrapper(nn.Module):
+                    def __init__(self, inner):
+                        super().__init__()
+                        self._moe_inner = inner
+
+                    def __getattr__(self, name):
+                        try:
+                            return super().__getattr__(name)
+                        except AttributeError:
+                            return getattr(self._moe_inner, name)
+
+                model.block_sparse_moe.experts = Wrapper(model.block_sparse_moe.experts)
+                assert model.get_submodule(aliases[-1]) is replaced
+                _validate_bound_source_configs(model, *binding)
 
     def test_conflicting_explicit_alias_targets_are_rejected(self, vllm_plugin):
         from quark.experimental.torch.mix_precision.config import get_layer_config
@@ -3912,15 +4601,32 @@ class TestCreateQconfigThreePartitions:
         qconfig = create_qconfig_from_quant_config(MockTwoPartModel(), config)
         assert qconfig.global_quant_config is not None
 
-    def test_original_exclude_patterns_are_preserved_for_runtime_only_modules(self):
+    @pytest.mark.parametrize(
+        "container, exclude_patterns, router_excluded",
+        [
+            ("mlp", None, True),
+            ("block_sparse_moe", None, True),
+            ("mlp", [], False),
+            ("mlp", ["lm_head"], False),
+            ("mlp", ["*mlp.gate", "*shared_expert_gate*"], True),
+        ],
+    )
+    def test_exclude_patterns_are_preserved_for_non_linear_modules(self, container, exclude_patterns, router_excluded):
         from quark.experimental.torch.mix_precision.config import create_quant_config
         from quark.experimental.torch.mix_precision.utils import create_qconfig_from_quant_config
+        from quark.torch.quantization.config.type import Dtype
+        from quark.torch.quantization.file2file_quantization import _get_layer_quant_config_by_tensor_name
 
         class MockMoEModel(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.layers_0_mlp_experts_0_gate_proj = nn.Linear(32, 64)
-                self.layers_0_mlp_gate = nn.Identity()
+                moe = nn.Module()
+                moe.experts = nn.ModuleList([_MLPBlock()])
+                moe.gate = nn.Module()
+                moe.gate.weight = nn.Parameter(torch.empty(2, 16))
+                setattr(self, container, moe)
+                self.language_model = nn.Module()
+                self.language_model.lm_head = nn.Linear(16, 8)
 
         config = create_quant_config(
             layer_partitions={"routed_moe": "mxfp4"},
@@ -3930,10 +4636,16 @@ class TestCreateQconfigThreePartitions:
         qconfig = create_qconfig_from_quant_config(
             MockMoEModel(),
             config,
-            exclude_patterns=["*mlp.gate", "*shared_expert_gate*"],
+            exclude_patterns=exclude_patterns,
         )
-        assert "*mlp.gate" in qconfig.exclude
-        assert "*shared_expert_gate*" in qconfig.exclude
+        router_config = _get_layer_quant_config_by_tensor_name(f"{container}.gate.weight", qconfig)
+        assert (router_config is None) == router_excluded
+        expert_config = _get_layer_quant_config_by_tensor_name(f"{container}.experts.0.gate_proj.weight", qconfig)
+        assert expert_config is not None and expert_config.weight.dtype == Dtype.fp4
+        if exclude_patterns is None:
+            assert _get_layer_quant_config_by_tensor_name("language_model.lm_head.weight", qconfig) is None
+        if exclude_patterns is not None:
+            assert qconfig.exclude == exclude_patterns
 
     def test_shared_expert_native_is_excluded_from_quantization(self):
         from quark.experimental.torch.mix_precision.config import create_quant_config
@@ -6080,7 +6792,8 @@ class TestCalibrateMoeWeightParams:
 
         # Stub ScaledFakeQuantize for the isinstance check
         class _FakeScaledFakeQuantize:
-            pass
+            is_dynamic = False
+            observer = None
 
         monkeypatch.setattr(vp, "ScaledFakeQuantize", _FakeScaledFakeQuantize)
 
@@ -6091,6 +6804,8 @@ class TestCalibrateMoeWeightParams:
         class _UncalibratedQ(_FakeScaledFakeQuantize):
             def __init__(self) -> None:
                 self.scale = torch.tensor([1.0])
+                self.is_dynamic = False
+                self.observer = object()
                 self.observer_disabled = False
 
             def __call__(self, weight: torch.Tensor) -> torch.Tensor:
@@ -6134,7 +6849,8 @@ class TestCalibrateMoeWeightParams:
         import quark.experimental.torch.plugin.vllm_plugin as vp
 
         class _FakeScaledFakeQuantize:
-            pass
+            is_dynamic = False
+            observer = None
 
         monkeypatch.setattr(vp, "ScaledFakeQuantize", _FakeScaledFakeQuantize)
 
@@ -6143,6 +6859,8 @@ class TestCalibrateMoeWeightParams:
         class _CalibratedQ(_FakeScaledFakeQuantize):
             def __init__(self) -> None:
                 self.scale = torch.tensor([0.5])  # not 1.0 → considered calibrated
+                self.is_dynamic = False
+                self.observer = object()
                 self.observer_disabled = False
 
             def disable_observer(self) -> None:

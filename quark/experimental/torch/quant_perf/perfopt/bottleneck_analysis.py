@@ -44,6 +44,11 @@ class BottleneckAnalysisResult:
         return value
 
 
+def _find_nonempty_rank0_trace(root: Path, pattern: str) -> Path | None:
+    candidates = [path for path in root.rglob(pattern) if path.is_file() and path.stat().st_size > 0]
+    return select_engine_rank0_trace(candidates)
+
+
 def find_best_existing_trace(trace_dir: str | Path) -> Path | None:
     root = Path(trace_dir)
     if not root.exists():
@@ -53,7 +58,7 @@ def find_best_existing_trace(trace_dir: str | Path) -> Path | None:
         "mixed_steady_state*.json.gz",
         "*.pt.trace.json.gz",
     ):
-        selected = select_engine_rank0_trace(sorted(root.rglob(pattern)))
+        selected = _find_nonempty_rank0_trace(root, pattern)
         if selected is not None:
             return selected
     return None
@@ -70,8 +75,8 @@ def find_comparable_traces(
         ("mixed", "mixed_steady_state*.json.gz"),
         ("raw", "*.pt.trace.json.gz"),
     ):
-        quantized = select_engine_rank0_trace(sorted(quantized_root.rglob(pattern)) if quantized_root.exists() else [])
-        baseline = select_engine_rank0_trace(sorted(baseline_root.rglob(pattern)) if baseline_root.exists() else [])
+        quantized = _find_nonempty_rank0_trace(quantized_root, pattern)
+        baseline = _find_nonempty_rank0_trace(baseline_root, pattern)
         if quantized is not None and baseline is not None:
             return quantized, baseline, trace_kind
     return None, None, ""

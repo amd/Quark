@@ -4,6 +4,7 @@ recursive-include quark/torch/include *
 recursive-include quark/torch/kernel/hw_emulation/csrc *
 recursive-include quark/onnx/operators/custom_ops *
 recursive-include quark/experimental/torch/quant_perf *.md *.json *.yaml
+recursive-include quark/experimental/cli/subcommands pyproject.toml uv.lock
 
 # Include pre-compiled extension libraries
 recursive-include quark/torch/kernel/hw_emulation/lib *.so *.dll *.dylib

@@ -5,23 +5,19 @@
 
 
 from .interface import (
-    create_dynamic_quantizer,
-    create_matmul_nbits_quantizer,
-    create_static_quantizer,
     get_dynamic_op_types,
     get_static_op_types,
     run_dynamic_quantization,
     run_matmul_nbits_quantization,
     run_static_quantization,
+    static_quantizer_class,
 )
 
 __all__ = [
-    "create_matmul_nbits_quantizer",
     "run_matmul_nbits_quantization",
     "get_static_op_types",
-    "create_static_quantizer",
+    "static_quantizer_class",
     "run_static_quantization",
     "get_dynamic_op_types",
-    "create_dynamic_quantizer",
     "run_dynamic_quantization",
 ]

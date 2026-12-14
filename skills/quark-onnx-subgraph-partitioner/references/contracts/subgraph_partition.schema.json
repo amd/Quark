@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "subgraph_partition",
+  "description": "A named functional decomposition of an ONNX graph. Consumed by mixed-precision quantization, layer-wise profiling, and graph documentation. Boundaries are node names copied verbatim from the graph; node resolution happens at runtime, so resolved node lists are never stored here. scripts/validate_partition.py is the enforcing implementation.",
+  "type": "object",
+  "required": [
+    "num_subgraphs",
+    "subgraphs"
+  ],
+  "properties": {
+    "quantized": {
+      "type": "boolean",
+      "description": "Whether the source model carries Q/DQ nodes. When true, boundaries anchor on compute nodes rather than quantization wrappers."
+    },
+    "num_subgraphs": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Must equal the length of `subgraphs`. Count it programmatically; set it last."
+    },
+    "subgraphs": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "description",
+          "start_nodes",
+          "end_nodes"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Unique within the file. Names the functional block, e.g. `backbone_stem`, `attention_layer_0`."
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1,
+            "description": "What the block does, in one sentence. Required, not optional."
+          },
+          "start_nodes": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "Graph-node names where data enters the block. Never initializer names, graph-input names, Constant/ConstantOfShape nodes, or Q/DQ wrappers. A node already reachable from another listed start node is redundant."
+          },
+          "end_nodes": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "Graph-node names whose output feeds the next block. Each must be reachable from start_nodes by BFS. If a preceding node fans out to an external consumer, move the end node back to the last node with no external consumers, or BFS cascades through the rest of the model."
+          }
+        }
+      }
+    }
+  },
+  "additionalProperties": false
+}

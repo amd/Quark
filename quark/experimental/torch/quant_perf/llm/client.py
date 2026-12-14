@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from quark.experimental.torch.quant_perf import config
+from quark.experimental.torch.quant_perf.llm.usage import Invocation
+from quark.experimental.torch.quant_perf.llm.usage_adapters import anthropic_usage
 
 logger = logging.getLogger(__name__)
 
@@ -79,23 +81,44 @@ def direct_api_call(
     max_tokens: int = 512,
     round_id: int = 0,
     default: str = "",
+    usage: Invocation | None = None,
 ) -> str:
     """A single-turn (C) direct API call. Fail-open on any error (throttled,
     network, auth, malformed response) -- callers must treat `default` as a
     normal, expected outcome to fall back on, not an exception to catch."""
     if not _throttle.allow(tag, round_id):
         logger.debug("[%s] throttled", tag)
+        if usage:
+            usage.finish("not_sent", complete=True)
         return default
+    sent, observed = False, False
     try:
         client = _get_client()
+        sent = True
         resp = client.messages.create(
             model=model or config.decision_model(),
             max_tokens=max_tokens,
             system=[{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
             messages=[{"role": "user", "content": user}],
         )
+        if usage:
+            try:
+                record = anthropic_usage(
+                    getattr(resp, "usage", None),
+                    getattr(resp, "model", None),
+                    getattr(resp, "id", None),
+                    cache_ttl="5m",
+                )
+                if record:
+                    usage.observe(record)
+                    observed = bool(record["complete"])
+            except Exception as error:  # noqa: BLE001 - accounting must preserve the decision result
+                logger.warning("[%s] Cannot normalize LLM usage: %s", tag, error)
         _throttle.record(tag, round_id)
         return resp.content[0].text if resp.content else default
     except Exception as e:
         logger.warning("[%s] LLM call failed: %s", tag, e)
         return default
+    finally:
+        if usage:
+            usage.finish("returned" if observed else "unknown" if sent else "not_sent", complete=observed or not sent)

@@ -130,6 +130,28 @@ def test_attempted_sigs_include_kept_and_rejected(tmp_path):
     ]
 
 
+def test_salvaged_round_winner_is_seeded_on_resume(tmp_path):
+    patch = _write(tmp_path / "final_patch.diff", "diff\n")
+    _write(
+        tmp_path / "result.json",
+        json.dumps(
+            {
+                "patch_sha256": hashlib.sha256(patch.read_bytes()).hexdigest(),
+                "micro_speedup_source": "round_winner_salvage",
+                "round_evaluation": {"correctness": {"success": None}},
+            }
+        ),
+    )
+    ledger = {"geak_patches": [{"kernel_sig": "attn", "status": "candidate", "best_patch": str(patch)}]}
+
+    attempted, kept = _load_geak_resume_state(_ckpt(ledger))
+
+    assert attempted == {"attn"}
+    assert [(row["best_patch"], row["verified_speedup"], row["micro_speedup_source"]) for row in kept] == [
+        (str(patch), None, "round_winner_salvage")
+    ]
+
+
 def test_kept_without_patch_is_not_seeded():
     # defensive: a candidate entry with no patch path can't be applied, so it must
     # not enter the reconstructed results (would break PerfResult.patches).

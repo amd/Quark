@@ -1,0 +1,74 @@
+{
+  "schema_version": 2,
+  "hardware": {
+    "target": "mi355"
+  },
+  "deployment_backend": {
+    "name": "vllm"
+  },
+  "decision_space": {
+    "exclude_patterns": [
+      "*.shared_experts.*",
+      "*.mlp.gate_up_proj",
+      "*.mlp.down_proj"
+    ],
+    "module_search_spaces": [
+      {
+        "module_name_patterns": [
+          "*.experts.*"
+        ],
+        "quantization_formats": [
+          "mxfp4",
+          "mxfp8_e4m3"
+        ],
+        "allow_no_quant": false
+      }
+    ]
+  },
+  "sensitivity_profile": {
+    "method": "output_fisher"
+  },
+  "calibration": {
+    "dataset": "pileval",
+    "num_samples": 16,
+    "max_length": 512,
+    "batch_size": 1,
+    "revision": null
+  },
+  "search": {
+    "granularity": "fine",
+    "algorithm": "linear_programming",
+    "budget": {
+      "metric": "effective_bits",
+      "value": 4.68,
+      "scope": "searchable"
+    },
+    "num_candidates": 1,
+    "diversity": {
+      "high_impact_fraction": 0.3,
+      "min_high_impact_differences": 1
+    }
+  },
+  "plan_selection": {
+    "evaluator": {
+      "backend": "vllm"
+    },
+    "eval_tokens": {
+      "dataset": "wikitext2",
+      "num_chunks": 8,
+      "max_length": 2048,
+      "revision": null
+    },
+    "quality_metrics": [
+      {
+        "name": "ppl",
+        "max_degradation": 0.03
+      }
+    ],
+    "selection_policy": "lowest_effective_bits"
+  },
+  "output": {
+    "dir": "./minimax_m3_moe_planner_run"
+  },
+  "seed": 42
+}

@@ -11,6 +11,7 @@ from quark.common.utils.log import ScreenLogger
 
 from .data_type import (
     BFP16,
+    FP8E4M3FN,
     MX4,
     MX6,
     MX9,
@@ -470,6 +471,29 @@ class MXInt8Spec(QTensorConfig):
         calibration_method: CalibMethod = CalibMethod.MinMax,
         quant_granularity: QuantGranularity = QuantGranularity.Tensor,
         data_type: type[BaseDataType] = MXInt8,
+    ):
+        super().__init__(symmetric, scale_type, calibration_method, quant_granularity, data_type)
+
+
+class FP8E4M3FNSpec(QTensorConfig):
+    """
+    Specification for standard (non-microscaling) FP8 E4M3FN tensors.
+
+    FP8 uses a symmetric MinMax rule, ``scale = absmax / 448.0``, with a zero-point of 0 stored
+    in the FP8 dtype, so ``symmetric`` and ``calibration_method`` default accordingly. Pass
+    ``quant_granularity=QuantGranularity.Channel`` for per-channel weight scales.
+
+    Not to be confused with :py:class:`MXFP8E4M3Spec`, which is microscaling FP8 and uses the
+    ``MXQuantizeDequantize`` custom operator.
+    """
+
+    def __init__(
+        self,
+        symmetric: bool = True,
+        scale_type: ScaleType = ScaleType.Float32,
+        calibration_method: CalibMethod = CalibMethod.MinMax,
+        quant_granularity: QuantGranularity = QuantGranularity.Tensor,
+        data_type: type[BaseDataType] = FP8E4M3FN,
     ):
         super().__init__(symmetric, scale_type, calibration_method, quant_granularity, data_type)
 

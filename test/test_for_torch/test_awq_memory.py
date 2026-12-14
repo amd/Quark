@@ -90,6 +90,8 @@ def get_quark_model(model, batch_size=59):
 @slow_test
 @require_torch_cuda
 @pytest.mark.skipif(not os.path.exists(MODEL_PATH), reason="CI-specific model not available")
+# Takes 49-63 min on the CI hosts (63 min on xcomx250-1), over the 60 min default of tools/ci/unit_test.sh.
+@pytest.mark.timeout(5400)
 def test_gpu_memory(monkeypatch: pytest.MonkeyPatch):
     """Test AWQ memory optimization with QUARK_AWQ_MEMORY_OPTIMIZATION=1."""
     # Patch imported constants directly because they are cached when the target modules are imported.

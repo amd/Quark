@@ -25,8 +25,15 @@ Co-authored-by: gemini-code-assist
 
 ## Branch Naming
 
-- `user/<username>/<description>`: Temporary personal development (auto-deleted after merge)
+Enforced by the shared `pr-policy` check (the `AMD-NeuralOpt/devops/actions/pr-policy` action,
+run as the `pr-policy` leg of the required `ci-gate`); branches created before the migration
+are exempt.
+
+- `user/<username>/QUARK-<jira-id>[_or-optional-suffix]`: Temporary personal development
+  (e.g. `user/luow/QUARK-1234_fp8_kv_cache`). The `QUARK-<jira-id>` is **required**; the
+  optional suffix may be separated by `_` or `-`. Auto-deleted after merge.
 - `feature/<name>`: Long-term feature development
+- `release/<name>`: Release branches
 
 ## PR Labels
 
@@ -50,40 +57,6 @@ Labels are automatically applied by CI based on modified file paths. See `.githu
 
 ## Release Notes (MANDATORY for features/deprecations)
 
-When adding features or deprecating code, ALWAYS update `docs/source/release_notes.md`.
+When adding features or deprecating code, ALWAYS update `docs/source/release_notes.md`, then run `./tools/run_linting.sh`.
 
-For new features:
-
-````markdown
-- Added [feature name] for [purpose].
-
-  Example usage:
-
-  ```python
-  from quark.torch import NewAPI
-
-  result = NewAPI(param="value")
-  ```
-````
-
-For deprecations:
-
-````markdown
-- `OldClass` is deprecated in favor of `NewClass`.
-
-  Before (deprecated):
-
-  ```python
-  from quark.torch import OldClass
-  obj = OldClass(param="value")
-  ```
-
-  After (recommended):
-
-  ```python
-  from quark.torch import NewClass
-  obj = NewClass(param="value")
-  ```
-````
-
-After updating release notes, ALWAYS run `./tools/run_linting.sh`.
+Follow the entry templates and placement rules in the *Update release notes* section of [CONTRIBUTING.md](../../CONTRIBUTING.md#update-release-notes), which is the single source of truth for release notes format.

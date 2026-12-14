@@ -5,6 +5,7 @@
 
 import gc
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -91,6 +92,23 @@ def clear_memory(weight: torch.Tensor | None = None) -> None:
 
 def validate_qmin_qmax(quant_min: int, quant_max: int) -> None:
     assert quant_min < quant_max, "qmin must be less than qmax."
+
+
+def clamp_inclusive_grad(x: torch.Tensor, lower: float, upper: float) -> torch.Tensor:
+    """
+    Clamp ``x`` to ``[lower, upper]`` with a gradient of 1 for the values in the range, bounds included, and 0
+    outside, as the clip mask of ``torch.fake_quantize_per_channel_affine`` and of ``LSQQuantize``.
+
+    The gradient of ``torch.clamp`` at the bounds depends on the torch version (1 up to 2.13; 0, or 0.5 with tensor
+    bounds, from 2.14), while rounded quantization codes often land exactly on ``quant_min`` / ``quant_max``.
+
+    :param torch.Tensor x: Tensor to clamp.
+    :param float lower: Lower bound.
+    :param float upper: Upper bound.
+    :return: ``x.clamp(lower, upper)``, bit for bit.
+    :rtype: torch.Tensor
+    """
+    return torch.where((x >= lower) & (x <= upper), x, x.clamp(lower, upper).detach())
 
 
 def calculate_qmin_qmax(dtype: Dtype) -> tuple[int | float, int | float]:
@@ -555,7 +573,7 @@ def _compute_observer_amax_from_quantizer(module: torch.nn.Module) -> float | No
         return None
     if observer_min.numel() != 1 or observer_max.numel() != 1:
         return None
-    if observer_min.item() == float("inf") or observer_max.item() == float("-inf"):
+    if torch.isinf(observer_min).any() or torch.isinf(observer_max).any():
         return None
 
     absolute_minimum = observer_min.to(torch.float32).abs()
@@ -576,6 +594,62 @@ def _is_asymmetric_quantizer(module: torch.nn.Module) -> bool:
     return getattr(observer, "symmetric", None) is False
 
 
+def sync_moe_input_quantizer_qparam_groups(
+    quantizer_groups: Iterable[Iterable[tuple[str, torch.nn.Module]]],
+) -> int:
+    """Synchronize scalar observer ranges and qparams within MoE input-quantizer groups."""
+    synchronized_module_count = 0
+    skipped_asymmetric_module_names: list[str] = []
+
+    for quantizer_group in quantizer_groups:
+        quantizers_to_sync: list[torch.nn.Module] = []
+        quantizers_with_amax: list[tuple[torch.nn.Module, float]] = []
+        for module_name, module in quantizer_group:
+            if not hasattr(module, "observer") or not hasattr(module, "update_buffer") or not hasattr(module, "scale"):
+                continue
+            if _is_asymmetric_quantizer(module):
+                skipped_asymmetric_module_names.append(module_name)
+                continue
+            observer = module.observer
+            if observer is None or not hasattr(observer, "min_val") or not hasattr(observer, "max_val"):
+                continue
+            quantizers_to_sync.append(module)
+            current_amax = _compute_observer_amax_from_quantizer(module)
+            if current_amax is not None:
+                quantizers_with_amax.append((module, current_amax))
+
+        if not quantizers_with_amax:
+            continue
+        shared_amax = max(current_amax for _, current_amax in quantizers_with_amax)
+
+        # Derive the shared range only from quantizers that observed data, but
+        # write it to every eligible member. This intentionally initializes
+        # never-routed experts from their calibrated peers.
+        for module in quantizers_to_sync:
+            observer = module.observer
+            synced_amax = torch.tensor(shared_amax, dtype=observer.max_val.dtype, device=observer.max_val.device)
+            observer.max_val.copy_(synced_amax)
+            observer.min_val.copy_(-synced_amax)
+
+            qparams = observer._calculate_qparams()
+            if qparams is None:
+                continue
+            scale, zero_point = qparams
+            module.update_buffer("scale", scale, module.scale.device)
+            if hasattr(module, "zero_point"):
+                module.update_buffer("zero_point", zero_point, module.zero_point.device)
+            synchronized_module_count += 1
+
+    if skipped_asymmetric_module_names:
+        logger.warning(
+            "Skipped MoE expert input amax synchronization for %d asymmetric quantizer(s): %s.",
+            len(skipped_asymmetric_module_names),
+            ", ".join(skipped_asymmetric_module_names),
+        )
+
+    return synchronized_module_count
+
+
 def sync_moe_expert_input_quantizer_qparams(model: torch.nn.Module) -> int:
     """Synchronize MoE expert input quantizer qparams after calibration.
 
@@ -589,47 +663,9 @@ def sync_moe_expert_input_quantizer_qparams(model: torch.nn.Module) -> int:
     :param torch.nn.Module model: The quantized eager-mode model.
     :return: Number of synchronized quantizers.
     """
-    shared_amax_by_projection: dict[tuple[str, str], float] = {}
-    skipped_asymmetric_module_names: list[str] = []
+    quantizer_groups: dict[tuple[str, str], list[tuple[str, torch.nn.Module]]] = {}
 
     for module_name, module in model.named_modules():
-        if not hasattr(module, "observer") or not hasattr(module, "update_buffer") or not hasattr(module, "scale"):
-            continue
-        if _is_asymmetric_quantizer(module):
-            skipped_asymmetric_module_names.append(module_name)
-            continue
-
-        pattern_match = MOE_EXPERT_INPUT_QUANTIZER_PATTERN.match(module_name)
-        if pattern_match is None:
-            continue
-
-        current_amax = _compute_observer_amax_from_quantizer(module)
-        if current_amax is None:
-            continue
-
-        expert_prefix, projection_name, substage_index = pattern_match.groups()
-        normalized_substage_index = "" if substage_index is None else substage_index
-        projection_key = (expert_prefix, f"{projection_name}:{normalized_substage_index}")
-        existing_amax = shared_amax_by_projection.get(projection_key)
-        if existing_amax is None:
-            shared_amax_by_projection[projection_key] = current_amax
-        else:
-            shared_amax_by_projection[projection_key] = max(existing_amax, current_amax)
-
-    if skipped_asymmetric_module_names:
-        logger.warning(
-            "Skipped MoE expert input amax synchronization for %d asymmetric quantizer(s): %s.",
-            len(skipped_asymmetric_module_names),
-            ", ".join(skipped_asymmetric_module_names),
-        )
-
-    synchronized_module_count = 0
-    for module_name, module in model.named_modules():
-        if not hasattr(module, "observer") or not hasattr(module, "update_buffer") or not hasattr(module, "scale"):
-            continue
-        if _is_asymmetric_quantizer(module):
-            continue
-
         pattern_match = MOE_EXPERT_INPUT_QUANTIZER_PATTERN.match(module_name)
         if pattern_match is None:
             continue
@@ -637,34 +673,6 @@ def sync_moe_expert_input_quantizer_qparams(model: torch.nn.Module) -> int:
         expert_prefix, projection_name, substage_index = pattern_match.groups()
         normalized_substage_index = "" if substage_index is None else substage_index
         projection_key = (expert_prefix, f"{projection_name}:{normalized_substage_index}")
-        shared_amax = shared_amax_by_projection.get(projection_key)
-        if shared_amax is None:
-            continue
+        quantizer_groups.setdefault(projection_key, []).append((module_name, module))
 
-        observer = getattr(module, "observer", None)
-        if observer is None:
-            continue
-
-        observer_min = getattr(observer, "min_val", None)
-        observer_max = getattr(observer, "max_val", None)
-        if observer_min is None or observer_max is None:
-            continue
-
-        synced_amax_tensor = torch.tensor(
-            shared_amax,
-            dtype=observer_max.dtype,
-            device=observer_max.device,
-        )
-        observer_max.copy_(synced_amax_tensor)
-        observer_min.copy_(-synced_amax_tensor)
-
-        qparams = observer._calculate_qparams()
-        if qparams is None:
-            continue
-
-        scale_tensor, zero_point_tensor = qparams
-        module.update_buffer("scale", scale_tensor, module.scale.device)
-        module.update_buffer("zero_point", zero_point_tensor, module.scale.device)
-        synchronized_module_count += 1
-
-    return synchronized_module_count
+    return sync_moe_input_quantizer_qparam_groups(quantizer_groups.values())

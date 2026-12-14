@@ -119,6 +119,7 @@ def test_net():
 
         print("==================================Begin test embeddingbag =================================")
         model = SimpleDLRM(padding_idx)
+        original_embedding_bag_weight = model.embedding_bag.weight.detach().clone()
 
         quantizer = ModelQuantizer(quant_config)
         quant_model = quantizer.quantize_model(model, [])
@@ -136,14 +137,17 @@ def test_net():
                 module.enable_fake_quant()
 
         assert hasattr(quant_model.embedding_bag, "_weight_quantizer")
+        expected_embedding_bag_weight = quant_model.embedding_bag.get_quant_weight(original_embedding_bag_weight)
 
         quantized_model = quantizer.freeze(quant_model.eval())
+        torch.testing.assert_close(quantized_model.embedding_bag.weight, expected_embedding_bag_weight, rtol=0, atol=0)
 
         quant_model(input_tensor, offsets)
         quantized_model(input_tensor, offsets)
 
         print("==============================Begin test embedding ========================================")
         model = SimpleEmbed(padding_idx)
+        original_embedding_weight = model.embedding.weight.detach().clone()
 
         quantizer = ModelQuantizer(quant_config)
         quant_model = quantizer.quantize_model(model, [])
@@ -161,7 +165,9 @@ def test_net():
                 module.enable_fake_quant()
 
         assert hasattr(quant_model.embedding, "_weight_quantizer")
+        expected_embedding_weight = quant_model.embedding.get_quant_weight(original_embedding_weight)
         quantized_model = quantizer.freeze(quant_model.eval())
+        torch.testing.assert_close(quantized_model.embedding.weight, expected_embedding_weight, rtol=0, atol=0)
 
         quant_model(input_tensor)
         quantized_model(input_tensor)

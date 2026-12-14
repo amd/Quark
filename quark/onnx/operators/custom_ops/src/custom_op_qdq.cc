@@ -12,6 +12,7 @@
 #endif
 
 #include <cmath>
+#include <string>
 #include <vector>
 
 #include "core/framework/float16.h"
@@ -369,7 +370,7 @@ void KernelCustomQuantizeLinear::ComputeBase(OrtKernelContext* context) {
         y.GetTensorMutableData<onnxruntime::BFloat16>();
       QuantizeLinearApplyBf16<onnxruntime::BFloat16>().op(
         stream, N, broadcast_dim, block_size, x_data, y_scale_data, y_data,
-        y_zero_point_data
+        y_zero_point_data, round_mode_
       );
       break;
     }
@@ -539,6 +540,15 @@ KernelCustomQuantizeLinear::KernelCustomQuantizeLinear(
   auto status = api_.KernelInfoGetAttribute_int64(info_, "axis", &axis_);
   if (status != nullptr) axis_ = 0;  // per_channel axis is applied on Weights
 
+  char buf[64] = {};
+  size_t size = sizeof(buf);
+  auto s = api_.KernelInfoGetAttribute_string(info, "round_mode", buf, &size);
+  if (s == nullptr) {
+    round_mode_ = ParseRoundMode(std::string(buf, size > 0 ? size - 1 : 0));
+  } else {
+    api_.ReleaseStatus(s);
+  }
+
 #ifdef USE_NATIVE_OP_CAST
   cast_to_float16_ = NativeCastOpCreate(
     info_, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
@@ -573,6 +583,15 @@ KernelCustomDequantizeLinear::KernelCustomDequantizeLinear(
 
   auto status = api_.KernelInfoGetAttribute_int64(info_, "axis", &axis_);
   if (status != nullptr) axis_ = 0;  // per_channel axis is applied on Weights
+
+  char buf[64] = {};
+  size_t size = sizeof(buf);
+  auto s = api_.KernelInfoGetAttribute_string(info, "round_mode", buf, &size);
+  if (s == nullptr) {
+    round_mode_ = ParseRoundMode(std::string(buf, size > 0 ? size - 1 : 0));
+  } else {
+    api_.ReleaseStatus(s);
+  }
 
 #ifdef USE_NATIVE_OP_CAST
   cast_from_float16_ = NativeCastOpCreate(

@@ -14,7 +14,7 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from quark.common.utils.testing_utils import skip_if_no_gpu, slow_test, torch_device
+from quark.common.utils.testing_utils import require_torch_multi_gpu, skip_if_no_gpu, slow_test, torch_device
 from quark.torch import ModelPruner
 from quark.torch.algorithm.config import BlockwiseTuningConfig
 from quark.torch.algorithm.utils.module import get_dtype
@@ -253,6 +253,42 @@ def test_smoke_depth_wise_pruning(dtype):
     assert len(model.model.decoder.layers) == 10
 
     return
+
+
+@slow_test
+@require_torch_multi_gpu
+def test_smoke_depth_wise_pruning_assigned_layers_multi_gpu(tmp_path):
+    """
+    User-assigned layers on a model split across GPUs: the pruned model must still run, i.e. its
+    ``hf_device_map`` has to follow the renumbered layers (QUARK-1836).
+    """
+    pruning_config = PConfig()
+    pruning_config.algo_config = LayerImportancePruneConfig()
+    # Keep only the first and the last layer: whichever way `device_map="auto"` splits the model,
+    # the last layer ends up at a different index than before, so a stale map points to the wrong GPU.
+    pruning_config.algo_config.delete_layers_index = list(range(1, 11))
+    pruning_config.algo_config.model_decoder_layers = "model.decoder.layers"
+    pruning_config.algo_config.layer_norm_field = "model.decoder.final_layer_norm"
+    pruning_config.algo_config.layer_num_field = "num_hidden_layers"
+    pruning_config.algo_config.save_gpu_memory = False
+    pruning_config.blockwise_tuning_config = None
+
+    model_name = "facebook/opt-125m"
+    model = get_llm_model(model_name, multi_gpu=True)
+    evaluate_data = get_wikitext_dataset(model_name=model_name, dev=model.device)
+    model = ModelPruner(pruning_config).pruning_model(model, evaluate_data)
+
+    assert len(model.model.decoder.layers) == 2
+    assert torch.isfinite(eval_ppl(model, evaluate_data))
+
+    # The pruned model must also describe itself consistently, so that it can be saved and reloaded.
+    assert model.config.num_hidden_layers == 2
+    assert [layer.self_attn.layer_idx for layer in model.model.decoder.layers] == [0, 1]
+    last_layer_weight = model.model.decoder.layers[1].fc1.weight.detach().cpu().clone()
+    model.save_pretrained(tmp_path)
+    reloaded = AutoModelForCausalLM.from_pretrained(tmp_path, torch_dtype="auto")
+    assert len(reloaded.model.decoder.layers) == 2
+    assert torch.equal(reloaded.model.decoder.layers[1].fc1.weight.cpu(), last_layer_weight)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import math
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -21,21 +22,29 @@ from quark.experimental.torch.mixed_precision_planner import (
     MixedPrecisionStrategy,
     TokenDataset,
 )
-from quark.experimental.torch.mixed_precision_planner.data import TokenPurpose
+from quark.experimental.torch.mixed_precision_planner.data import PromptDataset, TokenPurpose
 from quark.experimental.torch.mixed_precision_planner.errors import (
     ArtifactCompatibilityError,
     CandidateEvaluationError,
     EvaluatorStateError,
     EvaluatorUnavailableError,
+    NoCandidatePassedError,
     PlanSelectionError,
     SchemaValidationError,
+)
+from quark.experimental.torch.mixed_precision_planner.evaluators.factory import (
+    EvaluationRuntimeContext,
+    create_evaluator,
 )
 from quark.experimental.torch.mixed_precision_planner.evaluators.vllm import (
     VllmEvaluator,
     VllmRuntimeConfig,
     evaluate_manifest_ppl,
 )
-from quark.experimental.torch.mixed_precision_planner.runtime import EvaluationRuntimeContext, create_evaluator
+from quark.experimental.torch.mixed_precision_planner.mixed_precision_strategy import (
+    QualityMetricConfig,
+    QualityMetricName,
+)
 
 _TEST_MODEL_FINGERPRINT = "sha256:test-model"
 _TEST_BEHAVIOR_FINGERPRINT = "sha256:test-behavior"
@@ -45,18 +54,18 @@ _TEST_TOKENIZER_FINGERPRINT = "sha256:test-tokenizer"
 class TinyAttention(nn.Module):
     def __init__(self) -> None:
         super().__init__()
-        self.q_proj = nn.Linear(8, 8, bias=False)
-        self.k_proj = nn.Linear(8, 4, bias=False)
-        self.v_proj = nn.Linear(8, 4, bias=False)
-        self.o_proj = nn.Linear(8, 8, bias=False)
+        self.q_proj = nn.Linear(32, 32, bias=False)
+        self.k_proj = nn.Linear(32, 16, bias=False)
+        self.v_proj = nn.Linear(32, 16, bias=False)
+        self.o_proj = nn.Linear(32, 32, bias=False)
 
 
 class TinyMlp(nn.Module):
     def __init__(self) -> None:
         super().__init__()
-        self.gate_proj = nn.Linear(8, 16, bias=False)
-        self.up_proj = nn.Linear(8, 16, bias=False)
-        self.down_proj = nn.Linear(16, 8, bias=False)
+        self.gate_proj = nn.Linear(32, 64, bias=False)
+        self.up_proj = nn.Linear(32, 64, bias=False)
+        self.down_proj = nn.Linear(64, 32, bias=False)
 
 
 class TinyQwen3(nn.Module):
@@ -68,18 +77,18 @@ class TinyQwen3(nn.Module):
         layer.mlp = TinyMlp()
         self.model = nn.Module()
         self.model.layers = nn.ModuleList([layer])
-        self.lm_head = nn.Linear(8, 16, bias=False)
+        self.lm_head = nn.Linear(32, 16, bias=False)
         self.to(torch.bfloat16)
 
 
 def make_strategy(*, deployment_backend: str = "vllm") -> MixedPrecisionStrategy:
     return MixedPrecisionStrategy.from_dict(
         {
-            "schema_version": 1,
+            "schema_version": 2,
             "hardware": {"target": "mi355"},
             "deployment_backend": {"name": deployment_backend},
             "decision_space": {"exclude_patterns": []},
-            "sensitivity_profile": {"methods": ["weight_mse"]},
+            "sensitivity_profile": {"method": "weight_mse"},
             "calibration": {
                 "dataset": "pileval",
                 "num_samples": 2,
@@ -93,14 +102,9 @@ def make_strategy(*, deployment_backend: str = "vllm") -> MixedPrecisionStrategy
                 "num_candidates": 2,
             },
             "plan_selection": {
-                "evaluator": {"backend": "vllm", "protocol": "token_ppl_v1"},
-                "quality_gate": {
-                    "metric": "ppl",
-                    "dataset": "wikitext2",
-                    "max_degradation": 0.02,
-                    "num_chunks": 1,
-                    "max_length": 2048,
-                },
+                "evaluator": {"backend": "vllm"},
+                "eval_tokens": {"dataset": "wikitext2", "num_chunks": 1, "max_length": 2048},
+                "quality_metrics": [{"name": "ppl", "max_degradation": 0.02}],
                 "selection_policy": "lowest_effective_bits",
             },
             "output": {"dir": "./run"},
@@ -121,7 +125,7 @@ def make_tokens() -> tuple[TokenDataset, TokenDataset]:
         sequences=(tuple(range(8)), tuple(range(8, 16))),
     )
     ppl = TokenDataset.create(
-        purpose=TokenPurpose.PPL,
+        purpose=TokenPurpose.EVAL,
         dataset="Salesforce/wikitext/wikitext-2-raw-v1",
         split="test",
         revision=None,
@@ -163,7 +167,9 @@ class FakeLlm:
         if method == "quark_quantizable_module_names":
             return [self.runtime_names]
         if method == "reset_to_original":
+            type(self).state = "baseline"
             return [True]
+        type(self).state = "candidate"
         assert method == "requantize_with_config"
         config_path = Path(str(args[0]))
         config = json.loads(config_path.read_text())
@@ -186,7 +192,16 @@ class FakeLlm:
             }
         ]
 
-    def generate(self, prompts: list[dict[str, list[int]]], **_kwargs: object) -> list[SimpleNamespace]:
+    # Completions while the baseline / a candidate is applied.
+    answers = {"baseline": "The answer is 4", "candidate": "The answer is 5"}
+    state = "baseline"
+
+    def generate(self, prompts: list[dict[str, list[int]]], **kwargs: object) -> list[SimpleNamespace]:
+        sampling_params = kwargs["sampling_params"]
+        assert isinstance(sampling_params, FakeSamplingParams)
+        if "stop" in sampling_params.kwargs:
+            text = type(self).answers[type(self).state]
+            return [SimpleNamespace(outputs=[SimpleNamespace(text=text)]) for _ in prompts]
         outputs = []
         for prompt in prompts:
             token_ids = prompt["prompt_token_ids"]
@@ -234,7 +249,7 @@ def test_single_vllm_engine_evaluates_baseline_and_all_candidates() -> None:
     assert FakeLlm.factory_calls == 1
     assert FakeLlm.rpc_calls.count("requantize_with_config") == len(candidates.payload.candidates)
     assert all(
-        evaluation.ppl is not None and evaluation.ppl.ppl == pytest.approx(2.0)
+        evaluation.metrics is not None and evaluation.metrics[0].value == pytest.approx(2.0)
         for evaluation in plan.payload.evaluations
     )
     assert all(
@@ -414,7 +429,7 @@ def test_vllm_runtime_config_validation() -> None:
 def test_runtime_rejects_no_fusion_before_constructing_vllm(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import quark.experimental.torch.mixed_precision_planner.runtime as planner_runtime
+    import quark.experimental.torch.mixed_precision_planner.evaluators.factory as planner_runtime
 
     strategy = make_strategy(deployment_backend="no_fusion")
     planner = MixedPrecisionPlanner(strategy)
@@ -440,7 +455,7 @@ def test_runtime_rejects_no_fusion_before_constructing_vllm(
 def test_runtime_rejects_different_checkpoint_before_constructing_vllm(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import quark.experimental.torch.mixed_precision_planner.runtime as planner_runtime
+    import quark.experimental.torch.mixed_precision_planner.evaluators.factory as planner_runtime
 
     strategy = make_strategy()
     planner = MixedPrecisionPlanner(strategy)
@@ -496,7 +511,7 @@ def test_runtime_rejects_different_checkpoint_before_constructing_vllm(
 def test_planner_validates_token_provenance_before_vllm_model_preflight(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import quark.experimental.torch.mixed_precision_planner.runtime as planner_runtime
+    import quark.experimental.torch.mixed_precision_planner.evaluators.factory as planner_runtime
 
     strategy = make_strategy()
     planner = MixedPrecisionPlanner(strategy)
@@ -536,7 +551,7 @@ def test_planner_validates_token_provenance_before_vllm_model_preflight(
 
 
 def test_runtime_validates_length_and_propagates_vllm_options(monkeypatch: pytest.MonkeyPatch) -> None:
-    import quark.experimental.torch.mixed_precision_planner.runtime as planner_runtime
+    import quark.experimental.torch.mixed_precision_planner.evaluators.factory as planner_runtime
 
     strategy = make_strategy()
     planner = MixedPrecisionPlanner(strategy)
@@ -611,6 +626,7 @@ def test_runtime_validates_length_and_propagates_vllm_options(monkeypatch: pytes
         device="cuda",
         model_revision="commit",
         trust_remote_code=True,
+        multi_gpu="balanced",
         tensor_parallel_size=1,
         gpu_memory_utilization=0.5,
         max_model_len=4096,
@@ -621,7 +637,7 @@ def test_runtime_validates_length_and_propagates_vllm_options(monkeypatch: pytes
             "ckpt_path": "/cache/snapshots/commit",
             "data_type": "auto",
             "device": "cuda",
-            "multi_gpu": False,
+            "multi_gpu": "balanced",
             "multi_device": False,
             "attn_implementation": "eager",
             "trust_remote_code": True,
@@ -662,3 +678,103 @@ def test_worker_requantize_rejects_invalid_rpc_inputs() -> None:
             calibration_token_ids=((1, 2),),
             runtime_qconfig_hash="sha256:not-the-payload-hash",
         )
+
+
+def test_vllm_evaluator_runs_generation_metrics() -> None:
+    FakeLlm.factory_calls = 0
+    FakeLlm.rpc_calls = []
+    FakeLlm.state = "baseline"
+    base = make_strategy()
+    gsm8k = QualityMetricConfig(QualityMetricName.GSM8K, 0.5, {"num_questions": 2})
+    strategy = replace(
+        base,
+        plan_selection=replace(base.plan_selection, quality_metrics=(*base.plan_selection.quality_metrics, gsm8k)),
+    )
+    planner = MixedPrecisionPlanner(strategy)
+    model = TinyQwen3()
+    space = planner.decision_space(model)
+    candidates = planner.search(space, planner.sensitivity_profile(model, space))
+    calibration, ppl = make_tokens()
+    prompts = PromptDataset.create(
+        metric="gsm8k",
+        dataset="openai/gsm8k/main",
+        split="test",
+        revision=None,
+        tokenizer_id="tiny",
+        tokenizer_fingerprint=_TEST_TOKENIZER_FINGERPRINT,
+        options={"num_questions": 2, "num_shots": 5, "prepended_token_id": None},
+        prompts=((1, 2, 3), (4, 5)),
+        references=("#### 4", "#### 4"),
+    )
+
+    def evaluator() -> VllmEvaluator:
+        return VllmEvaluator(
+            VllmRuntimeConfig(
+                model="tiny",
+                expected_model_state_fingerprint=candidates.payload.model_state_fingerprint,
+                expected_model_behavior_fingerprint=candidates.payload.model_behavior_fingerprint,
+            ),
+            space,
+            llm_factory=FakeLlm,
+            sampling_params_cls=FakeSamplingParams,
+            runtime_version="test",
+        )
+
+    # Candidates answer 5 instead of 4: a 100% relative GSM8K drop fails the 0.5 gate.
+    with pytest.raises(NoCandidatePassedError, match=r"gsm8k<=0.5.*'gsm8k': 1.0"):
+        planner.select_best_plan_with_evaluator(evaluator(), space, candidates, calibration, ppl, {"gsm8k": prompts})
+    with pytest.raises(PlanSelectionError, match="needs its prompt manifest"):
+        planner.select_best_plan_with_evaluator(evaluator(), space, candidates, calibration, ppl)
+
+    FakeLlm.answers = {"baseline": "The answer is 4", "candidate": "4"}
+    plan = planner.select_best_plan_with_evaluator(evaluator(), space, candidates, calibration, ppl, {"gsm8k": prompts})
+    FakeLlm.answers = {"baseline": "The answer is 4", "candidate": "The answer is 5"}
+    assert [result.metric for result in plan.payload.baseline] == ["ppl", "gsm8k"]
+    assert plan.payload.baseline[1].value == 1.0
+    assert plan.payload.prompt_hashes == {"gsm8k": prompts.prompt_hash}
+    assert all(
+        evaluation.degradations == {"ppl": pytest.approx(0.0), "gsm8k": 0.0} for evaluation in plan.payload.evaluations
+    )
+
+
+def test_vllm_generation_rejects_prompts_beyond_max_model_len() -> None:
+    runtime = vllm_evaluator.VllmMetricRuntime(FakeLlm(), FakeSamplingParams, lambda: None, max_model_len=16)
+    assert runtime.generate(((1,) * 8,), max_new_tokens=8, stop=("Question:",)) == ["The answer is 4"]
+    with pytest.raises(PlanSelectionError, match="max_model_len=16"):
+        runtime.generate(((1,) * 9,), max_new_tokens=8, stop=("Question:",))
+    runtime.release()
+    with pytest.raises(EvaluatorStateError, match="released"):
+        runtime.generate(((1,),), max_new_tokens=1, stop=())
+
+
+def test_vllm_evaluator_close_frees_the_engine_held_by_released_runtimes() -> None:
+    shutdowns: list[bool] = []
+
+    class ShutdownLlm(FakeLlm):
+        def __init__(self, **kwargs: object) -> None:
+            super().__init__(**kwargs)
+            self.llm_engine = SimpleNamespace(engine_core=SimpleNamespace(shutdown=lambda: shutdowns.append(True)))
+
+    planner = MixedPrecisionPlanner(make_strategy())
+    model = TinyQwen3()
+    space = planner.decision_space(model)
+    candidates = planner.search(space, planner.sensitivity_profile(model, space))
+    evaluator = VllmEvaluator(
+        VllmRuntimeConfig(
+            model="tiny",
+            expected_model_state_fingerprint=candidates.payload.model_state_fingerprint,
+            expected_model_behavior_fingerprint=candidates.payload.model_behavior_fingerprint,
+        ),
+        space,
+        llm_factory=ShutdownLlm,
+        sampling_params_cls=FakeSamplingParams,
+        runtime_version="test",
+    )
+    with evaluator.baseline() as runtime:
+        pass
+    # The caller still holds the runtime; it must not keep the engine alive.
+    assert isinstance(runtime, vllm_evaluator.VllmMetricRuntime) and runtime._llm is None
+    evaluator.close()
+    assert shutdowns == [True]
+    evaluator.close()
+    assert shutdowns == [True]

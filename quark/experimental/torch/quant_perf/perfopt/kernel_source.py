@@ -23,7 +23,7 @@ from quark.experimental.torch.quant_perf.workspace.source_tree import (
     source_search_excluded_directory_names,
 )
 
-SOURCE_RESOLVER_VERSION = 8
+SOURCE_RESOLVER_VERSION = 11
 
 _TORCH_COMPILE_PREFIXES = (
     "triton_poi_fused",
@@ -666,7 +666,7 @@ def _provenance_resolution(
                 source_repo_role=str(record.get("source_repo_role") or label.removesuffix("_repo")),
                 source_symbol=symbol,
                 builder_symbol=str(record.get("builder_symbol") or ""),
-                launcher_source_file=str(record.get("launcher_source_file") or source),
+                launcher_source_file=str(record.get("launcher_source_file") or ""),
                 compiler=str(record.get("compiler") or ""),
                 runtime_kernel_name=runtime_name,
                 backend=str(record.get("backend") or ""),
@@ -698,7 +698,28 @@ def _provenance_resolution(
             alternatives=tuple(sorted(match.source_file or "" for match in matches)),
             reason="multiple compiler provenance records matched",
         )
-    return matches[0]
+    resolution = matches[0]
+    for rule in SOURCE_RULES:
+        if not any(re.search(rule.kernel_pattern, name) for name in names):
+            continue
+        for label, repo in repos:
+            role = label.removesuffix("_repo")
+            expected_source = (
+                _aiter_path(repo, rule.relative_source) if role == "kernel" else Path(repo) / rule.relative_source
+            ).resolve()
+            if str(expected_source) != resolution.source_file:
+                continue
+            rule_resolution = _rule_resolution(rule, repo, label)
+            if rule_resolution is None:
+                continue
+            return replace(
+                resolution,
+                launcher_source_file=(resolution.launcher_source_file or rule_resolution.launcher_source_file),
+                launcher_symbol=(resolution.launcher_symbol or rule_resolution.launcher_symbol),
+                live_call_seam=(resolution.live_call_seam or rule_resolution.live_call_seam),
+                build_module=(resolution.build_module or rule_resolution.build_module),
+            )
+    return resolution
 
 
 def _gpu_arch_dir(gpu_arch: str) -> str:

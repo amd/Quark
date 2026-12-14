@@ -686,3 +686,49 @@ def test_restore_aux_files_resolves_cached_huggingface_source(monkeypatch, tmp_p
 
     assert restored == ["processor_config.json"]
     assert (dst / "processor_config.json").read_text() == '{"processor_class": "ExampleProcessor"}'
+
+
+def test_find_patterns_groups_pairs_siblings_with_inner_wildcards():
+    """Each ``*`` of a sibling pattern takes what the same ``*`` of the first pattern matched.
+
+    Removing the ``*`` instead turned ``*language_model.*k_proj`` into ``language_model.k_proj``, which no
+    layer name contains, so ``v_proj`` was never found and ``k_proj`` was paired with itself.
+    """
+    from quark.torch.export.utils import find_patterns_groups
+
+    names = [
+        "model.language_model.layers.0.self_attn.k_proj",
+        "model.language_model.layers.0.self_attn.v_proj",
+        "model.vision_tower.layers.0.self_attn.k_proj",
+        "model.vision_tower.layers.0.self_attn.v_proj",
+    ]
+
+    groups = find_patterns_groups([["*language_model.*k_proj", "*language_model.*v_proj"]], names)
+
+    assert groups == [
+        ["model.language_model.layers.0.self_attn.k_proj", "model.language_model.layers.0.self_attn.v_proj"]
+    ]
+
+
+def test_find_patterns_groups_substitutes_matched_text_and_never_pairs_a_layer_with_itself():
+    """Only the text the pattern matched is replaced, not an earlier occurrence of the same literal,
+    and a layer whose siblings are missing forms a group of its own instead of pairing with itself."""
+    from quark.torch.export.utils import find_patterns_groups
+
+    names = ["model.k_proj_adapter.layers.0.k_proj", "model.k_proj_adapter.layers.0.v_proj", "model.layers.1.k_proj"]
+
+    assert find_patterns_groups([["*k_proj", "*v_proj"]], names) == [
+        ["model.k_proj_adapter.layers.0.k_proj", "model.k_proj_adapter.layers.0.v_proj"],
+        ["model.layers.1.k_proj"],
+    ]
+    assert find_patterns_groups([["*k_proj", "*k_proj"]], ["model.layers.1.k_proj"]) == [["model.layers.1.k_proj"]]
+    assert find_patterns_groups(None, names) == []
+
+
+def test_find_patterns_groups_falls_back_to_literal_swap_when_wildcards_differ():
+    """With a different number of ``*`` in the sibling pattern, the patterns' literal text is swapped."""
+    from quark.torch.export.utils import find_patterns_groups
+
+    names = ["model.layers.0.mlp.up_proj", "model.layers.0.mlp.gate_proj"]
+
+    assert find_patterns_groups([["*mlp.up_proj", "*mlp.*gate_proj"]], names) == [names]

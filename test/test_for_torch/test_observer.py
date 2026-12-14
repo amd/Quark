@@ -15,7 +15,7 @@ from quark.torch.quantization.config.config import (
     FP4PerGroupSpec,
 )
 from quark.torch.quantization.config.template import AmdFP4GlobalScaleScheme, FP4Block16ScaleE4M3Scheme
-from quark.torch.quantization.config.type import Dtype, QSchemeType, RoundType, ScaleType
+from quark.torch.quantization.config.type import Dtype, QSchemeType, RoundType, ScaleType, ZeroPointType
 from quark.torch.quantization.observer.observer import (
     PerBlockBFPObserver,
     PerBlockMXBufferReuseObserver,
@@ -56,6 +56,41 @@ def test_calculate_int_quant_params():
     scale, zero_point = observer.calculate_int_quant_params(min_val, max_val)
     assert torch.allclose(scale, torch.Tensor([0.733333333333, 0.733333333333]), atol=1e-6)
     assert torch.equal(zero_point, torch.Tensor([1, 1]))
+
+
+def test_calculate_int_quant_params_float32_zp_signed():
+    """Float32 zero-point must offset by quant_min for signed dtypes.
+
+    Regression guard: the asymmetric float32 zero-point previously used
+    ``-min_val / scale`` (implicitly assuming quant_min == 0), so for a signed
+    dtype the upper half of the range collapsed. Verify int8 asymmetric with a
+    float32 zero-point spans the full range.
+    """
+    spec = QTensorConfig(
+        dtype=Dtype.int8,
+        qscheme=QSchemeType.per_tensor,
+        observer_cls=PerTensorMinMaxObserver,
+        symmetric=False,
+        scale_type=ScaleType.float,
+        round_method=RoundType.half_even,
+        is_dynamic=False,
+        zero_point_type=ZeroPointType.float32,
+    )
+    observer = PerTensorMinMaxObserver(spec)
+    min_val, max_val = torch.tensor(-2.0), torch.tensor(6.0)
+    scale, zero_point = observer.calculate_int_quant_params(min_val, max_val)
+    # scale = (6 - (-2)) / 255; zero_point = quant_min - min_val/scale = -128 + 63.75 = -64.25
+    assert torch.allclose(scale, torch.tensor(8.0 / 255.0), atol=1e-6)
+    assert torch.allclose(zero_point.float(), torch.tensor(-64.25), atol=1e-4)
+
+    # Fake-quant round-trip must reconstruct the full range; the bug clipped
+    # everything above the midpoint to ~min_val + 127 * scale.
+    def dequantize(x: torch.Tensor) -> torch.Tensor:
+        q = torch.clamp(torch.round(x / scale) + zero_point, observer.quant_min, observer.quant_max)
+        return (q - zero_point) * scale
+
+    assert torch.allclose(dequantize(min_val), min_val, atol=scale.item())
+    assert torch.allclose(dequantize(max_val), max_val, atol=scale.item())
 
 
 @pytest.mark.parametrize(
@@ -149,6 +184,32 @@ def test_PerTensorPercentileObserver():
     x_orig = torch.Tensor([-2.0, 0.0, 1.0, 2.0, 4.0])
     x_after_observer = observer(x_orig)
     assert torch.equal(x_orig, x_after_observer)
+
+
+def test_PerTensorPercentileObserver_asymmetric_bounds_span_data():
+    """Asymmetric percentile calibration must return the lower/upper tail cutoffs.
+
+    Regression guard: the asymmetric branch of ``get_min_max_by_percentile``
+    previously compared the cumulative histogram against the wrong thresholds,
+    collapsing ``max_val`` to ~the data minimum and producing a degenerate scale.
+    """
+    spec = QTensorConfig(
+        dtype=Dtype.int8,
+        qscheme=QSchemeType.per_tensor,
+        observer_cls=PerTensorPercentileObserver,
+        symmetric=False,
+        scale_type=ScaleType.float,
+        round_method=RoundType.half_even,
+        is_dynamic=False,
+    )
+    observer = PerTensorPercentileObserver(spec)
+    # Data spanning an asymmetric range [-2, 6].
+    observer(torch.linspace(-2.0, 6.0, 100001))
+    min_val, max_val = observer._calculate_min_and_max_using_percentile()
+    # The upper bound must track the data maximum; the bug collapsed it to ~-2.
+    assert max_val.item() == pytest.approx(6.0, abs=0.1)
+    assert min_val.item() == pytest.approx(-2.0, abs=0.1)
+    assert max_val.item() > min_val.item()
 
 
 @pytest.mark.parametrize(

@@ -3,8 +3,10 @@
 # SPDX-License-Identifier: MIT
 #
 
+import copy
 import fnmatch
 import functools
+import re
 from collections import OrderedDict
 from collections.abc import Callable
 from functools import partial
@@ -16,16 +18,22 @@ import torch.nn as nn
 from torch import dtype as DType
 from tqdm import tqdm
 
+from quark.common.utils.import_utils import is_transformers_available, is_transformers_version_higher_or_equal
 from quark.common.utils.log import ScreenLogger, log_errors
 from quark.torch.export.nn.modules.realquantizer import RealQuantizerBase, SequentialRealQuantizer
+from quark.torch.kernel.hw_emulation.gguf_formats import get_gguf_format
 from quark.torch.quantization.cache_integration import patch_model_with_quark_cache, prepare_cache_for_export
-from quark.torch.quantization.config.config import QConfig, QLayerConfig, QTensorConfig
+from quark.torch.quantization.config.config import GgufSpec, QConfig, QLayerConfig, QTensorConfig
+from quark.torch.quantization.config.gguf_recipe import tensor_type_fallback
+from quark.torch.quantization.constants import GGUF_DTYPES
 from quark.torch.quantization.inverse_quantizer import is_prequantized_linear
 from quark.torch.quantization.nn.modules.quantize_conv import QuantConv2d, QuantConvTranspose2d
 from quark.torch.quantization.nn.modules.quantize_embed import QuantEmbedding, QuantEmbeddingBag
+from quark.torch.quantization.nn.modules.quantize_fused_experts import QuantFusedExperts
 from quark.torch.quantization.nn.modules.quantize_linear import QuantLinear
 from quark.torch.quantization.tensor_quantize import FakeQuantizeBase, ScaledFakeQuantize, SequentialQuantize
 from quark.torch.utils import setattr_recursive
+from quark.torch.utils.constants import QUARK_ENABLE_FUNCTIONAL_QUANTIZATION
 
 logger = ScreenLogger(__name__)
 
@@ -35,6 +43,28 @@ def _has_glob_meta(pattern: str) -> bool:
     return any(ch in pattern for ch in ("*", "?", "["))
 
 
+def is_native_torch_module(module: nn.Module) -> bool:
+    """Return whether *module* is implemented by PyTorch rather than the model."""
+    return type(module).__module__.startswith(("torch.nn.", "torch.ao.nn."))
+
+
+def is_layer_excluded(layer_name: str, exclude_patterns: list[str] | tuple[str, ...]) -> bool:
+    """Return whether a layer name matches any configured exclusion pattern."""
+    return any(fnmatch.fnmatch(layer_name, pattern) for pattern in exclude_patterns)
+
+
+def get_layer_name_quant_config(config: QConfig, layer_name: str) -> QLayerConfig | None:
+    """Return an exact or glob layer-name override, when configured."""
+    exact_config = config.layer_quant_config.get(layer_name)
+    if exact_config is not None:
+        return exact_config
+
+    for name_pattern, quant_config in config.layer_quant_config.items():
+        if fnmatch.fnmatch(layer_name, name_pattern):
+            return quant_config
+    return None
+
+
 LAYER_TO_QUANT_LAYER_MAP = {
     nn.Conv2d: QuantConv2d,
     nn.Linear: QuantLinear,
@@ -42,6 +72,87 @@ LAYER_TO_QUANT_LAYER_MAP = {
     nn.Embedding: QuantEmbedding,
     nn.EmbeddingBag: QuantEmbeddingBag,
 }
+
+# Digit or glob star: `experts.3.gate_proj` and `*.experts.*.gate_proj` both
+# name a child of the fused block, which this path cannot honor.
+_PER_EXPERT_INDEX_RE = re.compile(r"\.experts\.(?:\d+|\*)(?:\.|$)")
+_FUSED_SUBPROJ_RE = re.compile(r"\.experts\.(gate_up_proj|down_proj|gate_proj|up_proj)$")
+
+
+def _assert_no_fused_expert_subtarget(patterns: Any, block_name: str, field: str) -> None:
+    for pattern in patterns:
+        m = _PER_EXPERT_INDEX_RE.search(pattern) or _FUSED_SUBPROJ_RE.search(pattern)
+        if m is not None and fnmatch.fnmatch(block_name, pattern[: m.start()] + ".experts"):
+            raise NotImplementedError(
+                f"{field} pattern {pattern!r} targets a single expert or sub-projection of the fused "
+                f"MoE block {block_name!r}, which is not supported on the fused experts path. Use "
+                f"layer_type_quant_config for the whole block, or exclude it with '*.experts'."
+            )
+
+
+def _register_fused_experts() -> None:
+    """Map every transformers MoE experts class -> QuantFusedExperts (model-agnostic)."""
+    if not (is_transformers_available() and is_transformers_version_higher_or_equal("5.0.0")):
+        return
+    # Imported lazily: the helper walks transformers' registry, which only exists on transformers>=5.
+    from quark.torch.utils.llm.module_replacement.quark_experts import _find_decorated_experts_classes
+
+    for cls in _find_decorated_experts_classes():
+        LAYER_TO_QUANT_LAYER_MAP[cls] = QuantFusedExperts
+
+
+def _fall_back_to_compatible_gguf_format(layer_name: str, num_columns: int, layer_config: QLayerConfig) -> QLayerConfig:
+    """
+    Give a layer whose input width is not a multiple of its GGUF block size the fallback format of llama.cpp.
+
+    ``llama-quantize`` stores such a tensor in a format with a smaller block (``tensor_type_fallback``: for example
+    ``Q4_K`` -> ``Q5_0`` and ``IQ4_XS`` or ``IQ2_*`` -> ``IQ4_NL``) instead of failing, so following it keeps the
+    quantized model aligned with llama.cpp. The config is returned unchanged when the layer does not use a GGUF
+    format, fits its block size, or has no fallback that fits (the quantization check then reports the layer).
+
+    :param str layer_name: Name of the layer, for the log message.
+    :param int num_columns: Input width of the layer, the length of the rows that are cut into blocks.
+    :param QLayerConfig layer_config: Config of the layer.
+    :returns: ``layer_config``, or a copy whose weight format is the fallback format.
+    """
+    weight_spec = layer_config.weight
+    if not isinstance(weight_spec, QTensorConfig) or weight_spec.dtype not in GGUF_DTYPES:
+        return layer_config
+    try:
+        fallback_dtype = tensor_type_fallback(layer_name, num_columns, weight_spec.dtype)
+    except ValueError:
+        return layer_config
+    if fallback_dtype == weight_spec.dtype:
+        return layer_config
+
+    logger.warning(
+        f"Layer '{layer_name}' has {num_columns} input columns, which {weight_spec.dtype.value} cannot split into "
+        f"blocks of {weight_spec.dtype.to_block_size()}: like llama.cpp, quantize it as {fallback_dtype.value}."
+    )
+    fallback_config = copy.copy(layer_config)
+    fallback_config.weight = GgufSpec(dtype=fallback_dtype, ch_axis=weight_spec.ch_axis).to_quantization_spec()
+    return fallback_config
+
+
+def _resolve_gguf_fallback_configs(named_modules: dict[str, nn.Module], module_configs: dict[str, Any]) -> None:
+    """
+    Replace, in ``module_configs``, the GGUF format of every ``nn.Linear``, pre-quantized linear and ``nn.Embedding``
+    whose input width does not fit the block size by the fallback format of llama.cpp (see
+    :py:func:`_fall_back_to_compatible_gguf_format`).
+
+    :param dict named_modules: Modules of the model by name.
+    :param dict module_configs: Config per quantized module name, updated in place.
+    """
+    for module_name, layer_config in module_configs.items():
+        module = named_modules[module_name]
+        # The logical width: the stored weight of a pre-quantized layer may be packed, so it is not read from the weight.
+        if isinstance(module, nn.Embedding):
+            num_columns = module.embedding_dim
+        elif isinstance(module, nn.Linear) or is_prequantized_linear(module):
+            num_columns = module.in_features
+        else:
+            continue
+        module_configs[module_name] = _fall_back_to_compatible_gguf_format(module_name, num_columns, layer_config)
 
 
 def build_shared_layer_mapping(
@@ -63,13 +174,20 @@ def build_shared_layer_mapping(
     if not shared_scale_groups:
         return shared_mapping
 
+    def _matches_suffix(child_name: str, suffix: str) -> bool:
+        # parameter__model__language_model__layers__35__mlp__experts__gate_up_proj
+        # should not match with e.g. `up_proj`.
+        if child_name.startswith("parameter__"):
+            return child_name.rsplit("__", maxsplit=1)[-1] == suffix
+        return child_name.endswith(suffix)
+
     def _traverse(module: nn.Module, prefix: str = "") -> None:
         child_names = dict(module.named_children())
         for group in shared_scale_groups:
             matching: list[str] = []
             for suffix in group:
                 for child_name in child_names:
-                    if child_name.endswith(suffix):
+                    if _matches_suffix(child_name, suffix):
                         full_name = f"{prefix}.{child_name}" if prefix else child_name
                         matching.append(full_name)
             if len(matching) > 1:
@@ -227,11 +345,17 @@ def process_model_transformation(model: nn.Module, config: QConfig) -> nn.Module
     Replaces modules to be quantized by their quantized equivalent (e.g. nn.Linear by QuantLinear), based on the provided global `config`.
     """
     logger.info("In-place OPs replacement start.")
+    _register_fused_experts()
     named_modules = dict(model.named_modules(remove_duplicate=False))
     module_configs: dict[str, Any] = {}
 
     prepare_for_attention_quant(model, config, FakeQuantizeBase.get_fake_quantize)
     setup_config_per_layer(config, named_modules, module_configs)
+    # Before the rejection below: a width that falls back to IQ4_NL (the only format that needs no importance matrix)
+    # must not be rejected for the IQ2 format that was requested, and the replacement of pre-quantized layers also
+    # reads these configs.
+    _resolve_gguf_fallback_configs(named_modules, module_configs)
+    _reject_gguf_embedding_configs(named_modules, module_configs)
     setup_kv_cache_config(config, named_modules, module_configs)
 
     # Note: Cache setup moved to after quantization - see setup_cache_integration_post_quantization()
@@ -255,6 +379,32 @@ def process_model_transformation(model: nn.Module, config: QConfig) -> nn.Module
     return model
 
 
+def _reject_gguf_embedding_configs(named_modules: dict[str, nn.Module], module_configs: dict[str, Any]) -> None:
+    """
+    Rejects a GGUF format that requires an importance matrix (IQ2_XXS, IQ2_XS) configured for an ``nn.Embedding`` or
+    ``nn.EmbeddingBag``, before any layer is replaced.
+
+    Like llama.cpp, which never uses an importance matrix for ``token_embd``, ``imatrix_apply`` gives none to
+    embeddings, so their GGUF formats are encoded unweighted, and the formats that cannot encode without one cannot be
+    used for them. llama.cpp never assigns them to ``token_embd`` either.
+    """
+    for module_name, layer_config in module_configs.items():
+        module_type = type(named_modules[module_name])
+        if module_type not in (nn.Embedding, nn.EmbeddingBag):
+            continue
+        weight_specs = layer_config.weight if isinstance(layer_config.weight, list) else [layer_config.weight]
+        for weight_spec in weight_specs:
+            if weight_spec is None or weight_spec.dtype not in GGUF_DTYPES:
+                continue
+            if get_gguf_format(weight_spec.dtype.value.removeprefix("gguf_")).requires_importance:
+                raise NotImplementedError(
+                    f"Layer '{module_name}' is an {module_type.__name__} and is configured with "
+                    f"{weight_spec.dtype.value}, which needs an importance matrix: like llama.cpp, Quark uses none for "
+                    "embeddings. Exclude the layer or assign it another format through `layer_quant_config` or "
+                    "`layer_type_quant_config`."
+                )
+
+
 def _is_quantizable_layer(module: nn.Module) -> bool:
     """
     Check if a module is a quantizable layer.
@@ -272,6 +422,21 @@ def _is_quantizable_layer(module: nn.Module) -> bool:
         return True
 
     return False
+
+
+def resolve_model_layer_setup(model: nn.Module, config: QConfig) -> tuple[list[str], list[str]]:
+    """Resolve exclusions and quantized layers with standard setup before block transformations.
+
+    :param nn.Module model: Original model, including aliases in module registration order.
+    :param QConfig config: Quantization configuration, preserved without modification.
+    :return: Matched module names followed by matched non-native parameter names, and
+        names of the modules to be quantized.
+    """
+    _register_fused_experts()
+    resolved_config = copy.deepcopy(config)
+    module_configs: dict[str, Any] = {}
+    setup_config_per_layer(resolved_config, dict(model.named_modules(remove_duplicate=False)), module_configs)
+    return resolved_config.exclude, list(module_configs)
 
 
 def setup_config_per_layer(
@@ -298,6 +463,10 @@ def setup_config_per_layer(
             strict = True
 
         if _is_quantizable_layer(module) or isinstance(module, nn.Linear):
+            if LAYER_TO_QUANT_LAYER_MAP.get(type(module)) is QuantFusedExperts:
+                _assert_no_fused_expert_subtarget(config.layer_quant_config, name, "layer_quant_config")
+                _assert_no_fused_expert_subtarget(config.exclude, name, "exclude")
+
             excluded = False
             if name in _exclude_exact:
                 exclude_fullname.append(name)
@@ -314,6 +483,7 @@ def setup_config_per_layer(
                 continue
 
         if _is_quantizable_layer(module):
+            # TODO: migrate to shared get_layer_name_quant_config utility.
             # Determine the quantization config of the layer according to priority. Specifically, layer_quant_config>layer_type_quant_config>global_quant_config
             reset = False
             # Fast path: exact-name hit short-circuits the fnmatch loop in O(1).
@@ -339,12 +509,33 @@ def setup_config_per_layer(
                 module_configs[name] = config.global_quant_config
 
     if len(config.exclude) > 0:
-        row_format = "|{:^28}|{:^28}|"
-        table = row_format.format("Exclude pattern", "Number of modules excluded") + "\n"
+        # Raw nn.Parameters are eligible for functional quantization but are
+        # not modules, so include them in the same exclusion count.
+        # This is intentionally evaluated against the original patterns before
+        # ``config.exclude`` is reduced to matched module names below.
+        for module_name, module in named_modules.items():
+            if is_native_torch_module(module):
+                continue
+            for parameter_name, _ in module.named_parameters(recurse=False):
+                full_name = f"{module_name}.{parameter_name}" if module_name else parameter_name
+                if full_name in _exclude_exact:
+                    exclude_fullname.append(full_name)
+                    exclude_count[full_name] += 1
+                    continue
+                for name_pattern in _exclude_globs:
+                    if fnmatch.fnmatch(full_name, name_pattern):
+                        exclude_fullname.append(full_name)
+                        exclude_count[name_pattern] += 1
+                        break
+
+        pattern_width = max(len("Exclude pattern"), *(len(pattern) for pattern in config.exclude))
+        count_width = len("Number of modules and nn.Parameters excluded")
+        row_format = f"|{{:^{pattern_width}}}|{{:^{count_width}}}|"
+        table = row_format.format("Exclude pattern", "Number of modules and nn.Parameters excluded") + "\n"
         for name_pattern in config.exclude:
             table += row_format.format(name_pattern, exclude_count[name_pattern]) + "\n"
 
-        logger.info(f"Module exclusion from quantization summary:\n{table}")
+        logger.info(f"Module and nn.Parameter exclusion from quantization summary:\n{table}")
 
     config.exclude = exclude_fullname
 
@@ -616,13 +807,39 @@ def in_place_replace_layer(
         elif type(module) in LAYER_TO_QUANT_LAYER_MAP:
             module_count[module_name] += 1
 
+            # Functional quantization requires the original Transformers expert
+            # module and its rank-3 parameters, so never replace it with
+            # QuantFusedExperts.
+            if QUARK_ENABLE_FUNCTIONAL_QUANTIZATION and LAYER_TO_QUANT_LAYER_MAP[type(module)] is QuantFusedExperts:
+                continue
+
             # Some modules may be excluded.
             if name in module_configs:
-                quant_module_class = LAYER_TO_QUANT_LAYER_MAP[type(module)]
+                # The map values are heterogeneous and the ``hasattr``/``issubclass`` checks below guard the calls.
+                # Without this annotation, mypy infers a bare ``type`` that the ``issubclass`` else-branch narrows to
+                # ``type[object]``.
+                quant_module_class: type[Any] = LAYER_TO_QUANT_LAYER_MAP[type(module)]
                 replace_count[module_name] += 1
 
                 if hasattr(quant_module_class, "from_float"):
-                    quant_module = quant_module_class.from_float(module, module_configs[name])
+                    module_config = module_configs[name]
+                    if issubclass(quant_module_class, QuantEmbedding | QuantEmbeddingBag):
+                        quant_module = quant_module_class.from_float(
+                            module,
+                            module_config,
+                            quantize_in_forward=config.quantize_embeddings_in_forward,
+                        )
+                    elif issubclass(quant_module_class, QuantFusedExperts):
+                        # The projections have different input widths, so each one gets its own GGUF fallback format.
+                        gate_up_config = _fall_back_to_compatible_gguf_format(
+                            f"{name}.gate_up_proj", module.gate_up_proj.shape[-1], module_configs[name]
+                        )
+                        down_config = _fall_back_to_compatible_gguf_format(
+                            f"{name}.down_proj", module.down_proj.shape[-1], module_configs[name]
+                        )
+                        quant_module = quant_module_class.from_float(module, gate_up_config, down_config)
+                    else:
+                        quant_module = quant_module_class.from_float(module, module_config)
                     logger.debug(f"Replacing {name} of type {type(module)} to {quant_module_class}")
                     setattr_recursive(model, name, quant_module)
                 else:

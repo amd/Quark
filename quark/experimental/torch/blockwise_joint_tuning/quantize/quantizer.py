@@ -6,6 +6,8 @@
 import torch
 import torch.nn as nn
 
+from quark.torch.quantization.utils import clamp_inclusive_grad
+
 
 def _ste_round(X: torch.Tensor) -> torch.Tensor:
     """Round operation with straight-through gradient estimator."""
@@ -67,7 +69,7 @@ class WeightGroupQuantizer(nn.Module):
         zp = _ste_clamp(_ste_round(self.zero_point), self.quant_min, self.quant_max)
         orig_shape = X.shape
         X = X.reshape(-1, self.group_size)
-        X_int = _ste_round(X / scale).add(zp).clamp(self.quant_min, self.quant_max)
+        X_int = clamp_inclusive_grad(_ste_round(X / scale).add(zp), self.quant_min, self.quant_max)
         X_dequant = X_int.sub(zp).mul(scale)
         return X_dequant.reshape(orig_shape)
 

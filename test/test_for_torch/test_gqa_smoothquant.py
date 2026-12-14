@@ -4,11 +4,13 @@
 #
 
 from dataclasses import replace
+from unittest.mock import patch
 
 import torch
 import torch.nn as nn
 from torch.utils.data import Dataset
 
+import quark.torch.algorithm.awq.scale as scale_mod
 from quark.common.utils.log import ScreenLogger
 from quark.common.utils.testing_utils import torch_device
 from quark.torch.algorithm.awq.scale import scale_fc_fc
@@ -159,8 +161,41 @@ def test_gqa_awq():
     torch.cuda.empty_cache()
 
 
+def test_gqa_smoothing_skipped_on_ambiguous_head_counts():
+    """A GQA-shaped attention pair with the (-1, -1) sentinel head counts (set for
+    heterogeneous per-layer configs) must skip smoothing, warn about the ambiguous
+    head counts, and leave both projections untouched."""
+    torch.cuda.empty_cache()
+    model = SimpleLMAttention().to(torch_device)
+    assert model.v_proj.weight.shape[0] < model.o_proj.weight.shape[1]  # GQA shape
+
+    scale = torch.rand(hidden_size, device=torch_device) + 1.0
+    v_before = model.v_proj.weight.detach().clone()
+    o_before = model.o_proj.weight.detach().clone()
+
+    with patch.object(scale_mod.logger, "warning") as mock_warning:
+        scale_fc_fc(
+            model.v_proj,
+            model.o_proj,
+            scale,
+            num_attention_heads=-1,
+            num_key_value_heads=-1,
+            is_prev_op_in_attention_module=is_attention_module(model),
+        )
+
+    # The ambiguous-head-count warning fired exactly once (not the generic fall-through one).
+    assert mock_warning.call_count == 1
+    assert "ambiguous" in mock_warning.call_args.args[0]
+    # Weights are left unchanged: smoothing was skipped, not mis-applied.
+    assert torch.equal(model.v_proj.weight, v_before)
+    assert torch.equal(model.o_proj.weight, o_before)
+    logger.info("GQA smoothing skip on ambiguous head counts is checked valid!")
+    torch.cuda.empty_cache()
+
+
 if __name__ == "__main__":
     torch.cuda.empty_cache()
     test_gqa_smoothquant()
     test_gqa_awq()
+    test_gqa_smoothing_skipped_on_ambiguous_head_counts()
     torch.cuda.empty_cache()

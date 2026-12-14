@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: MIT
 #
 
-from enum import Enum, auto
+from enum import Enum, StrEnum, auto
+from typing import cast
 
 import torch
 
@@ -19,6 +20,20 @@ from quark.common.data_type import (
     BaseFP8_E4M3,
     BaseFP8_E5M2,
     BaseFP8_E5M3,
+    BaseGguf_IQ2_S,
+    BaseGguf_IQ2_XS,
+    BaseGguf_IQ2_XXS,
+    BaseGguf_IQ4_NL,
+    BaseGguf_IQ4_XS,
+    BaseGguf_Q4_0,
+    BaseGguf_Q4_1,
+    BaseGguf_Q4_K,
+    BaseGguf_Q5_0,
+    BaseGguf_Q5_1,
+    BaseGguf_Q5_K,
+    BaseGguf_Q6_K,
+    BaseGguf_Q8_0,
+    BaseGgufBlock,
     BaseInt2,
     BaseInt3,
     BaseInt4,
@@ -198,13 +213,91 @@ class FP4(BaseFP4):
 class MX6(BaseMX6):
     """6-bit microscaling data type."""
 
-    pass
+    torch_packed_dtype = torch.uint8
 
 
 class MX9(BaseMX9):
     """9-bit microscaling data type."""
 
-    pass
+    torch_packed_dtype = torch.uint8
+
+
+class Gguf_Q4_0(BaseGguf_Q4_0):
+    """GGML Q4_0 block data type (stored as raw GGML block bytes)."""
+
+    torch_packed_dtype = torch.uint8
+
+
+class Gguf_Q4_1(BaseGguf_Q4_1):
+    """GGML Q4_1 block data type (stored as raw GGML block bytes)."""
+
+    torch_packed_dtype = torch.uint8
+
+
+class Gguf_Q5_0(BaseGguf_Q5_0):
+    """GGML Q5_0 block data type (stored as raw GGML block bytes)."""
+
+    torch_packed_dtype = torch.uint8
+
+
+class Gguf_Q5_1(BaseGguf_Q5_1):
+    """GGML Q5_1 block data type (stored as raw GGML block bytes)."""
+
+    torch_packed_dtype = torch.uint8
+
+
+class Gguf_Q8_0(BaseGguf_Q8_0):
+    """GGML Q8_0 block data type (stored as raw GGML block bytes)."""
+
+    torch_packed_dtype = torch.uint8
+
+
+class Gguf_Q4_K(BaseGguf_Q4_K):
+    """GGML Q4_K block data type (stored as raw GGML block bytes)."""
+
+    torch_packed_dtype = torch.uint8
+
+
+class Gguf_Q5_K(BaseGguf_Q5_K):
+    """GGML Q5_K block data type (stored as raw GGML block bytes)."""
+
+    torch_packed_dtype = torch.uint8
+
+
+class Gguf_Q6_K(BaseGguf_Q6_K):
+    """GGML Q6_K block data type (stored as raw GGML block bytes)."""
+
+    torch_packed_dtype = torch.uint8
+
+
+class Gguf_IQ4_NL(BaseGguf_IQ4_NL):
+    """GGML IQ4_NL block data type (stored as raw GGML block bytes)."""
+
+    torch_packed_dtype = torch.uint8
+
+
+class Gguf_IQ4_XS(BaseGguf_IQ4_XS):
+    """GGML IQ4_XS block data type (stored as raw GGML block bytes)."""
+
+    torch_packed_dtype = torch.uint8
+
+
+class Gguf_IQ2_XXS(BaseGguf_IQ2_XXS):
+    """GGML IQ2_XXS block data type (stored as raw GGML block bytes)."""
+
+    torch_packed_dtype = torch.uint8
+
+
+class Gguf_IQ2_XS(BaseGguf_IQ2_XS):
+    """GGML IQ2_XS block data type (stored as raw GGML block bytes)."""
+
+    torch_packed_dtype = torch.uint8
+
+
+class Gguf_IQ2_S(BaseGguf_IQ2_S):
+    """GGML IQ2_S block data type (stored as raw GGML block bytes)."""
+
+    torch_packed_dtype = torch.uint8
 
 
 SUPPORT_DATA_TYPE = [
@@ -231,6 +324,19 @@ SUPPORT_DATA_TYPE = [
     MX6,
     MX9,
     BFP16,
+    Gguf_Q4_0,
+    Gguf_Q4_1,
+    Gguf_Q5_0,
+    Gguf_Q5_1,
+    Gguf_Q8_0,
+    Gguf_Q4_K,
+    Gguf_Q5_K,
+    Gguf_Q6_K,
+    Gguf_IQ4_NL,
+    Gguf_IQ4_XS,
+    Gguf_IQ2_XXS,
+    Gguf_IQ2_XS,
+    Gguf_IQ2_S,
 ]
 
 
@@ -257,6 +363,7 @@ class Dtype(BaseDtype):
     - `fp4`: FP4 format.
     - `mx`: MX format 8 bit shared exponent with specific element data types.
     - `mx6`, `mx9`: Block data representation with multi-level ultra-fine scaling factors.
+    - `gguf_q4_0`, `gguf_q4_1`, `gguf_q5_0`, `gguf_q5_1`, `gguf_q8_0`, `gguf_q4_k`, `gguf_q5_k`, `gguf_q6_k`, `gguf_iq4_nl`, `gguf_iq4_xs`, `gguf_iq2_xxs`, `gguf_iq2_xs`, `gguf_iq2_s`: llama.cpp / GGML block quantization formats.
 
     """
 
@@ -282,6 +389,19 @@ class Dtype(BaseDtype):
     mx6 = MX6.__name__.lower()
     mx9 = MX9.__name__.lower()
     bfp16 = BFP16.__name__.lower()
+    gguf_q4_0 = Gguf_Q4_0.__name__.lower()
+    gguf_q4_1 = Gguf_Q4_1.__name__.lower()
+    gguf_q5_0 = Gguf_Q5_0.__name__.lower()
+    gguf_q5_1 = Gguf_Q5_1.__name__.lower()
+    gguf_q8_0 = Gguf_Q8_0.__name__.lower()
+    gguf_q4_k = Gguf_Q4_K.__name__.lower()
+    gguf_q5_k = Gguf_Q5_K.__name__.lower()
+    gguf_q6_k = Gguf_Q6_K.__name__.lower()
+    gguf_iq4_nl = Gguf_IQ4_NL.__name__.lower()
+    gguf_iq4_xs = Gguf_IQ4_XS.__name__.lower()
+    gguf_iq2_xxs = Gguf_IQ2_XXS.__name__.lower()
+    gguf_iq2_xs = Gguf_IQ2_XS.__name__.lower()
+    gguf_iq2_s = Gguf_IQ2_S.__name__.lower()
 
     @staticmethod
     def from_torch_dtype(torch_dtype: torch.dtype) -> "Dtype":
@@ -307,6 +427,20 @@ class Dtype(BaseDtype):
             raise ValueError(f"Unknown bitwidth for dtype: {self.value}")
         except KeyError as e:
             raise ValueError(f"Unknown bitwidth for dtype: {self.value}") from e
+
+    def _gguf_block_class(self) -> type[BaseGgufBlock]:
+        for k in SUPPORT_DATA_TYPE:
+            if self.value == k.__name__.lower() and issubclass(k, BaseGgufBlock):
+                return cast(type[BaseGgufBlock], k)
+        raise ValueError(f"{self.value} is not a GGUF block dtype.")
+
+    def to_block_size(self) -> int:
+        """Returns the number of weights per block of a GGUF block format."""
+        return self._gguf_block_class().block_size
+
+    def to_type_size(self) -> int:
+        """Returns the number of bytes of one block of a GGUF block format."""
+        return self._gguf_block_class().type_size
 
     def to_torch_packed_dtype(self) -> torch.dtype:  # pragma: no cover
         if self.value in UNSUPPORTED_TYPES:
@@ -337,7 +471,7 @@ TORCH_TO_DTYPE_MAP: dict[torch.dtype, Dtype] = {
     torch.float8_e5m2: Dtype.fp8_e5m2,
 }
 
-UNSUPPORTED_TYPES = frozenset(["mx", "mx6", "mx9", "bfp16"])
+UNSUPPORTED_TYPES = frozenset(["mx", "bfp16"])
 
 ALL_DATA_TYPES = list(Dtype.__members__.values())
 
@@ -444,7 +578,19 @@ class TQTThresholdInitMeth(Enum):
 
     - `_3SD`: The method of threshold initialization with std and 3 as hyperparameters.
     - `_LL_J`: The method of threshold initialization in the Algorithm 1 of paper "Quantizing Convolutional Neural Networks for Low-Power High-Throughput Inference Engines" - Sean Settle et al. https://arxiv.org/pdf/1805.07941.pdf
+    - `_MAX`: The method of threshold initialization with the range of the tensor, so no value is clipped at initialization: the maximum is scaled by `2^(b-1) / (2^(b-1) - 1)`, as the signed grid ends one step below the threshold on the positive side.
     """
 
     _3SD = "_3sd"
     _KL_J = "_kl_j"
+    _MAX = "_max"
+
+
+class ScaleParametrization(StrEnum):
+    """The parametrization of a learned scale, see ``QATSpec``. With ``log``, the default, an optimizer step changes
+    the scale by a relative amount, whatever its magnitude, and the scale stays positive."""
+
+    log = "log"
+    """The trained parameter is ``log(scale)``."""
+    linear = "linear"
+    """The trained parameter is ``scale``."""

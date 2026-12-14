@@ -2,14 +2,14 @@
 # Copyright (C) 2023 - 2026 Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
 #
-# Regression tests for GHE AMDNeuralOpt/Quark#6143: align the quark.torch QAT
+# Regression tests for AMD-NeuralOpt/Quark#6143: align the quark.torch QAT
 # FX-graph ONNX export with the quark.onnx PTQ graph for the MS Frame-Generation
 # model. Each class below covers one alignment item:
 #
 #   TestHardSigmoidInputQuantized  - HardSigmoid input must be Q/DQ-wrapped (scoped
 #                                    to HardSigmoid; Conv+ReLU fusion untouched)
-#   TestConstantDivFold            - all-constant Div folded before calibration
-#   TestGridConstChainFold         - constant linspace/meshgrid/stack/unsqueeze grid
+#   TestConstantDivFold            - integral constant Div folded before calibration
+#   TestGridConstChainFold         - integral arange/meshgrid/stack/unsqueeze grid
 #                                    chain folded before calibration
 #   TestConvScalarMulAbsorbed      - Conv-output scalar Mul folded into the Conv
 #                                    weight (plain Conv only; Conv+BN left alone)
@@ -24,7 +24,6 @@
 # insertion; the Slice merge and the weight/reshape folds are post-export ONNX
 # passes that do not change QAT training.
 
-import operator
 import sys
 from contextlib import contextmanager
 
@@ -61,7 +60,6 @@ from quark.torch.quantization.config.type import (
     ScaleType,
 )
 from quark.torch.quantization.graph.optimization.pre_quant.opt_pass_before_quant import (
-    FoldConstantDivQOPass,
     FoldConvScalarMulQOPass,
 )
 from quark.torch.quantization.nn.modules import QuantConv2d
@@ -256,13 +254,17 @@ class TestHardSigmoidInputQuantized:
 class _ConvGridNorm(nn.Module):
     """Conv followed by grid normalization with an all-constant Div."""
 
-    def __init__(self) -> None:
+    def __init__(self, integral: bool = False) -> None:
         super().__init__()
         self.conv = nn.Conv2d(2, 2, 1)
+        self.integral = integral
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         h, w = x.shape[-2:]
-        size = x.new_tensor([w, h]).view(-1, 1, 1) / 2  # constant given fixed shape
+        if self.integral:
+            size = torch.div(x.new_tensor([w, h], dtype=torch.int64).view(-1, 1, 1), 2, rounding_mode="floor")
+        else:
+            size = x.new_tensor([w, h]).view(-1, 1, 1) / 2
         return self.conv(x) / size
 
 
@@ -276,13 +278,13 @@ class _ConvRuntimeDiv(nn.Module):
 
 
 class TestConstantDivFold:
-    """FoldConstantDivQOPass folds an all-constant Div; runtime Div is left alone."""
+    """Integral constant Div folds; floating and runtime Div remain live."""
 
     @use_temporary_directory
-    def test_constant_div_folded_before_calibration(self, tmpdir: str) -> None:
+    def test_integral_div_folded_before_calibration(self, tmpdir: str) -> None:
         torch.cuda.empty_cache()
         onnx_path = tmpdir + "/grid_norm.onnx"
-        export_qat_onnx(_ConvGridNorm(), (torch.rand(1, 2, 4, 4),), onnx_path)
+        export_qat_onnx(_ConvGridNorm(integral=True), (torch.rand(1, 2, 4, 4),), onnx_path)
         div_count = onnx_contains_op_num(onnx_path, "Div")
         assert div_count == 1, f"Expected 1 Div (runtime x/size; constant [w,h]/2 folded), got {div_count}."
         torch.cuda.empty_cache()
@@ -326,32 +328,37 @@ class TestConstantDivFold:
 class _GridConstModel(nn.Module):
     """Conv output added to a constant coordinate grid (linspace/meshgrid/stack)."""
 
-    def __init__(self) -> None:
+    def __init__(self, integral: bool = False) -> None:
         super().__init__()
         self.conv = nn.Conv2d(2, 2, 1)
+        self.integral = integral
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         h, w = x.shape[-2:]
-        xs = torch.linspace(-w / 2, w / 2, w, device=x.device, dtype=x.dtype)
-        ys = torch.linspace(-h / 2, h / 2, h, device=x.device, dtype=x.dtype)
+        if self.integral:
+            xs = torch.arange(w, device=x.device, dtype=torch.int64)
+            ys = torch.arange(h, device=x.device, dtype=torch.int64)
+        else:
+            xs = torch.linspace(-w / 2, w / 2, w, device=x.device, dtype=x.dtype)
+            ys = torch.linspace(-h / 2, h / 2, h, device=x.device, dtype=x.dtype)
         gx, gy = torch.meshgrid(xs, ys, indexing="xy")
         grid = torch.stack((gx, gy), dim=0).unsqueeze(0)  # (1, 2, h, w), constant
         return self.conv(x) + grid
 
 
 class TestGridConstChainFold:
-    """FoldConstantDivQOPass collapses the whole constant grid chain."""
+    """Integral grids collapse; floating grids retain their runtime semantics."""
 
     @use_temporary_directory
-    def test_grid_const_chain_folded(self, tmpdir: str) -> None:
+    def test_integral_grid_const_chain_folded(self, tmpdir: str) -> None:
         torch.cuda.empty_cache()
         onnx_path = tmpdir + "/grid_const.onnx"
-        export_qat_onnx(_GridConstModel(), (torch.rand(1, 2, 8, 8),), onnx_path)
+        export_qat_onnx(_GridConstModel(integral=True), (torch.rand(1, 2, 8, 8),), onnx_path)
         for op in ("Range", "Unsqueeze", "Concat", "Expand"):
             count = onnx_contains_op_num(onnx_path, op)
             assert count == 0, (
                 f"Constant grid chain not fully folded: found {count} {op} node(s); "
-                f"the linspace/meshgrid/stack/unsqueeze chain should collapse to a constant."
+                f"the integral arange/meshgrid/stack/unsqueeze chain should collapse to a constant."
             )
         torch.cuda.empty_cache()
 
@@ -1375,7 +1382,6 @@ class TestExportOnnxModelOptimizationSlim:
 
 # ===========================================================================
 # Branch coverage for the pre-quant FX passes in opt_pass_before_quant.py:
-# FoldConstantDivQOPass._trace_const / _trace_const_tuple and
 # FoldConvScalarMulQOPass._try_scalar / call() guards, exercised directly on
 # hand-built FX nodes (fast, no export, no GPU).
 # ===========================================================================
@@ -1384,141 +1390,6 @@ class TestExportOnnxModelOptimizationSlim:
 def _empty_gm() -> tuple[Graph, GraphModule]:
     graph = Graph()
     return graph, GraphModule(nn.Module(), graph)
-
-
-class TestTraceConstBranches:
-    """FoldConstantDivQOPass._trace_const covers every node-type / failure branch."""
-
-    def setup_method(self) -> None:
-        self.fold = FoldConstantDivQOPass()
-
-    def test_depth_limit(self) -> None:
-        _graph, gm = _empty_gm()
-        assert self.fold._trace_const(None, gm, depth=11) is None
-
-    def test_int_and_float_literals(self) -> None:
-        _graph, gm = _empty_gm()
-        assert torch.equal(self.fold._trace_const(5, gm), torch.tensor(5.0))
-        assert torch.equal(self.fold._trace_const(2.5, gm), torch.tensor(2.5))
-
-    def test_bool_literal_returns_none(self) -> None:
-        _graph, gm = _empty_gm()
-        assert self.fold._trace_const(True, gm) is None
-
-    def test_non_node_returns_none(self) -> None:
-        _graph, gm = _empty_gm()
-        assert self.fold._trace_const([1, 2], gm) is None
-
-    def test_get_attr_buffer_success(self) -> None:
-        graph, gm = _empty_gm()
-        gm.register_buffer("buf", torch.tensor([2.0, 4.0]))
-        node = graph.get_attr("buf")
-        assert torch.equal(self.fold._trace_const(node, gm), torch.tensor([2.0, 4.0]))
-
-    def test_get_attr_failure_returns_none(self) -> None:
-        graph, gm = _empty_gm()
-        node = graph.get_attr("missing")
-        assert self.fold._trace_const(node, gm) is None
-
-    def test_passthrough_ops(self) -> None:
-        graph, gm = _empty_gm()
-        gm.register_buffer("b", torch.tensor([1.0, 2.0, 3.0]))
-        attr = graph.get_attr("b")
-        node = graph.call_function(torch.ops.aten.contiguous.default, (attr,))
-        assert torch.equal(self.fold._trace_const(node, gm), torch.tensor([1.0, 2.0, 3.0]))
-
-    def test_view_of_non_constant(self) -> None:
-        graph, gm = _empty_gm()
-        placeholder = graph.placeholder("x")
-        node = graph.call_function(torch.ops.aten.view.default, (placeholder, [2, 1]))
-        assert self.fold._trace_const(node, gm) is None
-
-    def test_view_of_constant(self) -> None:
-        graph, gm = _empty_gm()
-        gm.register_buffer("b", torch.tensor([1.0, 2.0, 3.0, 4.0]))
-        attr = graph.get_attr("b")
-        node = graph.call_function(torch.ops.aten.view.default, (attr, [2, 2]))
-        assert torch.equal(self.fold._trace_const(node, gm), torch.tensor([[1.0, 2.0], [3.0, 4.0]]))
-
-    def test_unsqueeze_of_constant(self) -> None:
-        graph, gm = _empty_gm()
-        gm.register_buffer("b", torch.tensor([1.0, 2.0]))
-        attr = graph.get_attr("b")
-        node = graph.call_function(torch.ops.aten.unsqueeze.default, (attr, 0))
-        assert torch.equal(self.fold._trace_const(node, gm), torch.tensor([[1.0, 2.0]]))
-
-    def test_linspace(self) -> None:
-        graph, gm = _empty_gm()
-        node = graph.call_function(torch.ops.aten.linspace.default, (0.0, 1.0, 3))
-        assert torch.equal(self.fold._trace_const(node, gm), torch.linspace(0.0, 1.0, 3))
-
-    def test_stack_with_non_constant(self) -> None:
-        graph, gm = _empty_gm()
-        placeholder = graph.placeholder("x")
-        node = graph.call_function(torch.ops.aten.stack.default, ([placeholder],))
-        assert self.fold._trace_const(node, gm) is None
-
-    def test_stack_of_constants(self) -> None:
-        graph, gm = _empty_gm()
-        gm.register_buffer("b", torch.tensor([1.0, 2.0]))
-        attr = graph.get_attr("b")
-        node = graph.call_function(torch.ops.aten.stack.default, ([attr, attr], 0))
-        assert torch.equal(self.fold._trace_const(node, gm), torch.stack([torch.tensor([1.0, 2.0])] * 2, 0))
-
-    def test_getitem_with_non_constant_container(self) -> None:
-        graph, gm = _empty_gm()
-        placeholder = graph.placeholder("x")
-        meshgrid = graph.call_function(torch.ops.aten.meshgrid.indexing, ([placeholder],))
-        node = graph.call_function(operator.getitem, (meshgrid, 0))
-        assert self.fold._trace_const(node, gm) is None
-
-    def test_div_with_non_constant(self) -> None:
-        graph, gm = _empty_gm()
-        placeholder = graph.placeholder("x")
-        node = graph.call_function(torch.ops.aten.div.Tensor, (placeholder, 2.0))
-        assert self.fold._trace_const(node, gm) is None
-
-    def test_mul_with_non_constant(self) -> None:
-        graph, gm = _empty_gm()
-        placeholder = graph.placeholder("x")
-        node = graph.call_function(torch.ops.aten.mul.Tensor, (placeholder, 2.0))
-        assert self.fold._trace_const(node, gm) is None
-
-    def test_mul_of_constants(self) -> None:
-        graph, gm = _empty_gm()
-        gm.register_buffer("a", torch.tensor([2.0, 3.0]))
-        gm.register_buffer("b", torch.tensor([4.0, 5.0]))
-        node = graph.call_function(torch.ops.aten.mul.Tensor, (graph.get_attr("a"), graph.get_attr("b")))
-        assert torch.equal(self.fold._trace_const(node, gm), torch.tensor([8.0, 15.0]))
-
-    def test_unknown_call_function(self) -> None:
-        graph, gm = _empty_gm()
-        placeholder = graph.placeholder("x")
-        node = graph.call_function(torch.ops.aten.relu.default, (placeholder,))
-        assert self.fold._trace_const(node, gm) is None
-
-
-class TestTraceConstTupleBranches:
-    """FoldConstantDivQOPass._trace_const_tuple guards."""
-
-    def setup_method(self) -> None:
-        self.fold = FoldConstantDivQOPass()
-
-    def test_depth_or_non_node(self) -> None:
-        _graph, gm = _empty_gm()
-        assert self.fold._trace_const_tuple(None, gm, depth=11) is None
-
-    def test_non_meshgrid_call(self) -> None:
-        graph, gm = _empty_gm()
-        placeholder = graph.placeholder("x")
-        node = graph.call_function(torch.ops.aten.relu.default, (placeholder,))
-        assert self.fold._trace_const_tuple(node, gm) is None
-
-    def test_meshgrid_with_non_constant(self) -> None:
-        graph, gm = _empty_gm()
-        placeholder = graph.placeholder("x")
-        node = graph.call_function(torch.ops.aten.meshgrid.indexing, ([placeholder],))
-        assert self.fold._trace_const_tuple(node, gm) is None
 
 
 class TestConvScalarMulQOPassBranches:
@@ -1897,3 +1768,183 @@ class TestFoldOwnershipGuards:
         assert "d2" in produced, "a DequantizeLinear whose output is a graph output must not be merged away"
         # The graph must remain loadable by onnxruntime (no dangling output).
         onnxruntime.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
+
+
+def _build_shared_bias_model(onnx_path: str, scales: list[float]) -> np.ndarray:
+    """Hand-build ``len(scales)`` Conv nodes whose int32 bias Q/DQ chains all read one shared
+    fp32 bias initializer, as torch.onnx.export emits when a module is reused inside forward().
+    Each call site gets its own bias scale. Returns the fp32 bias for reference checks.
+    """
+    channels = 4
+    bias_fp32 = np.array([0.25, -1.5, 3.0, -0.75], dtype=np.float32)
+    weight = np.full((channels, channels, 1, 1), 0.5, dtype=np.float32)
+    initializers = [
+        numpy_helper.from_array(bias_fp32, name="shared_bias"),
+        numpy_helper.from_array(weight, name="conv_weight"),
+        numpy_helper.from_array(np.array(0, dtype=np.int32), name="bias_zp"),
+    ]
+    nodes = []
+    inputs = []
+    outputs = []
+    for i, scale in enumerate(scales):
+        initializers.append(numpy_helper.from_array(np.array(scale, dtype=np.float32), name=f"bias_scale{i}"))
+        nodes.append(
+            helper.make_node(
+                "QuantizeLinear", ["shared_bias", f"bias_scale{i}", "bias_zp"], [f"bias_q{i}"], name=f"BiasQ{i}"
+            )
+        )
+        nodes.append(
+            helper.make_node(
+                "DequantizeLinear", [f"bias_q{i}", f"bias_scale{i}", "bias_zp"], [f"bias_f{i}"], name=f"BiasDQ{i}"
+            )
+        )
+        nodes.append(helper.make_node("Conv", [f"x{i}", "conv_weight", f"bias_f{i}"], [f"y{i}"], name=f"Conv{i}"))
+        inputs.append(helper.make_tensor_value_info(f"x{i}", TensorProto.FLOAT, [1, channels, 4, 4]))
+        outputs.append(helper.make_tensor_value_info(f"y{i}", TensorProto.FLOAT, [1, channels, 4, 4]))
+    graph = helper.make_graph(nodes, "shared_bias", inputs, outputs, initializer=initializers)
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
+    model.ir_version = 10  # match the onnxruntime build used in CI
+    onnx.save(model, onnx_path)
+    return bias_fp32
+
+
+class TestSharedBiasFold:
+    """A module reused inside forward() (Siamese encoder, iterative block) exports several Conv
+    nodes backed by one bias initializer. fold_quantizers_for_bias must fold each occurrence to
+    its own int32 initializer and drop the shared fp32 bias exactly once."""
+
+    @use_temporary_directory
+    def test_shared_bias_folds_without_error(self, tmpdir: str) -> None:
+        """Test that folding quantizers for a shared bias completes without error.
+        This test verifies that when multiple Conv nodes share a single bias initializer,
+        fold_quantizers_for_bias correctly folds each occurrence without raising errors
+        (specifically avoiding the 'remove(x): x not in container' ValueError). It also
+        ensures all bias QuantizeLinear operations are removed and no duplicate initializer
+        names are created.
+        """
+        onnx_path = tmpdir + "/shared_bias.onnx"
+        _build_shared_bias_model(onnx_path, scales=[0.01, 0.02])
+
+        # Before the dedupe fix this raised ValueError("remove(x): x not in container"), because
+        # the shared fp32 bias was queued for removal once per folded occurrence.
+        export_onnx.fold_quantizers_for_bias(onnx_path)
+
+        model = onnx.load(onnx_path)
+        onnx.checker.check_model(model)
+        assert onnx_contains_op_num(onnx_path, "QuantizeLinear") == 0, "every bias QuantizeLinear should be folded"
+        init_names = [init.name for init in model.graph.initializer]
+        assert len(init_names) == len(set(init_names)), f"duplicate initializer names: {init_names}"
+        assert "shared_bias" not in init_names, "the shared fp32 bias should be removed once all uses are folded"
+
+    @use_temporary_directory
+    def test_each_occurrence_gets_its_own_int32_bias(self, tmpdir: str) -> None:
+        """Test that each occurrence of a shared bias gets its own int32 bias initializer.
+        The two call sites quantize with different scales, so one fp32 bias must fold to two
+        distinct int32 initializers; sharing a single folded copy would corrupt one Conv.
+        """
+        # The two call sites quantize with different scales, so one fp32 bias must fold to two
+        # distinct int32 initializers; sharing a single folded copy would corrupt one Conv.
+        onnx_path = tmpdir + "/shared_bias.onnx"
+        bias_fp32 = _build_shared_bias_model(onnx_path, scales=[0.01, 0.02])
+
+        export_onnx.fold_quantizers_for_bias(onnx_path)
+
+        graph = onnx.load(onnx_path).graph
+        name_to_initializer = {init.name: init for init in graph.initializer}
+        dequant_nodes = sorted((n for n in graph.node if n.op_type == "DequantizeLinear"), key=lambda n: n.name)
+        assert len(dequant_nodes) == 2
+        assert len({n.input[0] for n in dequant_nodes}) == 2, "each Conv must read its own folded bias initializer"
+        folded = [numpy_helper.to_array(name_to_initializer[n.input[0]]) for n in dequant_nodes]
+        assert not np.array_equal(folded[0], folded[1]), "different bias scales must produce different int32 biases"
+        for quantized, scale in zip(folded, [0.01, 0.02], strict=True):
+            np.testing.assert_allclose(quantized * scale, bias_fp32, rtol=0, atol=scale)
+
+    @use_temporary_directory
+    def test_bias_still_read_by_unfolded_node_is_kept(self, tmpdir: str) -> None:
+        """Test that a bias initializer is kept when still read by an unfolded node.
+        This test verifies that when a bias initializer also feeds an Add node that is not
+        part of any fold target, the bias is not removed during folding. Removing it would
+        leave the Add node with a dangling input.
+        """
+        onnx_path = tmpdir + "/partly_folded_bias.onnx"
+        _build_shared_bias_model(onnx_path, scales=[0.01])
+        model = onnx.load(onnx_path)
+        model.graph.node.append(helper.make_node("Add", ["extra", "shared_bias"], ["y_add"], name="AddSibling"))
+        model.graph.input.append(helper.make_tensor_value_info("extra", TensorProto.FLOAT, [4]))
+        model.graph.output.append(helper.make_tensor_value_info("y_add", TensorProto.FLOAT, [4]))
+        onnx.save(model, onnx_path)
+
+        export_onnx.fold_quantizers_for_bias(onnx_path)
+
+        graph = onnx.load(onnx_path).graph
+        onnx.checker.check_model(onnx.load(onnx_path))
+        assert "shared_bias" in {init.name for init in graph.initializer}, (
+            "a bias still read by a non-folded node must be kept"
+        )
+        onnxruntime.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
+
+    @use_temporary_directory
+    def test_quantize_with_two_dequant_consumers_is_left_alone(self, tmpdir: str) -> None:
+        """Test that a bias QuantizeLinear with several DequantizeLinear consumers is not folded.
+        Step2 rewires only the first DequantizeLinear it finds and then deletes the
+        QuantizeLinear, so folding this shape would leave the remaining consumers reading a
+        tensor nothing produces. The two consumers here carry different scales, which stops
+        onnxslim from merging them into one.
+        """
+        onnx_path = tmpdir + "/two_dequant_consumers.onnx"
+        inits = [
+            numpy_helper.from_array(np.array([0.25, -1.5, 3.0, -0.75], dtype=np.float32), name="shared_bias"),
+            numpy_helper.from_array(np.full((4, 4, 1, 1), 0.5, dtype=np.float32), name="conv_weight"),
+            numpy_helper.from_array(np.array(0, dtype=np.int32), name="bias_zp"),
+            numpy_helper.from_array(np.array(0.01, dtype=np.float32), name="scale_a"),
+            numpy_helper.from_array(np.array(0.02, dtype=np.float32), name="scale_b"),
+        ]
+        nodes = [
+            helper.make_node("QuantizeLinear", ["shared_bias", "scale_a", "bias_zp"], ["bias_q"], name="BiasQ"),
+            helper.make_node("DequantizeLinear", ["bias_q", "scale_a", "bias_zp"], ["bias_f0"], name="BiasDQ0"),
+            helper.make_node("Conv", ["x0", "conv_weight", "bias_f0"], ["y0"], name="Conv0"),
+            helper.make_node("DequantizeLinear", ["bias_q", "scale_b", "bias_zp"], ["bias_f1"], name="BiasDQ1"),
+            helper.make_node("Conv", ["x1", "conv_weight", "bias_f1"], ["y1"], name="Conv1"),
+        ]
+        inputs = [helper.make_tensor_value_info(f"x{i}", TensorProto.FLOAT, [1, 4, 4, 4]) for i in range(2)]
+        outputs = [helper.make_tensor_value_info(f"y{i}", TensorProto.FLOAT, [1, 4, 4, 4]) for i in range(2)]
+        graph = helper.make_graph(nodes, "two_dq", inputs, outputs, initializer=inits)
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
+        model.ir_version = 10
+        onnx.save(model, onnx_path)
+
+        export_onnx.fold_quantizers_for_bias(onnx_path)
+
+        graph_after = onnx.load(onnx_path).graph
+        assert onnx_contains_op_num(onnx_path, "QuantizeLinear") == 1, (
+            "a bias QuantizeLinear with several DequantizeLinear consumers must not be folded"
+        )
+        produced = {out for node in graph_after.node for out in node.output}
+        initializers = {init.name for init in graph_after.initializer}
+        graph_inputs = {value.name for value in graph_after.input}
+        for node in graph_after.node:
+            for tensor in node.input:
+                assert tensor in produced or tensor in initializers or tensor in graph_inputs, (
+                    f"{node.name} reads '{tensor}', which nothing produces"
+                )
+        onnx.checker.check_model(onnx.load(onnx_path))
+
+    @use_temporary_directory
+    def test_shared_bias_numerically_correct(self, tmpdir: str) -> None:
+        """Test that shared bias folding produces numerically correct results.
+        This test validates that when multiple Conv nodes share a single bias initializer
+        with different quantization scales, the bias folding process correctly produces
+        distinct int32 biases for each occurrence, and the final outputs match the expected
+        numerical values.
+        """
+        onnx_path = tmpdir + "/shared_bias.onnx"
+        bias_fp32 = _build_shared_bias_model(onnx_path, scales=[0.01, 0.02])
+
+        export_onnx.fold_quantizers_for_bias(onnx_path)
+
+        rng = np.random.RandomState(0)
+        feeds = {f"x{i}": rng.rand(1, 4, 4, 4).astype(np.float32) for i in range(2)}
+        session = onnxruntime.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
+        for i, produced in enumerate(session.run(None, feeds)):
+            expected = feeds[f"x{i}"].sum(axis=1, keepdims=True) * 0.5 + bias_fp32.reshape(1, 4, 1, 1)
+            np.testing.assert_allclose(produced, expected, rtol=0, atol=2e-2)

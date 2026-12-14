@@ -143,6 +143,23 @@ def offload_to_weights_map(
         raise NotImplementedError(f"Updating offload data not implemented for weights_map of type {type(weights_map)}")
 
 
+def has_disk_offload(module: torch.nn.Module) -> bool:
+    """Check whether a module uses a disk-indexed offload map that cannot be updated.
+
+    Mixed CPU/disk loaders are included because ``offload_to_weights_map`` skips
+    tensor updates whenever the loader has a nonempty disk index.
+    """
+    if not is_accelerate_available():
+        return False
+    hook = getattr(module, "_hf_hook", None)
+    if not isinstance(hook, AlignDevicesHook) or not hook.offload:
+        return False
+    weights_map = hook.weights_map
+    while isinstance(weights_map, PrefixedDataset):
+        weights_map = weights_map.dataset
+    return isinstance(weights_map, OffloadedWeightsLoader) and bool(weights_map.index)
+
+
 def update_offload_parameter(
     module: torch.nn.Module,
     name: str,

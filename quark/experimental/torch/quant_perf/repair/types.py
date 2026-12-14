@@ -58,11 +58,14 @@ class RepairRequest:
     verifier_profile: str
     failure_code: str = ""
     target_role: str = ""
+    unsupported_reason: str = ""
     evidence_signature: str = ""
     session_dir: str = ""
     metrics: dict[str, Any] = field(default_factory=dict)
     verifier: Callable[[], tuple[bool, str]] | None = None
     evidence: FailureEvidence | None = None
+    source_repos: dict[str, str] = field(default_factory=dict)
+    allowed_files: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         from .evidence import extract_failure_evidence

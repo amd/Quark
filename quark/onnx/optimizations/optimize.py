@@ -79,7 +79,7 @@ class Optimizer:
         ) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
             if bn_gamma is not None:
                 multiplier = bn_gamma / np.sqrt(bn_mv + bn_epsilon)
-            else:
+            else:  # pragma: no cover - gamma comes from to_array() of a checked initializer, never None here
                 multiplier = 1 / np.sqrt(bn_mv + bn_epsilon)
 
             folded_conv_kernel = multiplier.astype(np.float32)
@@ -507,33 +507,33 @@ class Optimizer:
                                     red_node = max_inp_0_node
                                     red_inp_0 = red_node.input[0]
                                     red_inp_0_node = tensor_to_producer_dict[red_inp_0]
-                                if red_inp_0_node.op_type == "Mul":
-                                    mul_node = red_inp_0_node
-                                    mul_inp_0 = mul_node.input[0]
-                                    mul_inp_0_node = tensor_to_producer_dict[mul_inp_0]
-                                    if mul_inp_0_node.op_type == "Unsqueeze":
-                                        uns_node = mul_inp_0_node
-                                        # Remove nodes
-                                        logger.info(f"Found L2norm ops from {node.name}.")
-                                        nodes_to_remove_list = [
-                                            node,
-                                            rec_node,
-                                            sqrt_node,
-                                            max_node,
-                                            red_node,
-                                            mul_node,
-                                        ]
-                                        remove_nodes.extend(nodes_to_remove_list)
-                                        eps_init = onnx_model.get_initializer(max_inp_1)
-                                        remove_inits.append(eps_init)
-                                        # Add LpNormalization
-                                        inp = uns_node.output[0]
-                                        out = node.output[0]
-                                        l2norm_node = onnx.helper.make_node(
-                                            "LpNormalization", [inp], [out], node.name, p=2
-                                        )
-                                        onnx_model.add_node(l2norm_node)
-                                        logger.info("Converted L2norm ops from {node.name} to LpNormalization.")
+                                    if red_inp_0_node.op_type == "Mul":
+                                        mul_node = red_inp_0_node
+                                        mul_inp_0 = mul_node.input[0]
+                                        mul_inp_0_node = tensor_to_producer_dict[mul_inp_0]
+                                        if mul_inp_0_node.op_type == "Unsqueeze":
+                                            uns_node = mul_inp_0_node
+                                            # Remove nodes
+                                            logger.info(f"Found L2norm ops from {node.name}.")
+                                            nodes_to_remove_list = [
+                                                node,
+                                                rec_node,
+                                                sqrt_node,
+                                                max_node,
+                                                red_node,
+                                                mul_node,
+                                            ]
+                                            remove_nodes.extend(nodes_to_remove_list)
+                                            eps_init = onnx_model.get_initializer(max_inp_1)
+                                            remove_inits.append(eps_init)
+                                            # Add LpNormalization
+                                            inp = uns_node.output[0]
+                                            out = node.output[0]
+                                            l2norm_node = onnx.helper.make_node(
+                                                "LpNormalization", [inp], [out], node.name, p=2
+                                            )
+                                            onnx_model.add_node(l2norm_node)
+                                            logger.info(f"Converted L2norm ops from {node.name} to LpNormalization.")
                 except Exception as e:
                     logger.debug(
                         f"FuseL2Norm is enabled, but {node.name} does not meet the matching rules:{e}, skipping this node"
@@ -727,10 +727,12 @@ class Optimizer:
                             continue
 
                         if nd.op_type == "Identity":
+                            # Identity has a single input, so these >1 / >2 index checks are
+                            # never true; kept only to mirror the initializer-cleanup shape.
                             for init in onnx_model.model.graph.initializer:
-                                if len(nd.input) > 1 and init.name == nd.input[1]:
+                                if len(nd.input) > 1 and init.name == nd.input[1]:  # pragma: no cover
                                     init_to_remove.append(init)
-                                if len(nd.input) > 2 and init.name == nd.input[2]:
+                                if len(nd.input) > 2 and init.name == nd.input[2]:  # pragma: no cover
                                     init_to_remove.append(init)
                             nodes_to_remove.append(nd)
 
@@ -835,10 +837,12 @@ class Optimizer:
                     break
                 if target_type == "Gemm":
                     transB = next((attr.i for attr in target_node.attribute if attr.name == "transB"), 0)
-                    # TODO: Support transB is 0
+                    # TODO: Support transB=0 for non-square weights (square weights are folded below)
                     if transB == 0:
                         logger.debug(f"Target node f{target_node.name}'s transB=0 is not supported.")
                         is_foldable = False
+                        # A square weight (e.g. a no-bias nn.Linear whose ONNX export omits
+                        # the transB attribute, read as 0) can still be folded safely.
                         if len(target_node.input) > 1:
                             target_weight_init = onnx_model.get_initializer(target_node.input[1])
                             if (
@@ -1044,3 +1048,9 @@ class Optimizer:
             onnx_model.add_nodes(nodes_to_add)
             onnx_model.topological_sort()
             self.model = onnx_model.model
+
+    def fold_div_into_matmul(self) -> None:
+        """Fold a scalar Div into the upstream MatMul or Gemm projection and remove the Div."""
+        from quark.shapeshifter.passes.onnx_fold_div_into_matmul import ONNXFoldDivIntoMatMulPass
+
+        self.model = ONNXFoldDivIntoMatMulPass({})._onnx_fold_div_into_matmul(self.model)

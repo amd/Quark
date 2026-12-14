@@ -37,7 +37,30 @@ SCALED_QUANT_DTYPES = set(INT_QUANT_DTYPES) | {
     Dtype.fp8_e5m3,
 }
 
-USING_NON_SCALED_QUANT = [Dtype.mx, Dtype.mx6, Dtype.mx9, Dtype.bfp16]
+# llama.cpp / GGML block formats. Each block is encoded by a dedicated search (two-level scales, codebooks, optional
+# importance weighting) that cannot be expressed as `round(x / scale) + zero_point`, so they are implemented by the
+# non-scaled quantization kernels and carry no `scale` / `zero_point` tensors.
+GGUF_DTYPES = [
+    Dtype.gguf_q4_0,
+    Dtype.gguf_q4_1,
+    Dtype.gguf_q5_0,
+    Dtype.gguf_q5_1,
+    Dtype.gguf_q8_0,
+    Dtype.gguf_q4_k,
+    Dtype.gguf_q5_k,
+    Dtype.gguf_q6_k,
+    Dtype.gguf_iq4_nl,
+    Dtype.gguf_iq4_xs,
+    Dtype.gguf_iq2_xxs,
+    Dtype.gguf_iq2_xs,
+    Dtype.gguf_iq2_s,
+]
+
+# The GGUF dtypes enabled for model-level quantization (`GgufSpec`, the `gguf_*` schemes, freeze): all of them. They
+# route like the other non-scaled dtypes.
+MODEL_LEVEL_GGUF_DTYPES = list(GGUF_DTYPES)
+
+USING_NON_SCALED_QUANT = [Dtype.mx, Dtype.mx6, Dtype.mx9, Dtype.bfp16, *MODEL_LEVEL_GGUF_DTYPES]
 
 # MicroeXponent dtypes mapped to their mandated first-level block size k1.
 # These are two-level shared-microexponent formats and are unrelated to the OCP Microscaling

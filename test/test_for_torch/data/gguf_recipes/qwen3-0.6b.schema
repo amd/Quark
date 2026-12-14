@@ -1,0 +1,107 @@
+# Source: llama.cpp tests/snapshots/qwen3-0.6b.schema (MIT licence), commit 7170cad4d02f7907517613931840cbb2367399a3.
+# Trimmed to the header and the [Q4_0], [Q4_1], [Q4_K_S], [Q4_K_M], [IQ4_NL], [IQ4_XS], [Q5_0], [Q5_1], [Q5_K_S], [Q5_K_M], [Q6_K] and [Q8_0] sections.
+# Model: Qwen3-0.6B
+# n_embd=1024, n_ff=3072, n_vocab=151936, n_layer=28, n_head=16, n_head_kv=8
+
+[Q4_0] q4_0
+output.weight q6_K
+
+[Q4_1] q4_1
+output.weight q6_K
+
+[Q4_K_S] q4_K
+output.weight q6_K
+blk.0.attn_v.weight q5_K
+blk.0.ffn_down.weight q5_K
+blk.1.attn_v.weight q5_K
+blk.1.ffn_down.weight q5_K
+blk.2.attn_v.weight q5_K
+blk.2.ffn_down.weight q5_K
+blk.3.attn_v.weight q5_K
+
+[Q4_K_M] q4_K
+output.weight q6_K
+blk.0.attn_v.weight q6_K
+blk.0.ffn_down.weight q6_K
+blk.1.attn_v.weight q6_K
+blk.1.ffn_down.weight q6_K
+blk.2.attn_v.weight q6_K
+blk.2.ffn_down.weight q6_K
+blk.5.attn_v.weight q6_K
+blk.5.ffn_down.weight q6_K
+blk.8.attn_v.weight q6_K
+blk.8.ffn_down.weight q6_K
+blk.11.attn_v.weight q6_K
+blk.11.ffn_down.weight q6_K
+blk.14.attn_v.weight q6_K
+blk.14.ffn_down.weight q6_K
+blk.17.attn_v.weight q6_K
+blk.17.ffn_down.weight q6_K
+blk.20.attn_v.weight q6_K
+blk.20.ffn_down.weight q6_K
+blk.23.attn_v.weight q6_K
+blk.23.ffn_down.weight q6_K
+blk.24.attn_v.weight q6_K
+blk.24.ffn_down.weight q6_K
+blk.25.attn_v.weight q6_K
+blk.25.ffn_down.weight q6_K
+blk.26.attn_v.weight q6_K
+blk.26.ffn_down.weight q6_K
+blk.27.attn_v.weight q6_K
+blk.27.ffn_down.weight q6_K
+
+[IQ4_NL] iq4_nl
+output.weight q6_K
+blk.0.ffn_down.weight q5_K
+blk.1.ffn_down.weight q5_K
+blk.2.ffn_down.weight q5_K
+
+[IQ4_XS] iq4_xs
+output.weight q6_K
+blk.0.ffn_down.weight q5_K
+blk.1.ffn_down.weight q5_K
+blk.2.ffn_down.weight q5_K
+
+[Q5_0] q5_0
+output.weight q6_K
+
+[Q5_1] q5_1
+output.weight q6_K
+
+[Q5_K_S] q5_K
+output.weight q6_K
+
+[Q5_K_M] q5_K
+output.weight q6_K
+blk.0.attn_v.weight q6_K
+blk.0.ffn_down.weight q6_K
+blk.1.attn_v.weight q6_K
+blk.1.ffn_down.weight q6_K
+blk.2.attn_v.weight q6_K
+blk.2.ffn_down.weight q6_K
+blk.5.attn_v.weight q6_K
+blk.5.ffn_down.weight q6_K
+blk.8.attn_v.weight q6_K
+blk.8.ffn_down.weight q6_K
+blk.11.attn_v.weight q6_K
+blk.11.ffn_down.weight q6_K
+blk.14.attn_v.weight q6_K
+blk.14.ffn_down.weight q6_K
+blk.17.attn_v.weight q6_K
+blk.17.ffn_down.weight q6_K
+blk.20.attn_v.weight q6_K
+blk.20.ffn_down.weight q6_K
+blk.23.attn_v.weight q6_K
+blk.23.ffn_down.weight q6_K
+blk.24.attn_v.weight q6_K
+blk.24.ffn_down.weight q6_K
+blk.25.attn_v.weight q6_K
+blk.25.ffn_down.weight q6_K
+blk.26.attn_v.weight q6_K
+blk.26.ffn_down.weight q6_K
+blk.27.attn_v.weight q6_K
+blk.27.ffn_down.weight q6_K
+
+[Q6_K] q6_K
+
+[Q8_0] q8_0

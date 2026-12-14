@@ -189,3 +189,45 @@ quark-cli torch-llm-ptq --model_dir $MODEL_DIR --output_dir $OUTPUT_DIR \
 * `--template_file <PATH>`: Path to a JSON file defining a custom LLM template (see 5.1 for the format). The template is registered before quantization, which allows quantizing models whose `model_type` is not covered by the built-in templates. The `model_type` in the file must match the `model_type` of the loaded model.
 
 Note: if the `model_type` in the file matches an existing (built-in) template, the file's template overwrites it for the duration of the CLI run (a warning is logged by Quark).
+
+## 6. Convert a GGUF model to Safetensors
+
+Install Quark's `cli` extra, then convert the GGUF checkpoint to a persistent BF16 Hugging Face checkpoint:
+
+```bash
+pip install -e '.[cli]'
+quark-cli gguf-to-safetensors \
+    --model unsloth/Qwen3.8-27B-GGUF \
+    --gguf-file Qwen3.8-27B-UD-Q4_K_M.gguf \
+    --tokenizer Qwen/Qwen3.8-27B \
+    --output-dir ./Qwen3.8-27B-UD-Q4_K_M-BF16
+```
+
+Hugging Face converts the GGUF weights to BF16 on GPU and saves the model configuration, tokenizer, and Safetensors shards required by downstream tools. The input GGUF is never modified or deleted, and `--output-dir` must be empty. Use `--dequant-device cpu` if GPU memory is insufficient, or `--dequant-device auto` to let Transformers automatically choose device placement (which may include CPU/disk offload, not only GPUs).
+
+For tensor types Transformers handles natively (the set grows between releases), dequantization runs on `--dequant-device`. For other types, including IQ1 and IQ2, the CLI falls back to the installed `gguf` package's CPU dequantization so Quark doesn't have to maintain a second copy of the GGUF datatype algorithms.
+
+`--tokenizer` points `AutoTokenizer.from_pretrained` at a repository or directory holding the base model's own canonical tokenizer files. It can be omitted when `--model` already contains those files, but is required for GGUF-only repositories like the example above. Quark never passes `gguf_file` to `AutoTokenizer.from_pretrained` to rebuild a tokenizer from the embedded vocab/merges metadata in the GGUF file; that reconstruction path has repeatedly needed per-architecture fixes in Transformers, e.g.:
+
+* [transformers#31630](https://github.com/huggingface/transformers/issues/31630) — GGUF-loaded Llama-3 tokenizer disagreed with the output of llama.cpp itself (fixed)
+* [transformers#41494](https://github.com/huggingface/transformers/issues/41494) — Gemma GGUF tokenizer built with the wrong tokenization algorithm (fixed)
+* [transformers#49008](https://github.com/huggingface/transformers/pull/49008) — Qwen3.5 tokenizer split `<think>`/`<tool_call>` into pieces instead of whole tokens (fix submitted upstream)
+
+Each fix was architecture-specific, so a currently-fixed model doesn't guarantee the next one works. This CLI always requires canonical tokenizer files instead of relying on that path.
+
+The exported checkpoint can be evaluated directly with lm-eval's vLLM backend:
+
+```bash
+lm_eval run \
+    --model vllm \
+    --model_args pretrained=./Qwen3.8-27B-UD-Q4_K_M-BF16,dtype=bfloat16,tensor_parallel_size=1 \
+    --tasks gsm8k_cot_zeroshot gpqa_diamond_cot_zeroshot \
+    --apply_chat_template \
+    --gen_kwargs temperature=0,do_sample=False,max_gen_toks=4096 \
+    --seed 1234 \
+    --output_path ./results
+```
+
+This is an interoperability and accuracy-evaluation path, not compressed GGUF inference, so it needs BF16-sized host memory, disk space, and GPU memory.
+
+The [GGUF backend parity tutorial](../../../tutorials/torch/llm_ptq/gguf_validation/gguf_backend_parity.ipynb) walks through the full flow inside a ROCm vLLM Docker container: conversion, vLLM serving, and deterministic GSM8K and GPQA-Diamond evaluation, with optional `vllm-gguf-plugin` and llama.cpp runs against the raw GGUF for backend parity. It requires `HF_TOKEN` set to an account with access to the gated `Idavidrein/gpqa` dataset.

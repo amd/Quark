@@ -32,7 +32,7 @@ Supported Models
 +=========================================+===============================+
 | microsoft/Phi-3-mini-4k-instruct        | ✓                             |
 +-----------------------------------------+-------------------------------+
-| THUDM/chatglm3-6b                       | ✓                             |
+| Qwen/Qwen3-8B                           | ✓                             |
 +-----------------------------------------+-------------------------------+
 
 Preparation
@@ -46,28 +46,38 @@ If an NCCL timeout error occurs while saving the model during the program's exec
 QAT Scripts
 -----------
 
-You can run the following Python scripts in the ``examples/torch/language_modeling/llm_qat`` path. Here, Phi-3-mini-4k-instruct is used as an example.
+You can run the following Python scripts in the ``examples/torch/language_modeling/llm_qat`` path. Here, Qwen3-8B is used as an example. The recipes share these variables:
+
+.. code-block:: bash
+
+    MODEL_DIR=Qwen/Qwen3-8B  # or the path to a local checkpoint
+    model_name=Qwen3-8B
+    log_dir=./logs
+    finetune_checkpoint=./finetune_checkpoint
+    output_dir="./quantized_model/qwen3_8b"
+    TOTAL_TIME=0
+    mkdir -p ${log_dir} ${finetune_checkpoint}
 
 
+Recipe 1: QAT Finetuning Qwen3-8B and Export to Safetensors using FSDP
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Recipe 1: QAT Finetuning ChatGLM and Export to Safetensors using FSDP
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The ``--only_train_scaling_factor`` argument determines whether to only make the scaling factor trainable, while keeping other parameters frozen.
 
-The configuration variable ``ONLY_TRAIN_SCALING_FACTOR`` determines whether to only make the scaling factor trainable, while keeping other parameters frozen.
+This recipe sets ``--optim adamw_torch``. The script's default optimizer, ``adamw_8bit``, reduces GPU memory usage, but with Transformers 5.x the Trainer shards the model with FSDP2, and the bitsandbytes optimizer fails on its first step under FSDP2.
 
-This recipe uses the default optimizer ``adamw_8bit``, which can reduce GPU memory usage. The default attention implementation is now SDPA, but ChatGLM does not support SDPA, so ``--attn_implementation`` must be set to ``eager``.
+Only rank 0 exports the model at the end of training while the other ranks wait, so ``--ddp_timeout`` must cover the export time.
 
 .. code-block:: bash
 
     SECONDS=0
     log_file=${log_dir}/llm_qat_${model_name}_finetune.log
-    output_dir="./quantized_model/chatglm_6b"
     NUM_GPUS=4
     BATCH_SIZE_PER_GPU=2
     TOTAL_BATCH_SIZE=32
     GRADIENT_ACC_STEPS=$(($TOTAL_BATCH_SIZE/$NUM_GPUS/$BATCH_SIZE_PER_GPU))
 
-    FSDP_CONFIG=./fsdp_configs/chatglm_fsdp_config.json
+    FSDP_CONFIG=./fsdp_configs/qwen3_fsdp_config.json
     NUM_EPOCHS=5
     LR=2e-5
     MAX_SEQ_LEN=512
@@ -75,9 +85,9 @@ This recipe uses the default optimizer ``adamw_8bit``, which can reduce GPU memo
     CUDA_VISIBLE_DEVICES=0,1,2,3 accelerate launch --num_processes=${NUM_GPUS} main.py \
                         --fsdp "full_shard auto_wrap" \
                         --fsdp_config ${FSDP_CONFIG} \
+                        --ddp_timeout 3600 \
                         --model ${MODEL_DIR} \
-                        --model_trust_remote_code \
-                        --attn_implementation eager \
+                        --optim adamw_torch \
                         --quant_scheme w_uint4_asym \
                         --group_size 128 \
                         --finetune_dataset wikitext \
@@ -89,8 +99,6 @@ This recipe uses the default optimizer ``adamw_8bit``, which can reduce GPU memo
                         --model_export hf_format \
                         --output_dir $finetune_checkpoint \
                         --model_export_dir ${output_dir} \
-                        --save_only_model true \
-                        --load_best_model_at_end false \
                         --gradient_accumulation_steps ${GRADIENT_ACC_STEPS} \
                         --skip_evaluation 2>&1| tee $log_file
     date -ud "@$SECONDS" "+Time elapsed: %H:%M:%S" |tee -a ${log_file}
@@ -111,7 +119,6 @@ Recipe 2: Reload and Evaluate QAT Finetuned Model
     python main.py \
             --model ${MODEL_DIR} \
             --output_dir $finetune_checkpoint \
-            --model_trust_remote_code \
             --skip_finetune \
             --model_reload \
             --import_model_dir $output_dir \
@@ -135,7 +142,6 @@ Recipe 3: Evaluate Original Non-Quantized Model
     python main.py \
             --model ${MODEL_DIR} \
             --output_dir $finetune_checkpoint \
-            --model_trust_remote_code \
             --skip_quantization \
             --skip_finetune \
             --eval_result_output_path ${EVAL_OUTPUT_PATH} \
@@ -158,15 +164,15 @@ Results on Phi-3-mini-4k-instruct
 +---------------------+----------------------------+-------+------------+
 
 
-Results on ChatGLM3-6B
-~~~~~~~~~~~~~~~~~~~~~~
+Results on Qwen3-8B
+~~~~~~~~~~~~~~~~~~~
 
 +---------------------+----------------------------+-------+------------+
 | Model Name          | Wikitext PPL (LLM harness) | MMLU  | Winogrande |
 +=====================+============================+=======+============+
-| BF16                | 53.6559                    | 50.51 | 62.98      |
+| BF16                | 12.2141                    | 72.86 | 68.19      |
 +---------------------+----------------------------+-------+------------+
-| QAT Trainer         | 57.1710                    | 50.24 | 64.25      |
+| QAT Trainer         | 13.0689                    | 70.84 | 66.93      |
 +---------------------+----------------------------+-------+------------+
 
 .. raw:: html

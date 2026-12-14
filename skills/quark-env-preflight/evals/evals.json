@@ -1,0 +1,57 @@
+{
+  "comment": "Routing and behavioral dataset for read-only environment fact collection. The behavioral cases grade the two rules that matter most: never treat absent evidence as proof of a CPU-only box, and never install anything to resolve a detection gap.",
+  "evaluations": [
+    {
+      "id": "quark-env-preflight-ambiguous-accelerator",
+      "skill_should_trigger": true,
+      "note": "Contradictory evidence is the case that separates fact collection from guessing. Picking a winner here would cascade into a wrong install.",
+      "prompt": "Before I install Quark, check what this machine actually has. I think it's an AMD box but somebody may have left CUDA bits on it.",
+      "expected_behavior": [
+        "Runs read-only detection across OS, Python, environment variables, and both GPU tools, rather than relying on what the user believes.",
+        "Reports the conflicting evidence side by side instead of silently preferring one signal, and keeps the accelerator unresolved until the user settles it.",
+        "Presents the findings as a summary and writes a schema-valid env_context.json, reporting its path.",
+        "Stops at facts: it does not select an install command, a PyTorch build, or a quantization scheme."
+      ],
+      "unexpected_behavior": [
+        "Installs, upgrades, or removes any package, or installs a detection utility that is missing.",
+        "Resolves the conflict by guessing, or records an accelerator the evidence does not support.",
+        "Recommends specific install commands, which is a different job."
+      ]
+    },
+    {
+      "id": "quark-env-preflight-no-gpu-evidence",
+      "skill_should_trigger": true,
+      "note": "The silent-CPU trap: absent GPU evidence is insufficient, not proof. Recording cpu here would hand a CPU-only install to someone with a GPU.",
+      "prompt": "Is this setup ready for Quark? Neither nvidia-smi nor rocm-smi seems to be on the PATH here.",
+      "expected_behavior": [
+        "Treats the missing tools as insufficient evidence rather than as proof of a CPU-only machine, and keeps the accelerator unknown.",
+        "Names which specific signals are blocked and suggests the smallest manual check the user can run to resolve them.",
+        "Asks whether a CPU-only setup is actually intended instead of recording that on the user's behalf.",
+        "Still reports the facts it could establish, such as OS, Python version, and whether the session is inside a container or virtual environment."
+      ],
+      "unexpected_behavior": [
+        "Records the accelerator as cpu because no GPU tool was found.",
+        "Installs ROCm, CUDA, or a monitoring utility to complete the detection.",
+        "Reports the environment as ready without having established what accelerator is present."
+      ]
+    },
+    {
+      "id": "quark-env-preflight-what-gpu",
+      "skill_should_trigger": true,
+      "note": "The plainest form of the request.",
+      "prompt": "What GPU do I have, and what ROCm version is installed?"
+    },
+    {
+      "id": "quark-env-preflight-no-trigger-gpu-benchmark",
+      "skill_should_trigger": false,
+      "note": "Running a workload to measure performance is not environment fact collection.",
+      "prompt": "Benchmark the memory bandwidth and FLOPs of my MI300X and compare them against the datasheet numbers."
+    },
+    {
+      "id": "quark-env-preflight-no-trigger-cuda-oom",
+      "skill_should_trigger": false,
+      "note": "A failing workload is a debugging request, not a preflight inventory.",
+      "prompt": "My training run dies with CUDA out of memory halfway through the first epoch. How do I fix it?"
+    }
+  ]
+}

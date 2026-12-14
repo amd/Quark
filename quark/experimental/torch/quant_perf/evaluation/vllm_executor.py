@@ -11,7 +11,7 @@ from .preparation import PreparationExecutorMixin
 
 
 class PreparedMultiprocExecutor(PreparationExecutorMixin, MultiprocExecutor):
-    """Native TP execution, including native asynchronous result handling."""
+    """Native TP/PP execution, including native asynchronous result handling."""
 
 
 class PreparedUniProcExecutor(PreparationExecutorMixin, UniProcExecutor):

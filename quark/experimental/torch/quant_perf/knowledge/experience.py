@@ -176,6 +176,10 @@ class ExperienceKnowledgeProvider:
         context: KnowledgeContext,
     ) -> list[KnowledgeMatch]:
         """Return prior kernel optimization outcomes for the current kernel."""
+        if context.optimization_kind != "kernel":
+            # Fusion first consumes curated cards and its campaign receipts.
+            # A single op_name/bound_type cannot identify a multi-op mechanism.
+            return []
         from quark.experimental.torch.quant_perf.perfopt.keep import normalize_kernel_sig
 
         kernel = context.kernel_context

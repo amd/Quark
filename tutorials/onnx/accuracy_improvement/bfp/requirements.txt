@@ -8,7 +8,7 @@ netron
 notebook
 onnx>=1.21.0,<=1.22.0
 onnxconverter-common==1.15.0
-onnxruntime~=1.28.0
+onnxruntime~=1.31.1
 onnxruntime-genai
 onnxscript
 optimum
@@ -16,6 +16,6 @@ Pillow
 pycocotools
 safetensors
 timm
-transformers
+transformers>=5.0,<6
 Ultralytics
 zstd

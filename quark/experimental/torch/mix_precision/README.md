@@ -108,11 +108,22 @@ Roofline order.
 score = Σ(sensitivity[partition] × precision_score[mode])
 ```
 
-The search starts from a hardware-specific routed-MoE-only anchor when routed
-experts are present, otherwise from a dense-MLP-only anchor:
+Both `op_roofline` and `profile_roofline` use the same hardware-specific
+starting recipe:
 
-- MI300/MI325: ``routed_moe=ptpc_fp8`` or ``dense_mlp=ptpc_fp8``
-- MI355: ``routed_moe=mxfp4`` or ``dense_mlp=mxfp4``
+- MI300/MI325: `routed_moe=ptpc_fp8`, or `dense_mlp=ptpc_fp8` for dense models,
+  with other partitions native.
+- MI350X/MI355X: `routed_moe=mxfp4` when routed experts are present;
+  `linear_attn`, `self_attn`, and `dense_mlp` start at `ptpc_fp8`.
+  Shared experts, KV cache, and attention operations remain native.
+  Dense models start with both attention projections and dense MLP at `ptpc_fp8`.
+
+Only detected, non-excluded partitions participate. If the preferred recipe is
+unavailable in the requested precision modes or export-compatible candidates,
+search uses the fastest feed-forward-only candidate, or the lowest Roofline
+score if none is available, and logs the fallback. The hardware policy is
+included in preparation identity so a changed starting recipe cannot reuse
+an incompatible saved preparation.
 
 The evaluation engine preserves vLLM's default ``auto`` MoE backend selection.
 Explicit ``auto``, standard ``triton``, ``emulation``, ``aiter``, and
@@ -126,9 +137,19 @@ of scope.
 The performance score is bottom-up: exact Linear shapes from the meta-device
 model feed GEMM formulas, routed experts feed a gated FusedMoE formula, and
 full-attention layers feed SDPA. Each operator contributes the slower of its
-compute and HBM times. This per-op result is the primary ranking throughput;
-the aggregate weight/KV memory formula is retained as a diagnostic and fallback
-when operator geometry is unavailable.
+compute and HBM times. This per-op result is the ranking throughput;
+the aggregate weight/KV memory formula is retained as a diagnostic. The legacy
+`perf_roofline` adapter also retains the aggregate fallback for manually built
+metadata without operator geometry.
+
+The shared implementation is [`quark.experimental.torch.roofline`](../roofline/README.md).
+Module search converts every candidate through `create_qconfig_from_quant_config`,
+the same builder used for actual quantization. The shared calculator accepts
+standard `QConfig` objects, JSON dictionaries or JSON files with
+`global_quant_config` and `layer_quant_config`. It resolves full layer names
+before aggregating operator time, including independent precisions for MoE
+blocks and their expert projections. Future layer-wise searches can pass their
+standard configs directly; no partition-mode dictionary is required.
 
 Roofline ranking is decode-only and uses the already-loaded Transformers meta
 model; it does not import vLLM or predict runtime projection fusion. HF
@@ -143,29 +164,54 @@ weight, input-compute, and output dtypes. HBM input traffic follows Hyperloom's
 ideal policy and reads the source activation once at a minimum of bf16. Thus
 W4A4O16 records ``W/Aread/Acompute/O = 0.5/2/0.5/2`` BPE while W4A8O16 records
 ``0.5/2/1/2``. It does not additionally charge the input-quant kernel's
-low-precision buffer write/read. The legacy mode-to-weight-BPE map is used by
-the aggregate-memory fallback only.
+low-precision buffer write/read. Both the shared operator estimate and aggregate
+diagnostic use the resolved standard tensor specifications. The legacy adapter
+retains its mode-to-weight-BPE map for compatibility with older callers.
 
 The default estimate uses ``ISL=8192`` and ``OSL=1024``. A separate batch-1
 prefill report is printed after the decode table with per-op, memory-only, and
 aggregate compute-only tok/s. Prefill values are diagnostic and never change
 candidate ordering.
 
-A valid candidate moves to its adjacent higher Roofline neighbour. An invalid
-anchor moves to its adjacent lower neighbour. Early stopping occurs once the
-adjacent valid/invalid accuracy frontier is known.
+Every decode, prefill, and normalized-score table starts with the original
+model at **rank 0**. This is a reference row, outside the candidate search
+space. For FP8 source checkpoints, the meta-model roofline preserves declared
+FP8 weight/activation precision and source exclusions; `native` does not mean
+an unconditional BF16 baseline.
+
+The final accuracy table includes `Theo speedup@bs128`, calculated as candidate
+decode tok/s divided by original-model decode tok/s with the same GPU, TP,
+batch, ISL and OSL. The original row is `1.000x`; unavailable or nonpositive
+ceilings display an em dash. The decode sweep also shows the ratio at each
+batch, and prefill has its own ratio. These are theoretical projections, not
+measured vLLM speedups. The candidate-only min/max normalized `roofline_score`
+still controls search traversal; it is not a speedup ratio.
+
+`SearchResult.baseline_roofline` and each `ConfigEvalResult.roofline` retain
+the absolute decode ceilings and ratios. `SearchResult.roofline_context`
+records their GPU and workload. Quant-Perf persists these fields in search
+state and includes the accuracy/speedup table in `session_report.md`.
+
+A valid anchor starts searching higher Roofline scores. An invalid anchor
+starts searching lower scores until the first valid candidate or exhaustion
+of lower neighbours, then switches to higher scores. The direction switches
+at most once: subsequent invalid candidates do not cause another descent.
+Already-tested candidates are skipped in both directions. With explicit
+``early_stop=True``, accuracy-frontier stopping still applies.
 
 ``max_configs`` limits quantization/evaluation attempts, not Roofline
 pre-ranking. All generated candidates are scored first so the hardware anchor
-and neighbour order are selected from the complete search space. During a full
-sweep, exhausting the preferred direction continues at the nearest unvisited
-neighbour in the opposite direction.
+and neighbour order are selected from the complete search space. Search ends
+at the evaluation budget or exhaustion of higher-score candidates. Even with
+no candidate limit, lower-score candidates may remain untested after a valid
+fallback has been found.
 
 **Rationale**:
 
 - The precision score constrains sensible mode combinations.
 - The Roofline score directly represents the performance objective.
-- Adjacent navigation does not skip untested configurations at the accuracy frontier.
+- Finding a valid fallback before exploring higher scores protects the available
+  accuracy result without assuming accuracy is monotonic in Roofline score.
 
 ### 3.4 Precision Hierarchy Constraint
 
@@ -229,8 +275,10 @@ configurations, scores, and order.
 │     ├─ apply_quant_config(model, config)                         │
 │     ├─ ppl_eval(model) → metrics                                 │
 │     ├─ Check: metrics within threshold?                          │
-│     │   ├─ Yes: update best_config, move to adjacent higher score│
-│     │   └─ No: move lower or stop at the known frontier          │
+│     │   ├─ Yes: update best_config, search higher scores         │
+│     │   └─ No: descend only until a valid fallback is found      │
+│     ├─ Lower direction exhausted? Switch to higher scores       │
+│     ├─ Once moving higher, do not reverse on accuracy failures   │
 │     └─ reset_to_bf16(model)                                      │
 │                                                                  │
 │  5. Return SearchResult                                          │
@@ -344,6 +392,7 @@ Output of `categorize_layers()` function.
 class HardwareTarget(Enum):
     MI400 = "mi400"  # New hardware
 
+
 HARDWARE_SCHEMES[HardwareTarget.MI400] = ["bf16", "fp8", "new_mode"]
 ```
 
@@ -358,6 +407,7 @@ HARDWARE_SCHEMES[HardwareTarget.MI400] = ["bf16", "fp8", "new_mode"]
 QuantMode = Literal[..., "new_mode"]
 ALL_QUANT_MODES.append("new_mode")
 PRECISION_SCORES["new_mode"] = 5
+
 
 def get_layer_config(mode):
     if mode == "new_mode":
@@ -455,3 +505,98 @@ class MultiObjectiveConfig:
     latency_weight: float = 0.3
     latency_estimator: Callable  # Model latency estimation
 ```
+
+## Roofline scoring modes
+
+`MixPrecisionConfig.roofline_method` selects `op_roofline` (the existing default)
+or `profile_roofline`. The latter keeps measured non-GEMM costs, including MLA,
+and scales each mapped GEMM by its target/native analytical time ratio.
+
+In `profile_roofline` mode, candidate ranking uses the measured-calibrated
+prediction: each original measured GEMM time is multiplied by the target/native
+ideal-time ratio, then the original fixed residual is added. The resulting
+`predicted_tok_per_sec` is normalized across candidates to form the search score;
+higher is better. This score drives search traversal and selection of the best
+accuracy-valid evaluated candidate. Direct substitution of ideal GEMM times is a
+reporting comparison only and is not used for ranking. Target-checkpoint measured
+times are validation evidence and do not enter the score.
+
+The result's `rank` field remains the original candidate number, not its position
+in performance order. Use `roofline.decode_tok_per_sec` or
+`roofline.predicted_speedup` to order profile-scored candidates; the complete
+three-time evidence is retained in `roofline.profile_prediction`.
+
+Each GEMM detail also records `is_quantized`, resolved from the candidate's
+QConfig, including exclusions and native partitions. The prediction separates
+`quantized_gemm_time_s` and `non_quantized_gemm_time_s`; both are original measured
+times. `fixed_time_s` remains the residual outside mapped GEMMs, and
+`unchanged_time_s` adds the non-quantized GEMMs to that residual. The residual may
+include quantizable work with ambiguous attribution, so it is not a measurement
+of purely non-quantizable operators. For Qwen shared experts,
+`mlp.shared_expert_gate` is excluded by default, while the internal gate/up and
+down projections follow `shared_expert_mode`. A fused gate/up region is scored
+only when its attribution is reliable. Quantization status is independent of
+whether the ideal time ratio predicts an improvement.
+
+```python
+config = MixPrecisionConfig(
+    hardware="mi355",
+    roofline_method="profile_roofline",
+    kv_cache_quant=False,
+    roofline_scenario={
+        "gpu_type": "mi355x", "num_gpus": 8, "batch_size": 64,
+        "isl": 1024, "osl": 1024, "include_prefill": False,
+        "kv_cache_dtype": "auto",
+    },
+    roofline_profile_dir="/absolute/path/to/baseline-profile",
+)
+```
+
+Search collects the original checkpoint in an isolated vLLM process before
+initializing the fake-quant evaluation engine. A retry can reuse a compatible
+accepted profile in `roofline_profile_dir`.
+Model/workload/runtime mismatches are errors. The profile must be collected on
+the `gpu_type` GPU: the captured architecture (and product name, when the driver
+reports one) is checked before collection and on reuse, because measured times
+are scaled by that target's roofline ratios. `roofline_runtime_args`
+can specify deployment vLLM arguments separately from accuracy-search arguments.
+`roofline_runtime_env` restores deployment environment values in the collector
+subprocess (`None` removes a variable) without modifying the search process.
+Quant-Perf preserves and resolves these settings using its serving environment.
+
+The collector preserves deployment graph/compile settings and supports ordinary
+tensor parallelism, fixed KV precision and steady decode. It measures all TP ranks without a
+profiler, then captures the slowest rank as a representative to limit tracing
+contention. A separate auxiliary forward supplies module/shape provenance;
+strict structural matching transfers that provenance to graph replay kernels.
+GEMM times come from graph replay; the total window is anchored by unprofiled
+CUDA events. The collector and throughput measurement share deployment defaults,
+and Quant-Perf supplies its effective memory budget and runtime arguments.
+Window agreement does not verify that profiling leaves every kernel's timing
+share unchanged. Mismatched structural sequences and unsupported multi-stream
+structures are errors. Equal signatures on different modules within one layer
+retain their entire affected invocations as fixed cost, without inferring
+dependencies from module names. Anonymous compiler-generated fused kernels also remain
+fixed: no source parsing or hardcoded source digests determine their type.
+The structural report and profile notes record this attribution coverage.
+These regions' potential speedup is not included in candidate ranking. Models
+with many equal-signature kernels can have low attribution coverage; fixed
+cost can still contain quantizable work. A trace with no exclusively attributed
+GEMMs is rejected; use `op_roofline` for workloads without sufficient evidence.
+Explicit `--enforce-eager` remains available for eager diagnostics.
+This prediction is distinct from end-to-end
+throughput; unmodeled quantization overhead and routing assumptions are recorded
+in each result. Profile scoring does not extrapolate to unprofiled batch sizes.
+Changed target compute widths are marked `target_compute_assumed` in each GEMM
+prediction because QConfig does not establish target backend dispatch.
+When a packed source is measured to use a wider GEMM compute format, that compute floor
+is retained for candidates keeping its weight payload unchanged.
+
+Cache identity includes execution-related runtime environment, framework versions
+and the contents of AITER GEMM/MoE tuning files. Older collector identities are
+rejected on reuse; collect a new profile for the updated protocol.
+
+The example script exposes `--roofline-method`, `--roofline-isl`,
+`--roofline-osl` and `--roofline-concurrency`.
+Quant-Perf exposes `--roofline-method` and uses its ISL/OSL/concurrency for the
+profile workload. Its baseline profile is managed in the session directory.

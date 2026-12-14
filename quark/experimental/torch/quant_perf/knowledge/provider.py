@@ -207,6 +207,12 @@ class CuratedKnowledgeProvider:
         for item in self.items:
             if item.domain != context.domain:
                 continue
+            # Existing unscoped kernel cards describe single-kernel tuning.
+            # Shared cards opt into both kinds; directory placement is not routing.
+            if item.domain == "kernel_optimization" and not _matches(
+                item.applicability.get("optimization_kind", "kernel"), context.optimization_kind
+            ):
+                continue
             if item.status in {"contradicted", "retired"}:
                 continue
             if any(not _matches(expected, context.value(key)) for key, expected in item.applicability.items()):

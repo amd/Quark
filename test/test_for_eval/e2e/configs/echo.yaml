@@ -1,0 +1,10 @@
+# echo: the dependency-free reference backend. The test fills in MODEL, URL, OUT and DEVICE.
+api_version: quark-eval/v1
+services:
+  main:
+    engine: { type: api, url: "${URL}", id: "${MODEL}" }
+output_dir: ${OUT}
+workloads:
+  - backend: echo
+    service: main
+    tasks: [a]

@@ -45,10 +45,12 @@ if is_transformers_available() and is_transformers_version_higher_or_equal("5.0.
     _GRANITE_USES_FUSED_EXPERTS = hasattr(_granitemoehybrid_mod, "GraniteMoeHybridExperts")
 
 import ast
+import functools
 import importlib
 from pathlib import Path
 
 import quark.torch.kernel  # noqa: F401  (registers torch.ops.quark.dequantize_fp8_per_block)
+from quark.torch.quantization.nn.modules.quantize_fused_experts import _custom_apply_gate_from_module
 
 from .preprocess_registry import PREPROCESS_REGISTRY, register_quark_preprocess
 
@@ -117,7 +119,12 @@ if is_transformers_available() and is_transformers_version_higher_or_equal("5.0.
             )
             self.is_transposed = getattr(hf_experts, "is_transposed", False)
             self.act_fn = getattr(hf_experts, "act_fn", None)
-            self._custom_apply_gate = getattr(hf_experts, "_apply_gate", None)
+            self._custom_apply_gate = getattr(hf_experts, "_custom_apply_gate", None)
+            if self._custom_apply_gate is None:
+                self._custom_apply_gate = _custom_apply_gate_from_module(hf_experts)
+            # Experts decorated with `use_experts_implementation(has_post_expert_norm=True)` (e.g. MuseSpark,
+            # transformers >= 5.21) normalize each expert output before the routing weight is applied.
+            self.post_expert_norm = getattr(hf_experts, "post_expert_norm", None)
 
         def _build_expert_modules(self, hf_experts: nn.Module) -> None:
             for expert_idx in range(self.num_experts):
@@ -180,6 +187,8 @@ if is_transformers_available() and is_transformers_version_higher_or_equal("5.0.
                     )
 
                 current_hidden_states = expert_module.down_proj(current_hidden_states)
+                if self.post_expert_norm is not None:
+                    current_hidden_states = self.post_expert_norm(current_hidden_states)
                 weighted_output = current_hidden_states * top_k_weights[token_idx, top_k_pos, None]
                 out.index_add_(0, token_idx, weighted_output.to(out.dtype))
 
@@ -202,9 +211,15 @@ if is_transformers_available() and is_transformers_version_higher_or_equal("5.0.
         with `use_experts_implementation`.
         """
 
-        def __init__(self, hf_experts: nn.Module) -> None:
+        def __init__(self, hf_experts: nn.Module, expert_modules: list[nn.Module] | None = None) -> None:
             super().__init__(hf_experts)
-            self._build_expert_modules(hf_experts)
+            if expert_modules is None:
+                self._build_expert_modules(hf_experts)
+            else:
+                if len(expert_modules) != self.num_experts:
+                    raise ValueError(f"Expected {self.num_experts} expert modules, but received {len(expert_modules)}.")
+                for expert_idx, expert_module in enumerate(expert_modules):
+                    setattr(self, str(expert_idx), expert_module)
 
         def _build_expert_module(self, hf_experts: nn.Module, expert_idx: int) -> nn.Module:
             expert_module = nn.Module()
@@ -257,6 +272,7 @@ if is_transformers_available() and is_transformers_version_higher_or_equal("5.0.
     REPO_ROOT = Path(transformers.__file__).resolve().parents[0]
     MODELS_ROOT = REPO_ROOT / "models"
 
+    @functools.cache
     def _find_decorated_experts_classes() -> list[nn.Module]:
         classes: list[tuple[str, str]] = []
         for file_path in MODELS_ROOT.rglob("modeling_*.py"):
@@ -552,6 +568,7 @@ if is_transformers_available() and is_transformers_version_higher_or_equal("5.0.
             self.intermediate_size = intermediate_size
             self.limit = limit
             self.alpha = alpha
+            self._apply_gate = GptOssExperts._apply_gate.__get__(self)
             device = device or torch.device("cpu")
             dtype = dtype or torch.get_default_dtype()
             for expert_index in range(num_experts):
@@ -594,11 +611,7 @@ if is_transformers_available() and is_transformers_version_higher_or_equal("5.0.
             for i in range(self.num_experts):
                 expert_module = getattr(self, str(i))
                 gate_up = expert_module.gate_up_proj(token_states)
-                gate_output, up_output = gate_up[..., ::2], gate_up[..., 1::2]
-                gate_output = gate_output.clamp(max=self.limit)
-                up_output = up_output.clamp(min=-self.limit, max=self.limit)
-                glu = gate_output * torch.sigmoid(gate_output * self.alpha)
-                gated_input = (up_output + 1) * glu
+                gated_input = self._apply_gate(gate_up)
                 projected = expert_module.down_proj(gated_input)
                 weight = routing_weights[:, i].unsqueeze(-1)
                 aggregated_states.add_(projected * weight)

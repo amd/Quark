@@ -35,17 +35,20 @@ from quark.common.utils.import_utils import (
 )
 from quark.common.utils.log import ScreenLogger
 from quark.torch.quantization.config.type import TORCH_TO_DTYPE_MAP, Dtype, QSchemeType
+from quark.torch.utils.numerics import e8m0_scale_to_float, is_e8m0_scale
 
 logger = ScreenLogger(__name__)
+
+FP8_STORAGE_DTYPES = frozenset({torch.float8_e4m3fn, torch.float8_e5m2})
 if is_compressed_tensors_available():
     import compressed_tensors
 
     try:
-        if not is_package_lower_or_equal("compressed-tensors", "0.14.99"):
+        if not is_package_lower_or_equal("compressed-tensors", "0.18.99"):
             import compressed_tensors.compressors  # noqa: F401
         else:
             raise ImportError(
-                f"inverse_quantizer.py requires compressed-tensors>=0.15, but found compressed-tensors=={compressed_tensors.__version__} in the environment. Please update compressed-tensors."
+                f"inverse_quantizer.py requires compressed-tensors>=0.19, but found compressed-tensors=={compressed_tensors.__version__} in the environment. Please update compressed-tensors."
             )
         from compressed_tensors.compressors.base import BaseCompressor
     except ImportError as e:
@@ -75,7 +78,7 @@ class InverseWeightQuantizer(nn.Module):
 
 class CompressedLinearInverseQuantizer(InverseWeightQuantizer):
     """
-    Inverse quantizer for nn.Linear (compressed-tensors>=0.15).
+    Inverse quantizer for nn.Linear (compressed-tensors>=0.19).
 
     Dequantization is fully delegated to
     ``BaseCompressor.load_from_registry(format).decompress()``, which
@@ -86,9 +89,9 @@ class CompressedLinearInverseQuantizer(InverseWeightQuantizer):
     def __init__(self, module: nn.Module) -> None:
         super().__init__()
 
-        if is_package_lower_or_equal("compressed-tensors", "0.14.99"):  # pragma: no cover
+        if is_package_lower_or_equal("compressed-tensors", "0.18.99"):
             raise ImportError(
-                f"compressed-tensors integration requires `compressed-tensors>=0.15` but found the version compressed-tensors=={_compressed_tensors_version} in the environement. Please update compressed-tensors."
+                f"compressed-tensors integration requires `compressed-tensors>=0.19` but found the version compressed-tensors=={_compressed_tensors_version} in the environment. Please update compressed-tensors."
             )
 
         quant_scheme = getattr(module, "quantization_scheme", None)
@@ -99,7 +102,7 @@ class CompressedLinearInverseQuantizer(InverseWeightQuantizer):
         weight_global_scale = getattr(module, "weight_global_scale", None)
 
         if weight_scale is None:
-            raise ValueError("CompressedLinear must have weight_scale attribute")
+            raise ValueError("Compressed module must have weight_scale attribute")
 
         # --- compressed-tensors metadata ---
         self.compression_format: str | None = None
@@ -225,10 +228,21 @@ class FP8LinearInverseQuantizer(InverseWeightQuantizer):
             self.block_size = None
 
         # --- register buffers ---
-        self.register_buffer("scale", weight_scale_inv.detach())
+        # MXFP8 checkpoints store UE8M0 exponent bytes; the dequantize kernels expect float scales.
+        scale = weight_scale_inv.detach()
+        if is_e8m0_scale(scale):
+            scale = e8m0_scale_to_float(scale)
+        self.register_buffer("scale", scale)
 
     def dequantize(self, quantized_weight: torch.Tensor) -> torch.Tensor:
         """Dequantize using Quark kernel functions."""
+        if quantized_weight.dtype not in FP8_STORAGE_DTYPES:
+            raise ValueError(
+                f"FP8Linear weight has dtype {quantized_weight.dtype}, expected float8_e4m3fn or float8_e5m2. "
+                "The layer was most likely wrapped as FP8Linear because its name missed the checkpoint's "
+                "skip-list at load time, so its weight_scale_inv was never loaded. Call "
+                "`restore_non_fp8_block_quantized_linears(model)` after loading to turn such layers back into nn.Linear."
+            )
         weight = quantized_weight
 
         if self.qscheme == QSchemeType.per_block and self.block_size is not None:
@@ -279,15 +293,10 @@ def create_inverse_quantizer(module: nn.Module) -> InverseWeightQuantizer:
 
     Auto-detects the module type and returns the appropriate subclass:
 
-    - compressed ``nn.Linear`` (compressed-tensors>=0.15) → :class:`CompressedLinearInverseQuantizer`
+    - compressed ``nn.Linear`` (compressed-tensors>=0.19) → :class:`CompressedLinearInverseQuantizer`
     - ``FP8Linear`` (or an FP8-block-quantized per-expert slice thereof, see
       ``is_fp8_block_quantized_linear``) → :class:`FP8LinearInverseQuantizer`
     """
-    if is_compressed_tensors_available() and is_package_lower_or_equal("compressed-tensors", "0.14.99"):
-        raise ImportError(
-            f"compressed-tensors integration requires `compressed-tensors>=0.15` but found the version compressed-tensors=={_compressed_tensors_version} in the environement. Please update compressed-tensors."
-        )
-
     if is_compressed_tensors_module(module):
         return CompressedLinearInverseQuantizer(module)
 
@@ -303,8 +312,8 @@ def is_compressed_tensors_module(module: nn.Module) -> bool:
     """
     Check if a module is a compressed-tensors pre-quantized module.
 
-    On compressed-tensors>=0.15 (required), ``CompressedLinear`` was removed; compressed
-    modules are plain ``nn.Linear`` with ``quantization_status == COMPRESSED``.
+    On compressed-tensors>=0.19 (required), compressed modules are plain ``nn.Linear``
+    with ``quantization_status == COMPRESSED``.
     """
     quantization_status = getattr(module, "quantization_status", None)
     if quantization_status is not None and hasattr(quantization_status, "value"):
@@ -325,6 +334,62 @@ def is_fp8_block_quantized_linear(module: nn.Module) -> bool:
     return type(module).__name__ == "FP8Linear" or getattr(module, "_is_fp8_block_quantized_linear", False)
 
 
+def restore_non_fp8_block_quantized_linears(model: nn.Module) -> int:
+    """
+    Replace every FP8-block-quantized linear whose weight is not FP8 with a plain ``nn.Linear``.
+
+    transformers wraps a linear as ``FP8Linear`` whenever its name misses the checkpoint's
+    skip-list, e.g. MiniMax-M3 VL ships ``ignored_layers: ["vision_tower", ...]`` while
+    transformers 5.x names the module ``model.vision_tower...``. The wrapped module then holds
+    the checkpoint's high-precision weight next to a ``weight_scale_inv`` that was never loaded
+    (``torch.empty`` contents), which breaks anything reading the state dict or dequantizing.
+
+    The weight and bias are kept as-is, FP8 auxiliary tensors are dropped, and an accelerate
+    ``_hf_hook`` is carried over to the replacement.
+
+    :param model: The model to clean up, modified in place.
+    :returns: Number of restored modules.
+    """
+    to_restore = [
+        (name, module)
+        for name, module in model.named_modules()
+        if is_fp8_block_quantized_linear(module) and module.weight.dtype not in FP8_STORAGE_DTYPES
+    ]
+
+    for name, module in to_restore:
+        linear = nn.Linear(
+            module.in_features,
+            module.out_features,
+            bias=module.bias is not None,
+            device="meta",
+            dtype=module.weight.dtype,
+        )
+        linear.weight = module.weight
+        if module.bias is not None:
+            linear.bias = module.bias
+        linear.train(module.training)
+
+        hook = getattr(module, "_hf_hook", None)
+        if hook is not None:
+            from accelerate.hooks import add_hook_to_module
+
+            from quark.torch.utils.accelerate_helper import clone_align_devices_hook
+
+            add_hook_to_module(linear, clone_align_devices_hook(hook))
+
+        parent_name, _, child_name = name.rpartition(".")
+        parent = model.get_submodule(parent_name) if parent_name else model
+        setattr(parent, child_name, linear)
+
+    if to_restore:
+        logger.info(
+            "Restored %d FP8Linear module(s) holding non-FP8 weights to nn.Linear "
+            "(their names missed the checkpoint's quantization skip-list at load time)",
+            len(to_restore),
+        )
+    return len(to_restore)
+
+
 def is_prequantized_linear(module: nn.Module) -> bool:
     """
     Check if a module is a pre-quantized linear layer.
@@ -332,8 +397,7 @@ def is_prequantized_linear(module: nn.Module) -> bool:
     Supports:
     - FP8Linear from transformers (and per-expert FP8 slices thereof, see
       ``is_fp8_block_quantized_linear``)
-    - CompressedLinear from compressed_tensors (<=0.14)
-    - Compressed nn.Linear from compressed_tensors (>=0.15)
+    - Compressed nn.Linear from compressed_tensors (>=0.19)
     """
     if is_fp8_block_quantized_linear(module):
         return True
@@ -354,12 +418,12 @@ def find_prequantized_linears(model: nn.Module) -> list[tuple[str, nn.Module]]:
 
 def dequantize_prequantized_to_linear(module: nn.Module, dtype: torch.dtype | None = None) -> nn.Linear:
     """
-    Convert a pre-quantized linear (FP8Linear, CompressedLinear) to nn.Linear.
+    Convert a pre-quantized linear (FP8Linear, compressed-tensors module) to nn.Linear.
 
     Uses :func:`create_inverse_quantizer` to obtain the appropriate
     :class:`InverseWeightQuantizer` subclass, then dequantizes the weight.
 
-    :param module: Pre-quantized module (FP8Linear or CompressedLinear).
+    :param module: Pre-quantized module (FP8Linear or compressed-tensors module).
     :param dtype: Target dtype for the dequantized weight. If None, inferred from
         the module's bias dtype (which preserves the original model precision).
         Falls back to the dequantized weight's own dtype if bias is absent.

@@ -131,6 +131,7 @@ def test_exact_sidecar_evidence_adds_gemm_shape_without_replacing_timing(
     )
 
     assert bottlenecks[0]["kernel_time_us"] == 900.0
+    assert bottlenecks[0]["shape_source"] == "eager_sidecar"
     assert bottlenecks[0]["parent_op_name"] == "aten::_scaled_mm"
     assert bottlenecks[0]["gemm_shape"] == {
         "M": 64,

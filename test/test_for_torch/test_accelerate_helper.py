@@ -14,11 +14,44 @@ distinct contracts: default (no override), explicit ``weights_map`` override
 
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+import torch
 
-from quark.torch.utils.accelerate_helper import clone_align_devices_hook
+from quark.torch.utils.accelerate_helper import clone_align_devices_hook, has_disk_offload
+
+
+@pytest.mark.parametrize("map_kind", ["dict", "cpu_loader", "mixed_loader"])
+def test_has_disk_offload_checks_backing_storage(tmp_path: Path, map_kind: str) -> None:
+    """Allow writable CPU maps but reject mixed loaders whose disk index prevents updates."""
+    pytest.importorskip("accelerate")
+    from accelerate.hooks import AlignDevicesHook
+    from accelerate.utils import OffloadedWeightsLoader, offload_state_dict
+
+    module = torch.nn.Linear(2, 2, bias=False)
+    state_dict = {"weight": module.weight.detach().clone()}
+    if map_kind == "dict":
+        weights_map = state_dict
+    elif map_kind == "cpu_loader":
+        weights_map = OffloadedWeightsLoader(state_dict=state_dict)
+    else:
+        offload_state_dict(tmp_path, {"other.weight": torch.ones(2, 2)})
+        weights_map = OffloadedWeightsLoader(state_dict=state_dict, save_folder=tmp_path)
+    module._hf_hook = AlignDevicesHook(execution_device="cpu", offload=True, weights_map=weights_map)
+
+    assert has_disk_offload(module) == (map_kind == "mixed_loader")
+    module._hf_hook.offload = False
+    assert not has_disk_offload(module)
+
+
+def test_has_disk_offload_without_hook_or_accelerate() -> None:
+    """Ordinary modules do not require accelerate or an offload map."""
+    module = torch.nn.Linear(2, 2)
+    assert not has_disk_offload(module)
+    with patch("quark.torch.utils.accelerate_helper.is_accelerate_available", return_value=False):
+        assert not has_disk_offload(module)
 
 
 def test_clone_align_devices_hook_no_override() -> None:

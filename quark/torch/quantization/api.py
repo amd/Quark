@@ -4,9 +4,12 @@
 #
 """Quark Quantization API for PyTorch."""
 
+import copy
 import json
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from itertools import pairwise
 from typing import Any
 
 import torch
@@ -17,15 +20,22 @@ from tqdm import tqdm
 
 import quark.torch.kernel
 from quark.common.profiler import GlobalProfiler, ProfileStep, profile_scope
-from quark.common.utils.import_utils import is_safetensors_available, is_transformers_available
+from quark.common.utils.import_utils import (
+    is_accelerate_available,
+    is_safetensors_available,
+    is_transformers_available,
+)
 from quark.common.utils.log import ScreenLogger, log_errors
 from quark.torch.algorithm.api import add_algorithm_config_by_model, apply_advanced_quant_algo
+from quark.torch.algorithm.imatrix.apply import enable_weighted_observers, gguf_embedding_dtypes
 from quark.torch.algorithm.utils.utils import clear_memory
+from quark.torch.export.gguf_export.mtp import load_dropped_mtp_layer, remember_rewritten_exclude
 from quark.torch.export.prequantized_layer_handler import apply_prequantized_routing
+from quark.torch.kernel.hw_emulation.gguf_formats import get_gguf_format
 from quark.torch.quantization.config.config import QConfig, QLayerConfig, QTensorConfig
 from quark.torch.quantization.config.config_verification import ConfigVerifier
 from quark.torch.quantization.config.type import Dtype, QSchemeType, QuantFlow, QuantizationMode
-from quark.torch.quantization.constants import LOG_EVERY_SECONDS
+from quark.torch.quantization.constants import GGUF_DTYPES, LOG_EVERY_SECONDS
 from quark.torch.quantization.file2file_quantization import (
     quantize_model_per_safetensor,
 )
@@ -36,18 +46,29 @@ from quark.torch.quantization.graph.processor.processor import (
     prepare_quant_model,
 )
 from quark.torch.quantization.model_transformation import (
+    _setup_cache_based_kv_quantization_post_quantization,
     build_shared_layer_mapping,
     process_model_transformation,
+    resolve_model_layer_setup,
     sync_shared_scales,
 )
+from quark.torch.quantization.nn.functional import (
+    FunctionalParameterTarget,
+    prepare_functional_quantization,
+    sync_functional_moe_input_quantizer_qparams,
+    validate_functional_activation_coverage,
+)
 from quark.torch.quantization.nn.modules import (
+    QuantBatchedExpertLinear,
     QuantConv2d,
     QuantConvTranspose2d,
     QuantEmbedding,
     QuantEmbeddingBag,
+    QuantFusedExperts,
     QuantLinear,
 )
 from quark.torch.quantization.nn.modules.mixin import QuantMixin
+from quark.torch.quantization.observer import PerBlockMXWeightedObserver
 from quark.torch.quantization.post_calibration import realign_first_stage_block_scales_after_calibration
 from quark.torch.quantization.tensor_quantize import (
     FakeQuantizeBase,
@@ -55,6 +76,7 @@ from quark.torch.quantization.tensor_quantize import (
     ScaledFakeQuantize,
     SequentialQuantize,
     enable_or_disable_quantizer,
+    gguf_weight_quantizer,
 )
 from quark.torch.quantization.utils import (
     RuntimeOptions,
@@ -74,7 +96,11 @@ from quark.torch.utils import (
     getattr_recursive,
     setattr_recursive,
 )
+from quark.torch.utils.constants import QUARK_ENABLE_FUNCTIONAL_QUANTIZATION, QUARK_FUSED_MOE_ALGO
 from quark.torch.utils.per_block_runner.lazy_loader import PerBlockLazyLoader
+
+if is_accelerate_available():
+    from quark.torch.utils.hf_per_block import _prepare_hf_per_block
 
 if is_transformers_available():
     from transformers.feature_extraction_utils import BatchFeature
@@ -155,6 +181,104 @@ def _reject_multi_device_placement(model: nn.Module) -> None:
         )
 
 
+@contextmanager
+def _calibration_tensor_on_device(
+    tensor: torch.Tensor,
+    quantizers: Iterable[nn.Module | None],
+    target_device: torch.device,
+) -> Iterator[torch.Tensor]:
+    """Stage one parameter and its quantizer state for per-block weight calibration.
+
+    The parameter remains in the CPU-loaded model. Moving only the input tensor and its
+    quantizers limits peak GPU memory to one quantized parameter and its observer state.
+    ``Module.to`` misses plain tensor attributes such as ``PerBlockMXObserver.amax``;
+    those must be returned to CPU as well or they accumulate across decoder blocks.
+    """
+    if tensor.device == target_device:
+        yield tensor
+        return
+
+    roots: list[nn.Module] = []
+    submodules: list[nn.Module] = []
+    seen: set[int] = set()
+    for quantizer in quantizers:
+        if quantizer is None:
+            continue
+        roots.append(quantizer)
+        for submodule in quantizer.modules():
+            if id(submodule) not in seen:
+                seen.add(id(submodule))
+                submodules.append(submodule)
+
+    plain_tensor_devices: dict[tuple[int, str], torch.device] = {}
+    device_attributes: dict[int, torch.device] = {}
+    for submodule in submodules:
+        for name, value in vars(submodule).items():
+            if isinstance(value, torch.Tensor) and not value.is_meta:
+                plain_tensor_devices[(id(submodule), name)] = value.device
+            elif name == "device" and isinstance(value, torch.device):
+                device_attributes[id(submodule)] = value
+
+    staged_tensor: torch.Tensor | None = None
+    try:
+        for quantizer in roots:
+            quantizer.to(target_device)
+        for submodule in submodules:
+            for name, value in vars(submodule).items():
+                if isinstance(value, torch.Tensor) and not value.is_meta:
+                    setattr(submodule, name, value.to(target_device))
+            if id(submodule) in device_attributes:
+                submodule.device = target_device
+
+        staged_tensor = tensor.to(target_device)
+        yield staged_tensor
+    finally:
+        for submodule in submodules:
+            for name, value in vars(submodule).items():
+                if not isinstance(value, torch.Tensor) or value.is_meta:
+                    continue
+                original_device = plain_tensor_devices.get((id(submodule), name), tensor.device)
+                if (
+                    name == "last_x"
+                    and staged_tensor is not None
+                    and value.device == staged_tensor.device
+                    and value.numel() == tensor.numel()
+                    and value.dtype == tensor.dtype
+                    and value.data_ptr() == staged_tensor.data_ptr()
+                    and value.is_contiguous()
+                    and tensor.is_contiguous()
+                ):
+                    # PerBlockMXDiffsObserver keeps its input for later qparam calculations.
+                    # Fused MoE quantizers reshape the same storage before observation.
+                    # Reuse that CPU storage instead of duplicating a full expert weight.
+                    setattr(submodule, name, tensor.detach().reshape(value.shape))
+                else:
+                    setattr(submodule, name, value.to(original_device))
+            if "device" in vars(submodule) and isinstance(submodule.device, torch.device):
+                submodule.device = device_attributes.get(id(submodule), tensor.device)
+        for quantizer in roots:
+            quantizer.to(tensor.device)
+
+
+def _rank_imatrix_scales_at_deployed_global_scales(model: nn.Module, target_device: torch.device | None) -> None:
+    """The deployed global scale is known once every weight is observed, and may not be the one the imatrix search
+    ranked nvfp4's block scales at (`shared_scale_groups` shares it; a non-float32 scale stage rounds it): re-rank
+    them at it, on the weight their observer saw. Weights are still materialized here, even per block."""
+    for name, module in model.named_modules():
+        quantizer = getattr(module, "_weight_quantizer", None)
+        if not isinstance(quantizer, SequentialQuantize):
+            continue
+        for stage, scale_stage in pairwise(quantizer):
+            observer = getattr(stage, "observer", None)
+            if not isinstance(observer, PerBlockMXWeightedObserver) or observer.is_ranked_at(scale_stage.scale):
+                continue
+            weight, inverse = module.weight, getattr(module, "_weight_quantizer_inv", None)
+            if weight.is_meta:  # Offloaded model: get weight from hook, as `_calibrate_all_params` does
+                weight = module._hf_hook.weights_map["weight"].data.to(module._hf_hook.execution_device)
+            with _calibration_tensor_on_device(weight, (quantizer, inverse), target_device or weight.device) as weight:
+                observer.rank_at(scale_stage.scale, weight if inverse is None else inverse.dequantize(weight), name)
+
+
 class ModelQuantizer:
     """
     Provides an API for quantizing deep learning models using PyTorch.
@@ -174,7 +298,6 @@ class ModelQuantizer:
         # Set by `_do_calibration` when `quant_flow` is `per_block`; owns the block streaming
         # state until `quantize_model` finalizes it.
         self._per_block_loader: PerBlockLazyLoader | None = None
-
         if self.config_verifier.is_weight_only:
             config_parsing_result = "weight only quantization"
         else:
@@ -269,24 +392,107 @@ class ModelQuantizer:
                 "it is having nothing to calibrate that is unsupported."
             )
 
-        # Auto-route pre-quantized layers (FP8Linear / compressed-tensors / HF-dequantized MXFP4)
-        # around Quark based on ``self.config.keep_prequantized_layers``. No-op when the model
-        # has no pre-quantized state.
-        apply_prequantized_routing(self.config, model)
-
-        logger.info(f"Quantizing with the quantization configuration:\n{self.config}")
+        # transformers drops the MTP layer of Qwen3.5-like models, which a GGUF export writes like llama.cpp.
+        load_dropped_mtp_layer(model, self.config)
 
         # Step0: Pre quant device check
         self._check_model_device(model)
+        # Single-device models without Accelerate offload keep the existing per-block path.
+        hf_per_block = False
+        if self.config.quant_flow is QuantFlow.per_block:
+            from quark.torch.utils.llm.model_preparation import requires_hf_per_block
+
+            hf_per_block = requires_hf_per_block(model)
+        if hf_per_block:
+            if self.config.algo_config or QUARK_ENABLE_FUNCTIONAL_QUANTIZATION or QUARK_FUSED_MOE_ALGO:
+                raise ValueError(
+                    "HF per-block quantization currently supports eager calibration without advanced algorithms."
+                )
+            adapter = _prepare_hf_per_block(model)
+            # Before preprocessing, which already loads every offloaded block once. This runs before the
+            # pre-quantized routing below, so it reads ``exclude`` as given: an offloaded HF-dequantized MXFP4
+            # module outside the decoder, which routing would re-route into quantization, is not caught here.
+            self._check_hf_nondecoder_modules_resident(model, adapter.paths)
+            if (
+                any(offload for _, offload in adapter.placements.values())
+                and dataloader is not None
+                and getattr(dataloader, "batch_size", None) == 1
+            ):
+                try:
+                    batch_count: int | None = len(dataloader)
+                except TypeError:
+                    # Streaming datasets need not define a length.
+                    batch_count = None
+                if batch_count is None or batch_count > 1:
+                    logger.warning(
+                        "HF per-block calibration with batch size 1 runs %s, "
+                        "loading CPU-offloaded decoder blocks for every batch. "
+                        "Consider increasing the calibration batch size to reduce repeated transfers, "
+                        "while leaving enough GPU memory for activations and native model caches.",
+                        "one full model forward per batch"
+                        if batch_count is None
+                        else f"{batch_count} full model forwards",
+                    )
+            from quark.torch.utils.llm import preprocess_for_quantization
+
+            preprocess_for_quantization(model)
+        elif self.config.quant_flow is QuantFlow.per_block and not getattr(model, "_quark_preprocessed", False):
+            from quark.torch.utils.llm import preprocess_for_quantization
+
+            # The CLI leaves per_block preprocessing here; library callers that already ran it are not repeated.
+            preprocess_for_quantization(model)
+
+        # Auto-route pre-quantized layers (FP8Linear / compressed-tensors / HF-dequantized MXFP4)
+        # around Quark based on ``self.config.keep_prequantized_layers``. No-op when the model
+        # has no pre-quantized state. It matches layers by ``nn.Linear`` name, so it has to run after the
+        # per_block preprocessing above has split fused experts into per-expert linears.
+        apply_prequantized_routing(self.config, model)
+
+        # `imatrix_apply` needs its weighted observers in the config before Step1 instantiates them.
+        enable_weighted_observers(self.config)
+
+        logger.info(f"Quantizing with the quantization configuration:\n{self.config}")
 
         # Step1: Prepare quantization model for graph mode and eager mode
         model = self._prepare_model(model)
+        remember_rewritten_exclude(self.config)
+
+        if self.config.quant_flow is QuantFlow.per_block and any(
+            isinstance(module, FunctionalParameterTarget) for module in model.modules()
+        ):
+            raise NotImplementedError(
+                "QuantFlow.per_block does not support experimental functional parameter quantization: "
+                "the lazy loader replaces parameter identities and cannot stream root-level functional "
+                "quantizer state. Use QuantFlow.standard, or disable QUARK_ENABLE_FUNCTIONAL_QUANTIZATION "
+                "and preprocess the model into quantized modules."
+            )
+        if {"imatrix", "imatrix_apply"} & {algo.name.lower() for algo in self.config.algo_config or []} and any(
+            isinstance(module, FunctionalParameterTarget) for module in model.modules()
+        ):
+            raise NotImplementedError(
+                "imatrix algorithms do not support experimental functional parameter quantization: functional "
+                "parameter targets are not modules with a `.weight`, so they would be neither collected nor weighted."
+            )
+
+        # A GGUF layer that cannot be encoded (blocks that do not fit, fused experts) fails before the algorithms, which
+        # can run for hours.
+        self._validate_gguf_modules(model, before_algorithms=True)
 
         # Step2[optional]: Apply Advanced quant algo such as gptq, awq, qronos ...
         model = self._apply_advanced_quant_algo(model, dataloader)
 
         # Step3[optional]: Do calibration
         model = self._do_calibration(model, dataloader)
+
+        # Export expects the standard per-expert module layout, while fused experts only
+        # exist to batch the calibration and advanced-algorithm work above.
+        fused_names = [
+            name
+            for name, module in model.named_modules(remove_duplicate=False)
+            if isinstance(module, QuantFusedExperts)
+        ]
+        for name in fused_names:
+            setattr_recursive(model, name, getattr_recursive(model, name).to_quark_experts())
 
         # Step4[optional]: Post calib optimization
         model = self._do_post_calib_optimization(model)
@@ -402,6 +608,12 @@ class ModelQuantizer:
                 device=["cuda:0", "cuda:1", "cuda:2", "cuda:3"],
             )
         """
+        # This flow does not run the imatrix algorithms: without this check they would be silently ignored.
+        if {"imatrix", "imatrix_apply"} & {algo.name.lower() for algo in self.config.algo_config or []}:
+            raise NotImplementedError(
+                "The `imatrix` and `imatrix_apply` algorithms are not supported by `direct_quantize_checkpoint()`; "
+                "use `quantize_model()` instead."
+            )
         # Stamp the flow this call actually performs, so `self.config.quant_flow` reflects
         # reality regardless of what the caller set before calling this method.
         self.config.quant_flow = QuantFlow.file2file
@@ -481,7 +693,16 @@ class ModelQuantizer:
         :rtype: torch.nn.Module
         """
         logger.info("Freeze model start.")
+        adapter = getattr(model, "_quark_hf_per_block", None)
+        if adapter is not None:
+            if runtime_options is not None:
+                raise ValueError("HF per-block freeze currently supports eager inference without native conversion.")
+            adapter.apply(lambda view: ModelQuantizer.freeze(view, quantize=quantize))
+            return model
         # ----replace FakeQuantize to FrozenFakeQuantize --------------
+        if QUARK_ENABLE_FUNCTIONAL_QUANTIZATION:
+            validate_functional_activation_coverage(model)
+
         named_modules = dict(model.named_modules(remove_duplicate=False))
 
         # NOTE: For GraphModules, we disable soft weight quantization as
@@ -505,6 +726,18 @@ class ModelQuantizer:
         frozen_names = []
 
         quantizer_names = set()
+        frozen_functional_parameters: set[str] = set()
+        model_parameters = dict(model.named_parameters(remove_duplicate=False))
+        # Storages of the weights of GGUF layers. Those layers encode their original weight at each use, so another
+        # layer sharing the weight must not write its quantized values into it.
+        gguf_weight_storages = {
+            module.weight.untyped_storage().data_ptr()
+            for module in named_modules.values()
+            if isinstance(module, QuantMixin)
+            and isinstance(module._weight_quantizer, NonScaledFakeQuantize)
+            and module._weight_quantizer.dtype in GGUF_DTYPES
+            and not isinstance(module, FunctionalParameterTarget)
+        }
         total_modules = len(named_modules)
         logger.info("Freezing quantizers for quantized modules...")
 
@@ -525,7 +758,11 @@ class ModelQuantizer:
             if isinstance(module, QuantMixin):
                 # Check if the model has sequential weight or bias quantizer
                 # If so, only store the quantizer parameters, not quantize weight and bias.
-                has_sequential_weight_quantizer = isinstance(module._weight_quantizer, SequentialQuantize)
+                has_sequential_weight_quantizer = (
+                    isinstance(module.weight_qspec, list)
+                    if isinstance(module, FunctionalParameterTarget)
+                    else isinstance(module._weight_quantizer, SequentialQuantize)
+                )
                 has_sequential_bias_quantizer = isinstance(module._bias_quantizer, SequentialQuantize)
                 for subname, submodule in module.named_modules():
                     if isinstance(submodule, FakeQuantizeBase):
@@ -537,6 +774,13 @@ class ModelQuantizer:
 
                             frozen_names.append(full_name)
 
+                            # GGUF block encoders are not idempotent: re-encoding a decoded weight changes the blocks.
+                            # A GGUF weight is therefore never replaced by its decoded values: whatever `quantize` is,
+                            # the original weight is kept and the frozen quantizer encodes it at each use and at export.
+                            is_gguf_quantizer = (
+                                isinstance(submodule, NonScaledFakeQuantize) and submodule.dtype in GGUF_DTYPES
+                            )
+
                             if quantize:
                                 # Check if this is a pre-quantized model (FP8/INT4)
                                 # For pre-quantized models: keep weight in original dtype for memory efficiency
@@ -547,14 +791,37 @@ class ModelQuantizer:
                                     "weight_quantizer" in subname
                                     and not is_prequantized
                                     and not has_sequential_weight_quantizer
+                                    and not is_gguf_quantizer
                                 ):
-                                    # Normal models: store fake-quantized weight
-                                    quantized_weight = module.get_quant_weight(module.weight)
-                                    if uses_shared_storage(module.weight):
-                                        module.weight.copy_(quantized_weight)
+                                    if isinstance(module, FunctionalParameterTarget):
+                                        if module.parameter_name not in frozen_functional_parameters:
+                                            parameter = model_parameters.get(module.parameter_name)
+                                            if parameter is None:
+                                                raise RuntimeError(
+                                                    f"Functional quantization target refers to missing parameter "
+                                                    f"{module.parameter_name!r}."
+                                                )
+                                            quantized_weight = module.get_quant_weight(parameter)
+                                            if uses_shared_storage(parameter):
+                                                parameter.copy_(quantized_weight)
+                                            else:
+                                                parameter.data = quantized_weight
+                                            del quantized_weight
+                                            frozen_functional_parameters.add(module.parameter_name)
                                     else:
-                                        module.weight.data = quantized_weight
-                                    del quantized_weight
+                                        # Normal models: store fake-quantized weight.
+                                        quantized_weight = module.get_quant_weight(module.weight)
+                                        if module.weight.untyped_storage().data_ptr() in gguf_weight_storages:
+                                            # Shared with a GGUF layer, which needs the original weight: this layer
+                                            # gets its own copy.
+                                            module.weight = nn.Parameter(
+                                                quantized_weight, requires_grad=module.weight.requires_grad
+                                            )
+                                        elif uses_shared_storage(module.weight):
+                                            module.weight.copy_(quantized_weight)
+                                        else:
+                                            module.weight.data = quantized_weight
+                                        del quantized_weight
                                 elif (
                                     "bias_quantizer" in subname
                                     and module.bias is not None
@@ -567,12 +834,19 @@ class ModelQuantizer:
                                         module.bias.data = quantized_bias
                                     del quantized_bias
 
-                            frozen_quantized_module = submodule.to_frozen_module(frozen_params=quantize)
+                            frozen_quantized_module = submodule.to_frozen_module(
+                                frozen_params=False if is_gguf_quantizer else quantize
+                            )
 
                             setattr_recursive(model, full_name, frozen_quantized_module)
 
             # TODO: Remove once ROCm 7.2 support is dropped.
-            if torch.version.hip is not None and torch.version.hip.startswith("7.2") and counter % 500 == 0:
+            if (
+                torch.cuda.is_available()
+                and torch.version.hip is not None
+                and torch.version.hip.startswith("7.2")
+                and counter % 500 == 0
+            ):
                 # Workaround for segfaults: https://github.com/ROCm/rocm-systems/issues/5071
                 # The patch https://github.com/ROCm/rocm-systems/pull/4066 is part of ROCm 7.14.
                 torch.cuda.synchronize()
@@ -595,6 +869,10 @@ class ModelQuantizer:
             assert isinstance(model, torch.fx.GraphModule)
             model = post_quant_optimize(model=model, hw_constrain=True)  # TODO pass argument
 
+        for module in model.modules():
+            if isinstance(module, FunctionalParameterTarget):
+                module.is_frozen = True
+
         if len(frozen_names) > 0:
             frozen_names = "\n- ".join(frozen_names)  # type: ignore
             logger.debug(f"Converted to frozen quantizers: \n- {frozen_names}")
@@ -610,14 +888,61 @@ class ModelQuantizer:
         logger.info("Freeze model end.")
         return model
 
+    def _check_hf_nondecoder_modules_resident(self, model: nn.Module, decoder_paths: list[str]) -> None:
+        """Reject quantized modules outside the decoder blocks whose weights are offloaded.
+
+        Only decoder blocks are loaded on demand, so every other quantized module must keep its weights.
+        """
+        _, quantized_names = resolve_model_layer_setup(model, self.config)
+        for name in quantized_names:
+            if any(name == path or name.startswith(path + ".") for path in decoder_paths):
+                continue
+            weight = getattr(model.get_submodule(name), "weight", None)
+            if isinstance(weight, torch.Tensor) and weight.is_meta:
+                raise ValueError(
+                    f"HF per-block quantization requires quantized modules outside the decoder to be resident: {name}."
+                )
+
     @profile_scope(ProfileStep.MODEL_PREPARATION)
     def _prepare_model(self, model: nn.Module) -> nn.Module:
         if self.config.quant_mode is QuantizationMode.eager_mode:
-            model = process_model_transformation(model, self.config)
+            functional_config = copy.deepcopy(self.config) if QUARK_ENABLE_FUNCTIONAL_QUANTIZATION else None
+            adapter = getattr(model, "_quark_hf_per_block", None)
+            if adapter is None:
+                model = process_model_transformation(model, self.config)
+            else:
+                # Preserve the standard traversal order using names only;
+                # retaining original modules here would keep old weights alive.
+                excluded_names, _ = resolve_model_layer_setup(model, self.config)
+
+                def prepare_block(view: nn.Module) -> None:
+                    # Transformation expands exclusion patterns to exact names
+                    # in-place. Each block must see the same original patterns.
+                    block_config = copy.deepcopy(self.config)
+                    process_model_transformation(view, block_config)
+
+                adapter.apply(prepare_block)
+                # Block views lack ``generate``, so post-RoPE KV cache quantization
+                # is attached once to the original model after all blocks transform.
+                _setup_cache_based_kv_quantization_post_quantization(model, self.config, {})
+                self.config.exclude = excluded_names
+            if functional_config is not None:
+                prepare_functional_quantization(model, functional_config)
             # Cache the shared-layer mapping (built inside process_model_transformation)
             # so we can reuse it in _calibrate_all_params for scale sync.
             if self.config.shared_scale_groups:
                 self._shared_layer_mapping = build_shared_layer_mapping(model, self.config.shared_scale_groups)
+                named_modules = dict(model.named_modules())
+                functional_shared_targets = [
+                    name
+                    for name in self._shared_layer_mapping
+                    if isinstance(named_modules.get(name), FunctionalParameterTarget)
+                ]
+                if functional_shared_targets:
+                    raise NotImplementedError(
+                        "shared_scale_groups does not yet support functional nn.Parameter targets; "
+                        f"matched {functional_shared_targets}."
+                    )
             return model
         elif self.config.quant_mode is QuantizationMode.fx_graph_mode:
             # Quantization with torch.fx does not support some quantization config and some FX graphs.
@@ -637,6 +962,74 @@ class ModelQuantizer:
         | None = None,
     ) -> nn.Module:
         return apply_advanced_quant_algo(model, self.config, self._is_accelerate, dataloader)
+
+    @staticmethod
+    def _validate_gguf_modules(model: nn.Module, before_algorithms: bool = False) -> None:
+        """Reject layers whose input dimension cannot be split into whole GGUF blocks, and layers of a format that
+        needs an importance matrix (``gguf_iq2_xxs``, ``gguf_iq2_xs``) without one.
+
+        A GGUF format encodes each weight row in blocks of a fixed size along ``in_features`` (32, or 256 for the
+        K-quants), e.g. ``down_proj`` with ``intermediate_size=29568`` cannot be encoded in ``gguf_q4_k``.
+
+        Without this check, ``quantize_model`` still succeeds and the error is only raised later, inside the GGUF
+        kernel, at the first forward of the layer (evaluation or export), and that error does not name the layer.
+        ``quantize_model`` checks the layers before the algorithms, which can run for hours, with
+        ``before_algorithms=True``, and again at its end, so the error names the layer and the user can exclude it or
+        give it a format with a smaller block size. The tied weights and the importance matrix are checked at the end
+        only: ``rotation`` unties the embedding, and ``imatrix_apply`` and GPTQ provide the importance matrix, which,
+        like ``llama-quantize``, those formats need to encode.
+        """
+        embedding_dtypes = gguf_embedding_dtypes(model)
+        for name, module in model.named_modules():
+            if not isinstance(module, QuantMixin):
+                continue
+            weight_quantizer = module._weight_quantizer
+            if not isinstance(weight_quantizer, NonScaledFakeQuantize) or weight_quantizer.dtype not in GGUF_DTYPES:
+                continue
+            if isinstance(module, FunctionalParameterTarget):
+                # The imatrix algorithms and the GGUF export read the weight and its input channels from a module.
+                raise NotImplementedError(
+                    f"`{name}` quantizes the parameter `{module.parameter_name}` to {weight_quantizer.dtype.value} "
+                    "through experimental functional parameter quantization, which the GGUF formats do not support. "
+                    "Disable QUARK_ENABLE_FUNCTIONAL_QUANTIZATION, or assign this parameter another format."
+                )
+            # Only the packed experts that `QUARK_FUSED_MOE_ALGO=1` keeps for the GPTQ family are refused: the fused
+            # experts of a `transformers` 5 checkpoint (e.g. Qwen3.6-35B-A3B) are also batched modules, and the GGUF
+            # fake quantization and export encode them per expert, so they must stay quantizable without the flag.
+            if QUARK_FUSED_MOE_ALGO and isinstance(module, QuantBatchedExpertLinear):
+                raise ValueError(
+                    f"Layer '{name}' holds MoE experts fused into one weight (QUARK_FUSED_MOE_ALGO=1), which the GGUF "
+                    "formats do not support. Unset QUARK_FUSED_MOE_ALGO, or give the experts another format through "
+                    "`layer_quant_config`."
+                )
+            block_size = weight_quantizer.dtype.to_block_size()
+            # The logical input width: the stored weight of a pre-quantized layer may be packed.
+            in_features = getattr(module, "in_features", None) or module.weight.shape[-1]
+            if in_features % block_size != 0:
+                raise ValueError(
+                    f"Layer '{name}' has in_features={in_features}, which is not a multiple of the "
+                    f"{weight_quantizer.dtype.value} block size {block_size}. Exclude the layer or assign it a "
+                    f"format with a smaller block size through `layer_quant_config`."
+                )
+            if before_algorithms:
+                continue
+            # The GGUF file stores a weight shared with an embedding once, as `token_embd`, in the embedding's format.
+            tied_embedding_dtype = embedding_dtypes.get(id(getattr(module, "weight", None)))
+            if tied_embedding_dtype is not None and tied_embedding_dtype != weight_quantizer.dtype:
+                raise ValueError(
+                    f"Layer '{name}' uses {weight_quantizer.dtype.value} but its weight is tied to an embedding quantized "
+                    f"to {tied_embedding_dtype.value}. The exported GGUF file stores the shared weight once, as "
+                    "`token_embd`, in the embedding's format, so both must use the same format: assign it the "
+                    "embedding's format through `layer_quant_config`, or exclude it."
+                )
+            gguf_format = get_gguf_format(weight_quantizer.dtype.value.removeprefix("gguf_"))
+            if gguf_format.requires_importance and weight_quantizer.observer.importance is None:
+                raise ValueError(
+                    f"Layer '{name}' uses {weight_quantizer.dtype.value}, which, like in llama.cpp, needs an importance "
+                    "matrix, but none was given. Configure the `imatrix_apply` algorithm with an imatrix that covers "
+                    "this layer, quantize it with GPTQ if it is in a decoder layer (GPTQ weights it by its Hessian), or "
+                    "assign it another format through `layer_quant_config`."
+                )
 
     def _check_token_distribution(
         self,
@@ -745,6 +1138,12 @@ class ModelQuantizer:
                     f"A dataloader is required for static activation calibration. Got dataloader={dataloader}."
                 )
 
+            target_device: torch.device | None = None
+            # HF-dispatched models keep their accelerate placement; only the lazy loader needs one device.
+            if self.config.quant_flow is QuantFlow.per_block and not hasattr(model, "_quark_hf_per_block"):
+                _reject_multi_device_placement(model)
+                target_device = _infer_calibration_device(dataloader)
+
             for module in model.modules():
                 if isinstance(module, ScaledFakeQuantize):
                     module.enable_observer()
@@ -755,25 +1154,32 @@ class ModelQuantizer:
             if self.config.quant_mode is QuantizationMode.eager_mode:
                 # as for fx graph mode: QuantizedConvBatchNorm2d, must perform calib during forward
                 logger.info("Calibrating all weights and biases...")
-                self._calibrate_all_params(model)
+                if target_device is None:
+                    self._calibrate_all_params(model)
+                else:
+                    self._calibrate_all_params(model, target_device=target_device)
                 for module in model.modules():
                     if isinstance(module, QuantMixin):
-                        for quantizer in [module._weight_quantizer, module._bias_quantizer]:
+                        quantizers_to_disable = [module._weight_quantizer, module._bias_quantizer]
+                        if isinstance(module, FunctionalParameterTarget):
+                            quantizers_to_disable.extend(module.selector_weight_quantizers.values())
+                        for quantizer in quantizers_to_disable:
                             if quantizer is None:
                                 continue
-                            quantizers = [quantizer] if isinstance(quantizer, ScaledFakeQuantize) else quantizer
+                            # Only a `SequentialQuantize` holds several quantizers; a `NonScaledFakeQuantize`
+                            # (MX, BFP16, GGUF) is a single one.
+                            quantizers = quantizer if isinstance(quantizer, SequentialQuantize) else [quantizer]
                             for q in quantizers:
                                 if isinstance(q, ScaledFakeQuantize):
                                     q.disable_observer()
-                if self.config.quant_flow is QuantFlow.per_block:
+                if self.config.quant_flow is QuantFlow.per_block and not hasattr(model, "_quark_hf_per_block"):
                     model_dir = getattr(getattr(model, "config", None), "_name_or_path", None)
                     if model_dir is None:
                         raise ValueError(
                             "quant_flow=QuantFlow.per_block requires model.config._name_or_path from from_pretrained()."
                         )
 
-                    _reject_multi_device_placement(model)
-                    target_device = _infer_calibration_device(dataloader)
+                    assert target_device is not None
                     logger.info("Installing per-block lazy loader on %s before activation calibration.", target_device)
                     loader = PerBlockLazyLoader(
                         model,
@@ -806,6 +1212,8 @@ class ModelQuantizer:
 
             clear_memory()
             logger.info("Calibration end.")
+
+        self._validate_gguf_modules(model)
         logger.info("Model quantization has been completed.")
 
         # step5[optional]: do evaluation, turn on quantize
@@ -821,12 +1229,18 @@ class ModelQuantizer:
         if override_weight_quantizers:
             logger.warning(
                 f"The algorithm configuration {self.config.algo_config} with dynamic groups setting (static_groups=false) do not support FakeQuantize for export. "
-                f"Turn off FakeQuantize for weight while keeping FakeQuantize enabled for activation to run evaluations."
+                f"Turn off FakeQuantize for weight while keeping FakeQuantize enabled for activation to run evaluations. "
+                f"The weights in a GGUF format keep it: they are encoded at each use, also for export."
             )
             named_modules = dict(model.named_modules(remove_duplicate=False))
             for _, module in tqdm(named_modules.items(), desc="Disabling weight quantizers"):
                 if isinstance(module, QuantMixin):
-                    if module._weight_quantizer is not None:
+                    # A GGUF weight is encoded by its quantizer at each use, whatever `static_groups` is: after GPTQ
+                    # the layer holds the float weight that encodes into GPTQ's blocks, so its quantizer is turned on,
+                    # as with static groups.
+                    if (gguf_quantizer := gguf_weight_quantizer(module)) is not None:
+                        gguf_quantizer.enable_fake_quant()
+                    elif module._weight_quantizer is not None:
                         enable_or_disable_quantizer(module._weight_quantizer, enable=False)
 
                     if module._input_quantizer is not None:
@@ -849,8 +1263,13 @@ class ModelQuantizer:
                     module.enable_fake_quant()
         return model
 
-    def _calibrate_all_params(self, model: nn.Module) -> None:
+    def _calibrate_all_params(self, model: nn.Module, target_device: torch.device | None = None) -> None:
+        adapter = getattr(model, "_quark_hf_per_block", None)
+        if adapter is not None:
+            adapter.apply(self._calibrate_all_params)
+            return
         named_modules = dict(model.named_modules(remove_duplicate=False))
+        model_parameters = dict(model.named_parameters(remove_duplicate=False))
 
         counter = 0
         last_time = time.time()
@@ -864,6 +1283,17 @@ class ModelQuantizer:
                 logger.info(f"Elapsed: {current_time - start_time:.2f} s. Quantized layers: {counter}")
 
             if isinstance(module, QuantMixin):
+                if isinstance(module, FunctionalParameterTarget) and module.selector_weight_quantizers:
+                    parameter = model_parameters.get(module.parameter_name)
+                    if parameter is None:
+                        raise RuntimeError(
+                            f"Functional quantization target refers to missing parameter {module.parameter_name!r}."
+                        )
+                    module.calibrate_selector_weights(parameter)
+                    counter += 1
+                    torch.cuda.empty_cache()
+                    continue
+
                 # Calibrate weight
                 if module._weight_quantizer is not None and isinstance(
                     module._weight_quantizer, ScaledFakeQuantize | SequentialQuantize
@@ -883,14 +1313,32 @@ class ModelQuantizer:
                         counter += 1
 
                         # Trigger calibration by calling get_quant_weight
-                        if module.weight is not None and module.weight.device == torch.device("meta"):
+                        if isinstance(module, FunctionalParameterTarget):
+                            parameter = model_parameters.get(module.parameter_name)
+                            if parameter is None:
+                                raise RuntimeError(
+                                    f"Functional quantization target refers to missing parameter {module.parameter_name!r}."
+                                )
+                            if parameter.ndim <= 2:
+                                _ = module.get_quant_weight(parameter)
+                        elif module.weight is not None and module.weight.device == torch.device("meta"):
                             # Offloaded model: get weight from hook
                             weight_data = module._hf_hook.weights_map["weight"].data
                             _ = module.get_quant_weight(weight_data.to(module._hf_hook.execution_device))
                             del weight_data
                         elif module.weight is not None:
                             # Other QuantMixin types require weight parameter
-                            _ = module.get_quant_weight(module.weight)
+                            if target_device is None:
+                                _ = module.get_quant_weight(module.weight)
+                            else:
+                                with _calibration_tensor_on_device(
+                                    module.weight,
+                                    (module._weight_quantizer, getattr(module, "_weight_quantizer_inv", None)),
+                                    target_device,
+                                ) as weight:
+                                    quantized_weight = module.get_quant_weight(weight)
+                                    del quantized_weight
+                                    del weight
 
                 # Calibrate bias
                 if module._bias_quantizer is not None and isinstance(
@@ -914,7 +1362,15 @@ class ModelQuantizer:
                             _ = module.get_quant_bias(bias_data.to(module._hf_hook.execution_device))
                             del bias_data
                         elif module.bias is not None:
-                            _ = module.get_quant_bias(module.bias)
+                            if target_device is None:
+                                _ = module.get_quant_bias(module.bias)
+                            else:
+                                with _calibration_tensor_on_device(
+                                    module.bias, (module._bias_quantizer,), target_device
+                                ) as bias:
+                                    quantized_bias = module.get_quant_bias(bias)
+                                    del quantized_bias
+                                    del bias
 
                 torch.cuda.empty_cache()
 
@@ -924,6 +1380,7 @@ class ModelQuantizer:
         # observer had not yet seen all sibling weights when they were calibrated.
         if self._shared_layer_mapping:
             sync_shared_scales(model, self._shared_layer_mapping)
+        _rank_imatrix_scales_at_deployed_global_scales(model, target_device)
 
         clear_memory()
 
@@ -934,15 +1391,20 @@ class ModelQuantizer:
             2. Some hw constrain need let: bias_scale = weight_scale * act_scale
         After calibration, we need to do some optimization, and then perform QAT/export.
         """
+        adapter = getattr(model, "_quark_hf_per_block", None)
+        if adapter is not None:
+            adapter.apply(self._do_post_calib_optimization, state_only=True)
+            return model
         if self.config.quant_mode is QuantizationMode.eager_mode:
             # remain this API TODO
             assert isinstance(model, nn.Module)
             if self.config.sync_moe_expert_input_amax:
-                synchronized_module_count = sync_moe_expert_input_quantizer_qparams(model)
-                if synchronized_module_count > 0:
+                synchronized_count = sync_moe_expert_input_quantizer_qparams(model)
+                synchronized_count += sync_functional_moe_input_quantizer_qparams(model)
+                if synchronized_count > 0:
                     logger.info(
                         "Synchronized MoE expert input amax across %d quantizers.",
-                        synchronized_module_count,
+                        synchronized_count,
                     )
             return model
         elif self.config.quant_mode is QuantizationMode.fx_graph_mode:
@@ -1043,6 +1505,12 @@ def from_float_and_dict(
     bias_key = quant_info.get("bias")
     bias_tensor = param_dict[bias_key] if bias_key is not None else None
 
+    # Embeddings exported with their quantizers applied in `forward` are rebuilt that way; without the key (legacy
+    # embeddings and exports predating it) the plain-lookup behaviour is kept.
+    from_float_kwargs: dict[str, Any] = {}
+    if quant_info.get("quantize_in_forward", False):
+        from_float_kwargs["quantize_in_forward"] = True
+
     quant_module: nn.Module
     if quant_info["type"] in QUARK_QUANT_OPS:
         quant_module = QUARK_QUANT_OPS[quant_info["type"]].from_float(
@@ -1051,6 +1519,7 @@ def from_float_and_dict(
             reload=True,
             weight_tensor=weight_tensor,
             bias_tensor=bias_tensor,
+            **from_float_kwargs,
         )
     else:
         raise ValueError(f"The type {quant_info['type']} dose not support in Quark now!")

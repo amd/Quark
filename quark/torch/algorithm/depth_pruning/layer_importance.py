@@ -176,6 +176,61 @@ class LayerImportancePrunerProcessor(BaseAlgoProcessor):
         setattr_recursive(self.model, self.model_decoder_layers, pruned_decoders)
         return
 
+    def _renumber_hf_device_map(self, deleted_layers: list[int]) -> None:
+        """Keep ``model.hf_device_map`` in sync with the renumbered decoder layers.
+
+        Removing layers shifts the index of every layer after them, so the per-layer entries of
+        ``hf_device_map`` (``<decoder_layers>.<idx>`` or ``<decoder_layers>.<idx>.<submodule>``) would
+        otherwise point to the wrong device.
+        Entries that are not per-layer (embeddings, norm, ``lm_head``, or a coarser parent module)
+        are left untouched.
+        """
+        hf_device_map = getattr(self.model, "hf_device_map", None)
+        if not hf_device_map:
+            return
+        prefix = f"{self.model_decoder_layers}."
+        remaining = [i for i in range(self.num_hidden_layers) if i not in set(deleted_layers)]
+        new_idx_of = {old: new for new, old in enumerate(remaining)}
+        new_map: dict[str, Any] = {}
+        for name, device in hf_device_map.items():
+            # A layer may be dispatched as a whole (``<layers>.<idx>``) or per submodule
+            # (``<layers>.<idx>.self_attn``): remap the index and keep the rest of the path.
+            layer_idx, _, rest = name[len(prefix) :].partition(".") if name.startswith(prefix) else ("", "", "")
+            if not layer_idx.isdigit():
+                new_map[name] = device
+            elif int(layer_idx) in new_idx_of:
+                new_name = f"{prefix}{new_idx_of[int(layer_idx)]}"
+                new_map[f"{new_name}.{rest}" if rest else new_name] = device
+            # Entries of deleted layers (and their submodules) are dropped.
+        hf_device_map.clear()
+        hf_device_map.update(new_map)
+
+    def _finalize_pruning(self, deleted_layers: list[int]) -> None:
+        """Make the model consistent after ``deleted_layers`` were trimmed from it.
+
+        Shared by the PPL search and the user-assigned (``delete_layers_index``) paths, so that both
+        free the deleted layers, keep ``hf_device_map`` / ``config.num_hidden_layers`` / ``layer_idx``
+        in line with the renumbered layers, and the saved model can be reloaded.
+        """
+        for need_delete_layer in sorted(deleted_layers, reverse=True):
+            # accelerate-exempt: this layer is being deleted from the model on the next line, so
+            # there is no dispatch state left to desync.
+            self.decode_layers[need_delete_layer].to(CPU)
+            del self.decode_layers[need_delete_layer]
+
+        self._renumber_hf_device_map(deleted_layers)
+
+        # TODO may modify config after pruning
+        self.model.config.num_hidden_layers = self.num_hidden_layers - len(deleted_layers)
+
+        # This is very Transformers-library specific.
+        # The cache logic expects set `layer_idx` to be at most `self.model.config.num_hidden_layers - 1`.
+        decoder_layers = getattr_recursive(self.model, self.model_decoder_layers)
+        for i in range(len(decoder_layers)):
+            for _, submodule in decoder_layers[i].named_modules():
+                if hasattr(submodule, "layer_idx"):
+                    submodule.layer_idx = i
+
     def apply(self) -> None:
         forward_pass_use_cache = reset_model_kv_cache(self.model, use_cache=False)
         try:
@@ -187,6 +242,7 @@ class LayerImportancePrunerProcessor(BaseAlgoProcessor):
                 self._trim_layers(self.delete_layers_index)
                 remained_layer = [i for i in range(self.num_hidden_layers) if i not in self.delete_layers_index]
                 ppl = self.eval_func(self.model, remain_layer_idx=remained_layer)
+                self._finalize_pruning(self.delete_layers_index)
                 logger.info(f"User assigned to delete {self.delete_layers_index}, final PPL: {ppl.item()}")
                 return
 
@@ -206,22 +262,7 @@ class LayerImportancePrunerProcessor(BaseAlgoProcessor):
 
             # generate pruned model TODO
             self._trim_layers(self.best_del_idx)
-            for need_delete_layer in self.best_del_idx[::-1]:
-                # accelerate-exempt: this layer is being deleted from the model on the next line, so
-                # there is no dispatch state left to desync.
-                self.decode_layers[need_delete_layer].to(CPU)
-                del self.decode_layers[need_delete_layer]
-
-            # TODO may modify config after pruning
-            self.model.config.num_hidden_layers = self.num_hidden_layers - len(self.best_del_idx)
-
-            # This is very Transformers-library specific.
-            # The cache logic expects set `layer_idx` to be at most `self.model.config.num_hidden_layers - 1`.
-            decoder_layers = getattr_recursive(self.model, self.model_decoder_layers)
-            for i in range(len(decoder_layers)):
-                for _, submodule in decoder_layers[i].named_modules():
-                    if hasattr(submodule, "layer_idx"):
-                        submodule.layer_idx = i
+            self._finalize_pruning(self.best_del_idx)
 
             logger.info(
                 f"PPL influence pruning finished, finally delete {self.best_del_idx} as has minmal PPL: {self.min_ppl}"

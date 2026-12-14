@@ -1,0 +1,26 @@
+# lm-eval gsm8k against a vLLM server quark-eval starts as a child process, from the virtualenv it
+# builds from its own vLLM lock (about 20 GB, built on the first run).
+#
+#   quark-eval run --config examples/vllm_subprocess.yaml --dry-run
+#
+# See docs/source/install.md ("Model servers") for what the machine needs and its limits.
+api_version: quark-eval/v1
+
+services:
+  model:
+    engine:
+      type: vllm
+      model: Qwen/Qwen3-0.6B                  # an HF id (from the HF cache) or a local directory
+      args: ["--max-model-len", "8192", "--seed", "0"]
+    runtime:
+      kind: subprocess
+      env:
+        HIP_VISIBLE_DEVICES: "0"              # CUDA_VISIBLE_DEVICES on NVIDIA
+
+output_dir: ./results/vllm_subprocess
+
+workloads:
+  - backend: lm-eval
+    service: model
+    tasks: [gsm8k]
+    args: { limit: 50 }

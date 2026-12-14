@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import copy
-import fnmatch
+from collections.abc import Iterator
 from types import TracebackType
 from typing import Any, final
 
@@ -13,12 +13,18 @@ from tqdm import tqdm
 from quark.common.utils.log import ScreenLogger
 from quark.torch.algorithm.blockwise_tuning.blockwise_utils import block_forward
 from quark.torch.algorithm.processor import BaseAlgoProcessor
+from quark.torch.algorithm.utils.coverage import SelectionPlan
 from quark.torch.algorithm.utils.module import get_device, get_named_quant_linears, move_to_device
-from quark.torch.algorithm.utils.prepare import init_blockwise_algo, init_device_map, reset_model_kv_cache
+from quark.torch.algorithm.utils.prepare import (
+    get_model_layers,
+    init_blockwise_algo,
+    init_device_map,
+    reset_model_kv_cache,
+)
 from quark.torch.algorithm.utils.utils import clear_memory
 from quark.torch.quantization.config.type import QSchemeType
 from quark.torch.quantization.observer.observer import PerChannelMinMaxObserver
-from quark.torch.quantization.tensor_quantize import FakeQuantizeBase
+from quark.torch.quantization.tensor_quantize import FakeQuantizeBase, ScaledFakeQuantize, gguf_weight_quantizer
 from quark.torch.utils import QUARK_DISABLE_CUDA_GRAPH
 
 logger = ScreenLogger(__name__)
@@ -27,6 +33,129 @@ CPU = torch.device("cpu")
 META = torch.device("meta")
 CUDA = torch.device("cuda")
 
+_HIPBLAS_ALLOC_FAILED = "HIPBLAS_STATUS_ALLOC_FAILED"
+_CHOLESKY_INVERSE_FALLBACK_CHUNK_SIZE = 16
+
+
+def cholesky_inverse_with_workspace_fallback(H: torch.Tensor) -> torch.Tensor:
+    """Chunk a batched inverse only when hipBLAS's fixed workspace is exhausted.
+
+    On the fallback path each chunk is independent, so the inverse is written back
+    into ``H`` instead of allocating a second ``[E, cols, cols]`` buffer. Chunks
+    that already succeeded are kept; a later workspace failure resumes from that
+    index with a smaller batch.
+    """
+    try:
+        return torch.cholesky_inverse(H)
+    except RuntimeError as error:
+        if _HIPBLAS_ALLOC_FAILED not in str(error) or H.dim() < 3 or H.shape[0] <= 1:
+            raise
+
+    num_matrices = H.shape[0]
+    chunk_size = min(_CHOLESKY_INVERSE_FALLBACK_CHUNK_SIZE, max(num_matrices // 2, 1))
+    start = 0
+    logger.warning(
+        "Batched Cholesky inverse exhausted the hipBLAS workspace; retrying from matrix %s with batch size %s.",
+        start,
+        chunk_size,
+    )
+
+    while start < num_matrices:
+        end = min(start + chunk_size, num_matrices)
+        try:
+            chunk_result = torch.cholesky_inverse(H[start:end])
+        except RuntimeError as error:
+            if _HIPBLAS_ALLOC_FAILED not in str(error) or chunk_size == 1:
+                raise
+            chunk_size = max(chunk_size // 2, 1)
+            logger.warning(
+                "Batched Cholesky inverse exhausted the hipBLAS workspace; retrying from matrix %s with batch size %s.",
+                start,
+                chunk_size,
+            )
+            continue
+
+        H[start:end].copy_(chunk_result)
+        del chunk_result
+        start = end
+
+    return H
+
+
+def safe_cholesky(H: torch.Tensor, *, upper: bool = False) -> tuple[torch.Tensor | None, RuntimeError | None]:
+    """Try a Cholesky decomposition without choosing an algorithm-specific fallback.
+
+    :param H: Matrix or batch of matrices to factor.
+    :param upper: Whether to return the upper triangular factor.
+    :return: ``(factor, None)`` on success, or ``(None, error)`` on a non-OOM
+        ``RuntimeError``. The caller chooses the fallback or re-raises the error.
+    :raises torch.cuda.OutOfMemoryError: If the operation runs out of memory.
+    """
+    try:
+        return torch.linalg.cholesky(H, upper=upper), None
+    except torch.cuda.OutOfMemoryError:
+        raise
+    except RuntimeError as error:
+        return None, error
+
+
+def safe_cholesky_inverse(H: torch.Tensor) -> tuple[torch.Tensor | None, RuntimeError | None]:
+    """Try a Cholesky inverse, preserving the batched workspace recovery.
+
+    :param H: Lower triangular Cholesky factor or batch of factors. Workspace
+        recovery may overwrite this tensor; discard it on failure.
+    :return: ``(inverse, None)`` on success, or ``(None, error)`` on a non-OOM
+        ``RuntimeError``. The caller chooses the fallback or re-raises the error.
+    :raises torch.cuda.OutOfMemoryError: If the operation runs out of memory.
+    """
+    try:
+        return cholesky_inverse_with_workspace_fallback(H), None
+    except torch.cuda.OutOfMemoryError:
+        raise
+    except RuntimeError as error:
+        return None, error
+
+
+def get_column_quantizer(
+    group_size: int,
+    static_groups: bool,
+    actorder: bool,
+    perm: torch.Tensor | None,
+    W: torch.Tensor,
+    scales: torch.Tensor | None,
+    zero_points: torch.Tensor | None,
+    quantizers: list[ScaledFakeQuantize],
+    col: int,
+    now_idx: int,
+    scale: list[torch.Tensor],
+    zero: list[torch.Tensor],
+) -> tuple[ScaledFakeQuantize, torch.Tensor, torch.Tensor, int]:
+    quantizer = quantizers[0]
+    if group_size is None or group_size <= 0:
+        return quantizer, scales, zero_points, now_idx
+    if not static_groups:
+        if col % group_size == 0:
+            quantizer.observer.reset_min_max_vals()
+            Wg = W[..., col : col + group_size]
+            quantizer.observe(Wg.reshape(-1, Wg.shape[-1]) if Wg.dim() == 3 else Wg)
+        if (col // group_size) - now_idx == -1:
+            scale.append(quantizer.scale)
+            zero.append(quantizer.zero_point)
+            now_idx += 1
+        return quantizer, quantizer.scale, quantizer.zero_point, now_idx
+    E, rows = W.shape[0], W.shape[1]
+    assert scales is not None and zero_points is not None
+    n_groups = scales.shape[-1]
+    if actorder:
+        assert perm is not None
+        g = perm[..., col] // group_size
+    else:
+        g = torch.full((E,), col // group_size, device=scales.device, dtype=torch.long)
+    g_idx = g.view(E, 1, 1).expand(E, rows, 1)
+    col_scale = torch.gather(scales.view(E, rows, n_groups), dim=-1, index=g_idx).reshape(-1)
+    col_zero = torch.gather(zero_points.view(E, rows, n_groups), dim=-1, index=g_idx).reshape(-1)
+    return quantizer, col_scale, col_zero, now_idx
+
 
 class BaseHessianAlgorithm:
     """Base class for Hessian-based quantization algorithms."""
@@ -34,7 +163,7 @@ class BaseHessianAlgorithm:
     def __init__(self, layer: nn.Module) -> None:
         self.layer = layer
         self.device = self.layer.weight.device
-        self.columns = layer.weight.data.shape[1]
+        self.columns = layer.weight.data.shape[-1]
         if self.device == META:
             # should be execute_device, When cuda0 is very small, it could be any other value.
             self.device = self.layer._hf_hook.execution_device
@@ -45,10 +174,14 @@ class BaseHessianAlgorithm:
         if "transformers.pytorch_utils.Conv1D" in str(self.layer.__class__):
             W = W.t()
 
-        self.H: torch.Tensor | None = torch.zeros((self.columns, self.columns), device=self.device, dtype=torch.float32)
+        batch = layer.weight.shape[:-2]
+        self.H: torch.Tensor | None = torch.zeros(
+            (*batch, self.columns, self.columns), device=self.device, dtype=torch.float32
+        )
         # Qronos
         # self.G: torch.Tensor | None = torch.zeros((self.columns, self.columns), device=self.device, dtype=torch.float32)
-        self.nsamples = 0
+        # Keep on CPU: dividing H by a GPU scalar rounds ~1 ULP off the host-scalar path, perturbing ill-conditioned solves.
+        self.nsamples = torch.zeros(batch, device="cpu", dtype=torch.float64)
         self.q_input: torch.Tensor | None = None
 
         self._setup_quantizer()
@@ -103,7 +236,9 @@ class BaseHessianAlgorithm:
             inp = inp.flatten(1)
         return inp
 
-    def add_batch_quantized(self, quant_inp: torch.Tensor, out: torch.Tensor, name: str) -> None:
+    def add_batch_quantized(
+        self, quant_inp: torch.Tensor, out: torch.Tensor, name: str, expert_idx: torch.Tensor | None = None
+    ) -> None:
         raise NotImplementedError("Implement in subclass")
 
     def add_batch_nonquantized(self, inp: torch.Tensor, out: torch.Tensor, name: str) -> None:
@@ -135,16 +270,51 @@ class BaseHessianAlgorithm:
 
         if per_group:
             if static_groups:
+                fixed_group_scales = None
+                if getattr(self.layer._weight_quantizer, "_has_local_hessian_scales", False):
+                    fixed_group_scales = self.layer._weight_quantizer.scale.detach()
+                fixed_scales = None
+                if fixed_group_scales is not None:
+                    num_groups = self.columns // group_size
+                    expected_numel = W[..., 0].numel() * num_groups
+                    if fixed_group_scales.numel() != expected_numel:
+                        raise ValueError(
+                            f"Expected {expected_numel} fixed group scales for weight shape {tuple(W.shape)}, "
+                            f"got shape {tuple(fixed_group_scales.shape)}."
+                        )
+                    fixed_scales = fixed_group_scales.to(device=W.device, dtype=torch.float32).reshape(
+                        *W.shape[:-1], num_groups
+                    )
+
                 for i in range(0, self.columns, group_size):
                     quantizer = copy.deepcopy(self.quantizer)
-                    quantizer.observe(W[:, i : (i + group_size)])
+                    if fixed_scales is None:
+                        Wg = W[..., i : (i + group_size)]
+                        quantizer.observe(Wg.reshape(-1, Wg.shape[-1]) if Wg.dim() == 3 else Wg)
+                    else:
+                        group_index = i // group_size
+                        group_scale = fixed_scales[..., group_index].reshape(-1)
+                        quantizer.scale = group_scale.to(dtype=quantizer.scale.dtype)
+                        quantizer.zero_point = torch.zeros_like(group_scale, dtype=quantizer.zero_point.dtype)
                     quantizers.append(quantizer)
                     scale.append(quantizer.scale)
                     zero.append(quantizer.zero_point)
             else:
                 quantizers.append(self.quantizer)
         else:
-            self.quantizer.observe(W)
+            if getattr(
+                self.quantizer, "_per_expert_tensor", False
+            ):  # this branch will always run the per-channel machinery
+                E, out = W.shape[0], W.shape[1]
+                n_sub = getattr(self.quantizer, "_num_sub_projections", 1)
+                sub_out = out // n_sub
+                self.quantizer.observe(W.reshape(E * n_sub, -1))
+                self.quantizer.scale = self.quantizer.scale.repeat_interleave(
+                    sub_out
+                )  # TODO(jonahbernard): profile this
+                self.quantizer.zero_point = self.quantizer.zero_point.repeat_interleave(sub_out)
+            else:
+                self.quantizer.observe(W.reshape(-1, W.shape[-1]) if W.dim() == 3 else W)
             quantizers.append(self.quantizer)
             scale.append(self.quantizer.scale)
             zero.append(self.quantizer.zero_point)
@@ -154,12 +324,20 @@ class BaseHessianAlgorithm:
     def _apply_activation_order(
         self, W: torch.Tensor, H: torch.Tensor, actorder: bool
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-        """Apply activation ordering if enabled."""
+        """Apply activation ordering if enabled.
+
+        W is [E, rows, cols] and H is [E, cols, cols] (E=1 for a plain linear). Each expert
+        permutes its own columns by descending Hessian diagonal, so perm/invperm are [E, cols].
+        """
         if actorder:
-            perm = torch.argsort(torch.diag(H), descending=True)
-            W = W[:, perm]
-            H = H[perm][:, perm]
-            invperm = torch.argsort(perm)
+            diag = torch.diagonal(H, dim1=-2, dim2=-1)  # [E, cols]
+            perm = torch.argsort(diag, dim=-1, descending=True)  # [E, cols]
+            W = torch.gather(W, -1, perm.unsqueeze(1).expand_as(W))
+            # Symmetric per-expert permutation H = P H Pᵀ (perm is [E, cols]).
+            cols = perm.shape[-1]
+            H = torch.gather(H, -2, perm.unsqueeze(-1).expand(-1, -1, cols))
+            H = torch.gather(H, -1, perm.unsqueeze(-2).expand(-1, cols, -1))
+            invperm = torch.argsort(perm, dim=-1)  # [E, cols]
             return W, H, perm, invperm
         return W, H, None, None
 
@@ -181,6 +359,8 @@ class BaseHessianAlgorithm:
 
 
 class BaseHessianProcessor(BaseAlgoProcessor):
+    supports_selection_check = True
+
     """Base processor for Hessian-based algorithms."""
 
     # An override would silently win over the base and bypass its _weight_quantizer guard.
@@ -212,6 +392,11 @@ class BaseHessianProcessor(BaseAlgoProcessor):
         self.model_decoder_layers = quant_algo_config.model_decoder_layers
         self.data_loader = data_loader
         self.device_map = init_device_map(self.model)
+        # Resolve the patterns before caching calibration inputs, so ones that match nothing are
+        # reported in seconds instead of after the whole run.
+        self.selection_plan = self._build_selection_plan()
+        self.selection_plan.validate()
+        self._check_layers()
         self.modules, self.module_kwargs, self.inps = init_blockwise_algo(
             self.model, self.model_decoder_layers, self.data_loader
         )
@@ -222,6 +407,32 @@ class BaseHessianProcessor(BaseAlgoProcessor):
         self.use_cuda_graphs = not QUARK_DISABLE_CUDA_GRAPH and self.static_groups and self._use_cuda
         self._use_original_weight = False
 
+    @staticmethod
+    def quantizable_modules(layer: nn.Module) -> dict[str, nn.Module]:
+        """The linears a Hessian algorithm can quantize: quant linears that carry a weight quantizer.
+
+        Shared by the plan and ``apply()`` so that what is planned is exactly what can be looked up.
+        """
+        return {
+            name: module
+            for name, module in get_named_quant_linears(layer).items()
+            if getattr(module, "_weight_quantizer", None) is not None
+        }
+
+    def _build_selection_plan(self) -> SelectionPlan:
+        """Match ``inside_layer_modules`` against each decoder layer's quantizable linears, once."""
+        assert self.inside_layer_modules is not None
+        module_names = {
+            f"{self.model_decoder_layers}.{i}": list(self.quantizable_modules(layer))
+            for i, layer in enumerate(get_model_layers(self.model, self.model_decoder_layers))
+        }
+        return SelectionPlan.resolve(
+            algorithm=self.__class__.__name__,
+            kind="inside_layer_modules",
+            patterns=dict.fromkeys(module_names, self.inside_layer_modules),
+            module_names=module_names,
+        )
+
     def _get_algorithm_instance(self, layer: nn.Module) -> Any:
         """Override this to return specific algorithm instance."""
         raise NotImplementedError
@@ -229,6 +440,31 @@ class BaseHessianProcessor(BaseAlgoProcessor):
     def _quantize_layer(self, algo_instance: Any, layer: nn.Module, group_size: int) -> None:
         """Override this to call specific quantization method."""
         raise NotImplementedError
+
+    def _selected_modules(self) -> Iterator[tuple[str, nn.Module]]:
+        """The linears that ``inside_layer_modules`` selects, with their names in the model."""
+        for i, layer in enumerate(get_model_layers(self.model, self.model_decoder_layers)):
+            prefix = f"{self.model_decoder_layers}.{i}"
+            modules = self.quantizable_modules(layer)
+            for names in self.selection_plan.groups[prefix].values():
+                for name in names:
+                    yield f"{prefix}.{name}", modules[name]
+
+    def _check_layers(self) -> None:
+        """Called once ``inside_layer_modules`` is resolved, before the calibration inputs are cached, to reject in
+        seconds a configuration that the algorithm cannot honour. By default, the GGUF formats: their encoders choose
+        their own block scales, which only GPTQ supports."""
+        for name, module in self._selected_modules():
+            if (quantizer := gguf_weight_quantizer(module)) is not None:
+                raise ValueError(
+                    f"{type(self).__name__} does not support the GGUF formats, but layer '{name}' uses "
+                    f"{quantizer.dtype.value}. Quantize it with GPTQ, or give it another format through "
+                    "`layer_quant_config`."
+                )
+
+    def _finish_layer(self, layer: nn.Module) -> None:
+        """Called once a decoder layer is quantized, its outputs (the next layer's inputs) are computed and it is back
+        on its device. Override this to release what the algorithm kept for the layer."""
 
     def apply(self) -> None:
         cache_examples_on_gpu = True
@@ -253,16 +489,12 @@ class BaseHessianProcessor(BaseAlgoProcessor):
 
             current_layer_device = get_device(layer) if get_device(layer) != META else layer._hf_hook.execution_device
 
-            all_inner_layer_modules = get_named_quant_linears(layer)
+            all_inner_layer_modules = self.quantizable_modules(layer)
             assert self.inside_layer_modules is not None
 
-            for layer_name in self.inside_layer_modules:
-                matched_names = fnmatch.filter(all_inner_layer_modules.keys(), "*" + layer_name)
-                grouped_inner_layers = {
-                    inner_layer: all_inner_layer_modules[inner_layer]
-                    for inner_layer in matched_names
-                    if getattr(all_inner_layer_modules[inner_layer], "_weight_quantizer", None) is not None
-                }
+            for pattern in self.inside_layer_modules:
+                matched_names = self.selection_plan.groups[f"{self.model_decoder_layers}.{i}"][pattern]
+                grouped_inner_layers = {name: all_inner_layer_modules[name] for name in matched_names}
 
                 algo_instances = {
                     name: self._get_algorithm_instance(grouped_inner_layers[name]) for name in grouped_inner_layers
@@ -314,6 +546,7 @@ class BaseHessianProcessor(BaseAlgoProcessor):
             if get_device(layer) != META:
                 # if meta, scale and zero point are in execution_device, and weight is in meta, can't change.
                 layer = move_to_device(layer, CPU if force_layer_back_to_cpu else current_layer_device)
+            self._finish_layer(layer)
 
             del layer, algo_instances, layer_inputs
             self.delete_original_weight_buffer(self.modules[i])

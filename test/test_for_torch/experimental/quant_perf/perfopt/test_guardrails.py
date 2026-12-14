@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from quark.experimental.torch.quant_perf.perfopt.guardrails import (
     amdahl_ceiling,
+    geak_execution_skip_reason,
     should_attempt_geak,
 )
 
@@ -36,3 +37,16 @@ def test_should_attempt_geak_allows_dominant_kernel():
 
 def test_should_attempt_geak_fails_open_when_total_time_unknown():
     assert should_attempt_geak(kernel_time_us=10, total_time_us=0) is True
+
+
+def test_cross_device_reduce_is_skipped_as_collective():
+    reason = geak_execution_skip_reason(
+        "void aiter::cross_device_reduce_2stage<bf16, 8, false>(...)",
+        "cross_device_reduce_2stage",
+    )
+
+    assert "multi-GPU harness" in reason
+
+
+def test_noncollective_reduce_name_is_not_skipped():
+    assert geak_execution_skip_reason("moe_reduction_kernel_plain") == ""

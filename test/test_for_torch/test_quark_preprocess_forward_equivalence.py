@@ -624,6 +624,8 @@ class TestQuarkGptOssExperts:
         _, hf_router = router_result
 
         quark_experts_mod = PREPROCESS_REGISTRY[GptOssExperts].from_hf(hf_experts)
+        assert quark_experts_mod._apply_gate.__func__ is GptOssExperts._apply_gate
+        assert quark_experts_mod._apply_gate.__self__ is quark_experts_mod
         dtype = next(hf_experts.parameters()).dtype
         torch.manual_seed(42)
         batch, seq, hidden = 2, 4, config.hidden_size
@@ -683,8 +685,13 @@ class TestQuarkGraniteMoeHybridMoE:
             dtype = next(hf_experts.parameters()).dtype
             hidden_states_flat = hidden_states.reshape(-1, hidden).to(dtype)
             with torch.no_grad():
-                # GraniteMoeHybridTopKRouter returns (top_k_index, top_k_weights, router_logits).
-                top_k_index, top_k_weights, _ = hf_router(hidden_states_flat)
+                # GraniteMoeHybridTopKRouter returns (router_logits, top_k_weights, top_k_index) from
+                # transformers 5.21, and (top_k_index, top_k_weights, router_logits) before. Swapping them
+                # feeds float weights as expert indices and faults the GPU with an out-of-bounds access.
+                if is_transformers_version_higher_or_equal("5.21.0"):
+                    _, top_k_weights, top_k_index = hf_router(hidden_states_flat)
+                else:
+                    top_k_index, top_k_weights, _ = hf_router(hidden_states_flat)
                 hf_out = hf_experts(hidden_states_flat, top_k_index, top_k_weights)
                 quark_experts = QuarkExperts(hf_experts)
                 quark_out = quark_experts(hidden_states_flat, top_k_index, top_k_weights)

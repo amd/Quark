@@ -1,0 +1,37 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
+schema_version: 1
+
+model:
+  repository: Qwen/Qwen3.8-27B
+  trust_remote_code: true
+  quantization: none
+  # Registered by eagle3/common/python/sitecustomize.py from the target's published chat_template.jinja.
+  chat_template: qwen3.8-thinking
+  # Tensor names in the target checkpoint (its text tower sits under `model.language_model`).
+  embedding_key: model.language_model.embed_tokens.weight
+  lm_head_key: lm_head.weight
+  norm_key: model.language_model.norm.weight
+
+runner:
+  profile: qwen3_8_27b_best_recipe
+  target_tp_size: 1
+
+runtime:
+  environment:
+    # Native EAGLE-4 export: no rewrite into vLLM's EAGLE-3 layout.
+    EXPORT_VLLM: "0"
+    # The benchmark serves the draft with vLLM's `eagle3` method, which cannot load an EAGLE-4 draft.
+    SKIP_BENCH: "1"
+    # The generation prompt opens the reasoning block.
+    PROMPT_OPENS_THINK: "1"
+    # The vision tower is not needed to generate text or to read hidden states.
+    SERVE_EXTRA_ARGS: "--language-model-only"
+    REQUIRED_FREE_GB: "300"
+    # Arms the shared Quark runtime patch (dflash_family/common/python/sitecustomize.py) in the training container.
+    # Without it a resumed run silently drops the AdamW moments and restarts Adam cold.
+    QSD_SITECUSTOMIZE: "1"
+    # A reasoning target often runs out of tokens before it closes its thinking, and such completions are dropped.
+    # At a 6144-token limit about 85% finished in a trial, so generate 30% more prompts than are requested.
+    GENERATE_OVERSAMPLE_PCT: "130"

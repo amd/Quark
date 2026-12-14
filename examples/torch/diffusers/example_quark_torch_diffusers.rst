@@ -319,21 +319,21 @@ bf16 size) that ``WanPipeline.from_pretrained`` reloads directly into packed
 w4a8** kernels (the packed weight is re-shuffled into the kernel layout at load).
 
 The full, runnable workflow lives in
-``examples/torch/diffusers/wan14b_w4a8/`` (``export_wan14b_w4a8.py`` /
-``reload_wan14b_w4a8.py`` / ``svd_correction.py``, plus the shared
+``examples/torch/diffusers/wan2.2_mxfp4/`` (``export_wan14b_mxfp4.py`` /
+``reload_wan14b_mxfp4.py`` / ``svd_correction.py``, plus the shared
 ``examples/torch/diffusers/video_io.py``); see its ``README.md``.
 
 .. code-block:: shell
 
-   cd examples/torch/diffusers/wan14b_w4a8
+   cd examples/torch/diffusers/wan2.2_mxfp4
    export PYTHONPATH="<quark-repo>" HIP_VISIBLE_DEVICES=0
 
    # quantize both experts + export packed fp4
-   python3 export_wan14b_w4a8.py --model /path/to/Wan2.2-T2V-A14B-Diffusers \
-       --out ./wan14b_w4a8_export --n_calib 4          # add --svd for SVDQuant
+   python3 export_wan14b_mxfp4.py --model /path/to/Wan2.2-T2V-A14B-Diffusers \
+       --out ./wan14b_mxfp4_export --n_calib 4          # add --svd for SVDQuant
 
    # reload via from_pretrained -> native w4a8 -> generate a video
-   python3 reload_wan14b_w4a8.py --export ./wan14b_w4a8_export \
+   python3 reload_wan14b_mxfp4.py --export ./wan14b_mxfp4_export \
        --native_linear_mode mxfp4      # or flydsl_a8w4 / flydsl_svdquant / none
 
 Notes specific to Wan2.2:
@@ -341,7 +341,7 @@ Notes specific to Wan2.2:
 * **Packed real-quantized export must be requested explicitly** with
   ``weight_format="real_quantized"`` -- diffusers models default to
   ``fake_quantized``, since a packed checkpoint is only readable by a Quark that
-  has the packed reload path. With it set (as ``export_wan14b_w4a8.py`` does) the
+  has the packed reload path. With it set (as ``export_wan14b_mxfp4.py`` does) the
   on-disk ``.weight`` is packed fp4, and ``config.json`` records
   ``quant_method=quark`` so ``from_pretrained`` auto-dispatches to the Quark
   quantizer and rebuilds packed ``QParamsLinear``.

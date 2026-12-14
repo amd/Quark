@@ -1,0 +1,117 @@
+# The environment of every `quark-cli torch-llm-ptq` recipe (QUARK-681). quark-cli builds a recipe's
+# venv with `uv sync --frozen` from the uv.lock next to this file: the accelerator's extra (cpu, cuda
+# or rocm) plus the recipe's own extras, then installs the host's amd-quark without dependencies,
+# which the lock already holds: they are Quark's own requirements, listed below. Change a pin, or
+# Quark's requirements.txt, then run `uv lock --project <this directory>`.
+[project]
+name = "quark-cli-torch-llm-ptq"
+version = "0"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    # Quark's own requirements, requirements.txt as it is (the L1 lint checks it): the host's
+    # amd-quark is installed without dependencies, so the lock must hold them.
+    "evaluate",
+    "joblib",
+    "ninja",
+    "numpy>=2.0",
+    "onnx>=1.21.0,<=1.22.0",
+    "onnxscript",
+    "onnxslim>=0.1.84",
+    "pandas",
+    "plotly",
+    "protobuf",
+    "psutil",
+    "pydantic>=2",
+    "rich",
+    "scipy",
+    "sentencepiece",
+    "tqdm",
+    "zstandard",
+    # The family's own packages.
+    "transformers==5.19.0",
+    "accelerate==1.15.0",
+    # Pinned: left to the resolver, datasets went back to 2.14.4, which breaks on pyarrow 26.
+    "datasets==5.1.0",
+]
+
+[project.optional-dependencies]
+cpu = ["torch==2.14.1"]
+cuda = ["torch==2.14.1"]
+# ROCm on Linux is PyTorch's build; on Windows it is AMD's (whl-next), whose GPU kernels come as one
+# package per GPU architecture: only the AMD GPUs supported on Windows are listed (gfx1151 Strix Halo,
+# gfx1201 Radeon AI PRO R9700). rocm[devel] gives the universal amd-quark wheel the compiler for its kernels.
+rocm = [
+    "torch==2.14.1; sys_platform != 'win32'",
+    "triton-rocm==3.8.0; sys_platform != 'win32'",
+    "torch==2.14.0; sys_platform == 'win32'",
+    "rocm[devel]==10.1.0; sys_platform == 'win32'",
+    "rocm-bootstrap==0.3.0; sys_platform == 'win32'",
+    "rocm-sdk-core==10.1.0; sys_platform == 'win32'",
+    "rocm-sdk-libraries==10.1.0; sys_platform == 'win32'",
+    "rocm-sdk-devel==10.1.0; sys_platform == 'win32'",
+    "amd-torch-device-gfx1151==2.14.0; sys_platform == 'win32'",
+    "amd-torch-device-gfx1201==2.14.0; sys_platform == 'win32'",
+    "rocm-sdk-device-gfx1151==10.1.0; sys_platform == 'win32'",
+    "rocm-sdk-device-gfx1201==10.1.0; sys_platform == 'win32'",
+]
+
+[tool.uv]
+package = false
+conflicts = [[{ extra = "cpu" }, { extra = "cuda" }, { extra = "rocm" }]]
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cpu", extra = "cpu" },
+    { index = "pytorch-cu130", extra = "cuda" },
+    { index = "pytorch-rocm", extra = "rocm", marker = "sys_platform != 'win32'" },
+    { index = "amd-rocm", extra = "rocm", marker = "sys_platform == 'win32'" },
+]
+triton-rocm = [{ index = "pytorch-rocm", extra = "rocm" }]
+rocm = [{ index = "amd-rocm", extra = "rocm" }]
+rocm-bootstrap = [{ index = "amd-rocm", extra = "rocm" }]
+rocm-sdk-core = [{ index = "amd-rocm", extra = "rocm" }]
+rocm-sdk-libraries = [{ index = "amd-rocm", extra = "rocm" }]
+rocm-sdk-devel = [{ index = "amd-rocm", extra = "rocm" }]
+amd-torch-device-gfx1151 = [{ index = "amd-rocm", extra = "rocm" }]
+amd-torch-device-gfx1201 = [{ index = "amd-rocm", extra = "rocm" }]
+rocm-sdk-device-gfx1151 = [{ index = "amd-rocm", extra = "rocm" }]
+rocm-sdk-device-gfx1201 = [{ index = "amd-rocm", extra = "rocm" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-rocm"
+url = "https://download.pytorch.org/whl/rocm7.2"
+explicit = true
+
+# AMD's index: the only source of Windows ROCm torch and its packages.
+[[tool.uv.index]]
+name = "amd-rocm"
+url = "https://stable.repo.amd.com/rocm/whl-next/"
+explicit = true
+
+# AMD's Linux and Windows wheels of torch 2.14.0+rocm10.1.0 declare different requirements and uv
+# reads one wheel's: these are the Windows wheel's, the only one installed.
+[[tool.uv.dependency-metadata]]
+name = "torch"
+version = "2.14.0+rocm10.1.0"
+requires-python = ">=3.10"
+requires-dist = [
+    "filelock",
+    "typing-extensions>=4.10.0",
+    "setuptools>=77.0.3",
+    "sympy>=1.13.3",
+    "networkx>=2.5.1",
+    "jinja2",
+    "fsspec>=0.8.5",
+    "rocm[libraries]~=10.1.0",
+    "rocm-bootstrap",
+]

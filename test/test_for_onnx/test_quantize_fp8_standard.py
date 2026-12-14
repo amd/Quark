@@ -16,8 +16,11 @@ Covers the code added for FLOAT8E4M3FN / FLOAT8E5M2:
         high enough.
 """
 
+import copy
 import importlib
 import importlib.util
+import os
+import tempfile
 import types
 import unittest
 from unittest import mock
@@ -34,9 +37,17 @@ from onnxruntime.quantization.quant_utils import QuantFormat, QuantType
 
 import quark.onnx.quantization.quantize as quantize_mod
 from quark.common.utils.testing_utils import use_temporary_directory
-from quark.onnx import Config, ModelQuantizer
+from quark.onnx import FP8_QCONFIG, FP8E4M3FN, Config, FP8E4M3FNSpec, ModelQuantizer
 from quark.onnx.quantization import quant_utils as quant_utils_mod
+from quark.onnx.quantization.config import get_default_config
 from quark.onnx.quantization.config.legacy import QuantizationConfig
+from quark.onnx.quantization.config.maps import _map_q_config
+from quark.onnx.quantization.config.spec import (
+    CalibMethod,
+    QTensorConfig,
+    QuantGranularity,
+    ScaleType,
+)
 from quark.onnx.quantization.quant_utils import (
     FP8_MIN_OPSET,
     ONNX_FP_QTYPES_LIST,
@@ -334,6 +345,198 @@ class TestFP8LegacyOnnxImport(unittest.TestCase):
         # The canonical module (onnx >= 1.19) uses the ml_dtypes aliases.
         self.assertIs(quant_utils_mod.float8e4m3fn, ml_dtypes.float8_e4m3fn)
         self.assertIs(quant_utils_mod.float8e5m2, ml_dtypes.float8_e5m2)
+
+
+# ---------------------------------------------------------------------------
+# FP8 preset: FP8 E4M3FN on the GEMM-core operators, FP16 everywhere else
+# ---------------------------------------------------------------------------
+
+
+class TinyConvBNModel(nn.Module):
+    """Conv + BatchNorm + Relu, so the preset's folding passes have work to do."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.conv = nn.Conv2d(3, 4, kernel_size=3, padding=1)
+        self.bn = nn.BatchNorm2d(4)
+        self.relu = nn.ReLU()
+
+    def forward(self, x):
+        return self.relu(self.bn(self.conv(x)))
+
+
+def _export_conv_bn_model(path: str, opset: int = 13) -> None:
+    torch.manual_seed(0)
+    model = TinyConvBNModel().eval()
+    torch.onnx.export(
+        model,
+        torch.randn(1, 3, 8, 8),
+        path,
+        input_names=["input"],
+        output_names=["output"],
+        opset_version=opset,
+        dynamo=False,
+    )
+
+
+class TestFP8Preset(unittest.TestCase):
+    """The FP8 preset is the notebook recipe as a single named config."""
+
+    def test_preset_is_registered_and_carries_the_expected_fields(self):
+        cfg = get_default_config("FP8")
+
+        self.assertEqual(cfg.calibrate_method, CalibrationMethod.MinMax)
+        # ORT's QuantFormat, not ExtendedQuantFormat: the latter additionally enables
+        # ConvertBNToConv / ConvertSplitToSlice / ... which this recipe does not want.
+        self.assertIs(cfg.quant_format, QuantFormat.QDQ)
+        self.assertIs(cfg.activation_type, QuantType.QFLOAT8E4M3FN)
+        self.assertIs(cfg.weight_type, QuantType.QFLOAT8E4M3FN)
+        self.assertEqual(
+            cfg.op_types_to_quantize,
+            ["Conv", "ConvTranspose", "Gemm", "MatMul", "Relu", "LeakyRelu", "Clip"],
+        )
+        self.assertTrue(cfg.per_channel)
+        self.assertFalse(cfg.include_cle)
+        self.assertEqual(cfg.extra_options["ShapeShifterYaml"], "fp8")
+        self.assertTrue(cfg.extra_options["QuantizeFP16"])
+        self.assertFalse(cfg.extra_options["UseFP32Scale"])
+        self.assertTrue(cfg.extra_options["ActivationSymmetric"])
+        self.assertTrue(cfg.extra_options["ForceQuantizeNoInputCheck"])
+        self.assertFalse(cfg.extra_options["QuantizeBias"])
+
+    def test_preset_template_resolves_to_its_own_pass_group(self):
+        """'fp8' must resolve, not fall back to the general template."""
+        passes = quant_utils_mod.get_pre_defined_preprocess_config("fp8")["passes"]
+        self.assertEqual(
+            list(passes),
+            [
+                "onnx_convert_opset_version",
+                "onnx_optimize_with_ort",
+                "onnx_fold_batch_norm",
+                "onnx_convert_fp32_to_fp16",
+                "onnx_simplify",
+                "onnx_remove_input_init",
+            ],
+        )
+        # Folding must precede the FP16 conversion, else the folded weights are
+        # computed at half precision.
+        self.assertLess(
+            list(passes).index("onnx_fold_batch_norm"),
+            list(passes).index("onnx_convert_fp32_to_fp16"),
+        )
+        self.assertEqual(passes["onnx_convert_opset_version"]["target_opset_version"], FP8_MIN_OPSET)
+
+    @use_temporary_directory
+    def test_preset_quantizes_an_fp32_model_to_fp8_plus_fp16(self, tmpdir: str):
+        """An ordinary FP32 model in; FP8 weights and an otherwise-FP16 graph out."""
+        in_path = os.path.join(tmpdir, "conv_bn.onnx")
+        out_path = os.path.join(tmpdir, "conv_bn_fp8.onnx")
+        _export_conv_bn_model(in_path)
+
+        cfg = get_default_config("FP8")
+        # The preset deliberately does not pin calibration data; supply random data here.
+        cfg.extra_options["UseRandomData"] = True
+        cfg.extra_options["RandomDataReaderInputShape"] = {"input": [1, 3, 8, 8]}
+        ModelQuantizer(Config(global_quant_config=cfg)).quantize_model(in_path, out_path, None)
+
+        model = onnx.load(out_path)
+        init_types = {t.name: t.data_type for t in model.graph.initializer}
+
+        # BatchNorm folded away by the template, before the FP16 conversion.
+        self.assertEqual([n.op_type for n in model.graph.node].count("BatchNormalization"), 0)
+        # The Conv weight is FP8 E4M3FN.
+        self.assertIn(E4M3, init_types.values())
+        # Nothing is left in FP32, and the graph I/O is FP16.
+        self.assertNotIn(onnx.TensorProto.FLOAT, init_types.values())
+        self.assertEqual(
+            {vi.type.tensor_type.elem_type for vi in list(model.graph.input) + list(model.graph.output)},
+            {onnx.TensorProto.FLOAT16},
+        )
+        onnx.checker.check_model(model, full_check=True)
+
+
+# ---------------------------------------------------------------------------
+# FP8E4M3FNSpec: the standard-FP8 data type and spec for the QConfig API
+# ---------------------------------------------------------------------------
+
+
+class TestFP8E4M3Spec(unittest.TestCase):
+    """The new-API spec must describe the same quantization as the legacy quant type."""
+
+    def test_data_type_attributes(self):
+        # ExtendedQuantType has no FP8 member, so the mapping goes through ORT's QuantType.
+        self.assertIs(FP8E4M3FN.map_onnx_format, QuantType.QFLOAT8E4M3FN)
+        self.assertEqual(FP8E4M3FN.onnx_proto_dtype, E4M3)
+        self.assertEqual(FP8E4M3FN.bitwidth, 8)
+        self.assertEqual((FP8E4M3FN.min_value, FP8E4M3FN.max_value), (-448.0, 448.0))
+
+    def test_get_tensor_type_from_qtype_handles_fp8(self):
+        """Without this branch the Extended calibrator and AMP paths raise on FP8."""
+        self.assertEqual(quant_utils_mod.get_tensor_type_from_qType(QuantType.QFLOAT8E4M3FN), E4M3)
+
+    def test_spec_defaults(self):
+        spec = FP8E4M3FNSpec()
+        self.assertIs(spec.data_type, FP8E4M3FN)
+        self.assertTrue(spec.symmetric)
+        self.assertIs(spec.scale_type, ScaleType.Float32)
+        self.assertIs(spec.calibration_method, CalibMethod.MinMax)
+        self.assertIs(spec.quant_granularity, QuantGranularity.Tensor)
+
+    def test_spec_survives_a_dict_round_trip(self):
+        """Proves FP8E4M3FN is registered in dt_name_map; otherwise from_dict raises KeyError."""
+        spec = FP8E4M3FNSpec(quant_granularity=QuantGranularity.Channel)
+        restored = QTensorConfig.from_dict(spec.to_dict())
+        self.assertIsInstance(restored.data_type, FP8E4M3FN)
+        self.assertIs(restored.quant_granularity, QuantGranularity.Channel)
+        self.assertIs(restored.calibration_method, CalibMethod.MinMax)
+
+    def test_qconfig_maps_to_the_non_extended_quant_format(self):
+        """FP8 must take the QuantFormat.QDQ path (BaseExtendedQDQQuantizer).
+
+        ExtendedQuantFormat.QDQ selects a different quantizer and switches on
+        ConvertBNToConv / ConvertSplitToSlice / ConvertReduceMeanToGlobalAvgPool /
+        SplitLargeKernelPool, which this recipe does not want.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model_path = os.path.join(tmpdir, "conv_bn.onnx")
+            _export_conv_bn_model(model_path)
+            mapping = _map_q_config(copy.deepcopy(FP8_QCONFIG), model_path)
+
+        self.assertIs(mapping["quant_format"], QuantFormat.QDQ)
+        self.assertTrue(mapping["per_channel"])
+        self.assertIs(mapping["calibrate_method"], CalibrationMethod.MinMax)
+        self.assertIs(mapping["activation_type"].map_onnx_format, QuantType.QFLOAT8E4M3FN)
+        self.assertIs(mapping["weight_type"].map_onnx_format, QuantType.QFLOAT8E4M3FN)
+        # ActivationSymmetric is derived from the input spec rather than set by hand.
+        self.assertTrue(mapping["extra_options"]["ActivationSymmetric"])
+
+    @use_temporary_directory
+    def test_qconfig_is_byte_identical_to_the_legacy_preset(self, tmpdir: str):
+        """FP8_QCONFIG must reproduce FP8_CONFIG exactly.
+
+        This is the check that makes the QConfig form a safe replacement: the mapping injects
+        WeightSymmetric and WeightCalibrateMethod that the legacy config leaves unset, and this
+        asserts they make no difference for FP8.
+        """
+        in_path = os.path.join(tmpdir, "conv_bn.onnx")
+        _export_conv_bn_model(in_path)
+        calib = {"UseRandomData": True, "RandomDataReaderInputShape": {"input": [1, 3, 8, 8]}}
+
+        legacy_cfg = get_default_config("FP8")
+        legacy_cfg.extra_options.update(calib)
+        legacy_out = os.path.join(tmpdir, "legacy.onnx")
+        ModelQuantizer(Config(global_quant_config=legacy_cfg)).quantize_model(in_path, legacy_out, None)
+
+        q_cfg = copy.deepcopy(FP8_QCONFIG)
+        q_cfg.extra_options.update(calib)
+        q_out = os.path.join(tmpdir, "qconfig.onnx")
+        ModelQuantizer(q_cfg).quantize_model(in_path, q_out, None)
+
+        self.assertEqual(
+            onnx.load(legacy_out).SerializeToString(),
+            onnx.load(q_out).SerializeToString(),
+            "FP8_QCONFIG diverged from FP8_CONFIG",
+        )
 
 
 if __name__ == "__main__":

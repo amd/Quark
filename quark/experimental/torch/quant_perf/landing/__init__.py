@@ -14,15 +14,11 @@ from quark.experimental.torch.quant_perf.session.spec import ServerHandle, Spec,
 
 
 def _serve(quant_ckpt_dir: str, spec: Spec, profiler_dir: str | None = None) -> ServerHandle:
-    if spec.framework == "atom":
-        from quark.experimental.torch.quant_perf.landing import atom_adapter
+    from quark.experimental.torch.quant_perf.runtime.inference import get_backend
 
-        return atom_adapter.serve(quant_ckpt_dir, spec, profiler_dir=profiler_dir)
-    if spec.framework == "vllm":
-        from quark.experimental.torch.quant_perf.landing import vllm_adapter
-
-        return vllm_adapter.serve(quant_ckpt_dir, spec, profiler_dir=profiler_dir)
-    raise StageError("land", f"framework {spec.framework!r} is not implemented yet (only 'atom'/'vllm' in V1)")
+    if spec.framework not in {"atom", "vllm"}:
+        raise StageError("land", f"framework {spec.framework!r} is not implemented")
+    return get_backend(spec.framework).serve(quant_ckpt_dir, spec, profiler_dir=profiler_dir)
 
 
 def load(quant_ckpt_dir: str, spec: Spec, profiler_dir: str | None = None) -> ServerHandle:

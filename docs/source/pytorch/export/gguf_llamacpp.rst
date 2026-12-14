@@ -57,14 +57,14 @@ There's a handy API named ``ModelQuantizer`` in Quark. After initializing quanti
    # 2. Set quantization configuration
    from quark.torch.quantization.config.type import Dtype, ScaleType, RoundType, QSchemeType
    from quark.torch.quantization.config.config import QConfig, QTensorConfig, QLayerConfig
-   from quark.torch.quantization.observer.observer import PerGroupMinMaxObserver
+   from quark.torch.quantization.observer.observer import PerTensorMinMaxObserver
    DEFAULT_UINT4_PER_GROUP_ASYM_SPEC = QTensorConfig(dtype=Dtype.uint4,
-                                                     observer_cls=PerGroupMinMaxObserver,
+                                                     observer_cls=PerChannelMinMaxObserver,
                                                      symmetric=False,
                                                      scale_type=ScaleType.float,
                                                      round_method=RoundType.half_even,
                                                      qscheme=QSchemeType.per_group,
-                                                     ch_axis=-1,
+                                                     ch_axis=0,
                                                      is_dynamic=False,
                                                      group_size=32)
 
@@ -94,7 +94,7 @@ There is another easy-to-use API named :py:func:`~quark.torch.export.api.export_
    model_dir = "meta-llama/Llama-2-7b-chat-hf"
    export_gguf(quant_model, output_dir="output_dir", model_type="llama", tokenizer_path=model_dir)
 
-After running the code above successfully, there will be a ``.gguf`` file under export_path, ``./output_dir/llama.gguf`` for example. You can refer to :ref:`quark-torch-gguf-exporting` for more information.
+After running the code above successfully, there will be a ``.gguf`` file under export_path, ``./output_dir/llama.gguf`` for example. You can refer to `user guide <quark-torch-gguf-exporting>` for more information.
 
 Step 3: Run with llama.cpp
 ~~~~~~~~~~~~~~~~~~~~~~~~~~

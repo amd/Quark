@@ -29,6 +29,12 @@ are **not officially supported** by the Quark Core Team and are maintained by
 their original authors. For questions, bugs, or feedback, please open a GitHub
 issue on the AMD Quark repository.
 
+## Passes
+
+| Pass | Description |
+| --- | --- |
+| `onnx_convert_upsample_conv_to_subpixel_conv` | Replaces nearest ×2 `Resize` + 3×3 `Conv` with an equivalent 2×2 `Conv` + `DepthToSpace` + `Slice` on float models (run before quantization). See [community ONNX passes](docs/community_onnx_passes.rst). |
+
 ## License
 
 Copyright (C) 2025 - 2026, Advanced Micro Devices, Inc. All rights reserved.

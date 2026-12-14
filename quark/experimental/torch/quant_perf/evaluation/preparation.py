@@ -12,19 +12,38 @@ import math
 import os
 import time
 from concurrent.futures import CancelledError, Future
+from importlib import import_module
 from pathlib import Path
 from threading import Lock
 from typing import Any
 
+from quark.experimental.torch.quant_perf.runtime.resources import single_engine_resources
+
 DEADLINE_ENV = "QUARK_QUANT_PERF_PREPARATION_DEADLINE"
 STATUS_ENV = "QUARK_QUANT_PERF_PREPARATION_STATUS"
-EVALUATION_RUNTIME_VERSION = 4
+EVALUATION_RUNTIME_VERSION = 6
 logger = logging.getLogger("vllm.quark_preparation")
 
 
-def prepared_executor_backend(tp: int) -> str:
-    executor = "PreparedMultiprocExecutor" if tp > 1 else "PreparedUniProcExecutor"
+def prepared_executor_backend(options: dict[str, Any]) -> str:
+    resources = single_engine_resources(options)
+    backend = options.get("distributed_executor_backend")
+    parallel = resources["model_parallel_size"] > 1
+    if backend not in (None, "uni", "mp") or (parallel and backend == "uni"):
+        raise ValueError(
+            f"unsupported preparation executor {backend!r} for model parallel size {resources['model_parallel_size']}"
+        )
+    executor = "PreparedMultiprocExecutor" if parallel or backend == "mp" else "PreparedUniProcExecutor"
     return f"quark.experimental.torch.quant_perf.evaluation.vllm_executor.{executor}"
+
+
+def resolve_prepared_executor(options: dict[str, Any]) -> dict[str, Any]:
+    """Resolve in the engine process so native validation sees executor capabilities."""
+    backend = options.get("distributed_executor_backend")
+    if not isinstance(backend, str) or not backend.startswith(f"{__package__}.vllm_executor."):
+        return options
+    module, name = backend.rsplit(".", 1)
+    return {**options, "distributed_executor_backend": getattr(import_module(module), name)}
 
 
 def read_preparation_status(path: Path) -> dict[str, Any] | None:

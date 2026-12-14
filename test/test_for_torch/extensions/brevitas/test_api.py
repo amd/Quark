@@ -3,6 +3,8 @@
 # SPDX-License-Identifier: MIT
 #
 
+import builtins
+import importlib
 import os.path
 
 import brevitas.nn as qnn
@@ -13,7 +15,6 @@ import torch.nn as nn
 import quark.torch.extensions.brevitas.algos as brevitas_algos
 import quark.torch.extensions.brevitas.api as brevitas_api
 import quark.torch.extensions.brevitas.config as brevitas_config
-from quark.common.utils.testing_utils import require_torch_lower_or_equal
 
 
 class SimpleNetwork(nn.Module):
@@ -89,7 +90,6 @@ def test_export_path():
     assert exporter.export_path == path
 
 
-@require_torch_lower_or_equal("2.8")
 def test_basic_export_no_error():
     model = SimpleNetwork().to("cpu")
 
@@ -124,7 +124,7 @@ def test_parse_invaid_bias_spec():
         brevitas_api.ModelQuantizer._parse_bias_quant_spec(bias_spec)
 
 
-def parse_activation_float_invalid():
+def test_parse_activation_float_invalid():
     activation_spec = brevitas_config.QTensorConfig(
         bit_width=8,
         quant_type=brevitas_config.QuantType.float_quant,
@@ -136,7 +136,7 @@ def parse_activation_float_invalid():
         brevitas_api.ModelQuantizer._parse_activation_quant_spec(activation_spec)
 
 
-def parse_activation_float_bit_widths():
+def test_parse_activation_float_bit_widths():
     activation_spec = brevitas_config.QTensorConfig(
         bit_width=8, quant_type=brevitas_config.QuantType.float_quant, exponent_bit_width=4, mantissa_bit_width=3
     )
@@ -148,10 +148,9 @@ def parse_activation_float_bit_widths():
     assert quant.mantissa_bit_width == 3
 
 
-def parse_activation_non_symmetric():
-    activation_spec = brevitas_config.QTensorConfig(
-        bit_width=8, quant_type=brevitas_config.QuantType.float_quant, exponent_bit_width=4, mantissa_bit_width=3
-    )
+def test_parse_activation_non_symmetric():
+    # Float activation maps only have a symmetric entry; asymmetric int is the path that sets low_percentile_q.
+    activation_spec = brevitas_config.QTensorConfig(bit_width=8, symmetric=False)
     quant = brevitas_api.ModelQuantizer._parse_activation_quant_spec(activation_spec)
 
     assert quant.high_percentile_q is not None
@@ -159,7 +158,7 @@ def parse_activation_non_symmetric():
     assert quant.bit_width == 8
 
 
-def parse_weight_float_bit_widths():
+def test_parse_weight_float_bit_widths():
     weight_spec = brevitas_config.QTensorConfig(
         bit_width=8,
         quant_type=brevitas_config.QuantType.int_quant,
@@ -172,4 +171,24 @@ def parse_weight_float_bit_widths():
     assert quant.bit_width == 8
     assert quant.exponent_bit_width == 4
     assert quant.mantissa_bit_width == 3
-    assert quant.zero_point_shape is not None
+
+
+def test_api_reports_missing_brevitas(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_import = builtins.__import__
+
+    def _missing_brevitas(name: str, *args: object, **kwargs: object) -> object:
+        if name == "brevitas" or name.startswith("brevitas."):
+            raise ModuleNotFoundError(name)
+        return real_import(name, *args, **kwargs)
+
+    # Other tests hold objects created from this module at collection time.
+    snapshot = dict(brevitas_api.__dict__)
+    monkeypatch.setattr(builtins, "__import__", _missing_brevitas)
+    try:
+        importlib.reload(brevitas_api)
+        assert brevitas_api.has_brevitas is False
+    finally:
+        monkeypatch.undo()
+        brevitas_api.__dict__.clear()
+        brevitas_api.__dict__.update(snapshot)
+        assert brevitas_api.has_brevitas is True

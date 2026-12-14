@@ -174,6 +174,13 @@ Calibration-dependent `fp8` and `mxfp4_fp8` rows do not appear when
    safetensors. `--file2file_quantization` uses shard-by-shard export; its search-space
    filtering guarantees the selected config is calibration-free.
 
+The search engine is closed before export. Set
+`QUARK_SEARCH_ENGINE_SHUTDOWN_TIMEOUT_SECONDS` to configure its shutdown timeout
+and the subsequent local worker exit confirmation timeout (default: 5 seconds each).
+Increase it as needed for larger tensor-parallel runs (for example, `30`). Older
+vLLM clients without a shutdown timeout parameter use their own shutdown behavior;
+Quark still applies the configured timeout to local worker exit confirmation.
+
 All supported targets use the same Roofline-guided search. MI300 and MI325 start from
 `routed_moe=ptpc_fp8` (or `dense_mlp=ptpc_fp8` on dense models); MI355 starts from
 `routed_moe=mxfp4` (or `dense_mlp=mxfp4`). Other layer partitions start as `native`.

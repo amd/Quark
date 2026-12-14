@@ -1,0 +1,246 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
+# DFlash2 (Qwen3-4B) prompt mixture, FROZEN: the reviewed draft's sources, weights and filters.
+# Datasets are referenced by id, revision and file hash, never redistributed: check each source's `license` and
+# `license_notes` before training on it or publishing a model. Excluded sources are in `excluded_sources`.
+version: 1
+name: dflash2_mixture_v1
+algorithm: dflash2
+status: frozen
+description: >-
+  Frozen DFlash2 mixture, chat 18 / math 39 / code 39 / IF 4, frozen after the
+  reviewed 20k pilot. Ranked pool of 600k + ~3% rows and a disjoint 512-row dev
+  set, regenerated non-thinking by the local BF16 target at max_seq_length 8192.
+quota_mode: weights
+drop_rows_with_empty_message: true
+decontamination:
+  mode: remove
+  ngram: 13
+  min_item_overlap: 0.5
+  short_item_min_words: 8
+excluded_sources:
+  - dataset: allenai/tulu-3-sft-mixture (ai2-adapt-dev/no_robots_converted)
+    reason: CC-BY-NC-4.0 (non-commercial)
+  - dataset: allenai/tulu-3-sft-mixture (wildjailbreak, wildguardmix, coconot, hard_coded subsets)
+    reason: jailbreak, guard, refusal and identity data
+  - dataset: lmsys/lmsys-chat-1m
+    reason: gated; the agreement forbids redistribution
+  - dataset: anon8231489123/ShareGPT_Vicuna_unfiltered, RyokoAI/ShareGPT52K
+    reason: scraped ChatGPT logs without clear provenance
+  - dataset: HuggingFaceH4/ultrafeedback_binarized
+    reason: about 31% of its prompts are ShareGPT queries, and it has no source column to filter them out
+  - dataset: openbmb/UltraFeedback (sharegpt.jsonl, false_qa.jsonl)
+    reason: the ShareGPT prompts are scraped ChatGPT logs; FalseQA (thunlp/FalseQA) has no licence
+  - dataset: Post-training-Data-Flywheel/AutoIF-instruct-61k
+    reason: >-
+      every prompt is a ShareGPT user query with an appended constraint (step 6 of the
+      publisher's IF-generation README, shizhediao/Post-Training-Data-Flywheel); the
+      answers are gpt-4o-mini outputs
+  - dataset: Magpie-Align/Magpie-Pro-300K-Filtered
+    reason: Llama 3 licence restricts using outputs to improve other models
+  - dataset: nvidia/Nemotron-Post-Training-Dataset-v2
+    reason: gated, with CC-BY-SA rows that need a per-row licence filter
+  - dataset: inference-optimization/Qwen3-8B-Regenerated-Collection
+    reason: no licence and thinking-mode answers
+sources:
+  - name: ultrachat_200k
+    dataset: HuggingFaceH4/ultrachat_200k
+    revision: 8049631c405ae6576f93f445c6b8166f76f5505a
+    split: train_sft
+    license: mit
+    license_notes: ChatGPT-generated multi-turn dialogues; OpenAI terms apply to the prompts.
+    files:
+      - path: data/train_sft-00000-of-00003-a3ecf92756993583.parquet
+        sha256: afa8fa7426081b2a0e732fb50dbb5cd402a28ad5f0dbe66c0d996d63e7220727
+      - path: data/train_sft-00001-of-00003-0a1804bcb6ae68c6.parquet
+        sha256: c8230190bc8b29084c974ff32f05589b458fad1908fc4b2fb2b9e1e9f7921f03
+      - path: data/train_sft-00002-of-00003-ee46ed25cfae92c6.parquet
+        sha256: 6fe7d2a5e95cf660f972ecaf304aa5632d7f53384e4b0e0d0f44d9c96733c03e
+    format: messages
+    messages_field: messages
+    domain: chat
+    weight: 0.09
+  # One file per prompt source: the ShareGPT and FalseQA files are never read, and
+  # the `source` filter keeps only the licensed subsets.
+  - name: ultrafeedback
+    dataset: openbmb/UltraFeedback
+    revision: 40b436560ca83a8dba36114c22ab3c66e43f6d5e
+    split: train
+    license: mit
+    license_notes: >-
+      Collection MIT (dataset card and the OpenBMB/UltraFeedback repository). Kept
+      prompt subsets (41,679 rows): UltraChat (MIT, ChatGPT-generated), Evol-Instruct
+      (gpt-3.5-turbo evolutions of Alpaca seeds from WizardLM_evol_instruct_70k, MIT),
+      FLAN v2 CoT/NIv2/P3/Flan2021 tasks (Apache-2.0 collections) and TruthfulQA
+      (Apache-2.0). Only `instruction` is read; the four model completions and the
+      GPT-4 ratings are ignored. Licence caveat, kept on purpose: the Evol-Instruct
+      prompts descend from Alpaca-52k seeds (tatsu-lab/alpaca, CC-BY-NC-4.0, non-commercial);
+      WizardLM releases the evolved set as MIT, and these rows are about 0.65% of the ranked
+      pool. Review that lineage before commercial use of a model trained on this mixture.
+    files:
+      - path: evol_instruct.jsonl
+        sha256: 1845a636816a6e713ca8f508372d4386cb82c8864b047da89c57ed9d1e3fa76a
+      - path: flan.jsonl
+        sha256: 6b9208c7f7af7270046814c7a91a65e5bd9eb6b085096712d4d6a0ee8255e490
+      - path: truthful_qa.jsonl
+        sha256: e3f3281de0cfe9061d178819ffc4d4cbd0104fcf817d73b6ee7331fd56fff3de
+      - path: ultrachat.jsonl
+        sha256: 1955e9268ae30eeb414068c2fe482def21a76cbfa6b0a63f4319a8ab19f900ff
+    format: prompt
+    prompt_fields: [instruction]
+    filters:
+      - field: source
+        in: [ultrachat, evol_instruct, flan_v2_cot, flan_v2_niv2, flan_v2_p3, flan_v2_flan2021, truthful_qa]
+    domain: chat
+    weight: 0.03
+  # Only five ODC-BY/Apache-2.0 subsets are selected by `source`; all others
+  # (No Robots, jailbreak, guard, ...) are filtered out.
+  - name: tulu3
+    dataset: allenai/tulu-3-sft-mixture
+    revision: b14afda60f1bbebe55d5d2fa1e4df5042f97f8be
+    split: train
+    license: odc-by
+    license_notes: >-
+      Collection ODC-BY-1.0; the selected subsets are WildChat GPT-4 (ODC-BY),
+      Tulu 3 Persona MATH/Python/IF (ODC-BY) and Evol CodeAlpaca with HumanEval
+      decontamination (Apache-2.0). Contains outputs of third-party models.
+    files:
+      - path: data/train-00000-of-00006.parquet
+        sha256: 41d4524345443ccca4202df2f01d84d84371afcde36f637178e0e2bcd14f79c7
+      - path: data/train-00001-of-00006.parquet
+        sha256: c612164eabfacb99e37de582bf91712f878602755cf87daaa514bdeebec71f56
+      - path: data/train-00002-of-00006.parquet
+        sha256: e15d19cb441578dacefa251e18023e2612497eaead1191c8b31acebf1a45260b
+      - path: data/train-00003-of-00006.parquet
+        sha256: b9e312d1a0e777a3a64450cb89d2e28116ef96b4f85875157deddc811599be79
+      - path: data/train-00004-of-00006.parquet
+        sha256: 44ddad0bc45d272c4be32bd78a1473c0902e153d42178366414e0532ab29dd27
+      - path: data/train-00005-of-00006.parquet
+        sha256: 244ec7ec0591fc67553ca0c9f42a0cba2b34a100438369bd323267a93b3b34ca
+    format: messages
+    messages_field: messages
+    filters:
+      - field: source
+        in:
+          - ai2-adapt-dev/tulu_v3.9_wildchat_100k
+          - ai2-adapt-dev/personahub_math_v5_regen_149960
+          - ai2-adapt-dev/evol_codealpaca_heval_decontaminated
+          - ai2-adapt-dev/personahub_code_v2_34999
+          - ai2-adapt-dev/personahub_ifdata_manual_seed_v3_29980
+    stratify_field: source
+    strata:
+      ai2-adapt-dev/tulu_v3.9_wildchat_100k:
+        domain: chat
+        weight: 0.06
+      ai2-adapt-dev/personahub_math_v5_regen_149960:
+        domain: math
+        weight: 0.07
+      ai2-adapt-dev/evol_codealpaca_heval_decontaminated:
+        domain: code
+        weight: 0.12
+      ai2-adapt-dev/personahub_code_v2_34999:
+        domain: code
+        weight: 0.04
+      # AutoIF is excluded (see excluded_sources).
+      ai2-adapt-dev/personahub_ifdata_manual_seed_v3_29980:
+        domain: instruction_following
+        weight: 0.04
+  - name: orca_math
+    dataset: microsoft/orca-math-word-problems-200k
+    revision: 29255d1770cc4eac66e5e7fa378cba542c026350
+    split: train
+    license: mit
+    license_notes: Questions expanded with Azure GPT-4 Turbo; OpenAI terms apply.
+    files:
+      - path: data/train-00000-of-00001.parquet
+        sha256: 38513af71b04e2f710c6cd98f750bf72a87b7a4da1804caaa76f898585c1cfaf
+    format: prompt
+    prompt_fields: [question]
+    domain: math
+    weight: 0.12
+  - name: numinamath_cot
+    dataset: AI-MO/NuminaMath-CoT
+    revision: 9d8d210c9f6a36c8f3cd84045668c9b7800ef517
+    split: train
+    license: apache-2.0
+    license_notes: >-
+      AMC/AIME competition problems are filtered out (overlap with the AIME gate
+      tasks), as are its GSM8K, MATH and orca_math copies (covered by other
+      sources or by gate-suite train/test overlap risk). Licence caveat, kept on purpose: the
+      aops_forum subset (about 30k rows) is user content collected from the AoPS forum; the
+      dataset card releases the whole dataset under Apache-2.0, but the original posts' own
+      terms were not reviewed here. Check them before commercial use of a model trained on
+      this mixture.
+    files:
+      - path: data/train-00000-of-00005.parquet
+        sha256: 25c0fa2ca96dd8078470ad1bbc439d0d211fd8b7d22e04abf7f61e9be9bf9ec3
+      - path: data/train-00001-of-00005.parquet
+        sha256: 2d4ba17018b6563728e0a92b38ee965479476cc41975923c224391e90b436236
+      - path: data/train-00002-of-00005.parquet
+        sha256: c607c18379548f4fda05981f871518adf2506adc870825f5ccbf91a1fbb38183
+      - path: data/train-00003-of-00005.parquet
+        sha256: e07293604d1ae0d16dc2708c9c51205760a0253c999e1a5a2ffd971474b3c06d
+      - path: data/train-00004-of-00005.parquet
+        sha256: e3929523d643d93c705444c349b3cc6467cfd27ce8fe502211279889d9b753b9
+    format: prompt
+    prompt_fields: [problem]
+    filters:
+      - field: source
+        in: [cn_k12, olympiads, synthetic_math, synthetic_amc, aops_forum]
+    domain: math
+    weight: 0.12
+  - name: metamathqa
+    dataset: meta-math/MetaMathQA
+    revision: aa4f34d3d2d3231299b5b03d9b3e5a20da45aa18
+    split: train
+    license: mit
+    license_notes: GSM8K/MATH train-set rephrasings bootstrapped with GPT-3.5; heavy duplication (dedup keeps one per prompt).
+    files:
+      - path: MetaMathQA-395K.json
+        sha256: fb39a5d8c05c042ece92eae37dfd5ea414a5979df2bf3ad3b86411bef8205725
+    format: prompt
+    prompt_fields: [query]
+    domain: math
+    weight: 0.08
+  - name: opencodeinstruct
+    dataset: nvidia/OpenCodeInstruct
+    revision: 8f3ba5bafe4d6e8db46082cf7ae6741bc370604d
+    split: train
+    license: cc-by-4.0
+    license_notes: Attribution required. Only the first 2 of 50 shards (about 200k rows) are read.
+    files:
+      - path: data/train-00000-of-00050.parquet
+        sha256: 342757e0c6b706c8f68cf0a867ead5c417d0273726453dbcfc934f5c3c6ca891
+      - path: data/train-00001-of-00050.parquet
+        sha256: 2e822b1c8503683ab58aafe9eccbc546925f87bec45ced9b6040a43275e1d1d0
+    format: prompt
+    prompt_fields: [input]
+    domain: code
+    weight: 0.12
+  - name: magicoder_oss_instruct
+    dataset: ise-uiuc/Magicoder-OSS-Instruct-75K
+    revision: 5f839b1f368a76b161028bb9edff055db34022b2
+    split: train
+    license: mit
+    license_notes: Problems generated by gpt-3.5-turbo from open-source code seeds (decontaminated release); OpenAI terms apply.
+    files:
+      - path: data-oss_instruct-decontaminated.jsonl
+        sha256: f988f14d3516a9f958eeea310f63903727c6d3463bc9cb435288b6ca4bb09cf9
+    format: prompt
+    prompt_fields: [problem]
+    domain: code
+    weight: 0.06
+  - name: self_oss_instruct
+    dataset: bigcode/self-oss-instruct-sc2-exec-filter-50k
+    revision: 356bb069eee815daa6e23e9a282eeefe1490ad44
+    split: train
+    license: odc-by
+    license_notes: The `prompt` column is a 3k-character few-shot meta prompt; the user turn is `instruction`.
+    files:
+      - path: data/train-00000-of-00001.parquet
+        sha256: 7bd6092e9940aedebe31f7049c460ba1549a920de5cb4b9bb36b0093cd51fc93
+    format: prompt
+    prompt_fields: [instruction]
+    domain: code
+    weight: 0.05

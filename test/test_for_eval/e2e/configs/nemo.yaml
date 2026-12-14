@@ -1,0 +1,17 @@
+# NeMo Evaluator config mode (the default) against the served endpoint (chat completions):
+# quark-eval writes NeMo's config file; the override proves --override reaches nel.
+api_version: quark-eval/v1
+services:
+  main:
+    engine: { type: api, url: "${URL}", id: "${MODEL}" }
+output_dir: ${OUT}
+workloads:
+  - backend: nemo
+    service: main
+    tasks: [gsm8k]
+    args:                                   # NeMo's own config sections
+      services:
+        model: { generation: { temperature: 0.0, max_tokens: 16 } }
+      benchmarks:
+        - { name: gsm8k, max_problems: 4 }
+      override: ["benchmarks.0.max_problems=2"]

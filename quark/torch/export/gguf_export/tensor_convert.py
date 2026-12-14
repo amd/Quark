@@ -25,7 +25,7 @@ def quantize_row_q4_1(inpt: torch.Tensor, scale: torch.Tensor, zero_point: torch
     min_val = -scale * zero_point
     scale_inverse = (1 / scale).masked_fill(scale == 0.0, 0)
 
-    quant_inpt = torch.round((inpt - min_val) * scale_inverse).to(torch.uint8).clamp(0, 15)
+    quant_inpt = torch.round((inpt - min_val) * scale_inverse).clamp(0, 15).to(torch.uint8)
     quant_inpt_left_part = quant_inpt[:, : block_size // 2]
     quant_inpt_right_part = quant_inpt[:, block_size // 2 :]
     data_part = quant_inpt_left_part + (quant_inpt_right_part << 4)

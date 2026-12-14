@@ -4,10 +4,11 @@
 #
 
 import copy
+import difflib
 from typing import Any
 
 import onnx
-from onnx import NodeProto
+from onnx import ModelProto, NodeProto
 from onnxruntime.quantization.calibrate import CalibrationMethod
 from onnxruntime.quantization.quant_utils import QuantFormat
 
@@ -20,7 +21,7 @@ from quark.onnx.quantization.quant_utils import (
 )
 
 from .config import QConfig
-from .data_type import DataType, Int8, UInt8
+from .data_type import FP8E4M3FN, DataType, Int8, UInt8
 from .spec import (
     CalibMethod,
     MX4Spec,
@@ -140,6 +141,7 @@ QCONFIG_ALL_PARAMS = {
     "RemoveQDQInstanceNorm",
     "RemoveFusedQDQ",
     "FoldBatchNorm",
+    "FoldDivIntoMatMul",
     "BF16WithClip",
     "BF16QDQToCast",
     "FixShapes",
@@ -168,10 +170,58 @@ QCONFIG_ALL_PARAMS = {
     "MXAttributes",
     "EnableDualQuantNodePairs",
     "QuantizationPreference",
+    "OpTypeValidationMode",
 }
 
 
-def _check_q_config(q_config: QConfig) -> None:
+_OP_TYPE_FIELDS = [
+    "OpTypesToQuantize",
+    "ExtraOpTypesToQuantize",
+    "OpTypesToExcludeOutputQuantization",
+    "CalibPassthroughOpTypes",
+    "CopySharedInit",
+    "CopyBiasInit",
+]
+
+
+def _validate_op_type_names(q_config: "QConfig", model_input: "str | ModelProto | None" = None) -> None:
+    """Validate op type names in extra_options list fields against the ONNX op set."""
+    mode = q_config.extra_options.get("OpTypeValidationMode", "strict")
+    if mode == "off" or mode not in ["strict", "warn"]:
+        return None
+
+    # Build valid op set: all standard ONNX ops + non-standard-domain ops in the graph.
+    valid_ops: set[str] = {schema.name for schema in onnx.defs.get_all_schemas()}
+    if model_input:
+        model = onnx.load(model_input) if isinstance(model_input, str) else model_input
+        for node in model.graph.node:
+            if node.domain not in ("", "ai.onnx"):
+                valid_ops.add(node.op_type)
+
+    violations: list[str] = []
+    for field in _OP_TYPE_FIELDS:
+        op_types = q_config.extra_options.get(field)
+        if not op_types:
+            continue
+        for op in op_types:
+            if op in valid_ops:
+                continue
+            suggestions = difflib.get_close_matches(op, valid_ops, n=1, cutoff=0.6)
+            suggestion_str = f" Did you mean '{suggestions[0]}'?" if suggestions else " (no close match found)."
+            msg = f"'{op}' in {field} is not a recognized ONNX op type.{suggestion_str}"
+            violations.append(msg)
+            if mode == "warn":
+                logger.warning(msg)
+
+    if mode == "strict" and violations:
+        lines = "\n".join(f"  - {v}" for v in violations)
+        raise ValueError(
+            f"Invalid op type names found in quantization config:\n{lines}\n"
+            "Set OpTypeValidationMode='warn' to downgrade to warnings, or 'off' to disable validation."
+        )
+
+
+def _check_q_config(q_config: QConfig, model_input: "str | ModelProto | None" = None) -> None:
     """
     Check whether the parameters in QConfig are invalid.
     """
@@ -193,6 +243,8 @@ def _check_q_config(q_config: QConfig) -> None:
     for k in q_config.extra_options:
         if k not in QCONFIG_ALL_PARAMS:
             logger.warning(f"{k} is an invalid parameter in QCONFIG. Please check it.")
+
+    _validate_op_type_names(q_config, model_input)
 
 
 DEFAULT_MICROEXPONENTS_PARAMS = {
@@ -621,9 +673,15 @@ def _map_q_config(q_config: QConfig, model_input: str) -> dict[str, Any]:
     )
     mapping["activation_type"] = input_tensors_instance.data_type
     mapping["weight_type"] = weight_instance.data_type
-    if input_tensors_instance.data_type in [Int8, UInt8] and weight_instance.data_type in [  # type: ignore
+    # FP8E4M3FN belongs with Int8/UInt8 here: standard FP8 is emitted through the ai.onnx
+    # QuantizeLinear/DequantizeLinear operators, so it wants the QuantFormat.QDQ path
+    # (BaseExtendedQDQQuantizer). ExtendedQuantFormat.QDQ selects a different quantizer and
+    # additionally turns on ConvertBNToConv / ConvertSplitToSlice /
+    # ConvertReduceMeanToGlobalAvgPool / SplitLargeKernelPool, which standard FP8 does not want.
+    if input_tensors_instance.data_type in [Int8, UInt8, FP8E4M3FN] and weight_instance.data_type in [  # type: ignore
         Int8,
         UInt8,
+        FP8E4M3FN,
     ]:
         mapping["quant_format"] = QuantFormat.QDQ
     else:

@@ -24,15 +24,22 @@ def generate_mock_tensors() -> tuple[str, torch.Tensor]:
     ]
 
 
-SentencePieceProcessor.__init__ = Mock((), return_value=None)
-SentencePieceProcessor.vocab_size = Mock((), return_value=10)
-SentencePieceProcessor.id_to_piece = Mock((), return_value="a")
-SentencePieceProcessor.get_score = Mock((), return_value=0.0)
-SentencePieceProcessor.is_unknown = Mock((), return_value=False)
-SentencePieceProcessor.is_control = Mock((), return_value=False)
-SentencePieceProcessor.is_unused = Mock((), return_value=False)
-SentencePieceProcessor.is_byte = Mock((), return_value=False)
-LlamaModelWriter.get_tensors = Mock((), return_value=generate_mock_tensors())
+@pytest.fixture
+def mock_tokenizer_and_tensors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Mock the SentencePiece tokenizer and the tensors the Llama writer reads, for the test that requests this fixture
+    only: assigning the mocks when the module is imported would leak them into every test of the session that exports
+    a Llama model.
+    """
+    monkeypatch.setattr(SentencePieceProcessor, "__init__", Mock((), return_value=None))
+    monkeypatch.setattr(SentencePieceProcessor, "vocab_size", Mock((), return_value=10))
+    monkeypatch.setattr(SentencePieceProcessor, "id_to_piece", Mock((), return_value="a"))
+    monkeypatch.setattr(SentencePieceProcessor, "get_score", Mock((), return_value=0.0))
+    monkeypatch.setattr(SentencePieceProcessor, "is_unknown", Mock((), return_value=False))
+    monkeypatch.setattr(SentencePieceProcessor, "is_control", Mock((), return_value=False))
+    monkeypatch.setattr(SentencePieceProcessor, "is_unused", Mock((), return_value=False))
+    monkeypatch.setattr(SentencePieceProcessor, "is_byte", Mock((), return_value=False))
+    monkeypatch.setattr(LlamaModelWriter, "get_tensors", Mock((), return_value=generate_mock_tensors()))
 
 
 def generate_llama_json():
@@ -99,7 +106,7 @@ def prepare_files():
     shutil.rmtree(".tmp")
 
 
-def test_gguf_api(prepare_files):
+def test_gguf_api(prepare_files, mock_tokenizer_and_tensors):
     convert_exported_model_to_gguf(
         model_name="llama2",
         json_path=".tmp/llama.json",

@@ -56,12 +56,15 @@ def kernel_candidate_status(report: dict[str, Any]) -> str:
     speedup = report.get("verified_speedup")
     if speedup is not None and speedup <= 1.0 and (report.get("final") or correctness is True):
         return "rejected"
-    if correctness is not True:
+    # A salvaged round winner passed GEAK's round verification; end-to-end
+    # validation stands in for the Director re-validation the timeout cut off.
+    round_winner = report.get("micro_speedup_source") == "round_winner_salvage" and correctness is None
+    if correctness is not True and not round_winner:
         return "incomplete"
     patch = report.get("best_patch", "")
     if not patch or not Path(patch).is_file() or Path(patch).stat().st_size == 0:
         return "incomplete"
-    if speedup is None and report.get("micro_speedup_source") != "unmeasured_verified_patch":
+    if speedup is None and not round_winner and report.get("micro_speedup_source") != "unmeasured_verified_patch":
         return "incomplete"
     return "candidate"
 

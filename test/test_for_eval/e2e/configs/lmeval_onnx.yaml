@@ -1,0 +1,13 @@
+# lm-eval running a Model Builder export of the model with ONNX Runtime (--model onnxruntime), on
+# the job's execution provider: loglikelihood.
+api_version: quark-eval/v1
+services:
+  main:
+    engine: { type: onnxruntime, model: "${ONNX}", provider: "${ONNX_PROVIDER}" }   # in-process
+output_dir: ${OUT}
+workloads:
+  - backend: lm-eval
+    service: main
+    tasks: [lambada_openai]
+    args:
+      limit: 2

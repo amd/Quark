@@ -1,0 +1,9 @@
+{
+  "gguf_architecture": "QWEN3",
+  "architectures": [
+    "Qwen3ForCausalLM"
+  ],
+  "vocabulary": {
+    "type": "bpe"
+  }
+}

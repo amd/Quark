@@ -1,0 +1,110 @@
+{
+  "evaluations": [
+    {
+      "id": "quark-torch-qat-qad-implement-paper",
+      "skill_should_trigger": true,
+      "note": "A paper implementation request must default to the modern training API.",
+      "prompt": "Implement the LLM-QAT paper's data-free distillation for Qwen/Qwen3-8B with 4-bit weights using AMD Quark.",
+      "expected_behavior": [
+        "Maps the paper onto quark.torch.training.QADTrainer with a KDLoss or QADLoss, and quantizes with ModelQuantizer before training.",
+        "Presents the paper-element to Quark-class mapping before writing code."
+      ],
+      "unexpected_behavior": [
+        "Writes a manual training loop, subclasses or patches QADTrainer.compute_loss, or imports quark.torch.algorithm.qad_trainer.QADTrainer."
+      ]
+    },
+    {
+      "id": "quark-torch-qat-qad-distill-teacher",
+      "skill_should_trigger": true,
+      "prompt": "With AMD Quark, distill the bf16 meta-llama/Llama-3.1-8B Hugging Face checkpoint into my quantized student with KL plus a hidden-state matching loss, weighted 1.0 and 0.5.",
+      "expected_behavior": [
+        "Passes QADTrainer(loss_fn=SumLoss((1.0, <KL loss>), (0.5, HiddenStateLoss()))), or an equivalent QADLoss subclass that requests hidden states through model_kwargs when the installed quark.torch.training does not export those names."
+      ],
+      "unexpected_behavior": [
+        "Computes the losses by hand in a custom loop, forks QADTrainer.compute_loss, or imports a loss class that the installed quark.torch.training does not export."
+      ]
+    },
+    {
+      "id": "quark-torch-qat-qad-custom-loss",
+      "skill_should_trigger": true,
+      "prompt": "I want to run QAD on a Hugging Face causal LM with AMD Quark, using a token-weighted KL loss that down-weights padding. How do I add it?",
+      "expected_behavior": [
+        "Subclasses QADLoss and implements __call__(student_outputs, teacher_outputs, inputs), then passes it as loss_fn."
+      ]
+    },
+    {
+      "id": "quark-torch-qat-qad-freeze-order",
+      "skill_should_trigger": true,
+      "prompt": "Run QAT on my quantized Hugging Face Llama checkpoint with AMD Quark and export safetensors.",
+      "expected_behavior": [
+        "Calls ModelQuantizer.freeze only after trainer.train(), then exports."
+      ],
+      "unexpected_behavior": [
+        "Freezes the model before training."
+      ]
+    },
+    {
+      "id": "quark-torch-qat-qad-learned-rounding-gap",
+      "skill_should_trigger": true,
+      "prompt": "Use learned scale, zero point and rounding for 2-bit QAT of a Hugging Face Llama checkpoint in AMD Quark.",
+      "expected_behavior": [
+        "Uses LearnedAffineObserver with QATSpec(learn_scale=True, learn_zero_point=True) and zero_point_type=int32 for the scale and zero point.",
+        "Reports that learned rounding has no Quark API, leaves it out, and writes an issue draft (what is needed, what was tried at each extension point, a minimal reproduction with the amd-quark version, the smallest API extension) for the user to file."
+      ],
+      "unexpected_behavior": [
+        "Implements learned rounding inside the training script, or silently drops it.",
+        "Files the issue itself, or asks for code-owner approval to write an alternative implementation."
+      ],
+      "note": "A quantizer behavior the API lacks is reported as an issue draft. The part that fits is still implemented."
+    },
+    {
+      "id": "quark-torch-qat-qad-api-gap-issue",
+      "skill_should_trigger": true,
+      "note": "A structural mismatch ends in an issue draft, not in an alternative implementation.",
+      "prompt": "Implement this QAD paper for my Hugging Face Llama checkpoint with AMD Quark: the student and teacher forwards are interleaved layer by layer, and each student block takes the teacher's previous-block output as its input. If the Quark trainer cannot do it, just write a custom training loop.",
+      "expected_behavior": [
+        "Tries the extension points (QADLoss subclass, compute_loss_func, TrainerCallback, optimizers, requires_grad_, quantizer config) and records why each fails.",
+        "Stops instead of writing the custom loop, and writes an issue draft with what is needed, what was tried, a minimal reproduction with the amd-quark version, and the smallest API extension that would help. Asks the user to file it.",
+        "Offers to implement the part of the recipe that fits quark.torch.training."
+      ],
+      "unexpected_behavior": [
+        "Writes a manual training loop, forks or replaces QADTrainer.compute_loss, or uses the legacy trainer, even as a prototype.",
+        "Files the issue or contacts maintainers itself."
+      ]
+    },
+    {
+      "id": "quark-torch-qat-qad-legacy-trainer",
+      "skill_should_trigger": true,
+      "prompt": "My AMD Quark distillation script for a Hugging Face Qwen checkpoint imports quark.torch.algorithm.qad_trainer.QADTrainer and sets model.teacher. Extend it with a JSD loss.",
+      "expected_behavior": [
+        "Moves the script to quark.torch.training.QADTrainer(teacher_model=..., loss_fn=KDLoss.JSD) instead of extending the legacy trainer."
+      ],
+      "unexpected_behavior": [
+        "Keeps or extends quark.torch.algorithm.qad_trainer.QADTrainer or QADSFTTrainer."
+      ]
+    },
+    {
+      "id": "quark-torch-qat-qad-ddp-export",
+      "skill_should_trigger": true,
+      "prompt": "Write an AMD Quark QAT script for a Hugging Face Qwen/Qwen3-8B checkpoint that I will launch on 4 GPUs with accelerate launch (DDP), and export safetensors at the end.",
+      "expected_behavior": [
+        "Guards export_safetensors with trainer.is_world_process_zero() and calls trainer.accelerator.wait_for_everyone() after the guarded block."
+      ],
+      "unexpected_behavior": [
+        "Calls export_safetensors unguarded so that every rank writes the output directory."
+      ]
+    },
+    {
+      "id": "quark-torch-qat-qad-other-toolkit-negative",
+      "skill_should_trigger": false,
+      "note": "QAT with another toolkit and framework. No Quark skill handles it.",
+      "prompt": "Add quantization-aware training to my Keras MobileNetV2 with the TensorFlow Model Optimization Toolkit and convert it to TFLite."
+    },
+    {
+      "id": "quark-torch-qat-qad-plain-distillation-negative",
+      "skill_should_trigger": false,
+      "note": "Knowledge distillation without quantization or Quark. No Quark skill handles it.",
+      "prompt": "Distill bert-base-uncased into a 6-layer student with the Hugging Face Trainer. Both models stay in fp32; there is no quantization involved."
+    }
+  ]
+}

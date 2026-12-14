@@ -10,13 +10,13 @@ This example provides a single `fine_tune.py` script to run **QAD**, **QAT**, an
 
 QAD combines **knowledge distillation (KD)** with a **quantized** network: a full- (or high-) precision **teacher** typically guides a **student** that has fake-quant or low-bit ops inserted, with losses such as KL divergence to match output distributions—helping **recover accuracy** in low-bit or MXFP4 settings, and often more **stable** and flexible on data and pipelines than QAT alone. There is a large body of work using KD to recover accuracy after PTQ, in both industry and research.
 
-**In this repo:** `QADTrainer` trains the PTQ student, attaches a full-precision teacher, and uses temperature-scaled KL distillation on logits (see `quark.torch.algorithm.qad_trainer`).
+**In this repo:** `QADTrainer` trains the PTQ student, attaches a full-precision teacher, and uses temperature-scaled KL distillation on logits (see `quark.torch.training.QADTrainer`).
 
 ### 1.2 QAT (Quantization-Aware Training)
 
 QAT **simulates quantization** (fake quant) during finetuning so that weights and activations match low-bit behavior at deploy time; at the end, fake quant is converted to real quantized operators. Versus PTQ only, QAT can achieve **higher fidelity** at the same bit width, with higher training and tuning cost.
 
-**In this repo:** on top of a Quark-PTQ model, it uses the Hugging Face `Trainer` with a **label-supervised** loss (e.g. cross-entropy) and **does not load a teacher** (unlike the distillation objective in QAD).
+**In this repo:** on top of a Quark-PTQ model, it uses `quark.torch.training.QATTrainer` (a Hugging Face `Trainer`) with a **label-supervised** loss (e.g. cross-entropy) and **does not load a teacher** (unlike the distillation objective in QAD).
 
 ### 1.3 QLoRA (Quantized LoRA)
 
@@ -51,7 +51,7 @@ model = quantizer.quantize_model(model, calib_dataloader)
 
 ### 2.3 Training setup, `Trainer`, and model changes
 
-The same `fine_tune.py` is a **4-in-1** script: `--training_mode` switches among `qad` / `qad_qlora` / `qat` / `qat_qlora`. QAD uses `QADTrainer`and a teacher; QAT uses `Trainer`; with `qlora` you replace `QuantLinear` with `QLoRaQuantLinear`, etc.:
+The same `fine_tune.py` is a **4-in-1** script: `--training_mode` switches among `qad` / `qad_qlora` / `qat` / `qat_qlora`. QAD uses `QADTrainer` and a teacher; QAT uses `QATTrainer`; with `qlora` you replace `QuantLinear` with `QLoRaQuantLinear`, etc.:
 
 ```python
 ft_mode = finetune_args.training_mode
@@ -68,10 +68,11 @@ else:
 data_module = make_supervised_data_module(dataset=train_dataset, tokenizer=tokenizer)
 if use_qad_trainer:
     teacher_llm = AutoModelForCausalLM.from_pretrained(quant_args.model_dir)
-    model.teacher = teacher_llm
-    trainer = QADTrainer(model=model, processing_class=tokenizer, args=training_args, **args)
+    trainer = QADTrainer(
+        model=model, teacher_model=teacher_llm, loss_fn=KDLoss.KL_BATCHMEAN, processing_class=tokenizer, args=training_args, **args
+    )
 else:
-    trainer = Trainer(model=model, processing_class=tokenizer, **args)
+    trainer = QATTrainer(model=model, processing_class=tokenizer, args=training_args, **args)
 ```
 
 ### 2.4 Train and save

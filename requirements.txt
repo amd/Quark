@@ -9,7 +9,7 @@ pandas
 plotly
 protobuf
 psutil
-pydantic
+pydantic>=2
 rich
 scipy
 sentencepiece

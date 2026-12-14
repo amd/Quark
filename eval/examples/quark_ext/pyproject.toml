@@ -1,0 +1,25 @@
+# Installable quark_ext bundle. Installing it makes the custom code discoverable through
+# each backend's own entry-point plugin system — lm-eval (lm_eval.*) and NeMo fork PR #1
+# (nemo_evaluator.*) — so an installed bundle auto-registers with zero wiring. The same
+# modules also work in-process via the adapters' --plugins / --include_path escape hatches.
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quark-ext-example"
+version = "0.1.0"
+description = "Example quark_ext bundle: a custom lm-eval metric/task and a custom NeMo scorer."
+requires-python = ">=3.10"
+
+[project.entry-points."lm_eval.metrics"]
+quark_lastword = "quark_ext.lmeval.quark_lastword_metric:quark_lastword"
+
+[project.entry-points."nemo_evaluator.scorers"]
+quark_contains = "quark_ext.nemo.quark_scorer:quark_contains"
+
+[tool.setuptools.packages.find]
+include = ["quark_ext*"]
+
+[tool.setuptools.package-data]
+"quark_ext.lmeval" = ["tasks/*.yaml"]

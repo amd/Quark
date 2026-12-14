@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from abc import abstractmethod
 from dataclasses import dataclass, field, fields
+from enum import Enum
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import torch.nn as nn
@@ -16,6 +17,7 @@ import torch.nn as nn
 if TYPE_CHECKING:
     from quark.torch.quantization.config.template import LLMTemplate
 
+from quark.common.algorithm import Backend
 from quark.common.config import BaseAlgoConfig, BaseConfigImpl, BaseQConfig, BaseQLayerConfig, BaseQTensorConfig
 from quark.common.utils.doc import add_start_docstring
 from quark.common.utils.log import ScreenLogger
@@ -27,6 +29,7 @@ from quark.torch.quantization.config.type import (
     QuantFlow,
     QuantizationMode,
     RoundType,
+    ScaleParametrization,
     ScaleType,
     TQTThresholdInitMeth,
     ZeroPointType,
@@ -34,6 +37,7 @@ from quark.torch.quantization.config.type import (
 from quark.torch.quantization.config.utils import dataclass_pretty_string
 from quark.torch.quantization.constants import (
     MICROEXPONENT_DTYPES,
+    MODEL_LEVEL_GGUF_DTYPES,
     ONLY_DTYPE_CHANGE,
     QUARK_LAYER_TYPES,
     USING_NON_SCALED_QUANT,
@@ -44,6 +48,7 @@ from quark.torch.quantization.observer import (
     PER_CHANNEL_OBSERVERS,
     PER_GROUP_OBSERVERS,
     PER_TENSOR_OBSERVERS,
+    LearnedQParamsObserver,
     ObserverBase,
     PerBlockMXDiffsObserver,
     PerBlockMXObserver,
@@ -155,6 +160,13 @@ class QConfig(BaseConfigImpl, BaseQConfig):
         list the descendant pattern as well: ``["*.mlp.gate", "*.mlp.gate.*"]``. Default is ``[]``.
     :param Optional[AlgoConfig] algo_config: Optional configuration for the quantization algorithm, such as GPTQ, AWQ and Qronos. After this process, the datatype/fake_datatype of weights will be changed with quantization scales. Default is ``None``.
     :param QuantizationMode quant_mode: The quantization mode to be used (``eager_mode`` or ``fx_graph_mode``). Default is ``QuantizationMode.eager_mode``.
+    :param bool enable_subpixel_conv: In FX graph mode, replace supported nearest x2 upsampling and
+        3x3 convolution pairs with a 2x2 convolution, pixel shuffle and crop before quantization.
+        Supports static NCHW shapes, zero/replicate padding and grouped convolutions. Default is
+        ``False``. Convolutions directly followed by BatchNorm are skipped to preserve Conv-BN
+        QAT fusion and running statistics updates.
+        Enabling this changes the prepared model's parameters and checkpoint structure;
+        create the training optimizer after quantization preparation.
     :param bool sync_moe_expert_input_amax: Whether to synchronize the post-calibration
         input amax across experts of the same projection name within each MoE layer.
         When enabled, Quark updates the observer ranges first and then recomputes the
@@ -167,6 +179,14 @@ class QConfig(BaseConfigImpl, BaseQConfig):
         dequantized bf16 ``nn.Linear``. Also gates pre-quantized routing at the start
         of quantization. The ``False`` path retains the legacy dequantize-on-export
         behavior and can be removed if it proves unnecessary.
+    :param bool quantize_embeddings_in_forward: Whether ``nn.Embedding`` and ``nn.EmbeddingBag`` layers keep
+        their floating-point weight and apply the weight and output quantizers in ``forward``. ``False`` (default)
+        keeps the legacy behaviour: the fake-quantized weight replaces the stored weight when the layer is
+        replaced and ``forward`` is a plain lookup, so that existing flows (for example calibrating the layers
+        downstream of an embedding) are unchanged. A layer whose weight dtype is a GGUF dtype always keeps its
+        floating-point weight, whatever this flag is, so that the export encodes the weight only once. Not serialized
+        with the configuration: ``save_params`` records it per embedding layer instead, so that ``load_params``
+        rebuilds each layer with the behaviour it was exported with. Default is ``False``.
     :param QuantFlow quant_flow: Which quantization execution flow ``ModelQuantizer``
         should run: ``standard`` (default, full model resident in memory), ``file2file``
         (see ``ModelQuantizer.direct_quantize_checkpoint``), or ``per_block`` (per-block lazy
@@ -205,11 +225,19 @@ class QConfig(BaseConfigImpl, BaseQConfig):
     # shares observers among them so they produce a single unified scale.
     shared_scale_groups: list[list[str]] = field(default_factory=list)
 
+    # File-to-file only. Each entry is an fnmatch glob selecting the member weights of one or more
+    # sharded weights (``<module>.shard_<i>.weight``) that must share a single per-tensor scale,
+    # exported once as ``<module>.weight_scale`` instead of an independent scale per shard.
+    weight_scale_groups: list[str] = field(default_factory=list)
+
     # A quantization specifications of nn.functional.softmax output.
     softmax_quant_spec: QTensorConfig | None = None
 
     # The quantization mode to be used (eager_mode or fx_graph_mode)
     quant_mode: QuantizationMode = QuantizationMode.eager_mode
+
+    # Optional architecture rewrite, applied before fake-quant insertion and calibration.
+    enable_subpixel_conv: bool = field(default=False, kw_only=True)
 
     # Which quantization execution flow to run. See `QuantFlow`. Runtime-only: not serialized
     # by `to_dict()` and ignored by `from_dict()`, so it never reaches the exported config.json.
@@ -225,6 +253,11 @@ class QConfig(BaseConfigImpl, BaseQConfig):
     sync_moe_expert_input_amax: bool = False
 
     keep_prequantized_layers: bool = True
+
+    # Whether embeddings keep their floating-point weight and apply the quantizers in `forward`, instead of baking
+    # the fake-quantized weight when the layer is replaced. GGUF weights always use the former. Not serialized by
+    # `to_dict()`; `save_params` records it per embedding layer.
+    quantize_embeddings_in_forward: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         config_dict: dict[str, Any] = {
@@ -255,6 +288,8 @@ class QConfig(BaseConfigImpl, BaseQConfig):
         config_dict["kv_cache_post_rope"] = self.kv_cache_post_rope
 
         config_dict["quant_mode"] = self.quant_mode.name
+        if self.enable_subpixel_conv:
+            config_dict["enable_subpixel_conv"] = True
 
         # `quant_flow`/`gpu_resident_blocks` are intentionally omitted: they are runtime-only
         # and every caller of `to_dict()` writes the result to disk.
@@ -353,6 +388,7 @@ class QConfig(BaseConfigImpl, BaseQConfig):
             algo_config=algo_config,
             softmax_quant_spec=softmax_quant_spec,
             quant_mode=quant_mode,
+            enable_subpixel_conv=config_dict.get("enable_subpixel_conv", False),
             version=version,
         )
 
@@ -380,6 +416,10 @@ class QConfig(BaseConfigImpl, BaseQConfig):
         )
 
     def __post_init__(self) -> None:
+        if not isinstance(self.enable_subpixel_conv, bool):
+            raise TypeError("enable_subpixel_conv must be a bool")
+        if self.enable_subpixel_conv and self.quant_mode is not QuantizationMode.fx_graph_mode:
+            raise ValueError("enable_subpixel_conv requires quant_mode=QuantizationMode.fx_graph_mode")
         if self.algo_config is not None:
             for algo_config in self.algo_config:
                 if algo_config.name == "rotation":
@@ -1180,6 +1220,8 @@ class FP8E4M3PerChannelSpec(DataTypeSpec):
     scale_type: str | None = "float"
     round_method: str | None = "half_even"
     is_dynamic: bool | None = False
+    # Dynamic per-token activations (``ch_axis=1``): see ``QTensorConfig.per_token``.
+    per_token: bool = False
 
     def to_quantization_spec(self) -> QTensorConfig:
         return QTensorConfig(
@@ -1191,6 +1233,7 @@ class FP8E4M3PerChannelSpec(DataTypeSpec):
             qscheme=QSchemeType.per_channel,
             ch_axis=self.ch_axis,
             is_dynamic=self.is_dynamic,
+            per_token=self.per_token,
         )
 
 
@@ -1682,6 +1725,34 @@ class MX6Spec(DataTypeSpec):
 @dataclass(eq=True)
 @add_start_docstring(
     DATA_TYPE_SPEC_DOCSTRING.format(
+        "a llama.cpp / GGML block format (for example ``gguf_iq2_s``)",
+        "GgufSpec",
+        "dtype=Dtype.gguf_iq2_s, ch_axis=-1",
+    )
+)
+class GgufSpec(DataTypeSpec):
+    dtype: Dtype
+    ch_axis: int = -1
+
+    def __post_init__(self) -> None:
+        if self.dtype not in MODEL_LEVEL_GGUF_DTYPES:
+            raise ValueError(
+                f"GgufSpec requires one of the GGUF dtypes enabled for model-level quantization "
+                f"{MODEL_LEVEL_GGUF_DTYPES}, got dtype={self.dtype}."
+            )
+
+    def to_quantization_spec(self) -> QTensorConfig:
+        return QTensorConfig(
+            dtype=self.dtype,
+            ch_axis=self.ch_axis,
+            group_size=self.dtype.to_block_size(),
+            scale_calculation_mode="even",
+        )
+
+
+@dataclass(eq=True)
+@add_start_docstring(
+    DATA_TYPE_SPEC_DOCSTRING.format(
         "MX9 data type as defined in https://arxiv.org/pdf/2302.08007. More details are available in the :doc:`Two Level Quantization Formats </pytorch/adv_two_level>` documentation",
         "MX9Spec",
         "is_dynamic=False",
@@ -1729,9 +1800,11 @@ class QTensorConfig(BaseQTensorConfig):
     :param Optional[int] group_size: The size of the group for per-group quantization, also the block size for MX datatypes. Default is ``None``.
     :param Optional[bool] symmetric: Indicates if the quantization should be symmetric around zero. If True, quantization is symmetric. If ``None``, it defers to a higher-level or global setting. Default is ``None``.
     :param Optional[RoundType] round_method: The rounding method during quantization, such as half_even. If None, it defers to a higher-level or default method. Default is ``None``.
+    :param bool clipped_ste: Whether the straight-through estimator zeroes the gradient of values falling outside the quantization range during QAT. The forward pass clamps those values, so their true gradient is zero, and passing it through unmasked lets a value drift further out with no restoring signal, which can make QAT diverge. Has no effect outside of QAT, nor on the exported graph. Opt-in, so that existing configurations keep the unclipped estimator. Default is ``False``.
     :param Optional[ScaleType] scale_type: Defines the scale type to be used for quantization, like power of two or float. If ``None``, it defers to a higher-level setting or uses a default method. Default is ``None``.
     :param Optional[Dtype] mx_element_dtype: Defines the data type to be used for the element type when using mx datatypes, the shared scale effectively uses FP8 E8M0.
     :param Optional[bool] is_scale_quant: Indicates whether this spec is for quantizing scales rather than tensors. Default is ``False``.
+    :param bool per_token: Whether a dynamic ``per_channel`` spec on ``ch_axis=1`` quantizes an LLM activation per token: one scale per row of the last axis, whatever the input's leading dimensions are (``[tokens, hidden]``, ``[batch, seq, hidden]``, ``[tokens, top_k, inter]``). Without it, axis 1 is the channel axis, which is one scale per token only for ``[1, seq, hidden]``. Used by ``ptpc_fp8``. Default is ``False``.
 
     Example:
 
@@ -1776,6 +1849,11 @@ class QTensorConfig(BaseQTensorConfig):
     # Upper bound (in flattened block elements) for applying buffer-reuse path.
     max_input_numel: int = 4 * 1024 * 1024
 
+    # Dynamic per-token activation scale (``ptpc_fp8``): one scale per row of the last axis. Quark spells per token
+    # as ``per_channel`` on ``ch_axis=1`` (the layout of the exported config), which alone is per token only for
+    # ``[1, seq, hidden]``; this flag makes the quantizer view any input as ``[1, rows, last_dim]``.
+    per_token: bool = False
+
     def __post_init__(self) -> None:
         """
         When the user init a QTensorConfig, we need to check whether the config is valid.
@@ -1790,6 +1868,14 @@ class QTensorConfig(BaseQTensorConfig):
         """
         # NOTE: for developers, every time a new dtype is added, please add the corresponding check for the new dtype.
 
+        if self.per_token and not (
+            self.is_dynamic is True and self.qscheme == QSchemeType.per_channel and self.ch_axis == 1
+        ):
+            raise ValueError(
+                "per_token=True needs a dynamic per_channel spec on ch_axis=1, got "
+                f"is_dynamic={self.is_dynamic}, qscheme={self.qscheme}, ch_axis={self.ch_axis}."
+            )
+
         if self.dtype in ONLY_DTYPE_CHANGE and self.observer_cls != PlaceholderObserver:
             raise ValueError(
                 f"{self.dtype} only supports observer_cls=PlaceholderObserver (as only type casting is used), got observer_cls={self.observer_cls}."
@@ -1802,6 +1888,17 @@ class QTensorConfig(BaseQTensorConfig):
         if self.observer_cls is not None and self.observer_cls not in OBSERVER_CLASSES:
             raise ValueError(
                 f"The value observer_cls={self.observer_cls} is not among the supported observer_cls: {OBSERVER_CLASSES}."
+            )
+
+        learned_observer = isinstance(self.observer_cls, type) and issubclass(self.observer_cls, LearnedQParamsObserver)
+        learned_options = (
+            [f.name for f in fields(QATSpec) if getattr(self.qat_spec, f.name) != f.default]
+            if isinstance(self.qat_spec, QATSpec)
+            else []
+        )
+        if learned_options and not learned_observer:
+            raise ValueError(
+                f"The QATSpec options {learned_options} require a learned observer_cls (e.g. LearnedAffineObserver), got {self.observer_cls}."
             )
 
         if self.dtype in [
@@ -1987,8 +2084,7 @@ class QTensorConfig(BaseQTensorConfig):
         self.group_size = group_size
 
     def to_dict(self) -> dict[str, Any]:
-        # TODO: qat_spec, mx_element_dtype missing.
-        return {
+        config_dict: dict[str, Any] = {
             "dtype": self.dtype.name,
             "is_dynamic": self.is_dynamic,
             "qscheme": self.qscheme.name if self.qscheme is not None else None,
@@ -1997,6 +2093,7 @@ class QTensorConfig(BaseQTensorConfig):
             "block_size": self.block_size,
             "symmetric": self.symmetric,
             "round_method": self.round_method.name if self.round_method is not None else None,
+            "clipped_ste": self.clipped_ste,
             "scale_type": self.scale_type.name if self.scale_type is not None else None,
             "zero_point_type": self.zero_point_type.name if self.zero_point_type is not None else None,
             "scale_format": self.scale_format,
@@ -2007,6 +2104,13 @@ class QTensorConfig(BaseQTensorConfig):
             "enable_buffer_reuse": self.enable_buffer_reuse,
             "max_input_numel": self.max_input_numel,
         }
+        # Omitted when unset: the configurations without QAT options are unchanged.
+        if isinstance(self.qat_spec, QATSpec):
+            config_dict["qat_spec"] = self.qat_spec.to_dict()
+        # Omitted when unset, like ``qat_spec``: only per-token specs (``ptpc_fp8``) carry the key.
+        if self.per_token:
+            config_dict["per_token"] = True
+        return config_dict
 
     @classmethod
     def from_dict(cls: type[QTT], config_dict: dict[str, Any]) -> QTT:
@@ -2071,6 +2175,10 @@ class QTensorConfig(BaseQTensorConfig):
         is_scale_quant = config_dict.get("is_scale_quant", False)
         enable_buffer_reuse = config_dict.get("enable_buffer_reuse", False)
         max_input_numel = config_dict.get("max_input_numel", 4 * 1024 * 1024)
+        qat_spec = QATSpec.from_dict(config_dict["qat_spec"]) if config_dict.get("qat_spec") is not None else None
+        # Configs exported before the clipping term existed describe the unclipped estimator.
+        clipped_ste = config_dict.get("clipped_ste", False)
+        per_token = config_dict.get("per_token", False)
 
         return cls(
             dtype=dtype,
@@ -2081,6 +2189,7 @@ class QTensorConfig(BaseQTensorConfig):
             block_size=block_size,
             symmetric=symmetric,
             round_method=round_method,
+            clipped_ste=clipped_ste,
             scale_type=scale_type,
             zero_point_type=zero_point_type,
             scale_format=scale_format,
@@ -2090,6 +2199,8 @@ class QTensorConfig(BaseQTensorConfig):
             is_scale_quant=is_scale_quant,
             enable_buffer_reuse=enable_buffer_reuse,
             max_input_numel=max_input_numel,
+            qat_spec=qat_spec,
+            per_token=per_token,
         )
 
     def is_ocp_mxfp4(self) -> bool:
@@ -2107,7 +2218,42 @@ class QTensorConfig(BaseQTensorConfig):
 
 @dataclass
 class QATSpec(BaseConfigImpl):
-    pass
+    """
+    Options of quantization-aware training. The learned quantization parameters (QAT / QAD) are set with
+    ``QTensorConfig(observer_cls=..., qat_spec=QATSpec(...))`` and a learned observer:
+
+    - ``LearnedAffineObserver``: integer grid per tensor, channel or group, initialized as the min/max PTQ observer.
+
+    By default, QAT and QAD only train the weights, and the scales and zero points keep the values set during
+    calibration. With a learned observer, the selected scale and / or zero point become ``nn.Parameter``\\ s of the
+    quantizer: they are initialized by calibration, then trained with the weights by ``QATTrainer`` or ``QADTrainer``.
+    For an example, see :doc:`/pytorch/qat_qad`.
+
+    :param bool learn_scale: Train the scale.
+    :param ScaleParametrization scale_parametrization: Train ``log(scale)`` (``log``) or ``scale`` (``linear``).
+    :param bool learn_zero_point: Train the zero point. It requires ``zero_point_type=ZeroPointType.int32``.
+    """
+
+    learn_scale: bool = False
+    scale_parametrization: ScaleParametrization = ScaleParametrization.log
+    learn_zero_point: bool = False
+
+    def __post_init__(self) -> None:
+        self.scale_parametrization = ScaleParametrization(self.scale_parametrization)
+
+    def to_dict(self) -> dict[str, Any]:
+        spec_dict: dict[str, Any] = {"type": type(self).__name__}
+        for spec_field in fields(self):
+            value = getattr(self, spec_field.name)
+            spec_dict[spec_field.name] = value.value if isinstance(value, Enum) else value
+        return spec_dict
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> QATSpec:
+        """Build the ``QATSpec`` (or subclass, from the ``type`` key) saved by ``to_dict``."""
+        data = dict(data)
+        spec_cls = {spec_cls.__name__: spec_cls for spec_cls in (QATSpec, TQTSpec)}[data.pop("type", "QATSpec")]
+        return spec_cls(**data)
 
 
 @dataclass
@@ -2117,6 +2263,11 @@ class TQTSpec(QATSpec):
     """
 
     threshold_init_meth: TQTThresholdInitMeth | None = None
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.threshold_init_meth is not None:
+            self.threshold_init_meth = TQTThresholdInitMeth(self.threshold_init_meth)
 
 
 def load_pre_optimization_config_from_file(file_path: str) -> PreQuantOptConfig:
@@ -2147,55 +2298,20 @@ def load_quant_algo_config_from_file(file_path: str) -> AlgoConfig:
     return _load_quant_algo_config_from_dict(algo_config_info)
 
 
-def _migrate_deprecated_rotation_fields(config_dict: dict[str, Any]) -> None:
-    """Migrate deprecated rotation config fields for backward compatibility.
-
-    Handles three deprecated patterns:
-    1. ``random`` field -> ``random_r1`` and ``random_r2``
-    2. ``quarot`` name -> ``rotation`` with r1-r4 all True
-    3. ``online_config.shared_input_rotation`` -> dropped
-    """
-    # Removed field. The shared-rotation import is detected from the
-    # `shared_input_rotation_<size>` checkpoint tensor names, so this flag never had
-    # an effect; drop it so checkpoints exported while it existed still load.
-    online_config = config_dict.get("online_config")
-    if isinstance(online_config, dict):
-        online_config.pop("shared_input_rotation", None)
-
-    if "random" in config_dict:
-        logger.warning(
-            "Config field 'random' is removed. Use 'random_r1' and 'random_r2' instead. "
-            "Auto-converting for backward compatibility."
-        )
-        random_val = config_dict.pop("random")
-        config_dict.setdefault("random_r1", random_val)
-        config_dict.setdefault("random_r2", random_val)
-
-    if config_dict.get("name") == "quarot":
-        logger.warning(
-            "Config name 'quarot' is deprecated. Use 'rotation' with r1=True, r2=True, "
-            "r3=True, r4=True instead. Auto-converting for backward compatibility."
-        )
-        for key in ("r1", "r2", "r3", "r4"):
-            config_dict.setdefault(key, True)
-        config_dict.pop("optimized_rotation_path", None)
-        config_dict["name"] = "rotation"
-
-
 def _build_config_from_registered_algorithm(config_dict: dict[str, Any]) -> BaseAlgoConfig | None:
-    """Deserialize ``config_dict`` with a registered ``QuarkAlgorithm``, if one claims its name.
+    """Deserialize ``config_dict`` with a registered torch algorithm's ``config_class``, if one
+    claims its name.
 
     Imported lazily: algorithm modules import this module, so a module-level import here would be
-    a cycle. Returns ``None`` when no registered algorithm claims the name, leaving core's own
-    branches to try.
+    a cycle. Returns ``None`` when no registered torch algorithm claims the name, leaving core's own
+    branches to try. The dict is copied, since the caller is not done with it.
     """
     from quark.torch.algorithm.registry import ALGORITHM_REGISTRY
 
-    algorithm = ALGORITHM_REGISTRY.get(config_dict["name"])
-    if algorithm is None:
+    if not ALGORITHM_REGISTRY.resolve(Backend.TORCH, config_dict["name"]):
         return None
 
-    return algorithm.build_config(config_dict)
+    return ALGORITHM_REGISTRY.get(Backend.TORCH, config_dict["name"]).config_class.from_dict(dict(config_dict))
 
 
 def _load_pre_optimization_config_from_dict(pre_optimization_config_dict: dict[str, Any]) -> PreQuantOptConfig:
@@ -2212,22 +2328,17 @@ def _load_pre_optimization_config_from_dict(pre_optimization_config_dict: dict[s
     pre_optimization_config_dict.pop("num_attention_heads", None)
     pre_optimization_config_dict.pop("num_key_value_heads", None)
 
-    # The registry is consulted first, so that a `QuarkAlgorithm`'s `build_config` sees the config
-    # exactly as it was written before core rewrites any deprecated field in it.
+    # The registry is consulted before core's own name branches below, so that a registered
+    # algorithm owns deserialization for any name it claims.
     registered_algo_config = _build_config_from_registered_algorithm(pre_optimization_config_dict)
     if registered_algo_config is not None:
-        # `build_config` is typed on `BaseAlgoConfig`, `PreQuantOptConfig`'s base. Not narrowed at
+        # `config_class` is typed on `BaseAlgoConfig`, `PreQuantOptConfig`'s base. Not narrowed at
         # runtime, for the reason given at the same suppression in `get_algo_config`: an algorithm
         # may deliberately derive the base instead, as `TwoBitScalarConfig` does below to break an
         # import cycle, and core already carries such a config in an `AlgoConfig`-typed map.
         return registered_algo_config  # type: ignore[return-value]
 
-    # Handle deprecated rotation fields (random, quarot)
-    _migrate_deprecated_rotation_fields(pre_optimization_config_dict)
-
-    if pre_optimization_config_dict["name"] == "rotation":
-        return cast(PreQuantOptConfig, RotationConfig.from_dict(pre_optimization_config_dict))
-    elif pre_optimization_config_dict["name"] == "smooth":
+    if pre_optimization_config_dict["name"] == "smooth":
         return cast(PreQuantOptConfig, SmoothQuantConfig.from_dict(pre_optimization_config_dict))
     else:
         raise ValueError(f"Unknown algorithm name {pre_optimization_config_dict['name']}")
@@ -2247,20 +2358,15 @@ def _load_quant_algo_config_from_dict(algo_config_dict: dict[str, Any]) -> AlgoC
     algo_config_dict.pop("num_attention_heads", None)
     algo_config_dict.pop("num_key_value_heads", None)
 
-    # The registry is consulted first, so that a `QuarkAlgorithm`'s `build_config` sees the config
-    # exactly as it was written before core rewrites any deprecated field in it.
+    # The registry is consulted before core's own name branches below, so that a registered
+    # algorithm owns deserialization for any name it claims.
     registered_algo_config = _build_config_from_registered_algorithm(algo_config_dict)
     if registered_algo_config is not None:
-        # Same as in `_load_pre_optimization_config_from_dict` above: `build_config` is typed on
+        # Same as in `_load_pre_optimization_config_from_dict` above: `config_class` is typed on
         # `AlgoConfig`'s base, and a registered algorithm is allowed to derive that base directly.
         return registered_algo_config  # type: ignore[return-value]
 
-    # Handle deprecated rotation fields (random, quarot)
-    _migrate_deprecated_rotation_fields(algo_config_dict)
-
-    if algo_config_dict["name"] == "rotation":
-        return cast(AlgoConfig, RotationConfig.from_dict(algo_config_dict))
-    elif algo_config_dict["name"] == "smooth":
+    if algo_config_dict["name"] == "smooth":
         return cast(AlgoConfig, SmoothQuantConfig.from_dict(algo_config_dict))
     elif algo_config_dict["name"] == "awq":
         return cast(AlgoConfig, AWQConfig.from_dict(algo_config_dict))
@@ -2292,6 +2398,99 @@ class PreQuantOptConfig(BaseAlgoConfig):
 @dataclass
 class AlgoConfig(BaseAlgoConfig):
     pass
+
+
+def _is_static_nvfp4_weight_spec(weight: BaseQTensorConfig | list[BaseQTensorConfig] | None) -> bool:
+    """Return whether ``weight`` is the static NVFP4 two-stage spec.
+
+    This matches the quantizer built as ``SequentialQuantize``: static FP4 per-group
+    with group size 16, followed by an FP8 E4M3 scale quantizer.
+    """
+    if not isinstance(weight, list) or len(weight) != 2:
+        return False
+    tensor_spec, scale_spec = weight
+    return (
+        tensor_spec.dtype is Dtype.fp4
+        and tensor_spec.qscheme is QSchemeType.per_group
+        and tensor_spec.group_size == 16
+        and not tensor_spec.is_dynamic
+        and not getattr(tensor_spec, "is_scale_quant", False)
+        and scale_spec.dtype is Dtype.fp8_e4m3
+        and bool(getattr(scale_spec, "is_scale_quant", False))
+    )
+
+
+def _quant_config_has_static_nvfp4_weight(quant_config: QConfig) -> bool:
+    """Return whether any configured weight spec is static NVFP4."""
+    layer_configs = [quant_config.global_quant_config]
+    layer_configs.extend(quant_config.layer_type_quant_config.values())
+    layer_configs.extend(quant_config.layer_quant_config.values())
+    return any(_is_static_nvfp4_weight_spec(layer_config.weight) for layer_config in layer_configs)
+
+
+@dataclass
+class LocalHessianConfig(AlgoConfig):
+    """Configuration for FP4 Local-Hessian weight-scale calibration.
+
+    Local-Hessian selects each static NVFP4 or MXFP4 weight block's scale by minimizing
+    the Hessian-weighted output reconstruction error over calibration inputs.
+    MXFP4 Local-Hessian can be followed by GPTQ while keeping the selected E8M0
+    group scales fixed during GPTQ rounding. NVFP4 Local-Hessian cannot be followed
+    by GPTQ, because GPTQ reads ``weight_quantizer.observer`` and NVFP4 weights use
+    ``SequentialQuantize``.
+
+    :param str name: Algorithm name. Must be ``"local_hessian"``.
+    :param Optional[int] hess_block: Optional check for the format block size. ``None`` uses the
+        format block: ``16`` for NVFP4 and ``32`` for MXFP4. Any other value must match that
+        format block. ``BaseHessianProcessor`` reads this value as ``block_size``.
+    :param bool debug: Keep accumulated Hessians on the calibrated model for inspection.
+    :param bool desc_act: Read by ``BaseHessianProcessor``, as for GPTQ. Local-Hessian does not reorder columns by activation, so this defaults to ``False`` and does not change the scale search.
+    :param bool static_groups: Read by ``BaseHessianProcessor``, as for GPTQ. Local-Hessian keeps each format block fixed (16 for NVFP4, 32 for MXFP4) and does not use GPTQ's dynamic groups. Defaults to ``True`` and does not change the scale search.
+    :param str model_decoder_layers: Decoder-layer path used by the blockwise processor.
+    :param List[str] inside_layer_modules: Decoder-layer module patterns to process.
+    """
+
+    name: str = "local_hessian"
+    hess_block: int | None = None
+    debug: bool = False
+    desc_act: bool = False
+    static_groups: bool = True
+    model_decoder_layers: str = ""
+    inside_layer_modules: list[str] = field(default_factory=lambda: [""])
+
+    @property
+    def block_size(self) -> int | None:
+        """Format block size under the name ``BaseHessianProcessor`` reads."""
+        return self.hess_block
+
+    def __post_init__(self) -> None:
+        if self.name != "local_hessian":
+            raise ValueError(f"LocalHessianConfig.name must be 'local_hessian', got {self.name!r}.")
+        if self.hess_block not in (None, 16, 32):
+            raise ValueError(f"Local-Hessian hess_block must be None, 16, or 32, got {self.hess_block}.")
+
+    def validate_composition(
+        self, algorithms: list[BaseAlgoConfig], index: int, quant_config: QConfig | None = None
+    ) -> None:
+        """Allow standalone Local-Hessian or MXFP4 Local-Hessian followed by static-group GPTQ."""
+        if len(algorithms) == 1:
+            return
+        if (
+            len(algorithms) != 2
+            or index != 0
+            or not isinstance(algorithms[1], GPTQConfig)
+            or not algorithms[1].static_groups
+            or self.debug
+        ):
+            raise ValueError(
+                "Local-Hessian supports only standalone use or local_hessian,gptq with "
+                "GPTQ static_groups=True and Local-Hessian debug=False."
+            )
+        if quant_config is not None and _quant_config_has_static_nvfp4_weight(quant_config):
+            raise ValueError(
+                "Local-Hessian followed by GPTQ does not support NVFP4. "
+                "Use local_hessian alone, or mxfp4 with local_hessian,gptq."
+            )
 
 
 @dataclass
@@ -2583,9 +2782,26 @@ class RotationConfig(AlgoConfig):
 
     @classmethod
     def from_dict(cls, rotation_dict: dict[str, Any]) -> RotationConfig:
-        if "online_config" in rotation_dict and isinstance(rotation_dict["online_config"], dict):
-            online_config = OnlineRotationConfig(**rotation_dict["online_config"])
-            rotation_dict["online_config"] = online_config
+        """Deserialize a rotation config, building the nested ``online_config``.
+
+        :param dict[str, Any] rotation_dict: The parsed JSON for a rotation config.
+        :return: The deserialized config.
+        :rtype: RotationConfig
+        """
+        online_config = rotation_dict.get("online_config")
+        if isinstance(online_config, dict):
+            # Copies, because both dicts belong to the caller and this is not their only reader.
+            online_config = dict(online_config)
+            rotation_dict = dict(rotation_dict)
+
+            # Removed field, kept for *checkpoint* compatibility rather than config compatibility:
+            # Quark wrote it into the exported `config.json` of every online-rotation model while
+            # it existed, and `OnlineRotationConfig` rejects unknown keyword arguments. The shared
+            # layout is detected from the `shared_input_rotation_<size>` tensor names, so the flag
+            # never had an effect. `test_removed_shared_input_rotation_flag_still_loads` pins this.
+            online_config.pop("shared_input_rotation", None)
+
+            rotation_dict["online_config"] = OnlineRotationConfig(**online_config)
 
         return cls(**rotation_dict)
 
@@ -2709,6 +2925,7 @@ class GPTQConfig(AlgoConfig):
     :param bool static_groups: Specifies whether the order of groups for quantization are static or can be dynamically adjusted. Default is ``True``. Quark export only support static_groups as True.
     :param List[str] inside_layer_modules: Lists the names of internal layer modules within the model that require specific quantization handling. Default is ``None``.
     :param str model_decoder_layers: Specifies custom settings for quantization on specific decoder layers of the model. Default is ``None``.
+    :param Optional[bool] importance_weighting: Whether the quantizer's own search is weighted by the diagonal of the Hessian, which is the importance matrix (imatrix) of the layer input. ``None`` (default): the GGUF block formats are encoded with it (``gguf_iq2_xxs`` and ``gguf_iq2_xs`` need it), except ``gguf_q4_0``, ``gguf_q4_1``, ``gguf_q5_0`` and ``gguf_q5_1``, whose weighting uses statistics of the whole row, which GPTQ's block-by-block encoding cannot reproduce; per-group integer weights keep min/max group scales. ``True``: in addition, the group scales of per-group integer weights are chosen by the importance-weighted search of ``imatrix_apply`` instead of by min/max; it needs ``static_groups=True``, and raises for those four GGUF formats. The search ranks the scales on the weights before GPTQ updates them, and was validated on 4-bit weights with group size 128. ``False``: no weighting; the GGUF formats are encoded with llama.cpp's unweighted path, and those that need an importance matrix raise an error.
 
     Example:
 
@@ -2738,12 +2955,27 @@ class GPTQConfig(AlgoConfig):
     static_groups: bool = True
     inside_layer_modules: list[str] = field(default_factory=list)
     model_decoder_layers: str = field(default_factory=str)
+    importance_weighting: bool | None = None
 
     def __post_init__(self) -> None:
         if self.desc_act and not self.static_groups:
             raise ValueError(
                 "AMD Quark does not support using GPTQ with `desc_act=True` and `static_groups=False`. Please use `static_groups=True`, or disable `desc_act`."
             )
+        if self.importance_weighting is not None and not isinstance(self.importance_weighting, bool):
+            raise ValueError(f"`importance_weighting` must be None, True or False, not {self.importance_weighting!r}.")
+        if self.importance_weighting and not self.static_groups:
+            raise ValueError(
+                "`importance_weighting=True` chooses the static group scales of per-group integer weights, so it needs "
+                "`static_groups=True`."
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        config_dict = super().to_dict()
+        # Omitted when unset, so that Quark versions without the field still load the configuration.
+        if self.importance_weighting is None:
+            del config_dict["importance_weighting"]
+        return config_dict
 
 
 @dataclass

@@ -25,11 +25,14 @@ from quark.torch.algorithm.awq.scale import apply_clip, apply_scale
 from quark.torch.algorithm.processor import BaseAlgoProcessor
 from quark.torch.algorithm.utils.module import (
     append_str_prefix,
+    dequantize_prequantized_quantlinear_weights,
     get_moe_layers,
     get_named_quant_linears,
+    release_dequantized_quantlinear_weight,
     resolve_per_layer_kwargs,
 )
 from quark.torch.algorithm.utils.prepare import (
+    build_scaling_selection_plan,
     cache_model_inps,
     get_layers_for_scaling,
     get_model_layers,
@@ -56,6 +59,8 @@ logger = ScreenLogger(__name__)
 
 
 class AwqProcessor(BaseAlgoProcessor):
+    supports_selection_check = True
+
     def __init__(self, model: nn.Module, quant_algo_config: Any, data_loader: DataLoader[torch.Tensor]) -> None:
         # assert isinstance(quant_algo_config, AWQConfig)
         self.model = model
@@ -69,9 +74,21 @@ class AwqProcessor(BaseAlgoProcessor):
         self.model_decoder_layers = quant_algo_config.model_decoder_layers
         self.scaling_layers = quant_algo_config.scaling_layers
         self.device_map = init_device_map(self.model)
+        # Report scaling groups that get_layers_for_scaling would drop, before calibration, not after the run.
+        build_scaling_selection_plan(
+            self.__class__.__name__,
+            self.model,
+            self.model_decoder_layers,
+            self.scaling_layers,
+            self._hooked_modules,
+        ).validate()
         self.modules, self.module_kwargs, self.inps = self.init_quant()
         self.global_scales_list: list[torch.Tensor] = []
         self.num_attention_heads, self.num_key_value_heads = get_num_attn_heads_from_model(model)
+
+    @staticmethod
+    def _hooked_modules(layer: nn.Module) -> dict[str, nn.Module]:
+        return {**get_named_quant_linears(layer), **get_moe_layers(layer)}
 
     def apply(self) -> None:
         # prevent OOM.
@@ -92,11 +109,18 @@ class AwqProcessor(BaseAlgoProcessor):
                 if not self.using_accelerate:
                     self.modules[i] = self.modules[i].to(common_device)
 
+            # Save the current block's input dtype before _get_input_feat advances self.inps.
+            block_input_dtype = next(
+                (inp.dtype for inp in self.inps if isinstance(inp, torch.Tensor) and inp.is_floating_point()),
+                torch.float32,
+            )
+            self._dequantize_prequantized_weights_for_awq(self.modules[i])
+
             # [STEP 1]: Get layer, extract linear modules, extract input features
             named_linears = get_named_quant_linears(self.modules[i])
-            moe_input_layers = get_moe_layers(self.modules[i])
-            named_input_layers = {**named_linears, **moe_input_layers}
+            named_input_layers = self._hooked_modules(self.modules[i])
             input_feat = self._get_input_feat(self.modules[i], named_input_layers)
+            input_dtypes = {name: feat.dtype for name, feat in input_feat.items()}
             clear_memory()
 
             # [STEP 2]: Compute and apply scale list
@@ -134,6 +158,7 @@ class AwqProcessor(BaseAlgoProcessor):
 
             # [STEP 4]: Quantize weights
             self._apply_quant(named_linears)
+            self._release_dequantized_prequantized_weights_for_awq(self.modules[i], input_dtypes, block_input_dtype)
             if not self.using_accelerate:
                 self.modules[i] = self.modules[i].to("cpu")
             clear_memory()
@@ -144,6 +169,33 @@ class AwqProcessor(BaseAlgoProcessor):
         if QUARK_SAVE_ACTIVATION_SCALES:
             torch.save(self.global_scales_list, QUARK_ACTIVATION_SCALES_FILENAME)
             logger.info(f"AWQ Activation Scales Successfully Saved to {QUARK_ACTIVATION_SCALES_FILENAME}")
+
+    @staticmethod
+    @torch.no_grad()
+    def _dequantize_prequantized_weights_for_awq(module: nn.Module) -> None:
+        """Dequantize pre-quantized QuantLinear weights before AWQ scale search."""
+        converted = dequantize_prequantized_quantlinear_weights(
+            module, marker_attr="_awq_dequantized_from_prequantized"
+        )
+        if converted:
+            logger.info("Dequantized %d pre-quantized QuantLinear weight(s) to fp32 for AWQ", converted)
+
+    @staticmethod
+    @torch.no_grad()
+    def _release_dequantized_prequantized_weights_for_awq(
+        module: nn.Module, input_dtypes: dict[str, torch.dtype], block_input_dtype: torch.dtype
+    ) -> None:
+        """Restore temporary AWQ weights to their input dtype after quantization.
+
+        Layers without captured features use the current block's input dtype.
+        Only weights marked during AWQ dequantization are eligible for release.
+        """
+        for name, submodule in module.named_modules():
+            release_dequantized_quantlinear_weight(
+                submodule,
+                marker_attr="_awq_dequantized_from_prequantized",
+                dtype=input_dtypes.get(name, block_input_dtype),
+            )
 
     @torch.no_grad()
     def _search_best_scale(

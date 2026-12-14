@@ -8,9 +8,10 @@ import json
 import subprocess
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
+from test_for_torch.experimental.quant_perf.testing import mock_vllm_parser as _mock_vllm_parser  # noqa: F401
 
 from quark.experimental.torch.quant_perf.reporting.service import (
     _capability_summary,
@@ -20,12 +21,264 @@ from quark.experimental.torch.quant_perf.reporting.service import (
     render_session_markdown,
     write_final_artifacts,
 )
-from quark.experimental.torch.quant_perf.session.spec import Checkpoint, DeployPackage, EvalProfile, PerfResult, Spec
+from quark.experimental.torch.quant_perf.session.spec import (
+    Checkpoint,
+    DeployPackage,
+    EvalProfile,
+    PerfResult,
+    RuntimeContext,
+    Spec,
+)
 
 
 def test_kernel_capability_reports_incomplete_attempt():
     summary = _capability_summary({"geak_patches": [{"status": "incomplete"}]})
     assert summary["kernel_optimization"]["status"] == "incomplete"
+
+
+@pytest.mark.parametrize(
+    "score,stale_field", [(None, "profile_hash"), (float("nan"), "source"), (0.99, "gsm8k_num_samples")]
+)
+def test_reports_require_separate_simulation_accuracy_and_throughput_evidence(tmp_path, score, stale_field):
+    spec, ckpt = populated_checkpoint(tmp_path)
+    ckpt.state["mix_precision_search"]["result"]["all_results"][0]["metrics"] = {"gsm8k": score}
+    ckpt.state["accuracy_attempts"] = [{"passed": True, "baseline": 0.8, "quantized": None}]
+    ckpt.state["performance_measurements"] = []
+    route = {"file2file": True, "reason": "standard export failed: ValueError"}
+    ckpt.state["mix_precision_search"]["export"] = route
+    ckpt.state.update(baseline_tps=3200.0, quant_tps=4800.0)
+    final = build_final_summary(build_session_breakdown(spec, ckpt.state, DeployPackage(status="execution_failed")))
+    assert final["quantization"]["simulation_status"] == ("evaluated" if score == 0.99 else "not_evaluated")
+    assert final["quantization"]["export_route"] == route
+    assert route["reason"] in render_final_markdown(final)
+    assert final["accuracy"]["status"] == final["performance"]["status"] == "not_evaluated"
+    assert final["accuracy"]["passed"] is None
+    assert final["accuracy"]["baseline"] == 0.85
+    assert final["accuracy"]["quantized"] is final["accuracy"]["gap"] is None
+    ckpt.state["baseline_reference"][stale_field] = "stale"
+    final = build_final_summary(build_session_breakdown(spec, ckpt.state, DeployPackage(status="execution_failed")))
+    assert final["accuracy"]["baseline"] is None
+    assert final["performance"]["final_gain"] is None
+    ckpt.state["quant_ckpt_dir"] = None
+    final = build_final_summary(build_session_breakdown(spec, ckpt.state, DeployPackage(status="execution_failed")))
+    assert final["quantization"]["export_route"] == {}
+
+
+def test_temporary_artifacts_and_broken_runtime_still_produce_failed_final(tmp_path):
+    spec = make_spec(tmp_path)
+    ckpt = Checkpoint.fresh(spec)
+    ckpt.state["day0"] = {
+        "support": {"transformers": {"status": "unsupported", "reason": "unregistered architecture"}},
+        "artifacts": [
+            {
+                "path": "/temporary",
+                "role": "temporary_start",
+                "selection_status": "not_selected",
+                "simulation_score": None,
+                "export_route": {"file2file": True, "reason": "temporary start"},
+            }
+        ],
+    }
+    ckpt.state["quantization_artifacts"] = ckpt.state["day0"].pop("artifacts")
+    package = DeployPackage(status="compatibility_blocked")
+    with patch(
+        "quark.experimental.torch.quant_perf.runtime.inference.get_backend", side_effect=ImportError("broken vllm")
+    ):
+        paths = write_final_artifacts(spec, ckpt.state, package)
+    final = json.loads(Path(paths["final_json"]).read_text())
+    assert final["session"]["stop_reason"] == "compatibility_blocked"
+    assert final["day0"]["support"] == ckpt.state["day0"]["support"]
+    assert final["day0"]["artifacts"] == ckpt.state["quantization_artifacts"]
+    assert final["quantization"]["winner"] is final["quantization"]["checkpoint"] is None
+    assert final["reproduction"]["status"] == "unavailable"
+    markdown = Path(paths["final_md"]).read_text()
+    assert "temporary_start" in markdown and "unregistered architecture" in markdown
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), True])
+def test_nonfinite_throughput_is_not_a_final_measurement(tmp_path, value):
+    spec, ckpt = populated_checkpoint(tmp_path)
+    ckpt.state["performance_measurements"] = [{"role": "quant_only", "baseline_tps": value, "quantized_tps": value}]
+    final = build_final_summary(build_session_breakdown(spec, ckpt.state, DeployPackage(status="execution_failed")))
+    assert final["performance"]["status"] == "not_evaluated"
+    assert all(
+        final["performance"][key] is None for key in ("baseline_tps", "quantized_tps", "final_tps", "final_gain")
+    )
+
+
+@pytest.mark.parametrize("aggregate", [False, True])
+def test_fusion_report_preserves_measurement_scope_and_pending_status(tmp_path, aggregate):
+    spec, ckpt = populated_checkpoint(tmp_path)
+    ckpt.state["kernel_fusion"] = {
+        "status": "awaiting_repair",
+        "reason": "native fixture incomplete",
+        "artifacts_dir": str(tmp_path / "fusion"),
+    }
+    ckpt.state["performance_status"] = "awaiting_fusion_repair"
+    ckpt.state.setdefault("performance_measurements", []).append(
+        {
+            "role": "final_fusion_abba",
+            "baseline_tps": 100,
+            "quantized_tps": 101,
+            "gain": 1.515 if aggregate else 1.01,
+            "fusion_multiplier": 1.01,
+            "aggregate_gain_is_product": aggregate,
+            "attribution": "retained stack -> stack plus fusion",
+        }
+    )
+    package = DeployPackage(status="fusion_pending", quant_ckpt_dir=ckpt.state["quant_ckpt_dir"])
+    final = build_final_summary(build_session_breakdown(spec, ckpt.state, package))
+    text = render_final_markdown(final)
+    assert final["performance"]["measured_multiplier"] == 1.01
+    assert final["performance"]["kernel_fusion"]["status"] == "awaiting_repair"
+    assert "awaiting_repair" in text and "retained stack -> stack plus fusion" in text
+    assert f"Fusion evidence directory: `{tmp_path / 'fusion'}`." in text
+    assert ("combines earlier-stage gain" in text) is aggregate
+
+
+def test_disabled_fusion_report_names_the_opt_in_flag_without_empty_evidence(tmp_path):
+    from quark.experimental.torch.quant_perf.perfopt.fusion import FUSION_DISABLED_STATE
+
+    spec, ckpt = populated_checkpoint(tmp_path)
+    ckpt.state["kernel_fusion"] = dict(FUSION_DISABLED_STATE)
+    package = DeployPackage(status="perf_below_target", quant_ckpt_dir=ckpt.state["quant_ckpt_dir"])
+    text = render_final_markdown(build_final_summary(build_session_breakdown(spec, ckpt.state, package)))
+    assert "Kernel fusion: **disabled**." in text and "--kernel-fusion" in text
+    assert "Fusion evidence directory" not in text
+
+
+@pytest.mark.parametrize(
+    "gate,verification,met",
+    [
+        (None, None, True),
+        ({"passed": True, "comparable": True}, "passed", True),
+        ({"passed": False, "comparable": False}, "inconclusive", False),
+        ({"passed": False, "comparable": True}, "failed", False),
+    ],
+)
+def test_unverified_final_fusion_stack_cannot_report_target_met(tmp_path, gate, verification, met):
+    spec, ckpt = populated_checkpoint(tmp_path)
+    ckpt.state.setdefault("performance_measurements", []).append(
+        {"role": "final_fusion_abba", "baseline_tps": 100, "quantized_tps": 160, "gain": 1.6, "fusion_multiplier": 1.6}
+    )
+    if gate is not None:
+        ckpt.state["final_fusion_gate"] = gate
+    package = DeployPackage(status="perf_below_target", quant_ckpt_dir=ckpt.state["quant_ckpt_dir"])
+    breakdown = build_session_breakdown(spec, ckpt.state, package)
+    text = render_final_markdown(build_final_summary(breakdown))
+    assert breakdown["performance"]["final"]["final_stack_verification"] == verification
+    assert breakdown["performance"]["target_met"] is met
+    assert (f"Final fusion-stack verification: `{verification}`" in text) is (
+        verification in {"inconclusive", "failed"}
+    )
+
+
+def test_search_roofline_report_preserves_original_reference_and_workload():
+    from quark.experimental.torch.quant_perf.reporting.service import _render_search_roofline_table
+
+    search = {
+        "roofline_context": {"gpu_type": "mi355x", "num_gpus": 2, "score_batch": 128, "isl": 8192, "osl": 1024},
+        "baseline_roofline": {"theoretical_speedup": 1.0},
+        "baseline_metrics": {"gsm8k": 0.9},
+        "winner": {"routed_moe_mode": "mxfp4"},
+        "all_results": [
+            {
+                "rank": 7,
+                "config": {"routed_moe_mode": "mxfp4"},
+                "metrics": {"gsm8k": 0.89},
+                "roofline": {"theoretical_speedup": 3.2},
+            },
+            {"rank": 3, "config": {"routed_moe_mode": "fp8"}, "metrics": {"gsm8k": 0.9}, "roofline": None},
+        ],
+    }
+    lines = _render_search_roofline_table(search)
+    text = "\n".join(lines)
+    data_rows = [line for line in lines if line.startswith(("| 0 ", "| 3 ", "| 7 "))]
+    assert [line.split("|")[1].strip() for line in data_rows] == ["0", "3", "7"]
+    assert "1.000x" in data_rows[0]
+    assert "—" in data_rows[1]
+    assert "3.200x | YES" in data_rows[2]
+    assert "8192" in text and "128" in text
+    assert _render_search_roofline_table({}) == []
+
+
+def test_search_profile_report_uses_calibrated_prediction():
+    from quark.experimental.torch.quant_perf.reporting.service import _render_search_roofline_table
+
+    search = {
+        "roofline_context": {
+            "method": "profile_roofline",
+            "profile_path": "/session/baseline_roofline/profile.json",
+            "profile_id": "accepted-profile-id",
+            "gpu_type": "mi355x",
+            "num_gpus": 8,
+            "score_batch": 64,
+            "isl": 1024,
+            "osl": 1024,
+        },
+        "baseline_roofline": {"source": "profile_roofline", "predicted_speedup": 1.0},
+        "winner": {"routed_moe_mode": "mxfp4"},
+        "all_results": [
+            {
+                "rank": 7,
+                "config": {"routed_moe_mode": "mxfp4"},
+                "metrics": {"gsm8k": 0.9},
+                "roofline": {
+                    "source": "profile_roofline",
+                    "predicted_speedup": 1.25,
+                    "theoretical_speedup": 99.0,
+                },
+            }
+        ],
+    }
+    text = "\n".join(_render_search_roofline_table(search))
+    assert "Predicted speedup" in text and "Theo speedup" not in text
+    assert "1.000x" in text and "1.250x | YES" in text
+    assert "99.000x" not in text
+    assert "accepted-profile-id" in text
+    assert "/session/baseline_roofline/profile.json" in text
+
+
+@pytest.mark.parametrize("completed,marker", [(None, None), (False, "</think>"), (True, None), (True, "</think>")])
+def test_accuracy_diagnostics_distinguish_missing_partial_and_unchecked(tmp_path, completed, marker):
+    from quark.experimental.torch.quant_perf.reporting.evaluation import (
+        accuracy_diagnostics,
+        render_accuracy_diagnostics,
+    )
+
+    attempt = tmp_path / "evaluation" / "baseline" / "attempt-1"
+    attempt.mkdir(parents=True)
+    profile = {
+        "max_gen_toks": 2048,
+        "think_end_token": marker,
+        "length_sources": {"max_gen_toks": "default_capacity_limited"},
+    }
+    (attempt / "profile.json").write_text(json.dumps(profile))
+    if completed is not None:
+        (attempt / "context_diagnostics.json").write_text(
+            json.dumps(
+                {
+                    "profile": profile,
+                    "completed": completed,
+                    "requested_max_gen_toks": 32768,
+                    "num_requests": 2,
+                    "length_stops": 1,
+                    "invalid_reasoning": [{"text": "private output"}],
+                }
+            )
+        )
+    rows = accuracy_diagnostics(tmp_path)
+    assert len(rows) == 1
+    assert rows[0]["status"] == ("unavailable" if completed is None else "complete" if completed else "incomplete")
+    assert rows[0]["length_stops"] == (None if completed is None else 1)
+    assert rows[0]["missing_markers"] == (1 if marker and completed is not None else None)
+    text = "\n".join(render_accuracy_diagnostics(rows))
+    assert "private output" not in text
+    assert "2048" in text
+    if completed is not None:
+        assert "32768" in text
+    if not marker:
+        assert "not checked" in text
 
 
 def make_spec(tmp_path: Path, **overrides) -> Spec:
@@ -209,6 +462,7 @@ def populated_checkpoint(tmp_path: Path) -> tuple[Spec, Checkpoint]:
             "baseline_reference": {
                 "score": 0.85,
                 "profile_hash": "profile-hash",
+                "gsm8k_num_samples": spec.gsm8k_num_samples,
                 "source": "measured",
             },
             "baseline_runtime_health": {
@@ -267,6 +521,8 @@ def populated_checkpoint(tmp_path: Path) -> tuple[Spec, Checkpoint]:
 
 def test_build_session_breakdown_is_complete_fact_source(tmp_path):
     spec, ckpt = populated_checkpoint(tmp_path)
+    (tmp_path / "config.json").write_text(json.dumps({"n_routed_experts": 256}))
+    spec = replace(spec, base_model=str(tmp_path))
     package = DeployPackage(
         status="perf_below_target",
         quant_ckpt_dir=ckpt.state["quant_ckpt_dir"],
@@ -277,6 +533,7 @@ def test_build_session_breakdown_is_complete_fact_source(tmp_path):
     breakdown = build_session_breakdown(spec, ckpt.state, package)
 
     assert breakdown["schema_version"] == "quark.quant_perf.session_breakdown.v5"
+    assert breakdown["model_info"]["num_experts"] == 256
     assert breakdown["session"]["stop_reason"] == "perf_below_target"
     assert breakdown["workload"]["objective"]["target_gain"] == 1.55
     assert breakdown["workload"]["gpu_id"] == 0
@@ -347,7 +604,7 @@ def test_reporting_exposes_patch_bundle_artifacts(tmp_path):
     assert breakdown["knowledge"]["experience_capture"]["reviewable"] == 3
     assert breakdown["llm_calls"][0]["outcome"] == "verified"
     assert breakdown["change_ledger"][0]["intent"] == "repair"
-    assert breakdown["versions"]["reporting"] == "quark-quant-perf-reporting-2.1.0"
+    assert breakdown["versions"]["reporting"] == "quark-quant-perf-reporting-2.2.0"
     assert breakdown["versions"]["quant_perf"]
     state_provenance = next(item for item in breakdown["data_provenance"] if item["source"] == "state_json")
     assert state_provenance["snapshot_sha256"]
@@ -382,7 +639,8 @@ def test_repair_report_shows_rounds_and_timings(tmp_path, status):
     assert "| 2 | 4.00 | 6.00 | 12.00 |" in markdown
 
 
-def test_final_summary_is_compact_projection(tmp_path):
+@pytest.mark.parametrize("runtime_status", ["initial", "verified", "probe_error"])
+def test_final_summary_is_compact_projection(tmp_path, runtime_status):
     spec, ckpt = populated_checkpoint(tmp_path)
     ckpt.state["runtime_inventory"] = {
         "python": "3.12.13",
@@ -406,6 +664,16 @@ def test_final_summary_is_compact_projection(tmp_path):
             }
         },
     }
+    active_package = {"version": "0.32.0", "origin": "/candidate/vllm/__init__.py", "git_sha": "verified"}
+    if runtime_status == "verified":
+        ckpt.state.setdefault("day0", {})["runtime_identity"] = {
+            "packages": {"vllm": active_package, "TraceLens": {"version": "", "origin": ""}}
+        }
+    elif runtime_status == "probe_error":
+        ckpt.state.setdefault("day0", {})["runtime_identity"] = {"probe_error": "identity probe failed"}
+    expected_package = (
+        active_package if runtime_status == "verified" else ckpt.state["runtime_inventory"]["packages"]["vllm"]
+    )
     package = DeployPackage(status="perf_below_target", perf=PerfResult([], 1.5))
     breakdown = build_session_breakdown(spec, ckpt.state, package)
 
@@ -432,11 +700,20 @@ def test_final_summary_is_compact_projection(tmp_path):
     assert final["recovery"]["effective_gpu_memory_utilization"] == 0.8
     assert final["recovery"]["runtime_env"]["VLLM_ROCM_MOE_PADDING"] == "0"
     assert final["optimization"]["patches_retained"] == 0
-    assert final["versions"]["runtime"]["packages"]["vllm"]["version"] == "0.24.0"
+    assert final["versions"]["runtime"]["packages"]["vllm"] == expected_package
+    assert "TraceLens" not in final["versions"]["runtime"]["packages"]
+    assert ckpt.state["runtime_inventory"]["packages"]["vllm"]["version"] == "0.24.0"
+    if runtime_status == "verified":
+        assert final["versions"]["runtime"]["initial_inventory"] == ckpt.state["runtime_inventory"]
+    elif runtime_status == "probe_error":
+        assert any("identity probe failed" in warning for warning in breakdown["warnings"])
     assert "kernel_journey" not in final
 
     markdown = render_session_markdown(breakdown)
-    assert "| vllm | `0.24.0` | `/runtime/vllm/__init__.py` | `abc123` |" in markdown
+    assert (
+        f"| vllm | `{expected_package['version']}` | `{expected_package['origin']}` | `{expected_package['git_sha']}` |"
+        in markdown
+    )
     assert "- ROCm: `7.2.1`" in markdown
 
 
@@ -505,7 +782,13 @@ def test_reports_partial_search_timeout_completion(tmp_path):
     assert "search_timeout" in render_session_markdown(breakdown)
 
 
-def test_reports_include_commands_derived_from_the_persisted_run_spec(tmp_path):
+def test_reports_include_commands_derived_from_the_persisted_run_spec(tmp_path, mock_vllm_parser):
+    mock_vllm_parser(
+        (
+            ["--trust-remote-code", "--max-num-seqs", "64", "--kv-cache-dtype", "fp8"],
+            {"trust_remote_code": True, "max_num_seqs": 64, "kv_cache_dtype": "fp8"},
+        )
+    )
     spec, ckpt = populated_checkpoint(tmp_path)
     spec = replace(
         spec,
@@ -572,6 +855,58 @@ def test_reports_include_commands_derived_from_the_persisted_run_spec(tmp_path):
     assert "framework.diff" in markdown
 
 
+def test_atom_perfopt_only_report_preserves_server_contract(tmp_path):
+    spec = make_spec(
+        tmp_path,
+        model_dir="/models/Kimi-K3",
+        base_model="/models/Kimi-K3",
+        framework="atom",
+        quant_strategy=None,
+        skip_quantization=True,
+        performance_mode="optimize",
+        target_gain=1.01,
+        server_extra_args=[
+            "-tp 8",
+            "--gpu-memory-utilization 0.93",
+            '--online_quant_config \'{"global_quant_config":"ptpc_fp8"}\'',
+        ],
+        framework_repo="/repos/ATOM",
+        runtime=RuntimeContext(runtime_env={"FLYDSL_RUNTIME_ENABLE_CACHE": "1"}),
+    )
+    ckpt = Checkpoint.fresh(spec)
+    ckpt.state["quant_ckpt_dir"] = spec.model_dir
+    # Skip mode never records performance_runtime; the retained GEMM tables are part of the optimization.
+    ckpt.state["retained_runtime_env"] = {"AITER_CONFIG_GEMM_BF16": "/session/bf16.csv"}
+    package = DeployPackage(
+        status="perf_below_target",
+        quant_ckpt_dir=spec.model_dir,
+    )
+
+    reproduction = build_session_breakdown(
+        spec,
+        ckpt.state,
+        package,
+    )["reproduction"]
+    commands = reproduction["commands"]
+
+    assert reproduction["environment"]["AITER_CONFIG_GEMM_BF16"] == "/session/bf16.csv"
+    assert reproduction["environment"]["FLYDSL_RUNTIME_ENABLE_CACHE"] == "0"
+    assert "landing.atom_adapter" in commands["serve"][2]
+    assert "online_quant_config" in commands["serve"][2]
+    with patch(
+        "quark.experimental.torch.quant_perf.evaluation.throughput.measure_atom_throughput",
+        autospec=True,
+    ) as benchmark:
+        benchmark.return_value.to_dict.return_value = {}
+        exec(commands["benchmark"][2], {})
+    reproduced_spec = benchmark.call_args.args[1]
+    assert reproduced_spec.framework == "atom"
+    assert reproduced_spec.tp == 8
+    assert reproduced_spec.online_quant_config["global_quant_config"] == "ptpc_fp8"
+    assert reproduced_spec.runtime_env["AITER_CONFIG_GEMM_BF16"] == "/session/bf16.csv"
+    assert reproduced_spec.runtime_env["FLYDSL_RUNTIME_ENABLE_CACHE"] == "0"
+
+
 def test_session_report_displays_generated_kernel_artifact(tmp_path):
     spec, ckpt = populated_checkpoint(tmp_path)
     generated_source = tmp_path / "runtime" / "cache" / "triton" / "HASH" / "triton_red_fused_example.source"
@@ -603,7 +938,7 @@ def test_session_report_displays_generated_kernel_artifact(tmp_path):
     assert "generated_artifact" in markdown
 
 
-def test_write_final_artifacts_writes_four_valid_files(tmp_path):
+def test_write_final_artifacts_writes_valid_files(tmp_path):
     spec, ckpt = populated_checkpoint(tmp_path)
     package = DeployPackage(status="perf_below_target", perf=PerfResult([], 1.5))
 
@@ -612,6 +947,8 @@ def test_write_final_artifacts_writes_four_valid_files(tmp_path):
     assert set(paths) == {
         "final_json",
         "final_md",
+        "llm_usage_json",
+        "llm_usage_md",
         "session_breakdown_json",
         "session_report_md",
     }
@@ -661,6 +998,112 @@ def test_write_final_artifacts_writes_four_valid_files(tmp_path):
         "| Kernel | Mode | Accuracy gap | TPS | Gain | Incremental | Effective floor | "
         "Initial decision | Final decision | Reason |"
     ) in session_md
+
+    usage = json.loads(Path(paths["llm_usage_json"]).read_text())
+    assert usage == breakdown["llm_usage"]
+    assert usage["total"] == json.loads(Path(paths["final_json"]).read_text())["llm_usage"]["total"]
+    assert "## LLM Usage" in final_md and "## LLM Usage" in session_md
+    usage_md_path = paths["llm_usage_md"]
+    assert f"[LLM usage details](<{usage_md_path}>)" in final_md
+    assert f"[LLM usage details](<{usage_md_path}>)" in session_md
+    usage_md = Path(usage_md_path).read_text()
+    assert "# Quant-Perf LLM Usage Details" in usage_md
+    assert "unavailable" in usage_md
+
+
+@pytest.mark.parametrize("failure", ["damaged_record", "bad_rate_card", "bad_rate_alias", "aggregation_error"])
+def test_usage_failure_preserves_final_reports(tmp_path, monkeypatch, failure):
+    from quark.experimental.torch.quant_perf.llm import usage as usage_module
+
+    spec, ckpt = populated_checkpoint(tmp_path)
+    call = usage_module.Invocation(tmp_path, stage="decision", call_type="decision", source="api")
+    call.observe(
+        {
+            "kind": "request",
+            "provider": "example",
+            "model": "example",
+            "usage_id": "response",
+            "tokens": {"total_tokens": 12},
+            "complete": True,
+        }
+    )
+    if failure == "damaged_record":
+        usage_module._append(tmp_path, {**call.metadata, "kind": "invocation", "warnings": None})
+    elif failure == "bad_rate_card":
+        (tmp_path / "llm_pricing.json").write_text(json.dumps({"currency": "USD", "models": {"example/example": 42}}))
+    elif failure == "bad_rate_alias":
+        (tmp_path / "llm_pricing.json").write_text(
+            json.dumps({"currency": "USD", "models": {"example/example": {}}, "aliases": {"example/example": []}})
+        )
+    else:
+        monkeypatch.setattr(usage_module, "prefer_observation", Mock(side_effect=RuntimeError("aggregation failed")))
+    paths = write_final_artifacts(spec, ckpt.state, DeployPackage(status="success"))
+    assert all(Path(path).is_file() for path in paths.values())
+    detail = json.loads(Path(paths["llm_usage_json"]).read_text())
+    final = json.loads(Path(paths["final_json"]).read_text())
+    breakdown = json.loads(Path(paths["session_breakdown_json"]).read_text())
+    assert breakdown["final"]["status"] == "success"
+    assert detail["total"] == final["llm_usage"]["total"]
+    assert detail["total"]["total_tokens"]["complete_total"] is None
+    assert detail["warnings"]
+    if failure != "aggregation_error":
+        assert detail["total"]["total_tokens"]["known_subtotal"] == 12
+    else:
+        assert detail["status"] == "unavailable"
+        assert "0 (partial)" not in Path(paths["llm_usage_md"]).read_text()
+
+
+@pytest.mark.parametrize("mode", ["partial", "unknown_rates"])
+def test_llm_usage_details_preserve_partial_and_unknown_costs(tmp_path, mode):
+    from quark.experimental.torch.quant_perf.llm import usage as usage_module
+
+    spec, ckpt = populated_checkpoint(tmp_path)
+    package = DeployPackage(status="perf_below_target")
+    (tmp_path / "llm_calls.jsonl").write_text("")
+    usage_module.initialize_usage(tmp_path)
+    call = usage_module.Invocation(tmp_path, stage="repair", call_type="repair", source="sdk")
+    call.observe(
+        {
+            "kind": "request",
+            "provider": "anthropic",
+            "model": "unknown" if mode == "unknown_rates" else "claude-haiku-4-5",
+            "usage_id": "request-1",
+            "complete": True,
+            "tokens": {
+                "input_uncached_tokens": 100,
+                "cache_read_tokens": 200,
+                "cache_write_tokens": 700,
+                "cache_write_5m_tokens": 300,
+                "cache_write_1h_tokens": 400,
+                "input_tokens": 1000,
+                "output_tokens": 200,
+                "reasoning_tokens": 50,
+                "total_tokens": 1200,
+            },
+            "reported_cost": {"currency": "USD", "amount": "0.9"},
+        }
+    )
+    call.finish("returned", complete=mode != "partial")
+    paths = write_final_artifacts(spec, ckpt.state, package)
+    detail = json.loads(Path(paths["llm_usage_json"]).read_text())
+    final = json.loads(Path(paths["final_json"]).read_text())
+    md = Path(paths["llm_usage_md"]).read_text()
+    assert detail["total"] == final["llm_usage"]["total"]
+    assert detail["accounting_snapshot_id"] in md
+    assert detail["pricing"]["snapshot_id"] in md
+    assert "By model" in md and "By source" in md and "By call type" in md
+    assert "reasoning" in md and "not added" in md
+    assert "0.9" in md and "Provider-reported costs" in md
+    if mode == "partial":
+        assert "| Cache read | 200 (partial) | USD 0.00002 (partial) |" in md
+        assert "1200 (partial)" in md and "0.002295 (partial)" in md
+        assert "unknown" in md
+    else:
+        assert "No frozen rate card" in md
+        assert "USD unavailable" in md
+        assert "USD 0 (partial)" not in md
+        assert detail["total"]["request_count"] == 1
+        assert detail["total"]["total_tokens"]["complete_total"] == 1200
 
 
 def test_write_final_artifacts_includes_kernel_mapping_artifacts(

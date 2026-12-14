@@ -40,10 +40,11 @@ buffer pool or cache policy by how closely its latency fits the trace.
 
 ## Measure the device work
 
-The trace's `baseline_latency_ms` measures device execution. Events around a
-Python loop or a graph replay can include GPU idle time while the CPU submits
-work. Graph replay alone does not prove that a measurement excludes this time.
-Do not substitute trace values for measured values or apply correction factors.
+The trace's `service_trace_latency_ms` measures device execution. Events
+around a Python loop or a graph replay can include GPU idle time while the CPU
+submits work. Graph replay alone does not prove that a measurement excludes
+this time. Do not substitute trace values for measured values or apply
+correction factors.
 
 For a generated PyTorch performance harness, provide a task-local timing helper
 accepting a zero-argument callable. Warm up compilation, allocations and Event

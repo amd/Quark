@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from quark.experimental.torch.quant_perf import config
 
 
@@ -69,3 +71,19 @@ def test_quark_root_discovers_current_source_checkout(monkeypatch):
     root = config.quark_root()
 
     assert (Path(root) / "pyproject.toml").is_file()
+
+
+def test_codegen_defaults_and_explicit_effort(monkeypatch):
+    monkeypatch.delenv("QUARK_QUANT_PERF_LLM_CODEGEN_MODEL", raising=False)
+    monkeypatch.delenv("QUARK_QUANT_PERF_LLM_CODEGEN_EFFORT", raising=False)
+    assert config.codegen_model() == "claude-opus-5-5"
+    assert config.codegen_effort() == "high"
+    monkeypatch.setenv("QUARK_QUANT_PERF_LLM_CODEGEN_EFFORT", "xhigh")
+    assert config.codegen_effort() == "xhigh"
+    assert config.codegen_effort("high") == "high"
+
+
+@pytest.mark.parametrize("value", ["", "maximum", "HIGH"])
+def test_codegen_effort_rejects_invalid_values(value):
+    with pytest.raises(config.ConfigError, match="effort"):
+        config.codegen_effort(value)

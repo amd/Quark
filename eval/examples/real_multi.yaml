@@ -1,0 +1,29 @@
+api_version: quark-eval/v1
+services:
+  served:                      # a server you already run, for nemo
+    engine:
+      type: api
+      id: EleutherAI/pythia-14m
+      url: http://127.0.0.1:8000/v1/chat/completions
+  local:                       # the same model loaded by lm-eval itself (--model hf)
+    engine:
+      type: pytorch
+      model: EleutherAI/pythia-14m
+output_dir: ./out/real_multi
+workloads:
+- backend: nemo
+  service: served
+  tasks:
+  - gsm8k
+  args:                        # NeMo's own config sections (config mode)
+    services:
+      model: { generation: { temperature: 0.0, max_tokens: 16 } }
+    benchmarks:
+      - { name: gsm8k, max_problems: 3 }
+- backend: lm-eval
+  service: local
+  tasks:
+  - lambada_openai
+  args:
+    limit: 3
+    gen_kwargs: { temperature: 0.0 }

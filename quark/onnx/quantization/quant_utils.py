@@ -110,6 +110,7 @@ BFP_OP_DEFAULT_ATTRS = {
     "sub_block_size": 2,
     "sub_block_shift_bits": 1,
     "convert_to_bfloat_before_bfp": 0,
+    "convert_to_bfloat_with_rounding_mode": 2,
 }
 MX_OP_DEFAULT_ATTRS = {
     "element_dtype": "int8",
@@ -429,6 +430,10 @@ def get_tensor_type_from_qType(quant_type: QuantType | ExtendedQuantType) -> int
         return TensorProto.BFLOAT16
     if quant_type == ExtendedQuantType.QBFP or quant_type == ExtendedQuantType.QMX:
         return TensorProto.UNDEFINED
+    # Standard FP8. ExtendedQuantType has no FP8 member, so this only ever arrives as ONNX
+    # Runtime's QuantType.
+    if quant_type == QuantType.QFLOAT8E4M3FN:
+        return TensorProto.FLOAT8E4M3FN
     raise ValueError(f"Unexpected value qtype={quant_type!r}.")
 
 
@@ -1468,7 +1473,8 @@ def get_clip_min_max(model: ModelProto, clip_node: NodeProto) -> tuple[float | N
     def _get_from_initializer(model: ModelProto, name: str) -> Any:
         for init in model.graph.initializer:
             if init.name == name:
-                return onnx.numpy_helper.to_array(init).tolist()
+                arr = onnx.numpy_helper.to_array(init)
+                return arr.item() if arr.size == 1 else arr.tolist()
         return None
 
     def _get_from_attribute(node: NodeProto) -> Any:
@@ -1832,7 +1838,7 @@ def skip_node_with_inf_tensor(model: onnx.ModelProto) -> list[str]:
         if np.array_equal(onnx.numpy_helper.to_array(init), np.inf) or np.array_equal(
             onnx.numpy_helper.to_array(init), -np.inf
         ):
-            for node_with_inf_tensor in tensor_to_node_dict[init_name]:
+            for node_with_inf_tensor in tensor_to_node_dict.get(init_name, []):
                 node_with_inf_tensor_list.append(node_with_inf_tensor.name)
     return node_with_inf_tensor_list
 
@@ -2798,14 +2804,39 @@ def get_pre_defined_preprocess_config(pre_defined_template_name: str) -> dict[st
             "onnx_split_large_kernel_pool": {"split_large_kernel_pool": True},
         }
     }
+    # FP8/FP16 mixed precision: fold BatchNorm while the graph is still FP32, then convert the
+    # whole graph to FP16 so that FP8 QDQ is the only non-FP16 precision in the quantized output.
+    # Pass order is load-bearing -- the Shapeshifter engine runs passes in insertion order, and
+    # folding after the FP16 conversion would compute the folded weights at half precision.
+    #
+    # Two folding passes are needed: onnx_fold_batch_norm only targets ConvTranspose and Gemm, so
+    # Conv+BatchNorm is folded by ONNX Runtime's ConvBNFusion via onnx_optimize_with_ort.
+    #
+    # onnx_simplify and onnx_remove_input_init come last because declaring any Shapeshifter pass
+    # group sets SkipPreprocess, which otherwise drops the equivalent steps that
+    # apply_pre_optimization_before_algo would have run on the converted model.
+    fp8_preprocess_config = {
+        "passes": {
+            # upgrade_only: FP8_MIN_OPSET is the floor float8 QDQ needs in ONNX Runtime, not an
+            # exact version, so a model already above it must keep its own opset.
+            "onnx_convert_opset_version": {"target_opset_version": FP8_MIN_OPSET, "upgrade_only": True},
+            "onnx_optimize_with_ort": {"optimize_with_ort": True},
+            "onnx_fold_batch_norm": {"fold_batch_norm": True},
+            "onnx_convert_fp32_to_fp16": {"convert_fp32_to_fp16": True},
+            "onnx_simplify": {"simplify": True},
+            "onnx_remove_input_init": {"remove_input_init": True},
+        }
+    }
 
     if pre_defined_template_name.lower() in ["a8w8", "a16w8", "bf16", "bfp16"]:
         return general_preprocess_config
     elif pre_defined_template_name.lower() == "xint8":
         return xint8_preprocess_config
+    elif pre_defined_template_name.lower() == "fp8":
+        return fp8_preprocess_config
     else:
         logger.warning(
             f"The pre-defined template '{pre_defined_template_name}' is not valid. "
-            "Please choose from xint8, a8w8, a16w8, bf16, bfp16. Falling back to the general template."
+            "Please choose from xint8, a8w8, a16w8, bf16, bfp16, fp8. Falling back to the general template."
         )
         return general_preprocess_config

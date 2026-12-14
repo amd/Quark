@@ -216,6 +216,26 @@ class PlaceholderObserver(ObserverBase):
         return f"dtype={self.dtype}"
 
 
+class GgufObserver(PlaceholderObserver):
+    r"""
+    Observer of the GGUF block formats (``Dtype.gguf_*``).
+
+    Like the other non-scaled formats, these compute no quantization parameters: the GGUF kernels search the block
+    scales themselves. That search can be weighted by an importance vector (the imatrix, ``E[x^2]`` of the layer
+    input, one value per input channel), which ``imatrix_apply`` sets here as it does for
+    ``PerGroupWeightedObserver``, and GPTQ sets to the diagonal of its Hessian. Without it the formats quantize
+    unweighted.
+    """
+
+    def __init__(self, qspec: QTensorConfig, device: torch.device | None = None) -> None:
+        super().__init__(qspec, device)
+        # `(in_features,)`; not a buffer, it is not part of the quantized model.
+        self.importance: torch.Tensor | None = None
+
+    def extra_repr(self) -> str:
+        return f"dtype={self.dtype}, has_importance={self.importance is not None}"
+
+
 class UniformScalingObserver(ObserverBase):
     """
     Observer for uniform scaling quantizer. For example 'int uniform quantizer' or 'fp8 uniform scaling'.
@@ -283,7 +303,9 @@ class UniformScalingObserver(ObserverBase):
             if self.zero_point_type == ZeroPointType.float32:
                 scale = (max_val - min_val) / float(quant_max - quant_min)
                 scale = torch.where(scale > self.eps, scale, torch.ones_like(scale))
-                zero_point = -1 * min_val / scale
+                # Offset by quant_min so min_val maps to quant_min (not 0); for
+                # unsigned dtypes quant_min == 0, so this is unchanged.
+                zero_point = quant_min - min_val / scale
             else:
                 # AWQ
                 scale = (max_val_pos - min_val_neg) / float(quant_max - quant_min)
@@ -757,12 +779,19 @@ class PerBlockMXObserver(ObserverBase):
         self.mx_element_dtype = qspec.mx_element_dtype
         self.eps = eps
         self.is_dynamic = qspec.is_dynamic
-        self.amax = torch.tensor(0.0, dtype=torch.float)
+        if self.is_dynamic:
+            # Per-token working state is recomputed each forward. Buffer registration lets
+            # block streaming release it on offload without adding it to checkpoints.
+            self.register_buffer("amax", torch.tensor(0.0, dtype=torch.float), persistent=False)
+        else:
+            self.amax = torch.tensor(0.0, dtype=torch.float)
 
     def forward(self, x_orig: torch.Tensor) -> torch.Tensor:
         block_x = reshape_to_blocks(x_orig, self.block_size, self.axis)
-        amax, _ = torch.max(torch.abs(block_x), dim=-1, keepdim=True)
-        amax = amax.squeeze(-1)
+        # Reduce before taking absolute values so large MoE weights do not need
+        # another full-size temporary tensor (or an unused index tensor).
+        minimum, maximum = torch.aminmax(block_x, dim=-1)
+        amax = torch.maximum(minimum.abs(), maximum.abs())
         if self.is_dynamic:
             self.amax = amax
         else:
@@ -947,6 +976,12 @@ class PerBlockMXDiffsObserver(PerBlockMXObserver):
         self.scope = scope
         self.mx_element_dtype_value = "None" if self.mx_element_dtype is None else self.mx_element_dtype.value
         self.mx_dtype = self.mx_element_dtype if self.mx_element_dtype is not None else self.qspec.dtype
+
+    def reset_state(self) -> None:
+        super().reset_state()
+        for name in ("last_x", "scale", "zero_point"):
+            if hasattr(self, name):
+                delattr(self, name)
 
     def calculate_qparams(self) -> tuple[torch.Tensor, torch.Tensor]:
         _, _, emax = get_dtype_params(self.mx_dtype)
@@ -1360,12 +1395,12 @@ class PerTensorPercentileObserver(PerTensorHistogramObserver):
         if self.symmetric is not None and self.symmetric is False:
             target_pct_one_side = (100.0 - percentile) / 200.0
 
-            upper_matches = (cumulative_dist >= target_pct_one_side).nonzero()
+            upper_matches = (cumulative_dist >= (1 - target_pct_one_side)).nonzero()
             upper_idx = upper_matches.min().item() if upper_matches.numel() > 0 else last_idx
             assert isinstance(upper_idx, int), "Index must be an integer"
             max_value = bin_edges[upper_idx]
 
-            lower_matches = (cumulative_dist <= (1 - target_pct_one_side)).nonzero()
+            lower_matches = (cumulative_dist >= target_pct_one_side).nonzero()
             lower_idx = lower_matches.min().item() if lower_matches.numel() > 0 else 0
             assert isinstance(lower_idx, int), "Index must be an integer"
             min_value = bin_edges[lower_idx]

@@ -8,6 +8,7 @@ import socket
 from unittest.mock import MagicMock
 
 import pytest
+from test_for_torch.experimental.quant_perf.testing import mock_vllm_parser as _mock_vllm_parser  # noqa: F401
 
 from quark.experimental.torch.quant_perf.evaluation.gsm8k import EvaluationFailure
 from quark.experimental.torch.quant_perf.pipeline import AccuracyStage, LandingStage
@@ -90,7 +91,8 @@ def test_landing_stage_does_not_repair_runtime_failure(tmp_path):
     repair.repair.assert_not_called()
 
 
-def test_landing_stage_repairs_explicit_framework_failure(tmp_path):
+@pytest.mark.parametrize("day0", [False, True])
+def test_landing_stage_repairs_explicit_framework_failure(tmp_path, day0):
     repair = MagicMock()
     repair.repair.return_value = MagicMock(status="fixed")
     server = MagicMock()
@@ -110,13 +112,14 @@ def test_landing_stage_repairs_explicit_framework_failure(tmp_path):
         repair,
         loader=loader,
     ).load_model_with_repair(
-        _spec(tmp_path),
+        _spec(tmp_path, day0_support=day0),
         "/quant",
     )
 
     assert result is server
     request = repair.repair.call_args.args[0]
     assert request.error == ("RuntimeError: size of tensor a must match tensor b")
+    assert request.immutable_constraints["validate_search_bindings"] is False
 
 
 def test_landing_stage_routes_missing_aiter_backend_to_kernel_repair(tmp_path):
@@ -155,18 +158,20 @@ def test_landing_stage_routes_missing_aiter_backend_to_kernel_repair(tmp_path):
     assert loader.call_count == 2
 
 
-def test_accuracy_stage_retries_after_verified_repair(tmp_path):
+@pytest.mark.parametrize("day0", [False, True])
+def test_accuracy_stage_retries_after_verified_repair(tmp_path, day0):
     repair = MagicMock()
     repair.repair.return_value = MagicMock(status="fixed")
     expected = MagicMock(passed=True, gap=0.01)
     gate = MagicMock()
+    gate.check_baseline_health.return_value = (True, "", 0.8)
     gate.eval_quantized.side_effect = [
         RuntimeError("size of tensor a must match tensor b"),
         expected,
     ]
 
     result = AccuracyStage(repair).evaluate_quantized_checkpoint(
-        _spec(tmp_path),
+        _spec(tmp_path, day0_support=day0),
         gate,
         "/quant",
     )
@@ -174,6 +179,7 @@ def test_accuracy_stage_retries_after_verified_repair(tmp_path):
     assert result is expected
     assert gate.eval_quantized.call_count == 2
     assert repair.repair.call_args.args[0].failure_class == "load_run"
+    assert repair.repair.call_args.args[0].immutable_constraints["validate_search_bindings"] is False
 
 
 def test_accuracy_stage_repairs_unknown_failure_from_managed_framework(
@@ -183,6 +189,7 @@ def test_accuracy_stage_repairs_unknown_failure_from_managed_framework(
     repair.repair.return_value = MagicMock(status="fixed")
     expected = MagicMock(passed=True, gap=0.01)
     gate = MagicMock()
+    gate.check_baseline_health.return_value = (True, "", 0.8)
     gate.eval_quantized.side_effect = [
         RuntimeError(
             'File "/work/vllm/vllm/model_executor/custom_loader.py", '
@@ -216,6 +223,7 @@ def test_accuracy_stage_applies_two_distinct_verified_repairs(tmp_path, long_wor
     ]
     expected = MagicMock(passed=True, gap=0.01)
     gate = MagicMock()
+    gate.check_baseline_health.return_value = (True, "", 0.8)
     errors = [
         RuntimeError("size of tensor a must match tensor b"),
         RuntimeError("kernel launch failed: invalid device function"),
@@ -249,6 +257,7 @@ def test_accuracy_stage_surfaces_failed_repair(tmp_path):
     repair = MagicMock()
     repair.repair.return_value = MagicMock(status="not_fixed")
     gate = MagicMock()
+    gate.check_baseline_health.return_value = (True, "", 0.8)
     gate.eval_quantized.side_effect = RuntimeError("size of tensor a must match tensor b")
 
     with pytest.raises(StageError, match="tensor a must match"):
@@ -259,10 +268,12 @@ def test_accuracy_stage_surfaces_failed_repair(tmp_path):
         )
 
 
-def test_accuracy_stage_retries_contention_without_repair(tmp_path):
+def test_accuracy_stage_retries_contention_without_repair(tmp_path, mock_vllm_parser):
+    mock_vllm_parser((["--gpu-memory-utilization=0.8"], {"gpu_memory_utilization": 0.8}))
     repair = MagicMock()
     expected = MagicMock(passed=True, gap=0.01)
     gate = MagicMock()
+    gate.check_baseline_health.return_value = (True, "", 0.8)
     gate.eval_quantized.side_effect = [
         EvaluationFailure(
             "/quant",
@@ -294,12 +305,14 @@ def test_accuracy_stage_retries_contention_without_repair(tmp_path):
     repair.repair.assert_not_called()
 
 
-def test_accuracy_stage_reclassifies_resource_retry_failure_for_repair(tmp_path):
+def test_accuracy_stage_reclassifies_resource_retry_failure_for_repair(tmp_path, mock_vllm_parser):
+    mock_vllm_parser((["--gpu-memory-utilization=0.60"], {"gpu_memory_utilization": 0.6}))
     repair = MagicMock()
     repair.can_repair.return_value = True
     repair.repair.return_value = MagicMock(status="fixed")
     expected = MagicMock(passed=True, gap=0.01)
     gate = MagicMock()
+    gate.check_baseline_health.return_value = (True, "", 0.8)
     gate.eval_quantized.side_effect = [
         EvaluationFailure(
             "/quant",
@@ -337,9 +350,11 @@ def test_accuracy_stage_reclassifies_resource_retry_failure_for_repair(tmp_path)
     assert stage.last_recovery["outcome"] == "reclassified"
 
 
-def test_accuracy_stage_bounds_repeated_resource_contention(tmp_path):
+def test_accuracy_stage_bounds_repeated_resource_contention(tmp_path, mock_vllm_parser):
+    mock_vllm_parser((["--gpu-memory-utilization=0.60"], {"gpu_memory_utilization": 0.6}))
     repair = MagicMock()
     gate = MagicMock()
+    gate.check_baseline_health.return_value = (True, "", 0.8)
     gate.eval_quantized.side_effect = EvaluationFailure(
         "/quant",
         returncode=1,
@@ -367,6 +382,7 @@ def test_accuracy_stage_bounds_repeated_resource_contention(tmp_path):
 def test_accuracy_stage_does_not_repair_capacity_failure(tmp_path):
     repair = MagicMock()
     gate = MagicMock()
+    gate.check_baseline_health.return_value = (True, "", 0.8)
     gate.eval_quantized.side_effect = RuntimeError("GPU out of memory")
 
     with pytest.raises(StageError, match="GPU out of memory"):

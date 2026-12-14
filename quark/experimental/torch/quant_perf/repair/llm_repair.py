@@ -28,11 +28,14 @@ Guarantees:
 from __future__ import annotations
 
 import logging
+import os
 import subprocess
 from collections.abc import Callable
 from typing import Any
 
+from quark.experimental.torch.mix_precision.vllm_args import VllmArgs
 from quark.experimental.torch.quant_perf import config
+from quark.experimental.torch.quant_perf.evaluation.gate import has_finite_measurements
 from quark.experimental.torch.quant_perf.llm.audit import append_llm_call
 from quark.experimental.torch.quant_perf.llm.client import direct_api_call
 from quark.experimental.torch.quant_perf.repair.agent_loop import (
@@ -49,6 +52,7 @@ from quark.experimental.torch.quant_perf.repair.verifiers import (
 from quark.experimental.torch.quant_perf.repair.verifiers import (
     verify_load_and_inference as _verify_load_and_inference,
 )
+from quark.experimental.torch.quant_perf.runtime.resources import configure_gpu_visibility, parallel_resources
 from quark.experimental.torch.quant_perf.session.spec import EvalProfile
 from quark.experimental.torch.quant_perf.workspace.git import get_current_branch
 
@@ -109,7 +113,7 @@ def _recent_managed_repair_context(
 
 
 _SKILL_PROMPT = """\
-You are fixing a quantized LLM model loading/inference failure in a managed
+You are fixing an LLM loading, execution, or baseline accuracy failure in a managed
 framework or kernel source repository.
 
 Framework: {framework}
@@ -145,7 +149,7 @@ RULES:
      Quark config class
    - kernel dispatch error (wrong dtype/format) → find the op dispatch table and
      add the missing case
-   - ModuleNotFoundError → fix the import path or add a shim
+   - ModuleNotFoundError → restore the author-declared dependency in the managed environment; do not replace it with a fake shim
    - shape/dtype mismatch on weight load → check weight loading assumptions
 5. When the patch and focused tests are ready, output this JSON as the very last line:
    {{"changed_files": ["rel/path/a.py"], "summary": "what you fixed", "success": true}}
@@ -248,6 +252,11 @@ def attempt_load_repair(
     phase_callback: Callable[[dict[str, Any]], None] | None = None,
     knowledge_for_round: RepairKnowledgeQuery | None = None,
     kv_cache_dtype: str | None = None,
+    vllm_args: list[str] | None = None,
+    verifier_profile: str = "load_inference",
+    repair_scope: str = "fixed_runtime",
+    effort: str | None = None,
+    allowed_files: tuple[str, ...] = (),
 ) -> bool:
     """Attempt to fix a framework or kernel load/inference failure.
 
@@ -267,13 +276,20 @@ def attempt_load_repair(
             runtime_python=runtime_python,
             runtime_env=runtime_env,
             kv_cache_dtype=kv_cache_dtype,
+            vllm_args=vllm_args,
         )
     )
 
     initial_evidence = extract_failure_evidence(error)
 
     def make_prompt(r: int, ctx: str, evidence: FailureEvidence | None = None) -> str:
-        visible = ",".join(str(gpu_id + i) for i in range(tp))
+        resources = (
+            {"local_gpu_count": tp}
+            if verifier_profile in {"structure", "checkpoint_adapter"}
+            else parallel_resources(VllmArgs(list(vllm_args or [])).resolve(required={"tensor_parallel_size": tp}))
+        )
+        env = {**os.environ, **dict(runtime_env or {})}
+        configure_gpu_visibility(env, gpu_id, resources["local_gpu_count"])
         prompt = _SKILL_PROMPT.format(
             framework=framework,
             framework_repo=framework_repo,
@@ -284,8 +300,26 @@ def attempt_load_repair(
             context=(ctx or "none")[:5000],
             round_num=r,
             tp=tp,
-            visible_devices=visible,
+            visible_devices=env["ROCR_VISIBLE_DEVICES"],
         )
+        if repair_scope == "new_model_support":
+            prompt += "Day 0 support is enabled: fixed upstream implementations and new framework model adapters are allowed. Preserve the author's computation and generation protocol; a similar architecture alias is not sufficient.\n"
+            if framework == "vllm" and verifier_profile not in {"structure", "checkpoint_adapter"}:
+                prompt += "For mixed-precision search, declare checkpoint-to-runtime names through hf_to_vllm_mapper (WeightsMapper), including physical-to-execution layer indices. Map each physical source layer to one representative execution; repeated executions must share the same quantizable modules. Preserve packed projection mappings. Load verification also checks source/runtime binding coverage; loading and generation alone are insufficient.\n"
+        else:
+            prompt += "Ordinary repair: restore the selected supported runtime only. Do not add unknown architectures or explore other framework versions.\n"
+        if verifier_profile == "baseline_accuracy":
+            prompt += "This is the original unquantized model with unhealthy accuracy. Diagnose prompt, extraction, truncation, loading and generation semantics; compare the author's reference behavior. Acceptance requires the configured formal baseline accuracy evaluation, not just loading or short generation.\n"
+        if verifier_profile == "structure":
+            prompt += "\nVerifier: checkpoint structure/mapping only. Do not require vLLM EngineArgs, inference, or full baseline evaluation. Preserve the original checkpoint and model math.\n"
+        if allowed_files:
+            prompt += (
+                f"Only these data files may change: {allowed_files!r}. Quark and all checkpoint files are read-only. "
+                "Read the existing JSON schema, checkpoint config, safetensors headers and the author's model implementation. "
+                "Use only declared Chunk, SplitFusedExperts or Concatenate operators with one source suffix per converter; "
+                "config normalizes metadata only, partition_patterns use shell-style matching. Preserve source_stamp. "
+                "Record the evidence for field semantics and tensor layouts; do not guess or execute custom adapter code.\n"
+            )
         return prompt
 
     result = _run_agent_rounds(
@@ -293,7 +327,8 @@ def attempt_load_repair(
         make_prompt,
         verify_callback,
         commit_msg="Quark Quant-Perf runtime repair",
-        label="RuntimeRepair",
+        label="BaselineAccuracyRepair" if verifier_profile == "baseline_accuracy" else "RuntimeRepair",
+        effort=effort,
         timeout_s=_LOAD_REPAIR_TIMEOUT_S,
         agent_round_start_budget_s=_LOAD_REPAIR_AGENT_BUDGET_S,
         initial_context="",
@@ -330,6 +365,7 @@ def attempt_benchmark_repair(
     attempts_out: list[dict[str, Any]] | None = None,
     phase_callback: Callable[[dict[str, Any]], None] | None = None,
     knowledge_for_round: RepairKnowledgeQuery | None = None,
+    effort: str | None = None,
 ) -> bool:
     """Patch a code-classified throughput failure and use caller verification."""
 
@@ -356,6 +392,7 @@ def attempt_benchmark_repair(
         verify,
         commit_msg="Quark Quant-Perf benchmark execution repair",
         label="BenchmarkExecutionRepair",
+        effort=effort,
         session_dir=session_dir,
         knowledge_ids=list(knowledge_ids or []),
         knowledge_text=knowledge_text,
@@ -397,6 +434,15 @@ def classify_accuracy_failure(
         f"aggressive scheme, small calibration dataset)?\n"
         f'Reply with one JSON line: {{"root_cause":"framework"|"quantization","confidence":0.0-1.0}}'
     )
+    from quark.experimental.torch.quant_perf.llm.usage import Invocation
+
+    usage = Invocation(
+        session_dir,
+        stage="accuracy",
+        call_type="accuracy_failure_classification",
+        source="api",
+        model=config.decision_model(),
+    )
     output = direct_api_call(
         tag="accuracy_failure_classification",
         system=("Classify one quantized-model accuracy regression. Return one JSON object only."),
@@ -404,10 +450,12 @@ def classify_accuracy_failure(
         model=config.decision_model(),
         max_tokens=256,
         default="",
+        usage=usage,
     )
     if session_dir:
         append_llm_call(
             session_dir,
+            invocation_id=usage.invocation_id,
             call_type="accuracy_failure_classification",
             model=config.decision_model(),
             round_id=0,
@@ -451,11 +499,13 @@ def attempt_accuracy_repair(
     trust_remote_code: bool = False,
     max_num_seqs: int | None = None,
     kv_cache_dtype: str | None = None,
+    vllm_args: list[str] | None = None,
+    effort: str | None = None,
 ) -> bool:
     """Attempt to fix poor accuracy caused by a framework integration bug.
 
-    Verification uses a 50-sample GSM8K subset; the orchestrator re-runs
-    the full eval after this returns True. Gap must at least halve per round.
+    The managed caller verifies with the session's formal GSM8K settings.
+    Standalone callers use the lightweight subset verifier below.
 
     Runtime experience is supplied through ``knowledge_text`` and never
     suppresses current verification.
@@ -482,7 +532,10 @@ def attempt_accuracy_repair(
                 runtime_python=runtime_python,
                 runtime_env=runtime_env,
                 kv_cache_dtype=kv_cache_dtype,
+                vllm_args=vllm_args,
             )
+            if not has_finite_measurements(source_gsm8k, score):
+                return False, "baseline or quantized GSM8K score is not finite"
             new_gap = max(0.0, (source_gsm8k - score) / max(source_gsm8k, 1e-9))
             logger.info("[AccuracyRepair] new_gap=%.4f threshold=%.4f", new_gap, threshold)
             if new_gap <= threshold:
@@ -521,6 +574,7 @@ def attempt_accuracy_repair(
         # "agent round timed out" x4, which would otherwise read as "unfixable").
         # 30 min/round, 2 h total gives a round enough time to actually land a fix.
         label="AccuracyRepair",
+        effort=effort,
         timeout_s=1800,
         agent_round_start_budget_s=7200,
         initial_context="",

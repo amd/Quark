@@ -147,7 +147,10 @@ def is_mulit_output_op(n: Node) -> bool:
 
 def propagate_annotation(model: torch.fx.GraphModule) -> None:
     for n in model.graph.nodes:
-        if n.op != "call_function" or not _is_share_obs_or_fq_op(n):
+        # The pixel shuffle and crop tail of a subpixel conv is skip_quant, so no annotator handles
+        # it, but it takes the output quantizer of the conv (+ activation) like other shape ops.
+        subpixel_tail = n.meta.get("_quark_subpixel_tail", False)
+        if n.op != "call_function" or not (subpixel_tail or _is_share_obs_or_fq_op(n)):
             continue
         prev_node = n.args[0]
 
@@ -158,7 +161,7 @@ def propagate_annotation(model: torch.fx.GraphModule) -> None:
             continue
 
         # make sure current node is not annotated
-        if _is_annotated([n]) or _is_skip_quant_node(n):
+        if _is_annotated([n]) or (_is_skip_quant_node(n) and not subpixel_tail):
             continue
 
         if "quantization_annotation" in n.meta and n.meta["quantization_annotation"]._annotated:

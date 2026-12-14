@@ -15,9 +15,14 @@ from ._serialization import StrictSchema
 from .candidates import Candidate, Candidates
 from .decision_space import DecisionSpace
 from .errors import SchemaValidationError
-from .evaluator import EvaluatorDescriptor, RuntimeQConfigAudit
-from .mixed_precision_strategy import MixedPrecisionStrategy
-from .ppl import PplResult
+from .evaluators.base import EvaluatorDescriptor, RuntimeQConfigAudit
+from .mixed_precision_strategy import (
+    MixedPrecisionStrategy,
+    QualityMetricConfig,
+    QualityMetricName,
+    SelectionPolicyName,
+)
+from .quality_metrics.base import MetricResult
 
 
 class CandidateEvaluationStatus(StrEnum):
@@ -30,8 +35,10 @@ class CandidateEvaluationStatus(StrEnum):
 class CandidateEvaluation(StrictSchema):
     candidate_id: str
     status: CandidateEvaluationStatus
-    ppl: PplResult | None
-    degradation: float | None
+    # In the order of the Plan's quality_metrics.
+    metrics: tuple[MetricResult, ...] | None
+    # Metric name -> degradation against the baseline.
+    degradations: dict[str, float] | None
     qconfig_hash: str | None
     runtime_audit: RuntimeQConfigAudit | None
     error: str | None
@@ -41,9 +48,9 @@ class CandidateEvaluation(StrictSchema):
             raise SchemaValidationError("Candidate evaluation id must be a SHA-256 value.")
         if self.status is CandidateEvaluationStatus.SUCCEEDED:
             if (
-                self.ppl is None
-                or self.degradation is None
-                or not math.isfinite(self.degradation)
+                not self.metrics
+                or self.degradations is None
+                or any(not math.isfinite(value) for value in self.degradations.values())
                 or self.qconfig_hash is None
                 or self.runtime_audit is None
                 or self.error is not None
@@ -52,41 +59,66 @@ class CandidateEvaluation(StrictSchema):
             if not self.qconfig_hash.startswith("sha256:"):
                 raise SchemaValidationError("Successful candidate evaluation must record a QConfig hash.")
         elif (
-            self.ppl is not None
-            or self.degradation is not None
+            self.metrics is not None
+            or self.degradations is not None
             or self.qconfig_hash is not None
             or self.runtime_audit is not None
             or not self.error
         ):
             raise SchemaValidationError("Failed candidate evaluation must contain only an error.")
 
+    def passes(self, quality_metrics: tuple[QualityMetricConfig, ...]) -> bool:
+        """Whether this evaluation succeeded and passes every gate."""
+        return (
+            self.status is CandidateEvaluationStatus.SUCCEEDED
+            and self.degradations is not None
+            and all(self.degradations[gate.name.value] <= gate.max_degradation for gate in quality_metrics)
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class MixedPrecisionPlanPayload(StrictSchema):
     candidates_id: str
-    baseline: PplResult
+    # The quality gates the Plan was selected with, in Strategy order.
+    quality_metrics: tuple[QualityMetricConfig, ...]
+    # Baseline measurements, in the order of quality_metrics.
+    baseline: tuple[MetricResult, ...]
     evaluations: tuple[CandidateEvaluation, ...]
     selected_candidate: Candidate
-    quality_gate_max_degradation: float
-    selection_policy: str
+    selection_policy: SelectionPolicyName
     evaluator: EvaluatorDescriptor
     calibration_token_hash: str
-    ppl_token_hash: str
+    # Hash of the Wikitext-2 eval token manifest (``ppl``, ``kl``).
+    eval_token_hash: str
+    # Metric name -> hash of its PromptDataset, for metrics that use prompts.
+    prompt_hashes: dict[str, str]
     model_state_fingerprint: str
     model_behavior_fingerprint: str
 
     def __post_init__(self) -> None:
+        # Imported here because quality_metrics imports this package's strategy module at load.
+        from .quality_metrics import QUALITY_METRICS
+
         if not self.candidates_id.startswith("sha256:"):
             raise SchemaValidationError("Plan candidates_id must be a SHA-256 value.")
-        if (
-            not math.isfinite(self.quality_gate_max_degradation)
-            or self.quality_gate_max_degradation < 0
-            or self.selection_policy != "lowest_effective_bits"
+        if not self.quality_metrics:
+            raise SchemaValidationError("Plan must record at least one quality metric.")
+        names = [metric.name.value for metric in self.quality_metrics]
+        if len(set(names)) != len(names):
+            raise SchemaValidationError("Plan quality metrics must not repeat a metric.")
+        metric_classes = [QUALITY_METRICS[metric.name] for metric in self.quality_metrics]
+        if [(result.metric, result.version) for result in self.baseline] != [
+            (cls.name.value, cls.version) for cls in metric_classes
+        ]:
+            raise SchemaValidationError("Plan baseline does not match its quality metrics.")
+        expected_prompts = {cls.name.value for cls in metric_classes if cls.uses_prompts}
+        if set(self.prompt_hashes) != expected_prompts or any(
+            not value.startswith("sha256:") for value in self.prompt_hashes.values()
         ):
-            raise SchemaValidationError("Invalid Plan quality gate or selection policy.")
+            raise SchemaValidationError("Plan prompt hashes do not match its quality metrics.")
         if (
             not self.calibration_token_hash.startswith("sha256:")
-            or not self.ppl_token_hash.startswith("sha256:")
+            or not self.eval_token_hash.startswith("sha256:")
             or not self.model_state_fingerprint.startswith("sha256:")
             or not self.model_behavior_fingerprint.startswith("sha256:")
         ):
@@ -102,17 +134,23 @@ class MixedPrecisionPlanPayload(StrictSchema):
         for evaluation in self.evaluations:
             if evaluation.status is not CandidateEvaluationStatus.SUCCEEDED:
                 continue
-            assert evaluation.ppl is not None
-            assert evaluation.degradation is not None
+            assert evaluation.metrics is not None
+            assert evaluation.degradations is not None
             assert evaluation.runtime_audit is not None
-            expected_degradation = evaluation.ppl.ppl / self.baseline.ppl - 1.0
-            if evaluation.ppl.token_count != self.baseline.token_count or not math.isclose(
-                evaluation.degradation,
-                expected_degradation,
-                rel_tol=1e-12,
-                abs_tol=1e-15,
-            ):
-                raise SchemaValidationError("Plan evaluation PPL or degradation differs from its baseline.")
+            if [(result.metric, result.version, result.count) for result in evaluation.metrics] != [
+                (result.metric, result.version, result.count) for result in self.baseline
+            ] or set(evaluation.degradations) != set(names):
+                raise SchemaValidationError("Plan evaluation metrics differ from its baseline.")
+            for cls, baseline, result in zip(metric_classes, self.baseline, evaluation.metrics, strict=True):
+                if not math.isclose(
+                    evaluation.degradations[cls.name.value],
+                    cls.degradation(baseline, result),
+                    rel_tol=1e-12,
+                    abs_tol=1e-15,
+                ):
+                    raise SchemaValidationError(
+                        f"Plan evaluation {cls.name.value} degradation differs from its baseline."
+                    )
             if (
                 evaluation.runtime_audit.assignment_hash != evaluation.candidate_id
                 or evaluation.runtime_audit.calibration_token_hash != self.calibration_token_hash
@@ -128,9 +166,11 @@ class MixedPrecisionPlanPayload(StrictSchema):
         )
         if selected is None or selected.status is not CandidateEvaluationStatus.SUCCEEDED:
             raise SchemaValidationError("Selected candidate must have a successful evaluation.")
-        assert selected.degradation is not None
-        if selected.degradation > self.quality_gate_max_degradation:
-            raise SchemaValidationError("Selected candidate does not pass the Plan quality gate.")
+        if not selected.passes(self.quality_metrics):
+            raise SchemaValidationError("Selected candidate does not pass every Plan quality gate.")
+
+    def gate(self, metric: QualityMetricName) -> QualityMetricConfig | None:
+        return next((config for config in self.quality_metrics if config.name is metric), None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,9 +205,11 @@ class MixedPrecisionPlan:
             model_fingerprint=decision_space.model_fingerprint,
             inputs={
                 "plan_selection": strategy.plan_selection,
+                "sync_moe_expert_input_amax": strategy.calibration.sync_moe_expert_input_amax,
                 "evaluator": payload.evaluator,
                 "calibration_token_hash": payload.calibration_token_hash,
-                "ppl_token_hash": payload.ppl_token_hash,
+                "eval_token_hash": payload.eval_token_hash,
+                "prompt_hashes": payload.prompt_hashes,
             },
             upstream={
                 "decision_space": decision_space.artifact_id,

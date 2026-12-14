@@ -270,9 +270,10 @@ void BFPPrimeCPUKernel(
   }
 }
 
-void Float2BFloat(float* input, int n) {
+void Float2BFloat(float* input, int n, int rounding_mode) {
   for (int i = 0; i < n; i++) {
-    *(input + i) = quark_onnx::float2bfloat_cpu(*(input + i));
+    *(input + i) =
+      quark_onnx::Float2BfloatCpuWithMode(*(input + i), rounding_mode);
   }
 }
 

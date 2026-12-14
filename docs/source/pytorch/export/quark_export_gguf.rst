@@ -1,7 +1,5 @@
 .. Copyright (C) 2025, Advanced Micro Devices, Inc. All rights reserved.
 
-.. _quark-torch-gguf-exporting:
-
 GGUF Exporting
 ==============
 
@@ -55,16 +53,6 @@ GGUF block formats
      - 4.25
      - 256
      - optional
-   * - ``gguf_q2_0``
-     - ``Q2_0``
-     - 2.25
-     - 64
-     - ignored
-   * - ``gguf_q2_0_imatrix``
-     - ``Q2_0``
-     - 2.25
-     - 64
-     - optional
    * - ``gguf_iq2_s``
      - ``IQ2_S``
      - 2.5625
@@ -80,8 +68,6 @@ The ``in_features`` of every quantized layer must be a multiple of the block siz
 ``quantize_model`` raises an error that names the layer. Exclude the layer, or give it a format with a smaller block size.
 Like ``llama-quantize``, Quark refuses to quantize with ``gguf_iq2_xxs`` or ``gguf_iq2_xs`` without an importance matrix.
 ``llama-quantize`` also refuses ``IQ2_S`` without one, because the result is poor.
-
-``gguf_q2_0_imatrix`` is not supported with GPTQ.
 
 Example of GGUF quantization with one format
 --------------------------------------------
@@ -145,8 +131,7 @@ needs no ``imatrix`` algorithm, also for ``gguf_iq2_xxs`` and ``gguf_iq2_xs``:
   each value with statistics of its whole row, which an encoding block by block cannot reproduce.
 * ``GPTQConfig(importance_weighting=False)`` turns the weighting off for all formats. ``desc_act`` is ignored: the blocks are
   processed in channel order.
-* Mixture-of-Experts weights fused into one module (the GPTQ family with packed experts) cannot use the GGUF formats:
-  ``quantize_model`` raises an error. Set ``QUARK_UNFUSED_MOE_ALGO=1`` to split the experts per expert.
+* Mixture-of-Experts weights fused into one module (``QUARK_FUSED_MOE_ALGO=1``) cannot use the GGUF formats.
 
 GSM8K accuracy of Qwen3-8B (bf16: 88.3), 5-shot, strict match over the 1,319 questions, and in parentheses the KL divergence
 to bf16 on the wikitext-2 test set, in windows of 2,048 tokens. GPTQ is weighted by default for the GGUF formats, and with
@@ -265,26 +250,6 @@ The supported recipes are ``q4_k_m``, ``q4_k_s``, ``q4_0``, ``q4_1``, ``iq4_nl``
   approximated. Their formats can still be assigned with ``layer_config``.
 * ``kv_cache_scheme`` and ``attention_scheme`` are rejected: they would replace the GGUF types of the attention weights, and a
   GGUF file cannot store a quantized KV cache.
-
-Using an architecture configuration
------------------------------------
-
-Choose a JSON configuration that matches the checkpoint architecture. From
-``examples/torch/language_modeling/llm_ptq``, run:
-
-.. code:: bash
-
-   python quantize_quark.py --model_dir /path/to/checkpoint \
-       --quant_scheme gguf_q4_k --model_export gguf --output_dir ./output_dir \
-       --gguf_architecture_config /path/to/architecture.json
-
-The Python API accepts the same configuration through the ``architecture_config``
-argument to ``quark.torch.export_gguf``.
-
-The installed ``gguf`` package and inference runtime must support the exported
-architecture and tensor formats.
-
-See :doc:`gguf_llamacpp` for running the exported file.
 
 Example of GGUF Exporting (for already quantized model)
 -------------------------------------------------------

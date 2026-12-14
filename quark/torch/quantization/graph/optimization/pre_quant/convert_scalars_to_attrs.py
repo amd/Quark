@@ -6,6 +6,7 @@ import torch
 from torch.ao.quantization.fx.utils import get_new_attr_name_with_prefix
 
 from quark.common.utils.log import ScreenLogger
+from quark.torch.quantization.graph.optimization.pre_quant.constant_folding import CONSTANT_ATTRIBUTE
 from quark.torch.quantization.graph.torch_utils import is_math_arithmetic_node
 
 logger = ScreenLogger(__name__)
@@ -57,6 +58,7 @@ def convert_scalars_to_attrs(model: torch.fx.GraphModule) -> torch.fx.GraphModul
             fake_mode = n.meta["val"].fake_mode
             with model.graph.inserting_before(n):
                 get_attr_node = model.graph.create_node("get_attr", tensor_constant_name, (), {})
+                get_attr_node.meta[CONSTANT_ATTRIBUTE] = True
                 get_attr_node.meta["val"] = fake_mode.from_tensor(attr_tensor, static_shapes=True)
                 # NOTE note the skip info for the node, Default set to not to skip quant
                 get_attr_node.meta["skip_quant"] = n.meta["skip_quant"] if "skip_quant" in n.meta else False

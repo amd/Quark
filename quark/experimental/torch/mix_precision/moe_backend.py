@@ -8,16 +8,10 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, MutableMapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
-
-from quark.experimental.torch.plugin.vllm_inverse_quantizer import (
-    normalize_weight_quantization_format,
-    weight_quantization_formats_match,
-)
-from quark.experimental.torch.plugin.vllm_search_moe import to_vllm_moe_backend
 
 from .config import QuantConfig, get_layer_config, get_partition_mode, is_native_mode
 
@@ -81,6 +75,12 @@ def resolve_search_moe_backend(
     before their weights are created, using vLLM's compatibility checks and
     Quark's hook/codec capabilities.
     """
+    from quark.experimental.torch.plugin.vllm_inverse_quantizer import (
+        normalize_weight_quantization_format,
+        weight_quantization_formats_match,
+    )
+    from quark.experimental.torch.plugin.vllm_search_moe import to_vllm_moe_backend
+
     remaining, requested = split_moe_backend_args(runtime_args)
     source_bits = (source_weight_bitwidth or {}).get("routed_moe")
     if source_bits is None:
@@ -108,8 +108,11 @@ def resolve_search_moe_backend(
 
 
 @contextmanager
-def search_moe_backend_environment(backend: str, policy: dict[str, Any] | None = None) -> Iterator[None]:
-    """Apply the resolved search backend before vLLM imports, then restore inference settings."""
+def search_moe_backend_environment(
+    backend: str, policy: dict[str, Any] | None = None, *, env: MutableMapping[str, str] | None = None
+) -> Iterator[None]:
+    """Temporarily apply search settings to the process or an isolated environment."""
+    environment = os.environ if env is None else env
     keys = (
         "VLLM_ROCM_USE_AITER",
         "VLLM_ROCM_USE_AITER_MOE",
@@ -119,26 +122,26 @@ def search_moe_backend_environment(backend: str, policy: dict[str, Any] | None =
         "QUARK_SEARCH_MOE_POLICY",
         "VLLM_RAY_EXTRA_ENV_VARS_TO_COPY",
     )
-    previous = {key: os.environ.get(key) for key in keys}
+    previous = {key: environment.get(key) for key in keys}
     try:
         for key in keys[2:6]:
-            os.environ.pop(key, None)
+            environment.pop(key, None)
         # Auto must allow AITER capability checks. Explicit per-layer choices
         # still prefer Triton and do not enable AITER MoE for those layers.
         use_aiter = backend == "auto" or backend.startswith("aiter")
-        os.environ["VLLM_ROCM_USE_AITER_MOE"] = "1" if use_aiter else "0"
+        environment["VLLM_ROCM_USE_AITER_MOE"] = "1" if use_aiter else "0"
         if use_aiter:
-            os.environ["VLLM_ROCM_USE_AITER"] = "1"
+            environment["VLLM_ROCM_USE_AITER"] = "1"
         if policy is not None:
-            os.environ["QUARK_SEARCH_MOE_POLICY"] = json.dumps(policy)
-            copy_vars = os.environ.get("VLLM_RAY_EXTRA_ENV_VARS_TO_COPY", "").split(",")
-            os.environ["VLLM_RAY_EXTRA_ENV_VARS_TO_COPY"] = ",".join(
+            environment["QUARK_SEARCH_MOE_POLICY"] = json.dumps(policy)
+            copy_vars = environment.get("VLLM_RAY_EXTRA_ENV_VARS_TO_COPY", "").split(",")
+            environment["VLLM_RAY_EXTRA_ENV_VARS_TO_COPY"] = ",".join(
                 dict.fromkeys([name for name in copy_vars if name] + ["QUARK_SEARCH_MOE_POLICY"])
             )
         yield
     finally:
         for key, value in previous.items():
             if value is None:
-                os.environ.pop(key, None)
+                environment.pop(key, None)
             else:
-                os.environ[key] = value
+                environment[key] = value

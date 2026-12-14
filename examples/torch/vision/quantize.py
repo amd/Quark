@@ -59,6 +59,9 @@ parser.add_argument("--weight_lr", default=1e-5, type=float, help="Initial learn
 parser.add_argument("--weight_lr_decay", default=0.94, type=float, help="Learning rate decay ratio of network weights.")
 parser.add_argument("--weight_decay", default=1e-4, type=float, help="Weight decay.")
 parser.add_argument("--train_batch_size", default=24, type=int, help="Batch size for training.")
+parser.add_argument(
+    "--tqt_init_size", default=128, type=int, help="Number of training images used once to initialize TQT thresholds."
+)
 parser.add_argument("--val_batch_size", default=128, type=int, help="Batch size for validation.")
 parser.add_argument("--display_freq", default=100, type=int, help="Display training metrics every n steps.")
 parser.add_argument("--val_freq", default=500, type=int, help="Validate model every n steps.")
@@ -437,6 +440,23 @@ def get_graph_module(float_model, example_inputs):
         logger.exception(f"Pytorch internal error: {str(e)}")
 
 
+def init_tqt_thresholds(model, dataset, device):
+    """
+    TQT thresholds are set by the first forward and barely move afterwards, so run that forward on a larger
+    training batch than the training step. BatchNorm running statistics are restored so that only the
+    thresholds are affected.
+    """
+    bn_suffixes = ("running_mean", "running_var", "num_batches_tracked")
+    bn_state = {k: v.clone() for k, v in model.state_dict().items() if k.endswith(bn_suffixes)}
+    loader = DataLoader(dataset, batch_size=args.tqt_init_size, shuffle=True, num_workers=args.workers)
+    images, _ = next(iter(loader))
+    model.train()
+    with torch.no_grad():
+        model(images.to(device))
+    model.load_state_dict(bn_state, strict=False)
+    logger.info(f"Initialized TQT thresholds with {len(images)} training images.")
+
+
 def main():
     print("Used arguments:", args)
     device_ids = None if args.gpus == "" else [int(i) for i in args.gpus.split(",")]
@@ -484,6 +504,7 @@ def main():
         is_dynamic=False,
     )
 
+    layer_quant_config = {}
     if args.tqt:
         DEFAULT_QAT_INT8_PER_TENSOR_SPEC_TQT_WEIGHT = QTensorConfig(
             dtype=Dtype.int8,
@@ -512,6 +533,26 @@ def main():
             output_tensors=DEFAULT_QAT_INT8_PER_TENSOR_SPEC_TQT_INPUT,
             bias=DEFAULT_QAT_INT8_PER_TENSOR_SPEC_TQT_WEIGHT,
         )
+        # KL-J clips the largest logits, which decide the prediction, so the classifier output starts from MAX.
+        DEFAULT_QAT_INT8_PER_TENSOR_SPEC_TQT_LOGITS = QTensorConfig(
+            dtype=Dtype.int8,
+            qscheme=QSchemeType.per_tensor,
+            observer_cls=TQTObserver,
+            symmetric=True,
+            scale_type=ScaleType.float,
+            round_method=RoundType.half_even,
+            is_dynamic=False,
+            qat_spec=TQTSpec(threshold_init_meth=TQTThresholdInitMeth._MAX),
+        )
+        classifier_name = [name for name, module in float_model.named_modules() if isinstance(module, nn.Linear)][-1]
+        layer_quant_config = {
+            classifier_name: QLayerConfig(
+                weight=DEFAULT_QAT_INT8_PER_TENSOR_SPEC_TQT_WEIGHT,
+                input_tensors=DEFAULT_QAT_INT8_PER_TENSOR_SPEC_TQT_INPUT,
+                output_tensors=DEFAULT_QAT_INT8_PER_TENSOR_SPEC_TQT_LOGITS,
+                bias=DEFAULT_QAT_INT8_PER_TENSOR_SPEC_TQT_WEIGHT,
+            )
+        }
         calib_loader = []  # if using tqt, we will directly train, skip PTQ
     elif args.lsq:
         DEFAULT_QAT_INT8_PER_TENSOR_SPEC_LSQ_WEIGHT = QTensorConfig(
@@ -603,12 +644,18 @@ def main():
             weight=INT8_PER_TENSOR_SPEC,
             bias=INT8_PER_TENSOR_SPEC,
         )
-    quant_config = QConfig(global_quant_config=quant_config, quant_mode=QuantizationMode.fx_graph_mode)
+    quant_config = QConfig(
+        global_quant_config=quant_config,
+        layer_quant_config=layer_quant_config,
+        quant_mode=QuantizationMode.fx_graph_mode,
+    )
     quantizer = ModelQuantizer(quant_config)
     # prepare the torch.fx.GraphModule
     graph_model = get_graph_module(float_model, example_inputs)
     # optimize GraphModule and insert quantizer
     quantized_model = quantizer.quantize_model(graph_model, calib_loader)
+    if args.tqt:
+        init_tqt_thresholds(quantized_model, train_loader.dataset, device)
     # Test the validation accuracy after PTQ
     print("Evaluate the validation accuracy after PTQ:")
     if not args.tqt:

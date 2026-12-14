@@ -25,10 +25,14 @@ def geak_execution_skip_reason(kernel_name: str, source_symbol: str = "") -> str
     # The source resolver's best-effort demangler leaves unknown encodings as _Z...
     for symbol in (kernel_name, source_symbol):
         name = _demangle(symbol)
-        if not name.startswith("_Z") and re.search(r"all_?reduce|reduce_scatter|all_?gather|all_?to_?all", name, re.I):
+        if not name.startswith("_Z") and re.search(
+            r"all_?reduce|cross_device_reduce|reduce_scatter|all_?gather|all_?to_?all",
+            name,
+            re.I,
+        ):
             return (
                 f"Collective kernel {kernel_name} requires a multi-GPU harness; "
-                "GEAK kernel_workflow supports one GPU per lane."
+                "kernel optimization runs on one GPU per lane."
             )
     return ""
 

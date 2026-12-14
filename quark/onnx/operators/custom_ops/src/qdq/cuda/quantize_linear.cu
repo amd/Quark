@@ -12,6 +12,7 @@
 #include "core/framework/float16.h"
 #include "onnxruntime_c_api.h"
 #include "qdq/cuda/quantize_linear.cuh"
+#include "qdq/round_mode.h"
 #if defined(CUDA_VERSION) && CUDA_VERSION >= 11080
 #include "cuda_fp8.h"
 #endif
@@ -45,7 +46,7 @@ template <>
 struct RoundStd<float, int8_t> {
   __device__ __forceinline__ int8_t
   operator()(float v, float scale, int8_t zero_point) const {
-    int64_t value = static_cast<int64_t>(__float2int_rn(v / scale));
+    int64_t value = quark_onnx::SaturatingToInt64(rintf(v / scale));
     value = value + zero_point;
     if (value < std::numeric_limits<int8_t>::lowest())
       value = std::numeric_limits<int8_t>::lowest();
@@ -59,7 +60,7 @@ template <>
 struct RoundStd<float, uint8_t> {
   __device__ __forceinline__ uint8_t
   operator()(float v, float scale, uint8_t zero_point) const {
-    int64_t value = static_cast<int64_t>(__float2int_rn(v / scale));
+    int64_t value = quark_onnx::SaturatingToInt64(rintf(v / scale));
     value = value + zero_point;
     if (value < std::numeric_limits<uint8_t>::lowest())
       value = std::numeric_limits<uint8_t>::lowest();
@@ -73,7 +74,7 @@ template <>
 struct RoundStd<float, int16_t> {
   __device__ __forceinline__ int16_t
   operator()(float v, float scale, int16_t zero_point) const {
-    int64_t value = static_cast<int64_t>(__float2int_rn(v / scale));
+    int64_t value = quark_onnx::SaturatingToInt64(rintf(v / scale));
     value = value + zero_point;
     if (value < std::numeric_limits<int16_t>::lowest())
       value = std::numeric_limits<int16_t>::lowest();
@@ -87,7 +88,7 @@ template <>
 struct RoundStd<float, uint16_t> {
   __device__ __forceinline__ uint16_t
   operator()(float v, float scale, uint16_t zero_point) const {
-    int64_t value = static_cast<int64_t>(__float2int_rn(v / scale));
+    int64_t value = quark_onnx::SaturatingToInt64(rintf(v / scale));
     value = value + zero_point;
     if (value < std::numeric_limits<uint16_t>::lowest())
       value = std::numeric_limits<uint16_t>::lowest();
@@ -101,7 +102,7 @@ template <>
 struct RoundStd<float, int32_t> {
   __device__ __forceinline__ int32_t
   operator()(float v, float scale, int32_t zero_point) const {
-    int64_t value = static_cast<int64_t>(__float2int_rn(v / scale));
+    int64_t value = quark_onnx::SaturatingToInt64(rintf(v / scale));
     value = value + zero_point;
     if (value < std::numeric_limits<int32_t>::lowest())
       value = std::numeric_limits<int32_t>::lowest();
@@ -115,7 +116,7 @@ template <>
 struct RoundStd<float, uint32_t> {
   __device__ __forceinline__ uint32_t
   operator()(float v, float scale, uint32_t zero_point) const {
-    int64_t value = static_cast<int64_t>(__float2int_rn(v / scale));
+    int64_t value = quark_onnx::SaturatingToInt64(rintf(v / scale));
     value = value + zero_point;
     if (value < std::numeric_limits<uint32_t>::lowest())
       value = std::numeric_limits<uint32_t>::lowest();

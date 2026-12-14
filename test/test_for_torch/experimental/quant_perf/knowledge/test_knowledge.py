@@ -73,6 +73,50 @@ def test_curated_provider_matches_structured_context(tmp_path):
     assert bundle.required_checks == ["load", "inference"]
 
 
+def test_kernel_cards_default_to_kernel_and_shared_cards_opt_into_fusion(tmp_path):
+    from quark.experimental.torch.quant_perf.knowledge import CuratedKnowledgeProvider, KnowledgeContext
+
+    for identity, applicability in (
+        ("legacy", {}),
+        ("shared", {"optimization_kind": ["kernel", "fusion"]}),
+        ("fusion-only", {"optimization_kind": ["fusion"], "stage": ["plan"]}),
+    ):
+        _write_record(
+            tmp_path,
+            _repair_record(
+                id=identity,
+                domain="kernel_optimization",
+                applicability=applicability,
+                match={},
+            ),
+        )
+    provider = CuratedKnowledgeProvider(tmp_path)
+    assert {match.item.id for match in provider.query(KnowledgeContext(domain="kernel_optimization"))} == {
+        "legacy",
+        "shared",
+    }
+    assert {
+        match.item.id
+        for match in provider.query(
+            KnowledgeContext(
+                domain="kernel_optimization",
+                optimization_kind="fusion",
+                stage="plan",
+            )
+        )
+    } == {"shared", "fusion-only"}
+    assert {
+        match.item.id
+        for match in provider.query(
+            KnowledgeContext(
+                domain="kernel_optimization",
+                optimization_kind="fusion",
+                stage="fixture",
+            )
+        )
+    } == {"shared"}
+
+
 def test_curated_provider_rejects_wrong_domain_or_framework(tmp_path):
     from quark.experimental.torch.quant_perf.knowledge import (
         CuratedKnowledgeProvider,

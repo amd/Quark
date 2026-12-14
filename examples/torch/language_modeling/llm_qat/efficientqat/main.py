@@ -23,7 +23,7 @@ from quark.torch.utils.llm import preprocess_for_quantization
 
 @dataclass
 class QuarkTrainingArguments(HFTrainingArguments):
-    model: str | None = field(default="THUDM/chatglm3-6b", metadata={"help": "Specify where the HuggingFace model is."})
+    model: str | None = field(default="Qwen/Qwen3-8B", metadata={"help": "Specify where the HuggingFace model is."})
     model_trust_remote_code: bool = field(default=False)
     do_ptq: bool = field(
         default=False, metadata={"help": "Whether to run post-training quantization before further stages."}
@@ -135,11 +135,6 @@ def load_original_model(training_args: QuarkTrainingArguments) -> tuple[nn.Modul
 
     if not tokenizer.pad_token_id:
         tokenizer.pad_token_id = tokenizer.unk_token_id
-    if "sop" in tokenizer.get_added_vocab() and not tokenizer.bos_token:
-        tokenizer.add_special_tokens({"bos_token": "sop"})
-        embeddings = model.get_input_embeddings()
-        if len(tokenizer) > embeddings.weight.shape[0]:
-            model.resize_token_embeddings(len(tokenizer))
 
     return model, tokenizer
 

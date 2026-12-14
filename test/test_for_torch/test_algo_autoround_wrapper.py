@@ -2,6 +2,7 @@
 # Copyright (C) 2024 - 2026 Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
 #
+import dataclasses
 import unittest
 
 import torch
@@ -13,6 +14,7 @@ from quark.experimental.torch.autoround.wrapper import (
     attach_int4_fakequant,
     make_wrapper,
 )
+from quark.torch.quantization.config.type import Dtype, ZeroPointType
 
 
 class _TinyLinear(nn.Module):
@@ -29,9 +31,10 @@ def _make_int4_quant_linear(in_features=64, out_features=32, group_size=32, bits
     return attach_int4_fakequant(lin, group_size=group_size, bits=bits)
 
 
-def _make_int4_sym_quant_linear(in_features=64, out_features=32, group_size=32):
+def _make_int_quant_linear(in_features=64, out_features=32, group_size=32, **spec_overrides):
     """Real, calibrated symmetric INT4 (`int4_wo_sym`-equivalent) quantized linear, built via
-    ModelQuantizer (not the asymmetric-only `attach_int4_fakequant` test fixture)."""
+    ModelQuantizer (not the asymmetric-only `attach_int4_fakequant` test fixture). ``spec_overrides``
+    replace fields of the weight spec (e.g. an asymmetric uint4 with a float zero point)."""
     from quark.torch import ModelQuantizer
     from quark.torch.quantization.config.config import QConfig, QLayerConfig, QTensorConfig
     from quark.torch.quantization.config.type import Dtype, QSchemeType, RoundType, ScaleType
@@ -48,6 +51,7 @@ def _make_int4_sym_quant_linear(in_features=64, out_features=32, group_size=32):
         group_size=group_size,
         is_dynamic=False,
     )
+    weight_spec = dataclasses.replace(weight_spec, **spec_overrides)
     quant_config = QConfig(global_quant_config=QLayerConfig(weight=weight_spec))
     qmodel = ModelQuantizer(quant_config).quantize_model(_TinyLinear(in_features, out_features).eval(), None)
     return qmodel.fc
@@ -186,7 +190,7 @@ class TestWrapperLinear(unittest.TestCase):
         # rounding can flip which neighboring integer round-half-to-even picks. An earlier
         # version combined zp into the round(), diverging from both the official auto-round
         # repo's quant_tensor_asym (`int_w = round_ste(tensor/scale + v); q = int_w + zp`) and
-        # Quark's own real production kernel (hw_emulation_interface.py::
+        # Quark's own real production kernel for integer zero points (hw_emulation_interface.py::
         # fake_quantize_per_channel_affine: `torch.round(input*inv_scale) + zero_point`) --
         # found via a real ~0.1%-of-elements mismatch on a real Llama-3.1-8B weight tensor.
         w = WrapperLinear(self._make_quant_linear(), enable_minmax_tuning=True)
@@ -231,6 +235,19 @@ class TestWrapperLinear(unittest.TestCase):
             self.assertTrue(torch.all(zero_point <= w.quant_max))
 
 
+class TestWrapperLinearIntZeroPointType(unittest.TestCase):
+    """The wrapper's forward at V=0 must match the calibrated quantizer for every ``zero_point_type``."""
+
+    def test_zero_V_matches_calibrated_quantizer_for_each_zero_point_type(self):
+        for zero_point_type in (ZeroPointType.int32, ZeroPointType.float32):
+            with self.subTest(zero_point_type=zero_point_type.name):
+                torch.manual_seed(0)
+                qlin = _make_int_quant_linear(dtype=Dtype.uint4, symmetric=False, zero_point_type=zero_point_type)
+                w = WrapperLinear(qlin)
+                expected = qlin.weight_quantizer(qlin.weight.data)
+                self.assertTrue(torch.equal(w._quantize_weight().detach(), expected))
+
+
 class TestWrapperLinearIntSymmetric(unittest.TestCase):
     """Regression coverage for symmetric INT4 (e.g. `int4_wo_sym`) reaching WrapperLinearInt.
 
@@ -239,7 +256,7 @@ class TestWrapperLinearIntSymmetric(unittest.TestCase):
     """
 
     def _make_quant_linear(self):
-        return _make_int4_sym_quant_linear()
+        return _make_int_quant_linear()
 
     def test_zero_V_equals_plain_fakequant(self):
         qlin = self._make_quant_linear()

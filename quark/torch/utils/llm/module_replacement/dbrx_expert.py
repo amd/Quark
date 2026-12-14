@@ -3,6 +3,8 @@
 # SPDX-License-Identifier: MIT
 #
 
+from __future__ import annotations
+
 from quark.common.utils.import_utils import (
     is_torch_available,
     is_transformers_available,
@@ -99,11 +101,14 @@ class DbrxExperts_(nn.Module):
         return out
 
 
-@register_quark_preprocess(DbrxExperts)
-class QuarkDbrxExperts(DbrxExperts_):
-    def __init__(self, experts_module: DbrxExperts):
-        super().__init__(experts_module=experts_module)
+# Registering needs the transformers class; without transformers there is nothing to replace.
+if is_transformers_available():
 
-    @classmethod
-    def from_hf(cls, float_module: DbrxExperts, reload: bool = False) -> DbrxExperts:
-        return cls.from_float(float_module=float_module)
+    @register_quark_preprocess(DbrxExperts)
+    class QuarkDbrxExperts(DbrxExperts_):
+        def __init__(self, experts_module: DbrxExperts):
+            super().__init__(experts_module=experts_module)
+
+        @classmethod
+        def from_hf(cls, float_module: DbrxExperts, reload: bool = False) -> DbrxExperts:
+            return cls.from_float(float_module=float_module)

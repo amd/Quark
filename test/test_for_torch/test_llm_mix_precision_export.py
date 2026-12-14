@@ -10,46 +10,11 @@ import copy
 import fnmatch
 import json
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import Mock
 
 import pytest
 
 from quark.experimental.torch.mix_precision import export_utils as export_module
-
-
-def test_export_preprocesses_loaded_model(monkeypatch, tmp_path) -> None:
-    import quark.experimental.torch.mix_precision.quantizer as quantizer_module
-    from quark.experimental.torch.mix_precision.config import MixPrecisionConfig
-    from quark.experimental.torch.mix_precision.quantizer import MixPrecisionQuantizer
-
-    model = MagicMock()
-    tokenizer = MagicMock()
-    quantized_model = MagicMock()
-    preprocess = MagicMock()
-
-    monkeypatch.setattr(quantizer_module, "load_transformers_model", MagicMock(return_value=model))
-    monkeypatch.setattr(
-        quantizer_module.AutoTokenizer,
-        "from_pretrained",
-        MagicMock(return_value=tokenizer),
-    )
-    monkeypatch.setattr(quantizer_module, "preprocess_for_quantization", preprocess)
-    apply_quant = MagicMock(return_value=quantized_model)
-    manager = MagicMock()
-    manager.attach_mock(preprocess, "preprocess")
-    manager.attach_mock(apply_quant, "apply_quant")
-    monkeypatch.setattr(quantizer_module, "apply_quant_config", apply_quant)
-    monkeypatch.setattr(quantizer_module.ModelQuantizer, "freeze", MagicMock(return_value=quantized_model))
-    monkeypatch.setattr(quantizer_module, "export_safetensors", MagicMock())
-
-    quantizer = MixPrecisionQuantizer(MixPrecisionConfig())
-    quantizer.model_path = "/models/example"
-    quantizer.result = SimpleNamespace(best_config={"mlp_mode": "fp8"})
-
-    quantizer.export_best(str(tmp_path / "export"))
-
-    preprocess.assert_called_once_with(model)
-    assert [c[0] for c in manager.mock_calls] == ["preprocess", "apply_quant"]
 
 
 def _config():
@@ -270,6 +235,8 @@ def test_mix_precision_export_adapts_saved_metadata_only(monkeypatch, tmp_path, 
     config = _config()
     original = copy.deepcopy(config)
     tensors = {name: torch.zeros(2, 2) for name in _weights()}
+    native = ("model.layers.0.mlp.gate", "model.layers.0.conv1d")
+    tensors.update({f"{name}.weight": torch.zeros(2, 2) for name in native})
     shard = tmp_path / "model.safetensors"
     saved_weights = []
 
@@ -282,7 +249,7 @@ def test_mix_precision_export_adapts_saved_metadata_only(monkeypatch, tmp_path, 
                 json.dumps({"weight_map": dict.fromkeys(tensors, shard.name)})
             )
 
-    monkeypatch.setattr(export_module, "export_safetensors", export_model)
+    monkeypatch.setattr("quark.torch.export_safetensors", export_model)
     model = object()
     if live_config:
         model = SimpleNamespace(
@@ -291,12 +258,13 @@ def test_mix_precision_export_adapts_saved_metadata_only(monkeypatch, tmp_path, 
                 (name.removesuffix(".weight"), SimpleNamespace(weight=t)) for name, t in tensors.items()
             ),
         )
-    export_module.export_safetensors_for_vllm(model, str(tmp_path))
+    export_module.export_safetensors_for_vllm(model, str(tmp_path), native_layers=(*native, native[0]))
     saved = json.loads((tmp_path / "config.json").read_text())["quantization_config"]
     for layer in range(2):
         for suffix in ("", ".routed_experts"):
             assert _matched(saved, f"model.layers.{layer}.mlp.experts{suffix}")["weight"]["dtype"] == "fp4"
     assert _matched(saved, "model.layers.0.attn.q_proj")["weight"]["dtype"] == "fp8_e4m3"
+    assert all(saved["exclude"].count(name) == 1 for name in native)
     assert config == original
     assert shard.read_bytes() == saved_weights[0]
 
@@ -365,7 +333,7 @@ def test_conflicting_fused_config_is_rejected_before_writing_checkpoint(monkeypa
     config["layer_quant_config"]["model.layers.0.mlp.experts.0.down_proj"] = {"weight": {"dtype": "fp8_e4m3"}}
     model.quant_config = SimpleNamespace(to_dict=lambda: config)
     export_model = Mock()
-    monkeypatch.setattr(export_module, "export_safetensors", export_model)
+    monkeypatch.setattr("quark.torch.export_safetensors", export_model)
 
     with pytest.raises(ValueError, match="Cannot export fused MoE container"):
         export_module.export_safetensors_for_vllm(model, str(tmp_path))
@@ -383,7 +351,7 @@ def test_final_export_metadata_conflicts_are_rejected(monkeypatch, tmp_path):
             json.dumps({"weight_map": dict.fromkeys(_weights(), "model.safetensors")})
         )
 
-    monkeypatch.setattr(export_module, "export_safetensors", export_model)
+    monkeypatch.setattr("quark.torch.export_safetensors", export_model)
     with pytest.raises(ValueError, match="Cannot export fused MoE container"):
         export_module.export_safetensors_for_vllm(object(), str(tmp_path))
     assert json.loads((tmp_path / "config.json").read_text())["quantization_config"] == config

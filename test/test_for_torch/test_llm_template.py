@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: MIT
 #
 
+import fnmatch
 
 import pytest
 import torch.nn as nn
@@ -128,9 +129,12 @@ def test_supported_schemes():
         "mxfp4_weight_only",
         "mxfp6_e3m2",
         "mxfp6_e2m3",
+        "mxfp8_e4m3",
+        "mxfp8_e5m2",
         "mx6",
         "mx9",
         "bfp16",
+        "bf16",
         "int8",
         "nvfp4",
         "fp4_block16_scale_e4m3",  # legacy alias of nvfp4
@@ -139,6 +143,19 @@ def test_supported_schemes():
         "amdfp4_global16",
         "amdfp4_global32",
         "int4_fp8",
+        "gguf_q4_0",
+        "gguf_q4_1",
+        "gguf_q5_0",
+        "gguf_q5_1",
+        "gguf_q8_0",
+        "gguf_q4_k",
+        "gguf_q5_k",
+        "gguf_q6_k",
+        "gguf_iq4_nl",
+        "gguf_iq4_xs",
+        "gguf_iq2_xxs",
+        "gguf_iq2_xs",
+        "gguf_iq2_s",
     ]
     assert sorted(LLMTemplate._SUPPORTED_SCHEMES) == sorted(expected_schemes)
 
@@ -157,6 +174,8 @@ def test_supported_schemes():
         "mxfp4",
         "mxfp6_e3m2",
         "mxfp6_e2m3",
+        "mxfp8_e4m3",
+        "mxfp8_e5m2",
         "mx6",
         "mx9",
         "bfp16",
@@ -368,6 +387,23 @@ def test_mxfp6_e2m3_scheme():
     assert config.global_quant_config.weight.dtype == Dtype.fp6_e2m3
 
 
+@pytest.mark.parametrize("scheme, dtype", [("mxfp8_e4m3", Dtype.fp8_e4m3), ("mxfp8_e5m2", Dtype.fp8_e5m2)])
+def test_mxfp8_schemes(scheme, dtype):
+    """Test MXFP8 quantization schemes: static weights and dynamic activations, 1x32 groups with E8M0 scale."""
+    template = LLMTemplate.get("llama")
+    config = template.get_config(scheme)
+    assert isinstance(config, QConfig)
+    weight, input_tensors = config.global_quant_config.weight, config.global_quant_config.input_tensors
+    assert weight is not None and input_tensors is not None
+    for spec in (weight, input_tensors):
+        assert spec.dtype == dtype
+        assert spec.qscheme == QSchemeType.per_group
+        assert spec.group_size == 32
+        assert spec.scale_format == "e8m0"
+    assert weight.is_dynamic is False
+    assert input_tensors.is_dynamic is True
+
+
 def test_int8_scheme():
     """Test INT8 quantization scheme"""
     template = LLMTemplate.get("llama")
@@ -426,6 +462,14 @@ def test_bfp16_scheme():
     assert config.global_quant_config.input_tensors is not None
     assert config.global_quant_config.weight.dtype == Dtype.bfp16
     assert config.global_quant_config.input_tensors.dtype == Dtype.bfp16
+
+
+def test_bf16_scheme():
+    """``bf16`` only changes the weight dtype: no activation quantization and no scale."""
+    config = LLMTemplate.get("llama").get_config("bf16")
+    assert config.global_quant_config.weight.dtype == Dtype.bfloat16
+    assert config.global_quant_config.input_tensors is None
+    assert config.global_quant_config.output_tensors is None
 
 
 def test_nvfp4_scheme():
@@ -549,6 +593,41 @@ def test_unsupported_scheme():
 
     with pytest.raises(ValueError, match="Unsupported quantization scheme: invalid_scheme"):
         template.get_config("invalid_scheme")
+
+
+def test_get_config_does_not_share_the_templates_lists():
+    """Editing a returned config does not change the template: excludes added to one config (as
+    test_functional_quantization.py does) used to leak into every later config of the process."""
+    template = LLMTemplate.get("llama")
+    expected_exclude = list(template.exclude_layers_name)
+    expected_kv = list(template.kv_layers_name)
+
+    first = template.get_config("int4_wo_128")
+    first.exclude.append("*.self_attn.*")
+    first.kv_cache_group.append("*o_proj")
+
+    second = template.get_config("int4_wo_128")
+    assert second.exclude == expected_exclude
+    assert second.kv_cache_group == expected_kv
+    assert template.exclude_layers_name == expected_exclude
+
+
+def test_get_config_does_not_share_the_gate_up_list_in_shared_scale_groups():
+    template = LLMTemplate.get("llama")
+    expected_gate_up = list(template.gate_up_layers_name)
+
+    first = template.get_config("nvfp4")
+    first.shared_scale_groups[1].append("down_proj")
+
+    assert template.get_config("nvfp4").shared_scale_groups[1] == expected_gate_up
+    assert template.gate_up_layers_name == expected_gate_up
+
+
+def test_templates_do_not_share_the_default_exclude_list():
+    first = LLMTemplate(model_type="default_exclude_a")
+    second = LLMTemplate(model_type="default_exclude_b")
+    first.exclude_layers_name.append("lm_head")
+    assert second.exclude_layers_name == []
 
 
 def test_awq_algorithm():
@@ -921,7 +1000,9 @@ def test_builtin_templates_exist():
         "deepseek_v3",
         "deepseek_v32",
         "deepseek_v4",
+        "deepseek_v41",
         "deepseek_vl_v2",
+        "exaone",
         "gemma2",
         "gemma3",
         "gemma3_text",
@@ -949,6 +1030,7 @@ def test_builtin_templates_exist():
         "mixtral",
         "mllama",
         "muse_glimmer",
+        "muse_spark",
         "olmo",
         "opt",
         "phi",
@@ -1079,6 +1161,75 @@ def test_qwen4_exp_kv_cache_group_pairs_every_full_attention_layer(model_type, l
     assert not any("experts" in name for name in grouped_names), (
         "MoE expert projections have no KV cache and must not appear in kv_cache_group"
     )
+
+
+@pytest.mark.parametrize(
+    "model_type",
+    ["gemma3", "gemma4", "gemma4_unified", "llama4", "minimax_m3_vl", "mllama", "muse_glimmer"],
+)
+def test_language_model_scoped_kv_cache_group_pairs_k_with_v(model_type):
+    """
+    Templates scoping kv_layers_name to the text decoder with "*language_model.*" must pair each
+    k_proj with the v_proj of the same layer, and leave the vision tower's attention out.
+
+    Regression test: find_patterns_groups used to delete every "*" of the first pattern and
+    str.replace the result, so "*language_model.*k_proj" became "language_model.k_proj", which no
+    layer name contains. Each k_proj was grouped with itself and v_proj was never merged into
+    v_scale on export.
+    """
+    from quark.torch.export.utils import find_patterns_groups
+
+    layer_names = [
+        f"model.{tower}.layers.{i}.self_attn.{p}_proj"
+        for tower in ("language_model", "vision_tower")
+        for i in range(2)
+        for p in ("q", "k", "v", "o")
+    ]
+
+    groups = find_patterns_groups([LLMTemplate.get(model_type).kv_layers_name], layer_names)
+
+    assert groups == [
+        [f"model.language_model.layers.{i}.self_attn.k_proj", f"model.language_model.layers.{i}.self_attn.v_proj"]
+        for i in range(2)
+    ]
+
+
+def _muse_spark_layer_names(layer_indices: list[int]) -> list[str]:
+    """Module names of a Muse Spark checkpoint after the f2f converters split the fused experts."""
+    names = ["lm_head", "model.language_model.embed_tokens"]
+    for i in layer_indices:
+        prefix = f"model.language_model.layers.{i}"
+        names += [f"{prefix}.self_attn.{p}_proj" for p in ("q", "k", "v", "o", "gate")]
+        names += [f"{prefix}.mlp.{p}" for p in ("gate", "pre_expert_proj", "post_expert_proj")]
+        names += [f"{prefix}.mlp.experts.{e}.{p}" for e in range(2) for p in ("gate_proj", "up_proj", "down_proj")]
+    # The vision tower has its own q/k/v projections, outside language_model.
+    names += [f"model.vision_tower.layers.0.attn.{p}_proj" for p in ("q", "k", "v")]
+    names += [
+        "model.vision_tower.patch_embedder.patch_embedding",
+        "model.vision_adapter.fc1",
+        "model.vision_projection",
+    ]
+    names += ["model.audio_tower.layers.0.patch_embedder.proj", "model.audio_tower.proj"]
+    return names
+
+
+def test_muse_spark_kv_cache_group_pairs_every_text_attention_layer():
+    """muse_spark must pair self_attn.k_proj with v_proj on every text layer, and keep the vision
+    tower's attn.k_proj / v_proj (outside language_model) out of the KV cache groups."""
+    from quark.torch.export.utils import find_patterns_groups
+
+    layer_indices = [0, 1, 61]
+    names = _muse_spark_layer_names(layer_indices)
+    template = LLMTemplate.get("muse_spark")
+
+    groups = find_patterns_groups([template.kv_layers_name], names)
+    assert sorted(groups) == [
+        [f"model.language_model.layers.{i}.self_attn.k_proj", f"model.language_model.layers.{i}.self_attn.v_proj"]
+        for i in sorted(layer_indices)
+    ]
+    assert [name for name in names if fnmatch.fnmatch(name, template.q_layer_name)] == [
+        f"model.language_model.layers.{i}.self_attn.q_proj" for i in layer_indices
+    ]
 
 
 def test_builtin_templates_create_valid_configs():

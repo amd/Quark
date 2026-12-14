@@ -20,6 +20,12 @@ _AGENT_SKILLS_DIRS = {
     "codex": Path(".agents") / "skills",
 }
 
+# A bundle entry is installable when it is a directory holding a SKILL.md. That
+# keeps catalog documentation such as the tree's own README out of the user's
+# skills directory, and means a non-skill directory can never be installed as
+# one.
+SKILL_FILE = "SKILL.md"
+
 
 class SkillsInstallError(RuntimeError):
     """Raised when bundled Agent Skills cannot be installed safely."""
@@ -67,7 +73,10 @@ def install_skills(
     force: bool = False,
     bundle_root: Path | None = None,
 ) -> dict[Path, tuple[str, ...]]:
-    """Copy the complete bundled skill tree into the selected Agent directories."""
+    """Copy the bundled skills into the selected Agent directories.
+
+    Only directories holding a ``SKILL.md`` are installed; see ``SKILL_FILE``.
+    """
     target = target.expanduser().resolve()
     if not target.is_dir():
         raise SkillsInstallError(f"target is not an existing directory: {target}")
@@ -76,7 +85,10 @@ def install_skills(
     if not bundle_root.is_dir():
         raise SkillsInstallError(f"bundled skills are missing: {bundle_root}")
 
-    entries = sorted(bundle_root.iterdir(), key=lambda path: path.name)
+    entries = sorted(
+        (path for path in bundle_root.iterdir() if (path / SKILL_FILE).is_file()),
+        key=lambda path: path.name,
+    )
     if not entries:
         raise SkillsInstallError(f"bundled skills are empty: {bundle_root}")
 

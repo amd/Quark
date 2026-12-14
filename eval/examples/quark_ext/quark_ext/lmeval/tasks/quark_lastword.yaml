@@ -1,0 +1,19 @@
+# A custom lm-eval task registered out-of-band via quark_ext (design §7.5).
+# Reuses the cached lambada_openai dataset (so it runs offline, no local data file) and
+# scores with the custom `quark_lastword` metric registered by quark_lastword_metric.py.
+task: quark_lastword
+dataset_path: EleutherAI/lambada_openai
+dataset_name: default
+output_type: generate_until
+test_split: test
+doc_to_text: "{{text.split(' ')[:-1]|join(' ')}}"
+doc_to_target: "{{' '+text.split(' ')[-1]}}"
+generation_kwargs:
+  until: ["\n", "."]
+  max_gen_toks: 5
+metric_list:
+  - metric: quark_lastword
+    aggregation: mean
+    higher_is_better: true
+metadata:
+  version: 1.0

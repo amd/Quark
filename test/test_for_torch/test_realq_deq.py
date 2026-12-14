@@ -9,6 +9,13 @@ import torch
 
 import quark.torch.kernel
 from quark.common.utils.testing_utils import torch_device
+from quark.torch.kernel.hw_emulation.hw_emulation_interface import (
+    dequantize_fp8,
+    fake_quantize_fp8_e4m3,
+    fake_quantize_fp8_e5m2,
+    real_quantize_fp8_e4m3,
+    real_quantize_fp8_e5m2,
+)
 from quark.torch.quantization.config.config import QTensorConfig
 from quark.torch.quantization.config.type import Dtype, QSchemeType, RoundType, ScaleType
 from quark.torch.quantization.observer.observer import (
@@ -482,3 +489,60 @@ def test_fp16_per_channel_quantize_axis_range(dtype, max_norm):
     )
     scale = torch.tensor([4.0624, 5.7138, 7.5172, 9.7354, 6.5853, 2.2768, 1.7770, 0.7387, 1.3623, 5.6237])
     process_fp16_per_channel_qdq(DEFAULT_FP16_PER_CHANNEL_SYM_SPEC, torch_device, scale, max_norm)
+
+
+# =============================================================================
+# FP8 per-group (MXFP8) real quantize / dequantize
+# =============================================================================
+@pytest.mark.parametrize(
+    "quant_dtype, torch_dtype, max_value, real_quantize, fake_quantize, max_relative_error",
+    [
+        ("fp8_e4m3", torch.float8_e4m3fn, 448.0, real_quantize_fp8_e4m3, fake_quantize_fp8_e4m3, 0.07),
+        ("fp8_e5m2", torch.float8_e5m2, 57344.0, real_quantize_fp8_e5m2, fake_quantize_fp8_e5m2, 0.13),
+    ],
+)
+@pytest.mark.parametrize("axis", [-1, 0])
+def test_fp8_per_group_real_quantize_dequantize(
+    quant_dtype: str,
+    torch_dtype: torch.dtype,
+    max_value: float,
+    real_quantize,
+    fake_quantize,
+    max_relative_error: float,
+    axis: int,
+) -> None:
+    """Per-group FP8 (e.g. MXFP8) real quantization: dtype/shape, agreement with fake quantization, and round trip."""
+    group_size = 32
+    torch.manual_seed(0)
+    inputs = torch.randn(64, 128) * torch.logspace(-2, 2, 128)  # Very different magnitudes across groups.
+
+    # One power-of-two scale per group of ``group_size`` elements along ``axis``.
+    grouped = inputs.reshape(-1, group_size, 128) if axis == 0 else inputs.reshape(64, -1, group_size)
+    group_amax = grouped.abs().amax(dim=1 if axis == 0 else 2)
+    scale = torch.exp2(torch.ceil(torch.log2(group_amax / max_value)))
+    assert scale.shape == ((2, 128) if axis == 0 else (64, 4))
+
+    quantized = real_quantize(inputs, scale, axis, "per_group", quant_dtype, group_size=group_size)
+    assert quantized.dtype == torch_dtype
+    assert quantized.shape == inputs.shape
+
+    dequantized = dequantize_fp8(quantized, scale, axis, "per_group", quant_dtype)
+    assert dequantized.dtype == torch.float32
+    assert dequantized.shape == inputs.shape
+
+    if axis == -1:  # The fake quantization kernel does not support a group axis other than the last one.
+        # Real quantization followed by dequantization is the fake quantization.
+        fake_quantized = fake_quantize(inputs, scale, axis, "per_group", quant_dtype, group_size=group_size)
+        torch.testing.assert_close(dequantized, fake_quantized.float(), rtol=0, atol=0)
+
+    # The scales are applied per group: the reconstruction error is a small fraction of the group's range.
+    error = (dequantized - inputs).abs()
+    group_error = error.reshape(grouped.shape).amax(dim=1 if axis == 0 else 2)
+    assert (group_error <= max_relative_error * group_amax).all()
+
+
+def test_fp8_per_group_real_quantize_clamps_to_fp8_range() -> None:
+    """Values above the FP8 range (scale too small) saturate instead of overflowing to NaN."""
+    inputs = torch.full((1, 32), 1.0e4)
+    quantized = real_quantize_fp8_e4m3(inputs, torch.tensor([[1.0]]), -1, "per_group", "fp8_e4m3", group_size=32)
+    assert torch.equal(quantized.to(torch.float32), torch.full((1, 32), 448.0))

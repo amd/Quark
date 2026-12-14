@@ -14,10 +14,10 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager
 from enum import IntEnum
-from hashlib import sha256
 from pathlib import Path
 from typing import Any, TypeVar, cast
 
+import numpy as np
 import torch
 
 from quark.common.utils.import_utils import (
@@ -28,6 +28,8 @@ from quark.common.utils.import_utils import (
 from quark.common.utils.log import ScreenLogger, log_errors
 from quark.torch.export.gguf_export.tensor_convert import convert_to_gguf
 from quark.torch.export.gguf_export.utils import permute
+from quark.torch.quantization.config.type import Dtype
+from quark.torch.quantization.constants import GGUF_DTYPES
 
 if is_transformers_available():
     from transformers import AutoTokenizer  # type: ignore[attr-defined]
@@ -38,6 +40,23 @@ if is_safetensors_available():
 
 if is_gguf_available_and_minimum_version():
     import gguf  # type: ignore
+
+    # The GGML type that a weight in each Quark GGUF block format is written as.
+    GGUF_DTYPE_TO_GGML_TYPE = {
+        Dtype.gguf_q4_0: gguf.GGMLQuantizationType.Q4_0,
+        Dtype.gguf_q4_1: gguf.GGMLQuantizationType.Q4_1,
+        Dtype.gguf_q5_0: gguf.GGMLQuantizationType.Q5_0,
+        Dtype.gguf_q5_1: gguf.GGMLQuantizationType.Q5_1,
+        Dtype.gguf_q8_0: gguf.GGMLQuantizationType.Q8_0,
+        Dtype.gguf_q4_k: gguf.GGMLQuantizationType.Q4_K,
+        Dtype.gguf_q5_k: gguf.GGMLQuantizationType.Q5_K,
+        Dtype.gguf_q6_k: gguf.GGMLQuantizationType.Q6_K,
+        Dtype.gguf_iq4_nl: gguf.GGMLQuantizationType.IQ4_NL,
+        Dtype.gguf_iq4_xs: gguf.GGMLQuantizationType.IQ4_XS,
+        Dtype.gguf_iq2_xxs: gguf.GGMLQuantizationType.IQ2_XXS,
+        Dtype.gguf_iq2_xs: gguf.GGMLQuantizationType.IQ2_XS,
+        Dtype.gguf_iq2_s: gguf.GGMLQuantizationType.IQ2_S,
+    }
 
 logger = ScreenLogger(__name__)
 
@@ -121,7 +140,13 @@ class ModelWriter(ABC):
         traverse_model_json(self._model_json)
         return quant_info
 
+    @staticmethod
+    def is_gguf_block_quant(weight_quant: dict[str, str | int]) -> bool:
+        return Dtype(weight_quant["dtype"]) in GGUF_DTYPES
+
     def get_quant_type_from_weight_quant(self, weight_quant: dict[str, str | int]) -> gguf.GGMLQuantizationType:
+        if self.is_gguf_block_quant(weight_quant):
+            return GGUF_DTYPE_TO_GGML_TYPE[Dtype(weight_quant["dtype"])]
         if (
             weight_quant["dtype"] == "uint4"
             and weight_quant["qscheme"] == "per_group"
@@ -251,8 +276,17 @@ class ModelWriter(ABC):
         except KeyError as e:  # pragma: no cover
             raise NotImplementedError(f"Architecture {arch!r} not supported!") from e
 
+    @staticmethod
+    def does_token_look_special(token: str) -> bool:
+        """Whether an added token that its tokenizer does not mark as special ought to be a control token."""
+        # Some models mark added tokens which ought to be control tokens as not special (command-r, deepseek-coder, gemma).
+        seems_special = token in ("<pad>", "<mask>", "<2mass>", "[@BOS@]")
+        seems_special = seems_special or (token.startswith("<|") and token.endswith("|>"))
+        seems_special = seems_special or (token.startswith("<\uff5c") and token.endswith("\uff5c>"))
+        return seems_special or (token.startswith("<unused") and token.endswith(">"))
+
     # used for GPT-2 BPE and WordPiece vocabs
-    def get_vocab_base(self) -> tuple[list[str], list[int], str]:
+    def get_vocab_base(self, pre_tokenizer: str | None = None) -> tuple[list[str], list[int], str]:
         tokens: list[str] = []
         toktypes: list[int] = []
 
@@ -264,94 +298,41 @@ class ModelWriter(ABC):
         vocab_size = int(self.hparams.get("vocab_size", len(tokenizer.vocab)))
         assert max(tokenizer.vocab.values()) < vocab_size
 
-        tokpre = self.get_vocab_base_pre(tokenizer)
+        if pre_tokenizer is None:
+            # convert_hf_to_gguf.py recognizes the pre-tokenizer by the hash of the encoding of a check text, with a table
+            # of hundreds of models; the architecture config names it instead (the only models of a config are known).
+            raise ValueError(
+                "The name of the BPE pre-tokenizer (`tokenizer.ggml.pre`) is not known: set `vocabulary.pre_tokenizer` "
+                "in the architecture config to the pre-tokenizer of llama.cpp that the tokenizer matches."
+            )
+        tokpre = pre_tokenizer
 
         reverse_vocab = {id_: encoded_tok for encoded_tok, id_ in tokenizer.vocab.items()}
         added_vocab = tokenizer.get_added_vocab()
+        added_tokens_decoder = tokenizer.added_tokens_decoder
 
         for i in range(vocab_size):
             if i not in reverse_vocab:
                 tokens.append(f"[PAD{i}]")
-                toktypes.append(gguf.TokenType.USER_DEFINED)
-            elif reverse_vocab[i] in added_vocab:
-                tokens.append(reverse_vocab[i])
-                if tokenizer.added_tokens_decoder[i].special:
-                    toktypes.append(gguf.TokenType.CONTROL)
-                else:
-                    toktypes.append(gguf.TokenType.USER_DEFINED)
-            else:
-                tokens.append(reverse_vocab[i])
+                toktypes.append(gguf.TokenType.UNUSED)
+                continue
+            token = reverse_vocab[i]
+            if token not in added_vocab:
+                tokens.append(token)
                 toktypes.append(gguf.TokenType.NORMAL)
+                continue
+            # The tokenizer of llama.cpp assumes that CONTROL and USER_DEFINED tokens are pre-normalized.
+            if not added_tokens_decoder[i].normalized:
+                token = tokenizer.decode(tokenizer.encode(token, add_special_tokens=False))
+            if added_tokens_decoder[i].special or self.does_token_look_special(token):
+                toktypes.append(gguf.TokenType.CONTROL)
+            else:
+                # Pre-normalize user-defined spaces (added for Gemma).
+                token = token.replace(b"\xe2\x96\x81".decode("utf-8"), " ")
+                toktypes.append(gguf.TokenType.USER_DEFINED)
+            tokens.append(token)
 
         return tokens, toktypes, tokpre
-
-    # NOTE: this function is generated by convert-hf-to-gguf-update.py
-    #       do not modify it manually!
-    # ref:  https://github.com/ggerganov/llama.cpp/pull/6920
-    def get_vocab_base_pre(self, tokenizer) -> str:  # type: ignore[no-untyped-def]
-        # encoding this string and hashing the resulting tokens would (hopefully) give us a unique identifier that
-        # is specific for the BPE pre-tokenizer used by the model
-        # we will use this unique identifier to write a "tokenizer.ggml.pre" entry in the GGUF file which we can
-        # use in llama.cpp to implement the same pre-tokenizer
-
-        chktxt = "\n \n\n \n\n\n \t \t\t \t\n  \n   \n    \n     \n🚀 (normal) 😶\u200d🌫️ (multiple emojis concatenated) ✅ 🦙🦙 3 33 333 3333 33333 333333 3333333 33333333 3.3 3..3 3...3 កាន់តែពិសេសអាច😁 ?我想在apple工作1314151天～ ------======= нещо на Български ''''''```````\"\"\"\"......!!!!!!?????? I've been 'told he's there, 'RE you sure? 'M not sure I'll make it, 'D you like some tea? We'Ve a'lL"
-
-        chktok = tokenizer.encode(chktxt)
-        chkhsh = sha256(str(chktok).encode()).hexdigest()
-        res = None
-
-        # NOTE: if you get an error here, you need to update the convert-hf-to-gguf-update.py script
-        #       or pull the latest version of the model from Huggingface
-        #       don't edit the hashes manually!
-        if chkhsh == "0ef9807a4087ebef797fc749390439009c3b9eda9ad1a097abbe738f486c01e5":
-            # ref: https://huggingface.co/meta-llama/Meta-Llama-3-8B
-            res = "llama-bpe"
-        if chkhsh == "049ecf7629871e3041641907f3de7c733e4dbfdc736f57d882ba0b0845599754":
-            # ref: https://huggingface.co/deepseek-ai/deepseek-llm-7b-base
-            res = "deepseek-llm"
-        if chkhsh == "347715f544604f9118bb75ed199f68779f423cabb20db6de6f31b908d04d7821":
-            # ref: https://huggingface.co/deepseek-ai/deepseek-coder-6.7b-base
-            res = "deepseek-coder"
-        if chkhsh == "8aeee3860c56296a157a1fe2fad249ec40aa59b1bb5709f4ade11c4e6fe652ed":
-            # ref: https://huggingface.co/tiiuae/falcon-7b
-            res = "falcon"
-        if chkhsh == "0876d13b50744004aa9aeae05e7b0647eac9d801b5ba4668afc01e709c15e19f":
-            # ref: https://huggingface.co/BAAI/bge-small-en-v1.5
-            res = "bert-bge"
-        if chkhsh == "b6dc8df998e1cfbdc4eac8243701a65afe638679230920b50d6f17d81c098166":
-            # ref: https://huggingface.co/mosaicml/mpt-7b
-            res = "mpt"
-        if chkhsh == "35d91631860c815f952d711435f48d356ebac988362536bed955d43bfa436e34":
-            # ref: https://huggingface.co/bigcode/starcoder2-3b
-            res = "starcoder"
-        if chkhsh == "3ce83efda5659b07b1ad37ca97ca5797ea4285d9b9ab0dc679e4a720c9da7454":
-            # ref: https://huggingface.co/openai-community/gpt2
-            res = "gpt-2"
-        if chkhsh == "6221ad2852e85ce96f791f476e0b390cf9b474c9e3d1362f53a24a06dc8220ff":
-            # ref: https://huggingface.co/smallcloudai/Refact-1_6-base
-            res = "refact"
-        if chkhsh == "9c2227e4dd922002fb81bde4fc02b0483ca4f12911410dee2255e4987644e3f8":
-            # ref: https://huggingface.co/CohereForAI/c4ai-command-r-v01
-            res = "command-r"
-
-        if res is None:
-            logger.warning("\n")
-            logger.warning("**************************************************************************************")
-            logger.warning("** WARNING: The BPE pre-tokenizer was not recognized!")
-            logger.warning("**          There are 2 possible reasons for this:")
-            logger.warning("**          - the model has not been added to convert-hf-to-gguf-update.py yet")
-            logger.warning("**          - the pre-tokenization config has changed upstream")
-            logger.warning(
-                "**          Check your model files and convert-hf-to-gguf-update.py and update them accordingly."
-            )
-            logger.warning("** ref:     https://github.com/ggerganov/llama.cpp/pull/6920")
-            logger.warning("**")
-            logger.warning(f"** chkhsh:  {chkhsh}")
-            logger.warning("**************************************************************************************")
-            logger.warning("\n")
-            raise NotImplementedError("BPE pre-tokenizer was not recognized - update get_vocab_base_pre()")
-
-        return res
 
     def _set_vocab_sentencepiece(self) -> None:
         from sentencepiece import SentencePieceProcessor  # type: ignore
@@ -419,8 +400,198 @@ class ModelWriter(ABC):
         special_vocab.add_to_gguf(self.gguf_writer)
 
 
+class QuantizedTensorModelWriter(ModelWriter):
+    """
+    A writer for the architectures whose tensors are written one by one under the names of ``gguf.TensorNameMap``:
+    the weights quantized to a GGUF block format as they are, the others as float, the Q4_1 weights from their scale and
+    zero point. An architecture adapts it with :py:meth:`skip_tensor` and :py:meth:`transform_tensor`.
+    """
+
+    def tied_output_is_written_as_embedding(self, quant_info: dict[str, dict[str, str | int]]) -> bool:
+        """
+        Whether the output projection tied to the embedding is exported exactly like the embedding: both are not
+        quantized, or both are quantized to the same GGUF block format (they quantize one weight, without an importance
+        matrix). Then ``token_embd.weight`` serves as the output as well. Otherwise the output projection computes with
+        something else (for example only it is quantized), so it keeps its own ``output.weight``: llama.cpp then
+        treats the model as untied and the exported model computes what the quantized model does.
+
+        :param dict quant_info: The weight quantization of every quantized weight, by weight name.
+        :return: Whether ``lm_head`` is skipped.
+        :rtype: bool
+        """
+        # A multimodal checkpoint nests the language model (`model.language_model.embed_tokens`), which the writer
+        # unnests like convert_hf_to_gguf.py: look the weights up under the unnested names, or a quantized nested
+        # embedding would be missed and the float `lm_head` skipped in favour of the quantized table.
+        unnested_quant_info = {name.replace("language_model.", ""): quant for name, quant in quant_info.items()}
+        embedding_quant = unnested_quant_info.get("model.embed_tokens.weight")
+        output_quant = unnested_quant_info.get("lm_head.weight")
+        if embedding_quant is None and output_quant is None:
+            return True
+        if embedding_quant is None or output_quant is None:
+            return False
+        return (
+            self.is_gguf_block_quant(embedding_quant)
+            and self.is_gguf_block_quant(output_quant)
+            and Dtype(embedding_quant["dtype"]) == Dtype(output_quant["dtype"])
+        )
+
+    @property
+    def tie_word_embeddings(self) -> bool:
+        """
+        Whether the output layer shares the embedding. The entry of the model counts, not the one of a nested language
+        model configuration, which has its own default (true in recent transformers) whatever the model does.
+        """
+        top_level = getattr(self, "_model_json", {}).get("config", {}).get("tie_word_embeddings")
+        return bool(self.hparams.get("tie_word_embeddings", False) if top_level is None else top_level)
+
+    def skip_tensor(self, name: str, quant_info: dict[str, dict[str, str | int]]) -> bool:
+        """
+        Whether a tensor of the exported model is left out of the GGUF file. llama.cpp writes only ``token_embd.weight``
+        for tied embeddings and uses it as the output; writing ``output.weight`` as well would make llama.cpp treat the
+        model as untied. So the whole output layer is skipped when it is exported exactly like the embedding, including
+        the scale and zero point of a quantized ``lm_head``, which have no weight to complete.
+
+        :param str name: The name of the tensor in the exported model.
+        :param dict quant_info: The weight quantization of every quantized weight, by weight name.
+        :return: Whether the tensor is skipped.
+        :rtype: bool
+        """
+        return (
+            name.startswith("lm_head.")
+            and self.tie_word_embeddings
+            and self.tied_output_is_written_as_embedding(quant_info)
+        )
+
+    def transform_tensor(self, name: str, data_torch: torch.Tensor) -> Iterator[tuple[str, torch.Tensor]]:
+        """
+        Rearrange a tensor to the layout that llama.cpp expects, before its name is mapped. The tensor is either a
+        float weight or GGUF blocks, which are rows that encode one row of the weight each, so rows can be rearranged
+        and tensors can be stacked. A tensor can be held back, to be written with others, and several can come out.
+
+        :param str name: The name of the tensor in the exported model.
+        :param torch.Tensor data_torch: The tensor to write.
+        :return: The ``(name, tensor)`` pairs to write now, by default the tensor itself.
+        :rtype: Iterator[tuple[str, torch.Tensor]]
+        """
+        yield name, data_torch
+
+    def tensor_array(self, data_torch: torch.Tensor) -> np.ndarray:
+        """The array of a tensor to write, without its dimensions of size one by default."""
+        return data_torch.numpy().squeeze()
+
+    def finish_tensors(self) -> None:
+        """Called after the last tensor: check that no tensor was held back by :py:meth:`transform_tensor`."""
+
+    def _gguf_tensor_names(self) -> set[str]:
+        """
+        The GGUF names of the tensors of the architecture (``blk.0.attn_qkv_gate``, ``output_norm``, ...), without the
+        ``.weight`` / ``.bias`` suffix. Some tensors that convert_hf_to_gguf.py writes have no Hugging Face name: it
+        builds them by concatenating several checkpoint tensors and names them directly with ``format_tensor_name``,
+        e.g. ``[attn_qkv | attn_gate]`` as ``blk.N.attn_qkv_gate`` and ``[ssm_beta | ssm_alpha]`` as
+        ``blk.N.ssm_beta_alpha`` of Qwen3.5 / Qwen3.8 (``_SHARED_INPUT_MERGES`` of conversion/qwen.py).
+        ``gguf.TensorNameMap`` only maps Hugging Face names, so a transform that produces such a tensor names it with
+        its GGUF name, and :py:meth:`write_tensors` writes that name as it is.
+        """
+        names: set[str] = set()
+        for tensor in gguf.MODEL_TENSORS.get(self.model_arch, ()):
+            template = gguf.TENSOR_NAMES[tensor]
+            if "{bid}" in template:  # a per-block tensor, e.g. "blk.{bid}.attn_qkv_gate"
+                names.update(template.format(bid=bid) for bid in range(self.block_count))
+            else:  # a tensor outside the blocks, e.g. "output_norm"
+                names.add(template)
+        return names
+
+    def write_tensors(self) -> None:
+        tensor_map = gguf.get_tensor_name_map(self.model_arch, self.block_count)
+        gguf_tensor_names = self._gguf_tensor_names()
+
+        quant_info = self.parse_quant_info()
+        # Known before the first tensor, because a tensor rule such as `force_float16` depends on whether any weight is
+        # quantized while the tensor may come before every quantized weight.
+        self._quantized_export = bool(quant_info)
+        quant_spec_map: dict[str, QuantSpec] = {}
+        for name, data_torch in self.get_tensors():
+            if self.skip_tensor(name, quant_info):
+                continue
+            # A weight in a GGUF block format is already stored as its GGUF blocks (uint8), written as is.
+            raw_dtype = None
+            if name in quant_info and self.is_gguf_block_quant(quant_info[name]):
+                raw_dtype = self.get_quant_type_from_weight_quant(quant_info[name])
+
+            # convert any unsupported data types to float32
+            if raw_dtype is None and data_torch.dtype not in (torch.float16, torch.float32):
+                data_torch = data_torch.to(torch.float32)
+
+            n_dims = len(data_torch.shape)
+            if n_dims == 1:
+                data_torch = data_torch.to(torch.float32)
+
+            if name in quant_info and raw_dtype is None:
+                quant_spec_map[name] = QuantSpec(
+                    tensor_name=name,
+                    tensor=data_torch,
+                    scales=None,
+                    zero_points=None,
+                    quant_type=self.get_quant_type_from_weight_quant(quant_info[name]),
+                )
+                continue
+            # `<weight>_scale` and `<weight>_zero_point` belong to a Q4_1 weight; another tensor that happens to be named
+            # like that (`per_dim_scale`, ...) is an ordinary tensor.
+            if name.endswith("_scale") and name[: -len("_scale")] in quant_spec_map:
+                tensor_name = name[: -len("_scale")]
+                quant_spec = quant_spec_map[tensor_name]
+                quant_spec.scales = data_torch
+                if self.is_quant_spec_complete(quant_spec):
+                    assert quant_spec.quant_type is not None, f"quant_spec.quant_type is None for {tensor_name}"
+                    data_torch = convert_to_gguf(
+                        inpt=quant_spec.tensor,
+                        scale=quant_spec.scales,
+                        zero_point=quant_spec.zero_points,  # type: ignore
+                        gguf_type=quant_spec.quant_type,
+                    )
+                    raw_dtype = quant_spec.quant_type
+                    name = quant_spec.tensor_name
+                else:
+                    continue
+            if name.endswith("_zero_point") and name[: -len("_zero_point")] in quant_spec_map:
+                tensor_name = name[: -len("_zero_point")]
+                quant_spec = quant_spec_map[tensor_name]
+                quant_spec.zero_points = data_torch
+                if self.is_quant_spec_complete(quant_spec):
+                    assert quant_spec.quant_type is not None, "quant_spec.quant_type must not be None"
+                    data_torch = convert_to_gguf(
+                        inpt=quant_spec.tensor,
+                        scale=quant_spec.scales,  # type: ignore
+                        zero_point=quant_spec.zero_points,  # type: ignore
+                        gguf_type=quant_spec.quant_type,
+                    )
+                    raw_dtype = quant_spec.quant_type
+                    name = quant_spec.tensor_name
+                else:
+                    continue
+
+            # The GGUF block format of the tensor, if it is stored as blocks: a transform that rearranges it has to
+            # move whole blocks (see ConfigDrivenModelWriter._rearrange_blocks).
+            self._current_raw_dtype = raw_dtype
+            for output_name, output_tensor in self.transform_tensor(name, data_torch):
+                data = self.tensor_array(output_tensor)
+
+                # map tensor names; a name that is already a GGUF name of the architecture is kept (see
+                # _gguf_tensor_names), which never applies to a Hugging Face name since those contain "layers.", "model.", ...
+                new_name = tensor_map.get_name(output_name, try_suffixes=(".weight", ".bias"))
+                stem, dot, suffix = output_name.rpartition(".")
+                if new_name is None and dot and suffix in ("weight", "bias") and stem in gguf_tensor_names:
+                    new_name = output_name
+                if new_name is None:
+                    raise ValueError(f"Can not map tensor {output_name!r}")
+
+                # `transform_tensor` may have turned blocks into floats (a join of quantized and float parts).
+                self.gguf_writer.add_tensor(new_name, data, raw_dtype=self._current_raw_dtype)
+        self.finish_tensors()
+
+
 @ModelWriter.register("LlamaForCausalLM", "MistralForCausalLM", "MixtralForCausalLM")
-class LlamaModelWriter(ModelWriter):
+class LlamaModelWriter(QuantizedTensorModelWriter):
     model_arch = gguf.MODEL_ARCH.LLAMA
 
     def set_vocab(self) -> None:
@@ -451,85 +622,18 @@ class LlamaModelWriter(ModelWriter):
                 self.gguf_writer.add_rope_scaling_type(gguf.RopeScalingType.LINEAR)
                 self.gguf_writer.add_rope_scaling_factor(self.hparams["rope_scaling"]["factor"])  # type: ignore
 
-    # Same as super class, but permuting q_proj, k_proj
-    def write_tensors(self) -> None:
-        block_count = int(
-            self.hparams.get("n_layers") or self.hparams.get("num_hidden_layers") or self.hparams.get("n_layer") or 0
-        )
-        tensor_map = gguf.get_tensor_name_map(self.model_arch, block_count)
+    def skip_tensor(self, name: str, quant_info: dict[str, dict[str, str | int]]) -> bool:
+        # we don't need these
+        if name.endswith((".attention.masked_bias", ".attention.bias", ".rotary_emb.inv_freq")):
+            return True
+        return super().skip_tensor(name, quant_info)
+
+    def transform_tensor(self, name: str, data_torch: torch.Tensor) -> Iterator[tuple[str, torch.Tensor]]:
         n_head = int(self.hparams.get("num_attention_heads"))  # type: ignore
         n_kv_head = int(self.hparams.get("num_key_value_heads"))  # type: ignore
-
-        quant_info = self.parse_quant_info()
-        quant_spec_map: dict[str, QuantSpec] = {}
-        for name, data_torch in self.get_tensors():
-            # we don't need these
-            if name.endswith((".attention.masked_bias", ".attention.bias", ".rotary_emb.inv_freq")):
-                continue
-            # convert any unsupported data types to float32
-            if data_torch.dtype not in (torch.float16, torch.float32):
-                data_torch = data_torch.to(torch.float32)
-
-            n_dims = len(data_torch.shape)
-            if n_dims == 1:
-                data_torch = data_torch.to(torch.float32)
-
-            raw_dtype = None
-            if name in quant_info:
-                quant_spec_map[name] = QuantSpec(
-                    tensor_name=name,
-                    tensor=data_torch,
-                    scales=None,
-                    zero_points=None,
-                    quant_type=self.get_quant_type_from_weight_quant(quant_info[name]),
-                )
-                continue
-            if name.endswith("_scale"):
-                tensor_name = name[: -len("_scale")]
-                assert tensor_name in quant_spec_map, f"tensor : {tensor_name} has to be in quant_spec_map"
-                quant_spec = quant_spec_map[tensor_name]
-                quant_spec.scales = data_torch
-                if self.is_quant_spec_complete(quant_spec):
-                    assert quant_spec.quant_type is not None, f"quant_spec.quant_type is None for {tensor_name}"
-                    data_torch = convert_to_gguf(
-                        inpt=quant_spec.tensor,
-                        scale=quant_spec.scales,
-                        zero_point=quant_spec.zero_points,  # type: ignore
-                        gguf_type=quant_spec.quant_type,
-                    )
-                    raw_dtype = quant_spec.quant_type
-                    name = quant_spec.tensor_name
-                else:
-                    continue
-            if name.endswith("_zero_point"):
-                tensor_name = name[: -len("_zero_point")]
-                assert tensor_name in quant_spec_map, f"tensor : {tensor_name} has to be in quant_spec_map"
-                quant_spec_map[tensor_name].zero_points = data_torch
-                if self.is_quant_spec_complete(quant_spec):
-                    assert quant_spec.quant_type is not None, "quant_spec.quant_type must not be None"
-                    data_torch = convert_to_gguf(
-                        inpt=quant_spec.tensor,
-                        scale=quant_spec.scales,  # type: ignore
-                        zero_point=quant_spec.zero_points,  # type: ignore
-                        gguf_type=quant_spec.quant_type,
-                    )
-                    raw_dtype = quant_spec.quant_type
-                    name = quant_spec.tensor_name
-                else:
-                    continue
-
-            if name.endswith("q_proj.weight"):
-                data_torch = permute(data_torch, n_head, n_head)
-            if name.endswith("k_proj.weight"):
-                data_torch = permute(data_torch, n_head, n_kv_head)
-
-            data = data_torch.numpy()
-
-            data = data.squeeze()
-
-            # map tensor names
-            new_name = tensor_map.get_name(name, try_suffixes=(".weight", ".bias"))
-            if new_name is None:
-                raise ValueError(f"Can not map tensor {name!r}")
-
-            self.gguf_writer.add_tensor(new_name, data, raw_dtype=raw_dtype)
+        # Each row of GGUF blocks encodes one row of the weight on its own, so the rows are permuted the same way.
+        if name.endswith("q_proj.weight"):
+            data_torch = permute(data_torch, n_head, n_head)
+        if name.endswith("k_proj.weight"):
+            data_torch = permute(data_torch, n_head, n_kv_head)
+        yield name, data_torch

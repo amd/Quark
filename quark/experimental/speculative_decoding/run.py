@@ -2,23 +2,8 @@
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
 #
-"""Config-driven EAGLE-3 entry point: YAML recipe + CLI dotlist overrides.
-
-Simplest form — pick a target with ``--base_model`` (defaults to the packaged
-``recipes/eagle3_default.yaml``)::
-
-    python3 -m quark.experimental.speculative_decoding.run --base_model Qwen/Qwen3-8B
-
-which runs the validated full TorchSpec pipeline (on-policy data, 8-GPU
-training, export, and measured speedup). It is shorthand for::
-
-    python3 -m quark.experimental.speculative_decoding.run \
-        --config recipes/eagle3_default.yaml \
-        model.target_model_path=Qwen/Qwen3-8B training.output_dir=ckpts/qwen3-8b-eagle3
-
-``--base_model`` is an alias for ``model.target_model_path=``; any explicit
-dotlist override still wins. Set ``execution.backend=native`` to run the
-single-GPU Quark reference trainer instead.
+"""Config-driven entry point: YAML recipe + CLI dotlist overrides (``--base_model`` aliases
+``model.target_model_path``). EAGLE-3 by default; ``method: dspark`` and ``method: dflash2`` recipes use TorchSpec only.
 """
 
 from __future__ import annotations
@@ -30,7 +15,13 @@ from typing import Any
 
 import yaml
 
-from quark.experimental.speculative_decoding.config import DataConfig, SpecConfig, TrainConfig
+from quark.experimental.speculative_decoding.config import (
+    DFLASH_FAMILY_METHODS,
+    DataConfig,
+    SpecConfig,
+    TrainConfig,
+)
+from quark.experimental.speculative_decoding.dflash_family.settings import check_recipe_keys
 from quark.experimental.speculative_decoding.utils.logging import get_logger
 
 logger = get_logger("qsd.run")
@@ -38,9 +29,8 @@ logger = get_logger("qsd.run")
 # Packaged recipe used when the caller does not pass --config.
 _DEFAULT_CONFIG = os.path.join(os.path.dirname(__file__), "recipes", "eagle3_default.yaml")
 
-# Every recipe key :func:`run_from_config` actually reads. A key with no consumer
-# is silently inert, which lets a recipe look like it configures serving or
-# evaluation when it does not, so we name them at load time instead.
+# Every EAGLE-3 recipe key :func:`run_from_config` reads; unconsumed keys are named at load time.
+# DSpark and DFlash2 recipes use ``dflash_family.settings.recipe_keys(method)`` instead (strict, not merged here).
 _CONSUMED: dict[str, set[str]] = {
     "execution": {
         "backend",
@@ -62,7 +52,7 @@ _CONSUMED: dict[str, set[str]] = {
         "lm_head_key",
         "norm_key",
     },
-    "eagle": {"eagle_architecture_config", "aux_hidden_layers", "ttt_length"},
+    "eagle": {"eagle_architecture_config", "aux_hidden_layers", "ttt_length", "ttt_kv_cache", "ttt_serving_alignment"},
     "data": {
         "auto_generate",
         "prompt_dataset",
@@ -100,12 +90,15 @@ _CONSUMED: dict[str, set[str]] = {
         "save_interval",
         "serve_eval_interval",
         "select_best_by",
+        "loss_type",
+        "position_decay",
         "watchdog",
         "target_endpoint",
         "world_size",
         "training_num_gpus",
         "training_num_gpus_per_node",
     },
+    "candidate_head": {"enabled", "rank", "num_candidates", "cache_rows", "epochs", "learning_rate"},
     "quant": {"target"},
     "inference": {
         "target_endpoint",
@@ -210,6 +203,8 @@ def _run_native_from_config(cfg: dict[str, Any]) -> dict[str, Any]:
         eagle_architecture_config=cfg.get("eagle", {}).get("eagle_architecture_config", {}),
         aux_hidden_layers=cfg.get("eagle", {}).get("aux_hidden_layers", [2, -3, -1]),
         ttt_length=cfg.get("eagle", {}).get("ttt_length", 7),
+        ttt_kv_cache=cfg.get("eagle", {}).get("ttt_kv_cache", False),
+        ttt_serving_alignment=cfg.get("eagle", {}).get("ttt_serving_alignment", False),
     )
 
     data = cfg.get("data", {})
@@ -238,6 +233,8 @@ def _run_native_from_config(cfg: dict[str, Any]) -> dict[str, Any]:
         save_interval=int(tr.get("save_interval", 1000)),
         serve_eval_interval=int(tr.get("serve_eval_interval", 0)),
         select_best_by=tr.get("select_best_by", "serve_al"),
+        loss_type=tr.get("loss_type", "cross_entropy"),
+        position_decay=float(tr.get("position_decay", 0.9)),
         watchdog=bool(tr.get("watchdog", True)),
         target_endpoint=tr.get("target_endpoint") or cfg.get("inference", {}).get("target_endpoint"),
     )
@@ -265,8 +262,38 @@ def _run_native_from_config(cfg: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _recipe_method(cfg: dict[str, Any]) -> str:
+    """The recipe's method; a recipe without one is an EAGLE-3 recipe."""
+    method = cfg.get("method")
+    if method is None:
+        return "eagle3"
+    if method == "eagle3" or method in DFLASH_FAMILY_METHODS:
+        return str(method)
+    known = ", ".join(repr(name) for name in ("eagle3", *DFLASH_FAMILY_METHODS))
+    raise ValueError(f"unknown method={method!r}; expected one of {known}.")
+
+
+def _run_dflash_family_from_config(cfg: dict[str, Any], method: str, backend: str) -> dict[str, Any]:
+    """Route a DSpark or DFlash2 recipe; the native backend is refused before any heavy import."""
+    if backend == "native":
+        raise ValueError(
+            f"method={method!r} is not supported by execution.backend=native, which trains EAGLE-3 drafts only. "
+            f"{method} runs with execution.backend=torchspec, e.g. --config recipes/{method}_qwen3_4b.yaml."
+        )
+    if backend != "torchspec":
+        raise ValueError(f"unknown execution.backend={backend!r}; expected 'torchspec' or 'native'.")
+    check_recipe_keys(cfg)
+    from quark.experimental.speculative_decoding.torchspec_runner import run_torchspec_from_config
+
+    return run_torchspec_from_config(cfg)
+
+
 def run_from_config(cfg: dict[str, Any]) -> dict[str, Any]:
     """Dispatch a recipe to the validated or native execution backend."""
+    method = _recipe_method(cfg)
+    if method in DFLASH_FAMILY_METHODS:
+        backend = str((cfg.get("execution") or {}).get("backend", "native")).lower()
+        return _run_dflash_family_from_config(cfg, method, backend)
     _warn_unconsumed(cfg)
     backend = str(cfg.get("execution", {}).get("backend", "native")).lower()
     if backend == "torchspec":

@@ -4,37 +4,41 @@
 #
 
 
-from .compatibility import (
-    check_compatibility_before_quantization,
-)
-from .data_preparation import get_calib_dataloader, get_loader, get_trainer_dataset, get_wikitext2
-from .model_preparation import (
-    create_model_skeleton,
-    get_model,
-    get_per_block_calib_batch_size,
-    get_tokenizer,
-    move_model_to_device_if_it_fits,
-    prepare_for_moe_quant,
-    preprocess_for_quantization,
-    save_model,
-    set_seed,
-)
-from .preprocessing import maybe_save_preprocessors
+from importlib import import_module
+from typing import Any
 
-__all__ = [
-    "check_compatibility_before_quantization",
-    "create_model_skeleton",
-    "get_model",
-    "get_per_block_calib_batch_size",
-    "get_tokenizer",
-    "move_model_to_device_if_it_fits",
-    "preprocess_for_quantization",
-    "prepare_for_moe_quant",
-    "save_model",
-    "set_seed",
-    "get_calib_dataloader",
-    "get_loader",
-    "get_trainer_dataset",
-    "get_wikitext2",
-    "maybe_save_preprocessors",
-]
+_EXPORT_MODULES = {
+    "check_compatibility_before_quantization": "compatibility",
+    "create_model_skeleton": "model_preparation",
+    "get_model": "model_preparation",
+    "get_quantization_oom_hint": "model_preparation",
+    "quantization_oom_hint": "model_preparation",
+    "get_per_block_calib_batch_size": "model_preparation",
+    "get_tokenizer": "model_preparation",
+    "move_model_to_device_if_it_fits": "model_preparation",
+    "preprocess_for_quantization": "model_preparation",
+    "prepare_for_moe_quant": "model_preparation",
+    "save_model": "model_preparation",
+    "set_seed": "model_preparation",
+    "get_calib_dataloader": "data_preparation",
+    "get_loader": "data_preparation",
+    "get_trainer_dataset": "data_preparation",
+    "get_wikitext2": "data_preparation",
+    "maybe_save_preprocessors": "preprocessing",
+}
+
+
+def __getattr__(name: str) -> Any:
+    """Keep model-only helpers out of metadata and file2file imports."""
+    if name not in _EXPORT_MODULES:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(f"{__name__}.{_EXPORT_MODULES[name]}"), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
+
+
+__all__ = list(_EXPORT_MODULES)

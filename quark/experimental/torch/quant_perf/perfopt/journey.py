@@ -68,15 +68,20 @@ def load_geak_resume_state(
         try:
             saved = json.loads((artifacts / "result.json").read_text())
             validation = saved.get("round_evaluation", {}).get("correctness", {}).get("result")
+            round_winner = saved.get("micro_speedup_source") == "round_winner_salvage"
             if (
-                not isinstance(validation, dict)
+                not (isinstance(validation, dict) or round_winner)
                 or saved.get("micro_speedup_source") == "invalid_workload"
                 or saved.get("patch_sha256") != hashlib.sha256(patch.read_bytes()).hexdigest()
             ):
                 continue
         except (OSError, ValueError):
             continue
-        evidence = parse_director_validation(validation)
+        evidence = (
+            {"verified_speedup": None, "micro_speedup_source": "round_winner_salvage"}
+            if round_winner
+            else parse_director_validation(validation)
+        )
         if not is_kernel_candidate({**evidence, "best_patch": str(patch)}):
             continue
         entry["verified_speedup"] = evidence["verified_speedup"]
@@ -139,6 +144,7 @@ def _record_kernel_discovery(
             "external_ids",
             "call_count",
             "shape_cases",
+            "shape_source",
             "dtypes",
             "gemm_shape",
             "gemm_shapes",

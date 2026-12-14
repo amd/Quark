@@ -1,0 +1,19 @@
+# Environment of the demo-skill fixture's command. A skill's command always has its own project,
+# which travels with the skill; this one needs nothing beyond amd-quark, which quark-cli installs.
+[project]
+name = "quark-cli-demo-skill"
+version = "0"
+requires-python = ">=3.11,<3.14"
+dependencies = []
+
+[project.optional-dependencies]
+cpu = []
+cuda = []
+rocm = []
+
+[tool.uv]
+package = false
+conflicts = [[{ extra = "cpu" }, { extra = "cuda" }, { extra = "rocm" }]]
+
+[tool.quark-cli]
+own-environment = "a skill's command is copied with its skill"

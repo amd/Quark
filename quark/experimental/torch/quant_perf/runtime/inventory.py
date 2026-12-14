@@ -30,6 +30,7 @@ _PACKAGES = {
     "lm-eval": ("lm-eval", "lm_eval"),
     "anthropic": ("anthropic", "anthropic"),
     "claude-agent-sdk": ("claude-agent-sdk", "claude_agent_sdk"),
+    "kernelforge": ("hyperloom-inference_optimizer", "kernelforge"),
     "huggingface-hub": ("huggingface-hub", "huggingface_hub"),
     "anyio": ("anyio", "anyio"),
     "python-dotenv": ("python-dotenv", "dotenv"),
@@ -180,6 +181,7 @@ def collect_runtime_inventory() -> dict[str, object]:
         "tools": {
             "claude": _command_identity("claude"),
             "forge-gemm-tune": _command_identity("forge-gemm-tune"),
+            "kernelforge": _command_identity("kernelforge"),
         },
         "geak": {
             "root": str(geak_root or ""),

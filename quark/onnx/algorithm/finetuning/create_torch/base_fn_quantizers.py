@@ -159,6 +159,40 @@ bfp_quant_dequant_func = BFPQuantDequantFunction.apply
 bfp_prime_quant_dequant_func = BFPPrimeQuantDequantFunction.apply
 
 
+def _cast_to_bf16_with_mode(tensor: torch.Tensor, rounding_mode: int) -> torch.Tensor:
+    """Round tensor values to BFloat16 precision using the given rounding mode.
+
+    Matches the integer modes in bfloat_convert.h:
+      0: round half away from zero
+      1: round half toward +inf (ties round up for positive, truncate for negative)
+      2: round half to even (RNE, IEEE 754 default) — uses hardware via torch.bfloat16 cast
+      3: truncate toward zero
+    """
+    orig_dtype = tensor.dtype
+    x = tensor.float().contiguous()
+
+    if rounding_mode == 2:
+        return x.to(torch.bfloat16).to(orig_dtype)
+
+    bits = x.view(torch.int32)
+    low16 = bits & 0x0000FFFF
+    high16 = bits & 0xFFFF0000
+    half = 0x00008000
+
+    if rounding_mode == 3:
+        result_bits = high16
+    elif rounding_mode == 0:  # half away from zero: always add 1 ulp on tie or above
+        result_bits = torch.where(low16 >= half, high16 + 0x10000, high16)
+    elif rounding_mode == 1:  # half toward +inf: add on tie for positive only
+        is_negative = bits < 0
+        round_up = torch.where(is_negative, low16 > half, low16 >= half)
+        result_bits = torch.where(round_up, high16 + 0x10000, high16)
+    else:
+        result_bits = high16
+
+    return result_bits.contiguous().view(torch.float32).to(orig_dtype)
+
+
 class BFPQuantizer(torch.nn.Module):  # type: ignore
     """A quantizer has a similar behavior as custom BFP ops"""
 
@@ -174,6 +208,9 @@ class BFPQuantizer(torch.nn.Module):  # type: ignore
         self.rounding_mode = attrs["rounding_mode"] if "rounding_mode" in attrs else 0
         self.convert_to_bfloat_before_bfp = (
             attrs["convert_to_bfloat_before_bfp"] if "convert_to_bfloat_before_bfp" in attrs else 0
+        )
+        self.convert_to_bfloat_with_rounding_mode = (
+            attrs["convert_to_bfloat_with_rounding_mode"] if "convert_to_bfloat_with_rounding_mode" in attrs else 2
         )
         self.use_compiler_version_cpu_kernel = (
             attrs["use_compiler_version_cpu_kernel"] if "use_compiler_version_cpu_kernel" in attrs else 0
@@ -213,10 +250,12 @@ class BFPQuantizer(torch.nn.Module):  # type: ignore
         if tensor.numel() <= 1:
             return tensor
 
-        # Convert the tensor to bfloat16 before converting to bfp
-        if self.convert_to_bfloat_before_bfp == 1:
-            bfloat16_tensor = tensor.to(dtype=torch.bfloat16)
-            transformed_tensor = bfloat16_tensor.to(dtype=torch.float32)
+        if self.convert_to_bfloat_before_bfp == 2:
+            # Mode 2: cast to bf16 precision and return directly, skipping BFP quantization.
+            return _cast_to_bf16_with_mode(tensor, self.convert_to_bfloat_with_rounding_mode)
+        elif self.convert_to_bfloat_before_bfp == 1:
+            # Mode 1: cast to bf16 precision first, then continue with BFP quantization.
+            transformed_tensor = _cast_to_bf16_with_mode(tensor, self.convert_to_bfloat_with_rounding_mode)
         else:
             transformed_tensor = tensor
 

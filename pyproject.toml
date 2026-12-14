@@ -49,6 +49,7 @@ repository = "https://github.com/amd/quark.git"
 lint = [
   "mypy==1.18.2",
   "opencv-python",
+  "packaging",
   "pre-commit",
   "pydantic",
   # Spellcheck engine. Version mirrors the CI spellcheck action
@@ -58,6 +59,7 @@ lint = [
   "pyyaml",
   "ruff",
   "types-PyYAML",
+  "types-jsonschema",
 ]
 
 profiling = [
@@ -86,7 +88,7 @@ cli = [
   "langdetect",
   "onnx",
   "onnx_ir",
-  "onnxruntime>=1.22.2,<=1.28.0",
+  "onnxruntime>=1.22.2,<=1.31.1",
   "onnxruntime_extensions",
   "opencv-python",
   "Pillow",
@@ -94,11 +96,12 @@ cli = [
   "psutil",
   "pulp>=3.3,<4",
   "py7zr",
-  "pydantic",
+  "pydantic>=2",
   "rich",
   "rouge_score",
   "timm",
-  "transformers>5,<5.17",
+  "transformers>=5.17,<=5.22.2",
+  "uv>=0.13",
 ]
 
 quant_perf = [
@@ -106,12 +109,22 @@ quant_perf = [
   "anyio>=4,<5",
   "claude-agent-sdk>=0.2.114,<0.3",
   "huggingface-hub>=1.5,<2",
+  "jsonschema>=4,<5",
   "lm-eval>=0.4.12,<0.5",
   "python-dotenv>=1,<2",
   "PyYAML>=6.0.3,<7",
   "requests>=2.31,<3",
   "safetensors>=0.6.2,<0.9",
   "transformers>=5.5.3,<5.14",
+]
+
+# quark.eval (the quark-eval git submodule at eval/). Must equal eval/pyproject.toml's [project].dependencies
+# for Python >= 3.11; test/test_for_cli/test_eval_extra.py checks it.
+eval = [
+  "click>=8.0",
+  "pydantic>=2.7",
+  "pyyaml>=6.0",
+  "uv>=0.12",
 ]
 
 # Optional ONNX crypto mode (AES-256 model encryption). Floor pinned to
@@ -184,14 +197,12 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 "test/test_for_torch/experimental/quant_perf/*.py" = ["SIM117"]
 "test/test_for_torch/experimental/quant_perf/**/*.py" = ["SIM117"]
-# extend-select = ["ALL"]
 
 [tool.mypy]
 strict = true
 disable_error_code = ["method-assign", "unused-ignore"]
 plugins = ['pydantic.mypy']
 exclude_gitignore = true
-exclude = ['^skills/']
 
 [[tool.mypy.overrides]]
 module = ["quark.*"]
@@ -235,12 +246,6 @@ ignore_missing_imports = true
 module = ["quark.contrib.llm_eval.*"]
 ignore_errors = true
 
-# QAD/LoRA+KD dataset + task formatters: data-prep glue (many HF-dataset-shaped
-# dict transforms), typed at the same level as the example layer (examples.*).
-[[tool.mypy.overrides]]
-module = ["quark.torch.algorithm.qad_trainer.datasets.*"]
-ignore_errors = true
-
 # Vendored FlyDSL GEMM (see the matching [tool.ruff] exclude): upstream DSL code
 # that is kept diffable rather than annotated to Quark's strict-mypy standard.
 [[tool.mypy.overrides]]
@@ -275,6 +280,8 @@ module = [
   "nltk.*",
   "numpy.*",
   "onnx.*",
+  "onnx_ir",
+  "onnx_ir.*",
   "onnx_tool.*",
   "onnxruntime.*",
   "onnxruntime_extensions.*",
@@ -291,6 +298,8 @@ module = [
   "pydantic.*",
   "pytest",
   "pytest.*",
+  "pyvaisw",
+  "pyvaisw.*",
   "PIL.*",
   "quark.contrib.*",
   "quark.version.*",
@@ -312,6 +321,19 @@ module = [
   "vllm.*",
 ]
 ignore_missing_imports = true
+
+# onnx_ir uses TypeGuard annotations that trigger a TypeGuardedType
+# serialization crash in mypy 1.18.2 on Python 3.13 when loaded as a
+# transitive import. Skipping follow_imports prevents mypy from loading
+# its symbols, mirroring the treatment of torch.* and transformers.*.
+[[tool.mypy.overrides]]
+module = [
+    "onnx_ir",
+    "onnx_ir.*",
+    "pyvaisw",
+    "pyvaisw.*",
+]
+follow_imports = "skip"
 
 # TODO: Fix this
 [[tool.mypy.overrides]]
@@ -340,6 +362,11 @@ follow_imports = "skip"
 # '**/site-packages/...' by coverage, so it matches the full absolute path.
 # Applied at `coverage combine` (torch/onnx/contrib/all legs) and at single-file
 # reporting (`coverage xml`) for the cli/ci legs. Pairs with relative_files below.
+# quark.eval is the eval/ submodule's src/quark_eval in the checkout (setup.py's package_dir), not quark/eval/.
+eval = [
+  "eval/src/quark_eval/",
+  "*/site-packages/quark/eval/",
+]
 source = [
   "quark/",
   "*/site-packages/quark/",

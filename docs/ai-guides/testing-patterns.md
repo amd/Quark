@@ -63,7 +63,15 @@ Use helpers from `quark/common/utils/testing_utils.py`:
 
 - `torch_device` - Use instead of hardcoding "cuda" or "cpu"
 - `require_torch_cuda` - Decorator to skip tests on CPU
+- `skip_if_gpu_lacks_bfloat16()` - Skip on GPUs without native bfloat16 (NVIDIA below compute capability 8.0, e.g. V100)
+- `skip_if_gpu_memory_below(gib)` - Skip on GPUs with less memory (CI has 16 GiB GPUs)
 - `retry_flaky_test` - Decorator for non-deterministic tests
+
+Both skip helpers return a mark, so they also work on one parameter: `pytest.param(torch.bfloat16, marks=skip_if_gpu_lacks_bfloat16())`.
+
+For ONNX custom ops, request the `onnx_target` fixture (`test/conftest.py`): it runs the test on the CPU and on the GPU, never silently falling back to the CPU kernel. `onnx_cpu` is CPU only.
+
+See **Write tests that catch real bugs** in [CONTRIBUTING.md](../../CONTRIBUTING.md) for the rules CI enforces in practice.
 
 ## Temporary Files
 

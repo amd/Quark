@@ -1,0 +1,613 @@
+{
+  "gguf_architecture": "QWEN4EXP",
+  "architectures": [
+    "Qwen4ExpForConditionalGeneration",
+    "Qwen4ExpForCausalLM"
+  ],
+  "vocabulary": {
+    "type": "bpe",
+    "pre_tokenizer": "qwen35"
+  },
+  "extra_blocks": "default(mtp_num_hidden_layers, 1)",
+  "extra_block_prefix": "mtp.",
+  "hyperparameters": [
+    {
+      "key": "ssm.conv_kernel",
+      "type": "uint32",
+      "from": [
+        "linear_conv_kernel_dim"
+      ]
+    },
+    {
+      "key": "ssm.state_size",
+      "type": "uint32",
+      "from": [
+        "linear_key_head_dim"
+      ]
+    },
+    {
+      "key": "ssm.group_count",
+      "type": "uint32",
+      "from": [
+        "linear_num_key_heads"
+      ]
+    },
+    {
+      "key": "ssm.time_step_rank",
+      "type": "uint32",
+      "from": [
+        "linear_num_value_heads"
+      ]
+    },
+    {
+      "key": "ssm.inner_size",
+      "type": "uint32",
+      "expression": "linear_value_head_dim * linear_num_value_heads"
+    },
+    {
+      "key": "full_attention_interval",
+      "type": "uint32",
+      "expression": "default(full_attention_interval, 4)"
+    },
+    {
+      "key": "expert_feed_forward_length",
+      "type": "uint32",
+      "from": [
+        "moe_intermediate_size"
+      ]
+    },
+    {
+      "key": "expert_shared_feed_forward_length",
+      "type": "uint32",
+      "from": [
+        "shared_expert_intermediate_size"
+      ]
+    },
+    {
+      "key": "attention.recurrent_layers",
+      "type": "bool_array",
+      "per_layer": {
+        "source": "layer_types",
+        "values": {
+          "linear_attention": true,
+          "full_attention": false,
+          "indexed_attention": false
+        },
+        "extra": false
+      }
+    },
+    {
+      "key": "rope.dimension_count",
+      "type": "uint32",
+      "expression": "default(head_dim, hidden_size // num_attention_heads) * default(rope_parameters.partial_rotary_factor, 0.25)"
+    },
+    {
+      "key": "rope.dimension_sections",
+      "type": "uint32_array",
+      "expression": "default(rope_parameters.mrope_section, [11, 11, 10]) + [0]"
+    },
+    {
+      "key": "nextn_predict_layers",
+      "type": "uint32",
+      "expression": "default(mtp_num_hidden_layers, 1)"
+    },
+    {
+      "key": "hyper_connection.count",
+      "type": "uint32",
+      "from": [
+        "hc_count"
+      ]
+    },
+    {
+      "key": "hyper_connection.low_rank",
+      "type": "uint32",
+      "from": [
+        "hc_lowrank"
+      ]
+    },
+    {
+      "key": "attention.indexer.head_count",
+      "type": "uint32",
+      "from": [
+        "indexer_n_heads"
+      ]
+    },
+    {
+      "key": "attention.indexer.key_length",
+      "type": "uint32",
+      "from": [
+        "indexer_head_dim"
+      ]
+    },
+    {
+      "key": "attention.indexer.top_k",
+      "type": "uint32",
+      "from": [
+        "indexer_budget"
+      ]
+    },
+    {
+      "key": "attention.compress_ratios",
+      "type": "uint32_array",
+      "per_layer": {
+        "source": "layer_types",
+        "values": {
+          "full_attention": "indexer_compress_ratio",
+          "linear_attention": 0,
+          "indexed_attention": "indexer_compress_ratio"
+        },
+        "extra": "indexer_compress_ratio"
+      }
+    },
+    {
+      "key": "ple.layers",
+      "type": "uint32_array",
+      "expression": "[i - 1 for i in ple_layer_ids]"
+    },
+    {
+      "key": "ple.ngram_size",
+      "type": "uint32",
+      "from": [
+        "ngram_size"
+      ]
+    },
+    {
+      "key": "ple.heads_per_ngram",
+      "type": "uint32",
+      "from": [
+        "heads_per_ngram"
+      ]
+    },
+    {
+      "key": "ple.conv_kernel",
+      "type": "uint32",
+      "from": [
+        "ple_conv_kernel_size"
+      ]
+    },
+    {
+      "key": "ple.eos_token_id",
+      "type": "uint32",
+      "from": [
+        "eos_token_id"
+      ]
+    },
+    {
+      "key": "ple.image_token_id",
+      "type": "uint32",
+      "from": [
+        "image_token_id"
+      ],
+      "optional": true
+    },
+    {
+      "key": "embedding_length_per_layer_input",
+      "type": "uint32",
+      "expression": "default(tensor_shape(\"ple_embedding.ngram_embedding.weight\")[-1], tensor_shape(\"ple_embedding.ngram_embedding.shard_0.weight\")[-1])"
+    },
+    {
+      "key": "ple.layer_multipliers",
+      "type": "uint64_array",
+      "expression": "tensor_values(\"ple_embedding.layer_multipliers\")"
+    },
+    {
+      "key": "ple.head_offsets",
+      "type": "uint64_array",
+      "expression": "tensor_values(\"ple_embedding.ngram_heads_offsets\")"
+    },
+    {
+      "key": "ple.head_vocab_sizes",
+      "type": "uint64_array",
+      "expression": "tensor_values(\"ple_embedding.ngram_heads_vocab_sizes\")"
+    }
+  ],
+  "skipped_tensor_suffixes": [
+    "ple_embedding.layer_multipliers",
+    "ple_embedding.ngram_heads_offsets",
+    "ple_embedding.ngram_heads_vocab_sizes"
+  ],
+  "tensor_rules": [
+    {
+      "operation": "add_constant",
+      "suffix": "hc_norm.weight",
+      "value": 1.0
+    },
+    {
+      "operation": "add_constant",
+      "suffix": "self_attn.q_norm.weight",
+      "value": 1.0
+    },
+    {
+      "operation": "add_constant",
+      "suffix": "self_attn.k_norm.weight",
+      "value": 1.0
+    },
+    {
+      "operation": "add_constant",
+      "suffix": "pre_fc_norm_embedding.weight",
+      "value": 1.0
+    },
+    {
+      "operation": "add_constant",
+      "suffix": "pre_fc_norm_hidden.weight",
+      "value": 1.0
+    },
+    {
+      "operation": "add_constant",
+      "suffix": "ple.norm_key.weight",
+      "value": 1.0
+    },
+    {
+      "operation": "add_constant",
+      "suffix": "ple.norm_query.weight",
+      "value": 1.0
+    },
+    {
+      "operation": "add_constant",
+      "suffix": "ple.norm_conv.weight",
+      "value": 1.0
+    },
+    {
+      "operation": "add_constant",
+      "suffix": "indexer.q_layernorm.weight",
+      "value": 1.0
+    },
+    {
+      "operation": "add_constant",
+      "suffix": "indexer.k_layernorm.weight",
+      "value": 1.0
+    },
+    {
+      "operation": "rename",
+      "pattern": "^mtp\\.pre_fc_norm_embedding\\.weight$",
+      "replacement": "model.layers.{num_hidden_layers}.enorm.weight"
+    },
+    {
+      "operation": "rename",
+      "pattern": "^mtp\\.pre_fc_norm_hidden\\.weight$",
+      "replacement": "model.layers.{num_hidden_layers}.hnorm.weight"
+    },
+    {
+      "operation": "rename",
+      "pattern": "^mtp\\.hyper_connection_mixer\\.(?P<rest>.+)$",
+      "replacement": "model.layers.{num_hidden_layers}.nextn_hc_head.\\g<rest>"
+    },
+    {
+      "operation": "rename",
+      "pattern": "^mtp\\.layers\\.0\\.(?P<rest>.+)$",
+      "replacement": "model.layers.{num_hidden_layers}.\\g<rest>"
+    },
+    {
+      "operation": "concat",
+      "parts": [
+        "^mtp\\.fc_embedding\\.weight$",
+        "^mtp\\.fc_hidden\\.weight$"
+      ],
+      "replacement": "blk.{num_hidden_layers}.nextn.eh_proj.weight",
+      "axis": 1
+    },
+    {
+      "operation": "rename",
+      "pattern": "^mtp\\.fc\\.weight$",
+      "replacement": "blk.{num_hidden_layers}.nextn.eh_proj.weight"
+    },
+    {
+      "operation": "stack_experts",
+      "pattern": "^(?P<prefix>model\\.layers\\.[0-9]+\\.ple\\.ple_embedding\\.ngram_embedding)\\.(?P<projection>shard)_(?P<expert>[0-9]+)\\.weight$",
+      "num_experts": "split_ngram_parts",
+      "axis": 0
+    },
+    {
+      "operation": "rename",
+      "pattern": "^model\\.layers\\.[0-9]+\\.ple\\.ple_embedding\\.ngram_embedding\\.(?:shard\\.)?weight$",
+      "replacement": "per_layer_token_embd.weight"
+    },
+    {
+      "operation": "squeeze",
+      "pattern": "^model\\.layers\\.[0-9]+\\.ple\\.conv1d\\.weight$"
+    },
+    {
+      "operation": "force_float16",
+      "suffix": "ple.conv1d.weight"
+    },
+    {
+      "operation": "split",
+      "pattern": "^model\\.layers\\.(?P<bid>[0-9]+)\\.self_attn\\.indexer\\.index_qk_proj\\.weight$",
+      "axis": 0,
+      "sizes": [
+        "indexer_n_heads * indexer_head_dim",
+        -1
+      ],
+      "outputs": [
+        "blk.\\g<bid>.indexer.q_proj.weight",
+        "blk.\\g<bid>.indexer.k_proj.weight"
+      ]
+    },
+    {
+      "operation": "concat",
+      "parts": [
+        "^model\\.layers\\.(?P<bid>[0-9]+)\\.attn_hyper_connection\\.input_mix_weight_down\\.weight$",
+        "^model\\.layers\\.(?P<bid>[0-9]+)\\.attn_hyper_connection\\.block_inject_weight\\.weight$"
+      ],
+      "replacement": "blk.\\g<bid>.hc_attn_down_inject.weight",
+      "axis": 0
+    },
+    {
+      "operation": "concat",
+      "parts": [
+        "^model\\.layers\\.(?P<bid>[0-9]+)\\.mlp_hyper_connection\\.input_mix_weight_down\\.weight$",
+        "^model\\.layers\\.(?P<bid>[0-9]+)\\.mlp_hyper_connection\\.block_inject_weight\\.weight$"
+      ],
+      "replacement": "blk.\\g<bid>.hc_ffn_down_inject.weight",
+      "axis": 0
+    },
+    {
+      "operation": "stack_experts",
+      "pattern": "^(?P<prefix>model\\.layers\\.[0-9]+\\.mlp\\.experts)\\.(?P<expert>[0-9]+)\\.(?P<projection>gate_proj|up_proj|down_proj)\\.weight$",
+      "num_experts": "num_experts"
+    },
+    {
+      "operation": "split",
+      "pattern": "^(?P<prefix>model\\.layers\\.[0-9]+\\.mlp\\.experts)\\.gate_up_proj(?:\\.weight)?$",
+      "axis": 1,
+      "sizes": [
+        "moe_intermediate_size",
+        -1
+      ],
+      "outputs": [
+        "\\g<prefix>.gate_proj.weight",
+        "\\g<prefix>.up_proj.weight"
+      ]
+    },
+    {
+      "operation": "rename",
+      "pattern": "(?P<prefix>model\\.layers\\.\\d+\\.mlp\\.experts\\.down_proj)",
+      "replacement": "\\g<prefix>.weight"
+    },
+    {
+      "operation": "reshape",
+      "pattern": "^model\\.layers\\.(?P<bid>[0-9]+)\\.linear_attn\\.(A_log|dt_bias)$",
+      "shape": [
+        "linear_num_key_heads",
+        "(linear_num_value_heads // linear_num_key_heads)"
+      ]
+    },
+    {
+      "operation": "transpose",
+      "pattern": "^model\\.layers\\.(?P<bid>[0-9]+)\\.linear_attn\\.(A_log|dt_bias)$",
+      "dims": [
+        1,
+        0
+      ]
+    },
+    {
+      "operation": "reshape",
+      "pattern": "^model\\.layers\\.(?P<bid>[0-9]+)\\.linear_attn\\.(A_log|dt_bias)$",
+      "shape": [
+        -1
+      ]
+    },
+    {
+      "operation": "reshape",
+      "pattern": "^model\\.layers\\.(?P<bid>[0-9]+)\\.linear_attn\\.in_proj_[ab]\\.weight$",
+      "shape": [
+        "linear_num_key_heads",
+        "(linear_num_value_heads // linear_num_key_heads)",
+        -1
+      ]
+    },
+    {
+      "operation": "transpose",
+      "pattern": "^model\\.layers\\.(?P<bid>[0-9]+)\\.linear_attn\\.in_proj_[ab]\\.weight$",
+      "dims": [
+        1,
+        0,
+        2
+      ]
+    },
+    {
+      "operation": "reshape",
+      "pattern": "^model\\.layers\\.(?P<bid>[0-9]+)\\.linear_attn\\.in_proj_[ab]\\.weight$",
+      "shape": [
+        -1,
+        "hidden_size"
+      ]
+    },
+    {
+      "operation": "reshape",
+      "pattern": "^model\\.layers\\.(?P<bid>[0-9]+)\\.linear_attn\\.in_proj_z\\.weight$",
+      "shape": [
+        "linear_num_key_heads",
+        "(linear_num_value_heads // linear_num_key_heads)",
+        "linear_value_head_dim",
+        -1
+      ]
+    },
+    {
+      "operation": "transpose",
+      "pattern": "^model\\.layers\\.(?P<bid>[0-9]+)\\.linear_attn\\.in_proj_z\\.weight$",
+      "dims": [
+        1,
+        0,
+        2,
+        3
+      ]
+    },
+    {
+      "operation": "reshape",
+      "pattern": "^model\\.layers\\.(?P<bid>[0-9]+)\\.linear_attn\\.in_proj_z\\.weight$",
+      "shape": [
+        -1,
+        "hidden_size"
+      ]
+    },
+    {
+      "operation": "reshape",
+      "pattern": "^model\\.layers\\.(?P<bid>[0-9]+)\\.linear_attn\\.out_proj\\.weight$",
+      "shape": [
+        -1,
+        "linear_num_key_heads",
+        "(linear_num_value_heads // linear_num_key_heads)",
+        "linear_value_head_dim"
+      ]
+    },
+    {
+      "operation": "transpose",
+      "pattern": "^model\\.layers\\.(?P<bid>[0-9]+)\\.linear_attn\\.out_proj\\.weight$",
+      "dims": [
+        0,
+        2,
+        1,
+        3
+      ]
+    },
+    {
+      "operation": "reshape",
+      "pattern": "^model\\.layers\\.(?P<bid>[0-9]+)\\.linear_attn\\.out_proj\\.weight$",
+      "shape": [
+        -1,
+        "linear_num_value_heads * linear_value_head_dim"
+      ]
+    },
+    {
+      "operation": "split",
+      "pattern": "^model\\.layers\\.(?P<bid>[0-9]+)\\.linear_attn\\.in_proj_qkv\\.weight$",
+      "axis": 0,
+      "sizes": [
+        "2 * linear_num_key_heads * linear_key_head_dim",
+        -1
+      ],
+      "outputs": [
+        "model.layers.\\g<bid>.linear_attn.qkv_qk.weight",
+        "model.layers.\\g<bid>.linear_attn.qkv_v.weight"
+      ]
+    },
+    {
+      "operation": "reshape",
+      "pattern": "^model\\.layers\\.(?P<bid>[0-9]+)\\.linear_attn\\.qkv_v\\.weight$",
+      "shape": [
+        "linear_num_key_heads",
+        "(linear_num_value_heads // linear_num_key_heads)",
+        "linear_value_head_dim",
+        -1
+      ]
+    },
+    {
+      "operation": "transpose",
+      "pattern": "^model\\.layers\\.(?P<bid>[0-9]+)\\.linear_attn\\.qkv_v\\.weight$",
+      "dims": [
+        1,
+        0,
+        2,
+        3
+      ]
+    },
+    {
+      "operation": "reshape",
+      "pattern": "^model\\.layers\\.(?P<bid>[0-9]+)\\.linear_attn\\.qkv_v\\.weight$",
+      "shape": [
+        -1,
+        "hidden_size"
+      ]
+    },
+    {
+      "operation": "concat",
+      "parts": [
+        "^model\\.layers\\.(?P<bid>[0-9]+)\\.linear_attn\\.qkv_qk\\.weight$",
+        "^model\\.layers\\.(?P<bid>[0-9]+)\\.linear_attn\\.qkv_v\\.weight$"
+      ],
+      "replacement": "model.layers.\\g<bid>.linear_attn.in_proj_qkv.weight",
+      "axis": 0
+    },
+    {
+      "operation": "concat",
+      "parts": [
+        "^model\\.layers\\.(?P<bid>[0-9]+)\\.linear_attn\\.in_proj_qkv\\.weight$",
+        "^model\\.layers\\.(?P<bid>[0-9]+)\\.linear_attn\\.in_proj_z\\.weight$"
+      ],
+      "replacement": "blk.\\g<bid>.attn_qkv_gate.weight",
+      "axis": 0
+    },
+    {
+      "operation": "concat",
+      "parts": [
+        "^model\\.layers\\.(?P<bid>[0-9]+)\\.linear_attn\\.in_proj_b\\.weight$",
+        "^model\\.layers\\.(?P<bid>[0-9]+)\\.linear_attn\\.in_proj_a\\.weight$"
+      ],
+      "replacement": "blk.\\g<bid>.ssm_beta_alpha.weight",
+      "axis": 0
+    },
+    {
+      "operation": "elementwise",
+      "pattern": "^model\\.layers\\.(?P<bid>[0-9]+)\\.linear_attn\\.A_log$",
+      "function": "neg_exp"
+    },
+    {
+      "operation": "force_float32",
+      "suffix": "linear_attn.A_log"
+    },
+    {
+      "operation": "rename",
+      "pattern": "^(?P<prefix>model\\.layers\\.(?P<bid>[0-9]+)\\.linear_attn)\\.dt_bias$",
+      "replacement": "\\g<prefix>.dt_proj.bias"
+    },
+    {
+      "operation": "squeeze",
+      "pattern": "^model\\.layers\\.(?P<bid>[0-9]+)\\.linear_attn\\.conv1d\\.weight$"
+    },
+    {
+      "operation": "split",
+      "pattern": "^model\\.layers\\.(?P<bid>[0-9]+)\\.linear_attn\\.conv1d\\.weight$",
+      "axis": 0,
+      "sizes": [
+        "2 * linear_num_key_heads * linear_key_head_dim",
+        -1
+      ],
+      "outputs": [
+        "model.layers.\\g<bid>.linear_attn.conv_qk.weight",
+        "model.layers.\\g<bid>.linear_attn.conv_v.weight"
+      ]
+    },
+    {
+      "operation": "reshape",
+      "pattern": "^model\\.layers\\.(?P<bid>[0-9]+)\\.linear_attn\\.conv_v\\.weight$",
+      "shape": [
+        "linear_num_key_heads",
+        "(linear_num_value_heads // linear_num_key_heads)",
+        "linear_value_head_dim",
+        -1
+      ]
+    },
+    {
+      "operation": "transpose",
+      "pattern": "^model\\.layers\\.(?P<bid>[0-9]+)\\.linear_attn\\.conv_v\\.weight$",
+      "dims": [
+        1,
+        0,
+        2,
+        3
+      ]
+    },
+    {
+      "operation": "reshape",
+      "pattern": "^model\\.layers\\.(?P<bid>[0-9]+)\\.linear_attn\\.conv_v\\.weight$",
+      "shape": [
+        -1,
+        "linear_conv_kernel_dim"
+      ]
+    },
+    {
+      "operation": "concat",
+      "parts": [
+        "^model\\.layers\\.(?P<bid>[0-9]+)\\.linear_attn\\.conv_qk\\.weight$",
+        "^model\\.layers\\.(?P<bid>[0-9]+)\\.linear_attn\\.conv_v\\.weight$"
+      ],
+      "replacement": "model.layers.\\g<bid>.linear_attn.conv1d.weight",
+      "axis": 0
+    },
+    {
+      "operation": "force_float32",
+      "suffix": "linear_attn.conv1d.weight"
+    }
+  ]
+}

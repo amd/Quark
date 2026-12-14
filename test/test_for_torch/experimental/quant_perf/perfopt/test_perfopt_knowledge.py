@@ -9,7 +9,7 @@ from quark.experimental.torch.quant_perf.session.spec import Spec
 
 def test_kernel_knowledge_combines_seed_and_experience(tmp_path):
     from quark.experimental.torch.quant_perf.knowledge.store import ExperienceStore
-    from quark.experimental.torch.quant_perf.perfopt.knowledge_context import build_kernel_knowledge
+    from quark.experimental.torch.quant_perf.perfopt.knowledge_context import build_optimization_knowledge
 
     spec = Spec(
         model_dir="/model",
@@ -35,11 +35,11 @@ def test_kernel_knowledge_combines_seed_and_experience(tmp_path):
             verification_status="verified",
             payload={"approach_summary": ("A similar kernel used prewarmed scratch.")},
         )
-        bundle, rendered = build_kernel_knowledge(
+        bundle, rendered = build_optimization_knowledge(
             experience_store=store,
             state={},
             spec=spec,
-            bottleneck={
+            optimization_context={
                 "op_name": "flydsl_gemm",
                 "roofline_bound": "COMPUTE_BOUND",
                 "compiler": "flydsl",

@@ -10,8 +10,7 @@
 #include <limits>
 
 #include "onnxruntime_c_api.h"
-
-namespace quark_onnx {
+#include "qdq/round_mode.h"
 
 // InT : [float]; T : [uint8/int8, uint16/int16, uint32/int32]
 // formula is Y = X / Scale + ZeroPoint
@@ -27,7 +26,7 @@ namespace quark_onnx {
           auto sc = static_cast<float>(scale[bd]);                             \
           int64_t zp = zero_point ? static_cast<int64_t>(zero_point[bd]) : 0;  \
           for (size_t bs = 0; bs < static_cast<size_t>(block_size); bs++) {    \
-            int64_t temp = static_cast<int64_t>(                               \
+            int64_t temp = SaturatingToInt64(                                  \
                              std::nearbyint(static_cast<float>(*input++) / sc) \
                            ) +                                                 \
                            zp;                                                 \
@@ -91,7 +90,8 @@ namespace quark_onnx {
   struct QuantizeLinearApplyBf16 {                                           \
     void op(                                                                 \
       void* stream, int64_t N, int64_t broadcast_dim, int64_t block_size,    \
-      const InT* input, const InT* scale, T* output, const T* zero_point     \
+      const InT* input, const InT* scale, T* output, const T* zero_point,    \
+      QDQRoundMode round_mode = QDQRoundMode::kHalfEven                      \
     ) {                                                                      \
       for (size_t n = 0; n < static_cast<size_t>(N); n++) {                  \
         for (size_t bd = 0; bd < static_cast<size_t>(broadcast_dim); bd++) { \
@@ -99,7 +99,7 @@ namespace quark_onnx {
           T zp = zero_point ? zero_point[bd] : T(0.0f);                      \
           for (size_t bs = 0; bs < static_cast<size_t>(block_size); bs++) {  \
             float temp = static_cast<float>(*input++) / sc + zp.ToFloat();   \
-            *output++ = T(temp);                                             \
+            *output++ = T(RoundToBF16(temp, round_mode));                    \
           }                                                                  \
         }                                                                    \
       }                                                                      \
@@ -195,5 +195,3 @@ namespace quark_onnx {
       }                                                                      \
     }                                                                        \
   };
-
-}  // namespace quark_onnx

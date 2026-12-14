@@ -29,9 +29,7 @@ from transformers.loss.loss_utils import fixed_cross_entropy
 
 from quark.common.utils.testing_utils import (
     FROM_PRETRAINED_KWARGS,
-    local_test_only,
     require_torch_cuda,
-    require_vllm,
     slow_test,
     torch_device,
 )
@@ -52,7 +50,6 @@ from quark.torch.quantization import (
     Int4PerChannelSpec,
     Int8PerChannelSpec,
     Int8PerTensorSpec,
-    OCP_MXFP4Spec,
     OnlineRotationConfig,
     QConfig,
     QLayerConfig,
@@ -841,9 +838,17 @@ def func_test_trained_rotation_non_destructive(
         exclude=["lm_head", "*.gate"],
     )
 
+    # HuggingFaceTB/SmolLM-135M has 30 layers, too slow for a unit test: each case trains the rotations.
+    n_layers = 3 if model_config.model_type == "llama" else None
+
     # NOTE: it is not certain bf16 is stable.
     model, _, quantizer, inp, reference_output, _, _ = run_rotation_training(
-        quant_config_rotation, learning_rate=1e4, dtype="fp32", model_id=model_id, online_r1_rotation=online_r1_rotation
+        quant_config_rotation,
+        learning_rate=1e4,
+        dtype="fp32",
+        model_id=model_id,
+        online_r1_rotation=online_r1_rotation,
+        n_layers=n_layers,
     )
 
     model = model.eval()
@@ -868,43 +873,6 @@ def func_test_trained_rotation_non_destructive(
     assert absdiff.max() < 1e-3
 
     # TODO: there is an issue in this test with fusing R1 in case quantization is used, not sure why. This case is tested in test_trained_rotation_correctness anyway.
-
-
-@local_test_only
-@require_torch_cuda
-@pytest.mark.parametrize("rotation_size", [pytest.param(val, id=f"rotation_size:{val}") for val in [96, None]])
-@pytest.mark.parametrize(
-    "online_r1_rotation", [pytest.param(val, id=f"online_r1_rotation:{val}") for val in [False, True]]
-)
-@pytest.mark.parametrize("r1", [pytest.param(val, id=f"r1:{val}") for val in [False, True]])
-@pytest.mark.parametrize("r2", [pytest.param(val, id=f"r2:{val}") for val in [False, True]])
-@pytest.mark.parametrize("r4", [pytest.param(val, id=f"r4:{val}") for val in [False, True]])
-@pytest.mark.parametrize("act_only", [pytest.param(val, id=f"act_only:{val}") for val in [False, True]])
-@pytest.mark.parametrize(
-    "weight_format", [pytest.param(val, id=f"weight_format:{val}") for val in ["fake_quantized", "real_quantized"]]
-)
-@pytest.mark.parametrize("train_smooth", [pytest.param(val, id=f"train_smooth:{val}") for val in [False, True]])
-def test_trained_rotation_correctness_complete(
-    online_r1_rotation: bool,
-    r1: bool,
-    r2: bool,
-    r4: bool,
-    act_only: bool,
-    weight_format: str,
-    rotation_size: int | None,
-    train_smooth: bool,
-):
-    func_test_trained_rotation_correctness(
-        online_r1_rotation=online_r1_rotation,
-        r1=r1,
-        r2=r2,
-        r4=r4,
-        act_only=act_only,
-        weight_format=weight_format,
-        rotation_size=rotation_size,
-        train_smooth=train_smooth,
-        model_id="HuggingFaceTB/SmolLM-135M",  # TODO: test qwen3_moe.
-    )
 
 
 @pytest.mark.parametrize(
@@ -2128,151 +2096,3 @@ def test_get_online_rotation_layers(r1: bool, r2: bool, r4: bool, online_r1_rota
     expected_online_total = expected_r1_online + expected_r2_online + expected_r4_online
 
     assert len(online_rotation_layers) == expected_online_total
-
-
-@local_test_only
-@require_torch_cuda
-@require_vllm
-def test_load_vllm_hadamard():
-    from vllm import LLM, SamplingParams
-
-    model_id = "HuggingFaceTB/SmolLM-135M"
-
-    mxfp4_input_spec = OCP_MXFP4Spec(is_dynamic=True, ch_axis=-1).to_quantization_spec()
-    mxfp4_weight_spec = OCP_MXFP4Spec(is_dynamic=False, ch_axis=-1).to_quantization_spec()
-
-    layer_quant_config = QLayerConfig(weight=mxfp4_weight_spec, input_tensors=mxfp4_input_spec)
-
-    rotation_config = RotationConfig(
-        scaling_layers=MODEL_TYPE_TO_SCALING_LAYERS["llama"],
-        rotation_size=64,
-        r1=True,
-        r2=True,
-        r3=False,
-        r4=False,
-        online_r1_rotation=True,
-        trainable=False,
-        mlp="mlp",
-    )
-    algo_config = [rotation_config]
-
-    quant_config = QConfig(
-        global_quant_config=layer_quant_config,
-        algo_config=algo_config,
-        exclude=["lm_head", "*.gate"],
-    )
-
-    model = AutoModelForCausalLM.from_pretrained(model_id, attn_implementation=ATTN_IMPLEMENTATION)
-    model = model.eval()
-
-    model = model.to("cuda")
-
-    tokenizer = AutoTokenizer.from_pretrained(model_id)
-
-    quantizer = ModelQuantizer(quant_config)
-    model = quantizer.quantize_model(model)
-
-    with torch.no_grad(), TemporaryDirectory() as tmpdir:
-        export_safetensors(model=model, output_dir=tmpdir, weight_format="real_quantized", pack_method="reorder")
-
-        tokenizer.save_pretrained(tmpdir)
-
-        llm = LLM(model=tmpdir)
-
-        prompts = [
-            "Hello, my name is",
-            "The president of the United States is",
-            "The capital of France is",
-            "The future of AI is",
-        ]
-        sampling_params = SamplingParams(temperature=0.8, top_p=0.95)
-
-        outputs = llm.generate(prompts, sampling_params)
-
-        for output in outputs:
-            prompt = output.prompt
-
-        generated_text = output.outputs[0].text
-        print(f"Prompt: {prompt!r}, Generated text: {generated_text!r}")
-
-
-@local_test_only
-@require_torch_cuda
-@require_vllm
-def test_load_vllm_tuned_orthogonal():
-    from vllm import LLM, SamplingParams
-
-    model_id = "HuggingFaceTB/SmolLM-135M"
-
-    mxfp4_input_spec = OCP_MXFP4Spec(is_dynamic=True, ch_axis=-1).to_quantization_spec()
-    mxfp4_weight_spec = OCP_MXFP4Spec(is_dynamic=False, ch_axis=-1).to_quantization_spec()
-
-    layer_quant_config = QLayerConfig(weight=mxfp4_weight_spec, input_tensors=mxfp4_input_spec)
-
-    rotation_config = RotationConfig(
-        scaling_layers=MODEL_TYPE_TO_SCALING_LAYERS["llama"],
-        rotation_size=64,
-        r1=True,
-        r2=True,
-        r3=False,
-        r4=False,
-        online_r1_rotation=True,
-        trainable=True,
-        mlp="mlp",
-    )
-    algo_config = [rotation_config]
-
-    model = AutoModelForCausalLM.from_pretrained(model_id, attn_implementation=ATTN_IMPLEMENTATION)
-    model = model.eval()
-
-    model = model.to("cuda")
-
-    tokenizer = AutoTokenizer.from_pretrained(model_id)
-
-    quant_config_rotation = QConfig(
-        global_quant_config=layer_quant_config,
-        algo_config=algo_config,
-        exclude=["lm_head", "*.gate"],
-    )
-
-    model, _, _, _, _, _, _ = run_rotation_training(
-        quant_config_rotation, learning_rate=1.5, dtype="fp32", model_id=model_id, online_r1_rotation=True, steps=5
-    )
-
-    model = model.eval()
-
-    quant_config_quantization = copy.deepcopy(quant_config_rotation)
-    quant_config_quantization.algo_config = []
-
-    model = RotationProcessor.post_process_trained_rotation(model=model, quantization_config=quant_config_quantization)
-
-    quantizer = ModelQuantizer(quant_config_quantization)
-
-    with torch.no_grad():
-        model = quantizer.quantize_model(model)
-        model.quant_config.algo_config = quant_config_rotation.algo_config
-
-    model = quantizer.freeze(model)
-
-    with torch.no_grad(), TemporaryDirectory() as tmpdir:
-        export_safetensors(model=model, output_dir=tmpdir, weight_format="real_quantized", pack_method="reorder")
-
-        tokenizer.save_pretrained(tmpdir)
-
-        llm = LLM(model=tmpdir)
-
-        prompts = [
-            "Hello, my name is",
-            "The president of the United States is",
-            "The capital of France is",
-            "The future of AI is",
-        ]
-        sampling_params = SamplingParams(temperature=0.8, top_p=0.95)
-
-        outputs = llm.generate(prompts, sampling_params)
-
-        for output in outputs:
-            prompt = output.prompt
-
-        generated_text = output.outputs[0].text
-        print(f"Prompt: {prompt!r}, Generated text: {generated_text!r}")

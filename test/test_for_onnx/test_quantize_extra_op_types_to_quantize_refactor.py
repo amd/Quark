@@ -163,6 +163,7 @@ class TestTensorQuantize(unittest.TestCase):
                 QLayerConfig(activation=XInt8Spec(), weight=XInt8Spec()),
                 OpTypesToQuantize=[],
                 ExtraOpTypesToQuantize=["BatchNormalization", "xxx"],
+                OpTypeValidationMode="off",
             )
             output = tensor_quantize(config, tmpdir)
         self.assertTrue(any("The model does not contain the following op types: " in message for message in cm.output))

@@ -6,6 +6,7 @@ from transformers import AutoModelForCausalLM
 from quark.common.utils.log import ScreenLogger
 from quark.common.utils.testing_utils import require_torch_higher_or_equal, skip_if_no_gpu, slow_test, torch_device
 from quark.torch import ModelQuantizer
+from quark.torch.algorithm.qronos.qronos import Qronos
 from quark.torch.quantization import Uint4PerChannelSpec
 from quark.torch.quantization.config.config import (
     OCP_MXFP4Spec,
@@ -14,6 +15,7 @@ from quark.torch.quantization.config.config import (
     QronosConfig,
     Uint4PerGroupSpec,
 )
+from quark.torch.quantization.nn.modules.quantize_linear import QuantLinear
 from quark.torch.utils import getattr_recursive, setattr_recursive
 
 logger = ScreenLogger(__name__)
@@ -164,3 +166,40 @@ def test_qronos_correctness(dtype: str, qscheme: str):
 
         # ensure qronos is closer to original than RTN
         assert (logits_original - logits_rtn).abs().max().item() > (logits_original - logits_qronos).abs().max().item()
+
+
+@pytest.mark.parametrize(
+    ("stage", "error_type"),
+    [
+        ("cholesky", torch.linalg.LinAlgError),
+        ("inverse", RuntimeError),
+        ("updated_cholesky", torch.linalg.LinAlgError),
+        ("updated_cholesky", torch.cuda.OutOfMemoryError),
+    ],
+)
+def test_qronos_factorization_errors_propagate(
+    monkeypatch: pytest.MonkeyPatch, stage: str, error_type: type[RuntimeError]
+) -> None:
+    qspec = Uint4PerChannelSpec(ch_axis=0, is_dynamic=False).to_quantization_spec()
+    layer = QuantLinear(4, 2, torch.device("cpu"), False, QLayerConfig(weight=qspec))
+    layer.weight.data.copy_(torch.arange(8, dtype=torch.float32).reshape(2, 4) / 10)
+    original_weight = layer.weight.detach().clone()
+    algo = Qronos(layer)
+    algo.H = 2 * torch.eye(4)
+    algo.G = 3 * torch.eye(4)
+    error = error_type("injected factorization failure")
+    operation = "cholesky_inverse" if stage == "inverse" else "cholesky"
+    target = torch if stage == "inverse" else torch.linalg
+    original = getattr(target, operation)
+
+    def fail_factorization(H, *args, **kwargs):
+        if stage != "updated_cholesky" or kwargs.get("upper", False):
+            raise error
+        return original(H, *args, **kwargs)
+
+    monkeypatch.setattr(target, operation, fail_factorization)
+    with pytest.raises(error_type, match="injected factorization failure") as raised:
+        algo.quantize(blocksize=2, alpha=0.01, beta=1e4, group_size=None, actorder=False, static_groups=True)
+
+    assert raised.value is error
+    torch.testing.assert_close(layer.weight, original_weight, rtol=0, atol=0)

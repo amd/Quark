@@ -27,6 +27,7 @@ from quark.torch.export.nn.modules.qparamslinear import QParamsLinear
 from quark.torch.export.utils import get_source_name_or_path, resolve_checkpoint_dir
 from quark.torch.quantization.config.template import LLMTemplate
 from quark.torch.quantization.inverse_quantizer import (
+    FP8_STORAGE_DTYPES,
     dequantize_prequantized_to_linear,
     find_prequantized_linears,
 )
@@ -49,6 +50,15 @@ _MODEL_DTYPE_NAME_TO_TORCH_DTYPE = {
     "float32": torch.float32,
 }
 _SUPPORTED_MODEL_DEFAULT_DTYPES = set(_MODEL_DTYPE_NAME_TO_TORCH_DTYPE.values())
+_FP8_PREQUANTIZED_LINEAR_CLASS_NAMES = {"FP8Linear", "FP8ExpertLinear"}
+
+
+def _is_preservable_prequantized_linear(module: nn.Module) -> bool:
+    """Return True only for modules whose on-disk quantized bytes can be preserved."""
+    if type(module).__name__ in _FP8_PREQUANTIZED_LINEAR_CLASS_NAMES:
+        weight = getattr(module, "weight", None)
+        return weight is not None and weight.dtype in FP8_STORAGE_DTYPES
+    return True
 
 
 def apply_prequantized_routing(quant_config: QConfig, model: nn.Module) -> None:
@@ -110,9 +120,15 @@ def preserve_prequantized_layers(
     dropped so the writer does not duplicate entries for the preserved layers.
     """
     preserved_layer_configs: dict[str, QLayerConfig] = {}
+    skipped_non_quantized_names: set[str] = set()
     count = 0
+    skipped_non_quantized = 0
 
     for module_name, module in tqdm(find_prequantized_linears(model), desc="Preserving pre-quantized modules"):
+        if not _is_preservable_prequantized_linear(module):
+            skipped_non_quantized += 1
+            skipped_non_quantized_names.add(module_name)
+            continue
         export_linear = QParamsLinear.from_module(linear=module, custom_mode=custom_mode, pack_method=pack_method)
         assert export_linear._quant_config is not None
         setattr_recursive(model, module_name, export_linear)
@@ -129,9 +145,12 @@ def preserve_prequantized_layers(
 
     if count:
         logger.info("Preserved %d pre-quantized module(s)", count)
+    if skipped_non_quantized:
+        logger.info("Skipped %d FP8Linear module(s) whose weights are already dequantized", skipped_non_quantized)
 
     if preserved_layer_configs:
         namespace = {name for name, mod in model.named_modules() if isinstance(mod, nn.Linear | nn.Conv2d)}
+        namespace.update(skipped_non_quantized_names)
         _inject_preserved_configs(preserved_layer_configs, quantization_config, namespace)
 
 
@@ -289,9 +308,7 @@ def _inject_preserved_configs(
         for pattern in _collapse_names_to_patterns(names, namespace):
             quantization_config.layer_quant_config[pattern] = layer_config
 
-    quantization_config.exclude = [
-        p for p in quantization_config.exclude if not any(fnmatch.fnmatch(name, p) for name in preserved)
-    ]
+    quantization_config.exclude = _shrink_exclude_around(quantization_config.exclude, preserved, namespace)
 
 
 def _resolve_model_default_dtype(model: nn.Module) -> torch.dtype | None:

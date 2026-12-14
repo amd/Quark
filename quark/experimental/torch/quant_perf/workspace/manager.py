@@ -11,6 +11,7 @@ each GEAK attempt gets a disposable detached candidate worktree.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -20,10 +21,16 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
+from quark.experimental.torch.quant_perf.session.persistence import write_json_atomic
 from quark.experimental.torch.quant_perf.session.spec import Checkpoint
-from quark.experimental.torch.quant_perf.workspace.source_tree import is_runtime_generated_change
+from quark.experimental.torch.quant_perf.workspace.source_tree import (
+    is_framework_build_input,
+    is_generated_workspace_path,
+    is_runtime_generated_change,
+)
 
 
 class WorkspaceError(RuntimeError):
@@ -99,6 +106,91 @@ class RepoWorkspaceManager:
         if self.ckpt is not None:
             self.ckpt.save()
 
+    def recover_unrecorded_kernel_saves(self) -> None:
+        """Archive an exact pending patch saved before its retention checkpoint.
+
+        Missing acceptance evidence cannot establish KEEP. Restore the owned
+        source baseline and let shared verification recheck the saved candidate.
+        Unknown changes and previously recorded optimization stacks stay intact.
+        """
+        state = self.ckpt.state
+        if state.get("stage") != "perfopt" or state.get("retention_stack") or state.get("kernel_fusion"):
+            return
+        candidates = [row for row in state.get("geak_patches", []) if row.get("status") == "candidate"]
+        visited: set[Path] = set()
+        for workspace in state.get("repo_workspaces", {}).values():
+            repo = Path(workspace["integration_path"]).resolve()
+            if repo in visited:
+                continue
+            visited.add(repo)
+            pending = [row for row in candidates if Path(row.get("kernel_repo") or ".").resolve() == repo]
+            if not pending:
+                continue
+            self._validate_owned(repo, "integration_worktree")
+            head = self._git(repo, "rev-parse", "HEAD")
+            baseline = workspace["base_sha"]
+            if head == baseline or not self._git(repo, "log", "-1", "--format=%s").startswith(
+                "Quark Quant-Perf kernel patch (retained,"
+            ):
+                continue
+            if self._git(repo, "status", "--porcelain", "--untracked-files=no"):
+                raise WorkspaceError("unrecorded kernel save has unknown source or index changes; preserved")
+            if self._git(repo, "rev-list", "--parents", "-1", "HEAD").split() != [head, baseline]:
+                raise WorkspaceError("unrecorded kernel save is not a direct child of its recorded baseline")
+            saved_paths = self._git(repo, "diff", "--name-only", baseline, head, "--").splitlines()
+            match = None
+            for row in pending:
+                patch = Path(row.get("best_patch") or "").resolve()
+                if sorted(row.get("patch_changed_files") or []) != sorted(saved_paths):
+                    continue
+                try:
+                    patch.relative_to(self.session_dir)
+                except ValueError as error:
+                    raise WorkspaceError("pending kernel patch is outside the session; preserved") from error
+                result_path = patch.parent / "result.json"
+                result = json.loads(result_path.read_text())
+                digest = hashlib.sha256(patch.read_bytes()).hexdigest()
+                if result.get("patch_sha256") != digest or row.get("patch_requires_rebuild"):
+                    raise WorkspaceError("unrecorded kernel save needs intact source-only patch evidence")
+                with TemporaryDirectory(prefix="quant-perf-recover-index-") as temporary:
+                    environment = {**os.environ, "GIT_INDEX_FILE": str(Path(temporary) / "index")}
+                    for arguments in (["read-tree", head], ["apply", "--cached", "--reverse", str(patch)]):
+                        process = subprocess.run(
+                            ["git", *arguments], cwd=repo, env=environment, capture_output=True, text=True
+                        )
+                        if process.returncode:
+                            raise WorkspaceError("saved kernel commit differs from its pending patch; preserved")
+                    tree = subprocess.run(
+                        ["git", "write-tree"], cwd=repo, env=environment, capture_output=True, text=True, check=True
+                    ).stdout.strip()
+                if tree != self._git(repo, "rev-parse", baseline + "^{tree}"):
+                    raise WorkspaceError("saved kernel commit contains unrecorded changes; preserved")
+                match = (row, patch, digest)
+                break
+            if match is None:
+                raise WorkspaceError("unrecorded kernel save has no matching pending candidate; preserved")
+            row, patch, digest = match
+            backup = "refs/quark-quant-perf/unrecorded-saves/" + head
+            recovery = {
+                "repo": str(repo),
+                "saved_commit": head,
+                "baseline_commit": baseline,
+                "backup_ref": backup,
+                "patch": str(patch),
+                "patch_sha256": digest,
+                "candidate": row.get("kernel_sig"),
+                "status": "awaiting_revalidation",
+            }
+            write_json_atomic(self.session_dir / "retention/recovery" / (head + ".json"), recovery)
+            self._git(repo, "update-ref", backup, head)
+            if self._git(repo, "rev-parse", "HEAD") != head or self._git(
+                repo, "status", "--porcelain", "--untracked-files=no"
+            ):
+                raise WorkspaceError("source changed during unrecorded save recovery; preserved")
+            self._git(repo, "reset", "--keep", baseline)
+            state.setdefault("source_save_recoveries", []).append(recovery)
+            self._save()
+
     def _marker(
         self,
         path: Path,
@@ -149,6 +241,108 @@ class RepoWorkspaceManager:
         if not (worktree / ".gitmodules").is_file():
             return
         self._git(worktree, "submodule", "update", "--init", "--recursive")
+
+    def _copy_vllm_build_outputs(
+        self, source: Path, worktree: Path, build_outputs: list[str] | None = None
+    ) -> list[str]:
+        """Fill missing generated outputs from a matching, already built source.
+
+        This preserves independent binaries, not a build cache or an ABI check.
+        Existing outputs remain under the normal runtime/rebuild lifecycle.
+        """
+        # None discovers a manifest; an empty list is a known empty manifest.
+        tracked = None
+        if build_outputs is None:
+            package = source / "vllm"
+            if not package.is_dir():
+                return []
+            tracked = {
+                path
+                for repo in (source, worktree)
+                for path in self._git(repo, "ls-files", "-z", "--", "vllm").split("\0")
+            }
+            build_outputs = sorted(
+                artifact.relative_to(source).as_posix()
+                for artifact in [*package.rglob("*.so"), package / "_version.py"]
+                if (artifact.is_file() or artifact.is_symlink())
+                and artifact.relative_to(source).as_posix() not in tracked
+                and not is_generated_workspace_path(artifact.relative_to(source))
+            )
+        missing = []
+        for relative in build_outputs:
+            if is_generated_workspace_path(relative):
+                continue
+            destination = worktree / relative
+            if destination.is_file():
+                continue
+            if destination.exists() or destination.is_symlink():
+                raise WorkspaceError(f"vLLM build artifact is not a file: {destination}")
+            if tracked is None:
+                tracked = {
+                    path
+                    for repo in (source, worktree)
+                    for path in self._git(repo, "ls-files", "-z", "--", "vllm").split("\0")
+                }
+            if relative in tracked:
+                continue
+            artifact = source / relative
+            if artifact.is_symlink() and not artifact.is_file():
+                raise WorkspaceError(f"missing vLLM build artifact target: {artifact}")
+            if artifact.is_file():
+                missing.append((artifact, destination))
+        if not missing:
+            return build_outputs
+
+        self._validate_vllm_artifact_source(source, worktree)
+        for artifact, destination in missing:
+            if not destination.parent.resolve().is_relative_to(worktree.resolve()):
+                raise WorkspaceError(f"vLLM build artifact destination is outside the worktree: {destination}")
+            try:
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                with TemporaryDirectory(prefix=".quark-build-", dir=destination.parent) as temporary:
+                    staged = Path(temporary) / artifact.name
+                    shutil.copy2(artifact, staged)
+                    staged.replace(destination)
+            except OSError as exc:
+                raise WorkspaceError(f"cannot copy vLLM build artifact {artifact} to {destination}: {exc}") from exc
+        return build_outputs
+
+    def _restore_vllm_build_outputs(self, workspace: RepoWorkspace, record: dict[str, Any]) -> None:
+        build_outputs = self._copy_vllm_build_outputs(
+            workspace.source_repo, workspace.integration_path, record.get("build_outputs")
+        )
+        if "build_outputs" not in record:
+            record["build_outputs"] = build_outputs
+            for shared in self.ckpt.state["repo_workspaces"].values():
+                if shared["integration_path"] == record["integration_path"]:
+                    shared["build_outputs"] = build_outputs
+            self._save()
+
+    def _validate_vllm_artifact_source(self, source: Path, worktree: Path) -> None:
+        # Runtime Python edits can reuse the build; known build inputs and unknown
+        # tracked changes still require matching artifacts for the active environment.
+        scope = ("--", ".", ":(top,exclude)docs/**", ":(top,glob,exclude)**/*.md")
+        diff_args = ("diff", "--name-only", "--no-renames", "-z", "--ignore-submodules=untracked")
+        target_head = self._git(worktree, "rev-parse", "HEAD")
+        differences = self._git(source, *diff_args, "HEAD", target_head, *scope)
+        for repo in (source, worktree):
+            differences += self._git(repo, *diff_args, "HEAD", *scope)
+        incompatible = sorted(
+            path
+            for path in set(differences.rstrip("\0").split("\0"))
+            if path
+            and not (
+                Path(path).parts[0] == "vllm"
+                and Path(path).suffix in {".py", ".pyi"}
+                and not is_framework_build_input(path)
+            )
+        )
+        if incompatible:
+            changed = ", ".join(incompatible[:10])
+            raise WorkspaceError(
+                f"cannot reuse vLLM build artifacts from {source} in {worktree}: "
+                f"tracked source differs ({changed}); prepare matching vLLM build artifacts"
+            )
 
     def _record_for(self, role: str) -> dict[str, Any] | None:
         value = self.ckpt.state["repo_workspaces"].get(role)
@@ -246,6 +440,9 @@ class RepoWorkspaceManager:
             self._validate_owned(workspace.integration_path, "integration_worktree")
             if (workspace.integration_path / ".git").is_file():
                 self._refresh_marker_owner(workspace.integration_path)
+                # An interrupted run can leave the worktree without its submodules.
+                self._init_submodules(workspace.integration_path)
+                self._restore_vllm_build_outputs(workspace, record)
                 return workspace
             shutil.rmtree(workspace.integration_path)
             self._git(
@@ -298,6 +495,7 @@ class RepoWorkspaceManager:
             owner_pid=os.getpid(),
         )
         self._init_submodules(workspace.integration_path)
+        self._restore_vllm_build_outputs(workspace, record)
         record["status"] = "active"
         record["final_sha"] = ""
         record["branch_retained"] = False
@@ -309,6 +507,11 @@ class RepoWorkspaceManager:
         }
         self._save()
         return workspace
+
+    def _role_dir(self, role: str) -> Path:
+        generations = sum(key.startswith(f"{role}-history-") for key in self.ckpt.state["repo_workspaces"])
+        directory = self.root_dir / role
+        return directory / f"gen-{generations}" if generations else directory
 
     def prepare(self, role: str, source_repo: str | Path) -> RepoWorkspace:
         source = Path(source_repo).resolve()
@@ -349,7 +552,7 @@ class RepoWorkspaceManager:
             raise WorkspaceError(f"work branch already exists without checkpoint state: {work_branch}")
         self._git(source, "branch", work_branch, base_sha)
 
-        integration = self.root_dir / role / "integration" / "worktree"
+        integration = self._role_dir(role) / "integration" / "worktree"
         integration.parent.mkdir(parents=True, exist_ok=True)
         try:
             self._git(source, "worktree", "add", str(integration), work_branch)
@@ -363,6 +566,7 @@ class RepoWorkspaceManager:
                 owner_pid=os.getpid(),
             )
             self._init_submodules(integration)
+            build_outputs = self._copy_vllm_build_outputs(source, integration)
         except Exception:
             if (integration.parent / ".quark-quant-perf-owned.json").is_file():
                 self._remove_worktree(source, integration, "integration_worktree")
@@ -380,6 +584,7 @@ class RepoWorkspaceManager:
             raise
 
         record = {
+            "build_outputs": build_outputs,
             "source_repo": str(source),
             "integration_path": str(integration),
             "original_branch": original_branch,
@@ -403,7 +608,7 @@ class RepoWorkspaceManager:
         if not source.is_dir():
             raise WorkspaceError(f"repository does not exist: {source}")
         base_sha = self._git(source, "rev-parse", "HEAD")
-        path = self.root_dir / role / "executions" / _slug(execution_id) / "worktree"
+        path = self._role_dir(role) / "executions" / _slug(execution_id) / "worktree"
         if path.exists():
             self._remove_worktree(
                 source,
@@ -470,7 +675,7 @@ class RepoWorkspaceManager:
         if dirty:
             raise WorkspaceError(f"integration worktree is dirty before GEAK: {integration.integration_path}")
         base_sha = self._git(integration.integration_path, "rev-parse", "HEAD")
-        path = self.root_dir / role / "candidates" / _slug(candidate_id) / "worktree"
+        path = self._role_dir(role) / "candidates" / _slug(candidate_id) / "worktree"
         if path.exists():
             self._reclaim_stale_candidate(
                 integration.source_repo,
@@ -498,6 +703,7 @@ class RepoWorkspaceManager:
                 owner_pid=os.getpid(),
             )
             self._init_submodules(path)
+            self._copy_vllm_build_outputs(integration.integration_path, path)
             resource = {
                 "resource_type": "candidate_worktree",
                 "role": role,
@@ -533,10 +739,15 @@ class RepoWorkspaceManager:
                 intent=intent,
             )
         finally:
-            self._remove_worktree(integration.source_repo, path, "candidate_worktree")
-            self.ckpt.state["transient_resources"] = [
-                item for item in self.ckpt.state["transient_resources"] if item.get("path") != str(path)
-            ]
+            try:
+                self._remove_worktree(integration.source_repo, path, "candidate_worktree")
+            except OSError as error:
+                # Disposal must not replace the candidate's result or body exception.
+                resource.update(cleanup_status="failed", cleanup_error=f"{type(error).__name__}: {error}")
+            else:
+                self.ckpt.state["transient_resources"] = [
+                    item for item in self.ckpt.state["transient_resources"] if item.get("path") != str(path)
+                ]
             self._save()
 
     @contextmanager

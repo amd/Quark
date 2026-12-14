@@ -18,6 +18,7 @@ from quark.common.utils.import_utils import (
     is_transformers_available,
     is_transformers_version_higher_or_equal,
 )
+from quark.common.utils.testing_utils import torch_device
 from quark.torch.export.nn.modules.qparamslinear import QParamsLinear
 from quark.torch.export.prequantized_config_converter import convert_prequantized_module_to_quark_config
 from quark.torch.quantization.inverse_quantizer import create_inverse_quantizer, is_prequantized_linear
@@ -52,6 +53,47 @@ if is_transformers_available() and is_transformers_version_higher_or_equal("5.0.
         _FP8_EXPERTS_TEST_DEPS_AVAILABLE = _FP8Experts is not None
     except ImportError:
         _FP8_EXPERTS_TEST_DEPS_AVAILABLE = False
+
+# `FP8Embedding` stores the n-gram table of Qwen4-Exp FP8 checkpoints. It only ships in the transformers
+# releases that provide the `qwen4_exp` architecture, so the tests below cannot rely on importing it: on a
+# release that lacks it they all skipped, and the conversion under test was never executed by CI at all.
+# `_FP8EmbeddingStandIn` mirrors the upstream class, so the conversion is tested everywhere; the upstream
+# class itself is exercised as well wherever it can be imported.
+_REAL_FP8_EMBEDDING = None
+if is_transformers_available():
+    try:
+        from transformers.integrations.finegrained_fp8 import FP8Embedding as _REAL_FP8_EMBEDDING
+    except ImportError:
+        _REAL_FP8_EMBEDDING = None
+
+
+class _FP8EmbeddingStandIn(nn.Embedding):
+    """Faithful stand-in for transformers' ``FP8Embedding``: FP8 codes plus one per-tensor ``weight_scale``.
+
+    Kept structurally identical to the upstream class (an ``nn.Embedding`` whose table is an FP8
+    ``float8_e4m3fn`` parameter and whose ``weight_scale`` has shape ``(1,)``), because
+    :py:func:`~quark.torch.utils.llm.model_preparation._dequantize_fp8_embeddings` relies on exactly those
+    two attributes.
+    """
+
+    def __init__(self, num_embeddings: int, embedding_dim: int, padding_idx: int | None = None) -> None:
+        super().__init__(num_embeddings, embedding_dim, padding_idx)
+        self.weight = nn.Parameter(
+            torch.empty(num_embeddings, embedding_dim, dtype=torch.float8_e4m3fn), requires_grad=False
+        )
+        self.weight_scale = nn.Parameter(torch.ones(1), requires_grad=False)
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        # The rescale happens on the gathered rows only, so it costs nothing on a table too large to dequantize.
+        return super().forward(input).to(self.weight_scale.dtype) * self.weight_scale
+
+
+def _fp8_embedding_classes() -> list[type[nn.Embedding]]:
+    """Return the stand-in, plus the upstream class when the installed transformers release defines it."""
+    classes = [_FP8EmbeddingStandIn]
+    if _REAL_FP8_EMBEDDING is not None:
+        classes.append(_REAL_FP8_EMBEDDING)
+    return classes
 
 
 @pytest.mark.parametrize("model_type", ["qwen3_5"])
@@ -96,6 +138,22 @@ def test_prepare_for_moe_quant_logs_deprecation_and_uses_legacy_path(monkeypatch
     assert len(warning_messages) == 1
     assert "deprecated" in warning_messages[0]
     assert "preprocess_for_quantization" in warning_messages[0]
+
+
+def test_preprocess_keeps_packed_experts_when_fused_moe_algo_is_enabled(monkeypatch):
+    monkeypatch.setattr(model_preparation, "QUARK_FUSED_MOE_ALGO", True)
+    monkeypatch.setattr(
+        model_preparation,
+        "_prepare_for_moe_quant",
+        lambda *_args, **_kwargs: pytest.fail("fused experts must not use the transformers v5 preprocess path"),
+    )
+    monkeypatch.setattr(
+        model_preparation,
+        "_legacy_prepare_for_moe_quant",
+        lambda *_args, **_kwargs: pytest.fail("fused experts must not use the legacy preprocess path"),
+    )
+
+    preprocess_for_quantization(nn.Linear(2, 2))
 
 
 @pytest.mark.skipif(
@@ -487,3 +545,133 @@ class TestFP8ExpertsPreprocess:
 
         without_bias = FP8ExpertLinear(weight, weight_scale_inv, (32, 32), None)
         assert without_bias.bias is None
+
+
+@pytest.mark.parametrize("fp8_embedding_cls", _fp8_embedding_classes())
+@pytest.mark.parametrize("dequantize_fp8_embeddings", [None, False, True])
+@pytest.mark.parametrize("reload", [False, True])
+def test_preprocess_fp8_embedding_dequantization_is_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+    fp8_embedding_cls: type[nn.Embedding],
+    dequantize_fp8_embeddings: bool | None,
+    reload: bool,
+) -> None:
+    """Preserve FP8 embeddings by default and dequantize them only on explicit request.
+
+    Check parameter identity, exact weight bytes, scale values and forward output for both initial preprocessing
+    and reload. Explicit conversion must remain forward-equivalent when performed in several chunks.
+
+    :param pytest.MonkeyPatch monkeypatch: Fixture that restores the chunk size and the class under test.
+    :param type[nn.Embedding] fp8_embedding_cls: The upstream ``FP8Embedding``, or its stand-in when unavailable.
+    :param bool | None dequantize_fp8_embeddings: Omit the option when ``None``; otherwise pass its explicit value.
+    :param bool reload: Whether preprocessing is being reapplied while loading a quantized model.
+    """
+    monkeypatch.setattr(model_preparation, "_FP8_EMBEDDING_CHUNK_ROWS", 3, raising=False)
+    monkeypatch.setattr(model_preparation, "FP8Embedding", fp8_embedding_cls, raising=False)
+    with torch.device(torch_device):
+        fp8_embedding = fp8_embedding_cls(10, 4, padding_idx=0)
+        fp8_embedding.weight = nn.Parameter(torch.randn(10, 4).to(torch.float8_e4m3fn), requires_grad=False)
+        fp8_embedding.weight_scale = nn.Parameter(torch.tensor([0.25], dtype=torch.bfloat16), requires_grad=False)
+        token_ids = torch.tensor([[0, 3, 9, 5]])
+    model = nn.ModuleDict({"table": fp8_embedding})
+    # `preprocess_for_quantization` reads `model.config.model_type` to pick its MoE replacement path; an
+    # unrecognized type is a no-op there, which keeps this test focused on the FP8 embedding conversion.
+    model.config = SimpleNamespace(model_type="bert")
+    original_weight = fp8_embedding.weight
+    original_scale = fp8_embedding.weight_scale
+    original_weight_bytes = original_weight.detach().view(torch.uint8).clone()
+    original_scale_values = original_scale.detach().clone()
+    expected = fp8_embedding(token_ids)
+
+    if dequantize_fp8_embeddings is None:
+        preprocess_for_quantization(model, reload=reload)
+    else:
+        preprocess_for_quantization(model, reload=reload, dequantize_fp8_embeddings=dequantize_fp8_embeddings)
+
+    if dequantize_fp8_embeddings:
+        assert type(model["table"]) is nn.Embedding
+        assert model["table"].weight.dtype == original_scale.dtype
+    else:
+        assert model["table"] is fp8_embedding
+        assert model["table"].weight is original_weight
+        assert model["table"].weight_scale is original_scale
+        assert model["table"].weight.dtype == torch.float8_e4m3fn
+    assert torch.equal(original_weight.detach().view(torch.uint8), original_weight_bytes)
+    assert torch.equal(original_scale, original_scale_values)
+    assert model["table"].padding_idx == 0
+    assert torch.equal(model["table"](token_ids), expected)
+
+
+@pytest.mark.parametrize("fp8_embedding_cls", _fp8_embedding_classes())
+def test_preprocess_dequantizes_a_shared_fp8_embedding_under_every_name(
+    monkeypatch: pytest.MonkeyPatch, fp8_embedding_cls: type[nn.Embedding]
+) -> None:
+    """Rebind every name of an FP8 embedding that is registered under several names to one dequantized embedding.
+
+    ``named_modules()`` visits a shared module once, so a conversion that relied on it would leave the other names
+    on the FP8 layer, which Quark's exact-type embedding replacement then skips. A second, unshared FP8 embedding
+    must still be converted on its own.
+
+    :param pytest.MonkeyPatch monkeypatch: Fixture that restores the class under test.
+    :param type[nn.Embedding] fp8_embedding_cls: The upstream ``FP8Embedding``, or its stand-in when unavailable.
+    """
+    monkeypatch.setattr(model_preparation, "FP8Embedding", fp8_embedding_cls, raising=False)
+    with torch.device(torch_device):
+        shared_embedding = fp8_embedding_cls(10, 4, padding_idx=0)
+        shared_embedding.weight = nn.Parameter(torch.randn(10, 4).to(torch.float8_e4m3fn), requires_grad=False)
+        shared_embedding.weight_scale = nn.Parameter(torch.tensor([0.25], dtype=torch.bfloat16), requires_grad=False)
+        other_embedding = fp8_embedding_cls(6, 4, padding_idx=0)
+        other_embedding.weight = nn.Parameter(torch.randn(6, 4).to(torch.float8_e4m3fn), requires_grad=False)
+        other_embedding.weight_scale = nn.Parameter(torch.tensor([0.5], dtype=torch.bfloat16), requires_grad=False)
+        token_ids = torch.tensor([[0, 3, 5, 2]])
+    model = nn.ModuleDict({"first": shared_embedding, "other": other_embedding})
+    model["second"] = shared_embedding
+    model["nested"] = nn.ModuleDict({"third": shared_embedding})
+    model.config = SimpleNamespace(model_type="bert")
+    expected_shared = shared_embedding(token_ids)
+    expected_other = other_embedding(token_ids)
+
+    preprocess_for_quantization(model, dequantize_fp8_embeddings=True)
+
+    for converted in (model["first"], model["second"], model["nested"]["third"]):
+        assert type(converted) is nn.Embedding
+        assert converted is model["first"]
+        assert torch.equal(converted(token_ids), expected_shared)
+    assert type(model["other"]) is nn.Embedding
+    assert model["other"] is not model["first"]
+    assert torch.equal(model["other"](token_ids), expected_other)
+
+
+@pytest.mark.parametrize("fp8_embedding_cls", _fp8_embedding_classes())
+def test_preprocess_rejects_fp8_embedding_managed_by_accelerate(
+    monkeypatch: pytest.MonkeyPatch, fp8_embedding_cls: type[nn.Embedding]
+) -> None:
+    """An accelerate-managed FP8 embedding must be rejected before any replacement is performed.
+
+    Its weights live in the hook's offload weight map, so the converted table would be overwritten with FP8 codes.
+    A model holding one managed and one plain FP8 embedding must be left exactly as it was.
+
+    :param pytest.MonkeyPatch monkeypatch: Fixture that restores the class under test.
+    :param type[nn.Embedding] fp8_embedding_cls: The upstream ``FP8Embedding``, or its stand-in when unavailable.
+    """
+    monkeypatch.setattr(model_preparation, "FP8Embedding", fp8_embedding_cls, raising=False)
+    with torch.device(torch_device):
+        managed_embedding = fp8_embedding_cls(4, 2, padding_idx=0)
+        managed_embedding.weight = nn.Parameter(torch.randn(4, 2).to(torch.float8_e4m3fn), requires_grad=False)
+        managed_embedding.weight_scale = nn.Parameter(torch.tensor([0.5]), requires_grad=False)
+        plain_embedding = fp8_embedding_cls(4, 2, padding_idx=0)
+        plain_embedding.weight = nn.Parameter(torch.randn(4, 2).to(torch.float8_e4m3fn), requires_grad=False)
+        plain_embedding.weight_scale = nn.Parameter(torch.tensor([0.5]), requires_grad=False)
+        token_ids = torch.tensor([[0, 1, 3]])
+    managed_embedding._hf_hook = SimpleNamespace(execution_device=torch.device(torch_device))
+    model = nn.ModuleDict({"managed": managed_embedding, "plain": plain_embedding})
+    model.config = SimpleNamespace(model_type="bert")
+
+    with pytest.raises(NotImplementedError, match="managed by accelerate"):
+        preprocess_for_quantization(model, dequantize_fp8_embeddings=True)
+
+    assert model["managed"] is managed_embedding
+    assert model["plain"] is plain_embedding
+    assert model["plain"] is not nn.Embedding
+    assert torch.equal(model["managed"](token_ids), managed_embedding(token_ids))
+    assert torch.equal(model["plain"](token_ids), plain_embedding(token_ids))

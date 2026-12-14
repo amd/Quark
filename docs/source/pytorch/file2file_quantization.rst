@@ -72,24 +72,6 @@ For ``mxfp8`` sources, excluded quantized layers retain their weight values when
 ``keep_excluded_layers_as_original_model_state=True``. Their parameter names and
 scale metadata are normalized to Quark's format, including NVFP4 global-scale inversion.
 
-Native Mistral Large 4
-~~~~~~~~~~~~~~~~~~~~~~
-
-File-to-file supports the native Mistral Large 4 dynamic E4M3 checkpoint with 128×128
-weight blocks. The source needs ``config.json`` with ``model_type: mistral_large4``,
-``params.json``, and ``consolidated.safetensors.index.json``. Each FP8 weight must have
-its FP32 ``<module>.qscale_weight`` scale in the same shard. Use a single GPU. The
-``mistral_large4`` template defaults to quantizing only the routed experts.
-
-The export preserves the native shard layout and writes
-``consolidated.safetensors.index.json``, not the Hugging Face shard index. Both
-``params.json`` and the Hugging Face ``config.json`` sidecar carry the same Quark
-``quantization_config``. When ``--keep_excluded_layers_as_original_model_state``
-is set, retained FP8 weights and scales keep their values while scales are named
-``<module>.weight_scale``.
-Serving compatibility has not been validated. Native BF16 export and re-quantizing
-native Quark outputs are not supported.
-
 Usage Examples
 --------------
 
@@ -188,10 +170,10 @@ API Reference: ``direct_quantize_checkpoint``
      - Path to the pretrained model directory containing ``.safetensors`` files.
    * - ``save_path``
      - *(required)*
-     - Directory for the quantized ``.safetensors`` files, the config and shard index for the selected checkpoint layout, and auxiliary files such as the tokenizer.
+     - Directory path to save the quantized ``.safetensors`` files and all auxiliary files (``config.json``, ``model.safetensors.index.json``, tokenizer files, etc.).
    * - ``keep_excluded_layers_as_original_model_state``
      - ``False``
-     - If ``True``, excluded pre-quantized layers retain their quantized values. Some source formats normalize scale names or metadata to Quark's conventions, as described above.
+     - If ``True``, excluded layers that are already quantized in the source checkpoint keep their original model-state format in the output. Useful when the source is a pre-quantized checkpoint and certain layers should pass through unchanged.
    * - ``weight_converters``
      - ``None``
      - Optional list of :py:class:`WeightConverter` instances to transform tensors after precision recovery and before quantization. See `Weight Transformation with WeightConverter`_ below.
@@ -200,7 +182,7 @@ API Reference: ``direct_quantize_checkpoint``
      - Device(s) for tensor operations. Pass a single device (e.g. ``"cuda"``, ``"cuda:0"``, ``"cpu"``; defaults to ``"cuda"`` when ``None``) for single-device mode, or a list (e.g. ``["cuda:0", "cuda:1"]``) to distribute shards round-robin across those devices and quantize them in parallel, one worker process per device. With a multi-device list, models with cross-shard weight/scale dependencies fall back to single-device automatically, and FP8 source models are not yet supported (single-device FP8 works).
    * - ``presharded_weights``
      - ``None``
-     - Optional ``{glob: chunk_rows}`` dictionary for FP8 source checkpoints whose weights are stored in a presharded tensor-parallel layout, that is, as the row-wise concatenation of chunks of ``chunk_rows`` rows, each chunk quantized with its own scales. Each key is an ``fnmatch`` pattern matched against the full weight name (e.g. ``"*.self_attn.qkv_proj.weight"``), and each value is the number of rows per chunk. It is required when ``chunk_rows`` is not a multiple of the FP8 block size; otherwise the rows around every chunk boundary are dequantized with the wrong scales. When ``None``, the ``presharded_weights`` entry in the quantization config of the source checkpoint is used, if there is one.
+     - Optional pre-loaded shard dictionary. When provided, the method uses these tensors directly instead of reading from ``pretrained_model_path``.
 
 Weight Transformation with WeightConverter
 ------------------------------------------

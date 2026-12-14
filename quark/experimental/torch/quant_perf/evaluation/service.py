@@ -14,7 +14,8 @@ from pathlib import Path
 from typing import Any
 
 from quark.experimental.torch.quant_perf.evaluation.gate import AccuracyGate
-from quark.experimental.torch.quant_perf.evaluation.profile import resolve_eval_profile
+from quark.experimental.torch.quant_perf.evaluation.profile import prepare_eval_context, resolve_eval_profile
+from quark.experimental.torch.quant_perf.reporting.evaluation import accuracy_diagnostics, render_accuracy_diagnostics
 from quark.experimental.torch.quant_perf.runtime.recovery import (
     build_accuracy_fingerprint,
     build_runtime_fingerprint,
@@ -133,7 +134,7 @@ def _runtime_fingerprints(
         framework_commit=framework_commit,
         runtime_env=runtime_env,
         stage="managed_eval_baseline",
-        effective_gpu_memory_utilization=(spec.vllm_gpu_memory_utilization),
+        effective_gpu_memory_utilization=(spec.inference_gpu_memory_utilization),
     )
     quantized = build_accuracy_fingerprint(
         spec,
@@ -170,6 +171,7 @@ def _write_report(
             "gap": result["gap"],
             "threshold": spec.accuracy_gap,
             "passed": result["passed"],
+            "diagnostics": accuracy_diagnostics(session_dir),
         },
         "artifacts": result["artifacts"],
         "runtime_drift": list(spec.eval_runtime_drift),
@@ -192,6 +194,7 @@ def _write_report(
                 f"- Relative gap: `{result['gap']:.6%}`",
                 f"- Threshold: `{spec.accuracy_gap:.6%}`",
                 f"- Passed: `{result['passed']}`",
+                *render_accuracy_diagnostics(payload["accuracy"]["diagnostics"]),
                 "",
             ]
         )
@@ -219,7 +222,7 @@ class EvaluationService:
         attempts = list(state.get("attempts") or [])
         runtime_origins = dict(runtime_origin_evidence or {})
 
-        if spec.eval_profile is None:
+        if spec.eval_profile is None or spec.eval_profile.policy_version == "quark-quant-perf-gsm8k-profile-v2":
             thinking = {
                 "enabled": True,
                 "disabled": False,
@@ -236,6 +239,7 @@ class EvaluationService:
                         "prompting_strategy": (spec.eval_prompting_strategy),
                         "enable_thinking": thinking,
                         "max_gen_toks": spec.eval_max_gen_toks,
+                        "max_model_len": spec.vllm_max_model_len,
                     },
                     artifact_dir=session_dir / "evaluation" / "profile",
                 ),
@@ -243,6 +247,16 @@ class EvaluationService:
         profile = spec.eval_profile
         if profile is None:
             raise RuntimeError("evaluation profile resolution returned no profile")
+        profile = prepare_eval_context(
+            spec.base_model,
+            profile,
+            num_samples=spec.gsm8k_num_samples,
+            artifact_dir=session_dir / "evaluation",
+            runtime_python=spec.runtime_python,
+            runtime_env=spec.runtime_env,
+            trust_remote_code=spec.vllm_trust_remote_code,
+        )
+        spec = replace(spec, eval_profile=profile)
 
         baseline_fingerprint, quant_fingerprint = _runtime_fingerprints(
             spec,

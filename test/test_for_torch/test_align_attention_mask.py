@@ -104,3 +104,91 @@ def test_no_input_provided(model):
     result = align_attention_mask_with_input(model, kwargs, inp=None)
 
     assert torch.equal(result["attention_mask"], mask)
+
+
+# --- split rotary tables (pre-transformers-5 Gemma3) ------------------------------------------------
+#
+# There the decoder layer gets both tables and selects one by `self_attn.is_sliding`, while
+# `Gemma3Attention.forward` takes a single *required* `position_embeddings`. These stand in for that
+# shape so the regression is covered on any installed transformers.
+
+_GLOBAL_ROPE = (torch.zeros(1, 4, 8), torch.zeros(1, 4, 8))
+_LOCAL_ROPE = (torch.ones(1, 4, 8), torch.ones(1, 4, 8))
+_SPLIT_KWARGS = {
+    "position_embeddings_global": _GLOBAL_ROPE,
+    "position_embeddings_local": _LOCAL_ROPE,
+    "attention_mask": torch.ones(1, 1, 4, 4),
+}
+
+
+class SplitRopeAttention(nn.Module):
+    """Stands in for a pre-transformers-5 ``Gemma3Attention``: one required ``position_embeddings``."""
+
+    def __init__(self, is_sliding):
+        super().__init__()
+        self.is_sliding = is_sliding
+
+    def forward(self, hidden_states, position_embeddings, attention_mask=None):
+        return hidden_states
+
+
+@pytest.mark.parametrize("is_sliding,expected", [(True, _LOCAL_ROPE), (False, _GLOBAL_ROPE)], ids=["sliding", "full"])
+def test_split_rope_selects_table_by_is_sliding(is_sliding, expected):
+    """A sliding layer must get the local table, a full-attention one the global table."""
+    filtered = align_attention_mask_with_input(SplitRopeAttention(is_sliding), _SPLIT_KWARGS)
+
+    assert filtered["position_embeddings"] is expected
+    # The split names are not parameters of the attention forward and must not leak through.
+    assert "position_embeddings_global" not in filtered
+    assert "position_embeddings_local" not in filtered
+    SplitRopeAttention(is_sliding)(torch.randn(1, 4, 8), **filtered)  # the call that used to raise
+
+
+def test_split_rope_left_missing_when_module_cannot_say_which():
+    """Without ``is_sliding`` there is no way to choose; leave it missing rather than guess wrong."""
+
+    class NoIsSliding(SplitRopeAttention):
+        def __init__(self):
+            super().__init__(is_sliding=None)
+            del self.is_sliding
+
+    assert "position_embeddings" not in align_attention_mask_with_input(NoIsSliding(), _SPLIT_KWARGS)
+
+
+@pytest.mark.parametrize(
+    "present",
+    [(), ("position_embeddings_global",), ("position_embeddings_local",)],
+    ids=["neither", "global-only", "local-only"],
+)
+def test_split_rope_skipped_without_both_tables(present):
+    """Only a complete split pair is the Gemma3 shape; anything else is left to the caller."""
+    kwargs = {"attention_mask": torch.ones(1, 1, 4, 4), **{k: _SPLIT_KWARGS[k] for k in present}}
+
+    filtered = align_attention_mask_with_input(SplitRopeAttention(is_sliding=True), kwargs)
+
+    assert "position_embeddings" not in filtered
+
+
+def test_split_rope_does_not_override_existing_position_embeddings():
+    """transformers 5 supplies ``position_embeddings`` directly; filtering already handles it."""
+    direct = (torch.full((1, 4, 8), 2.0), torch.full((1, 4, 8), 2.0))
+    kwargs = {**_SPLIT_KWARGS, "position_embeddings": direct}
+
+    filtered = align_attention_mask_with_input(SplitRopeAttention(is_sliding=True), kwargs)
+
+    assert filtered["position_embeddings"] is direct
+
+
+def test_split_rope_untouched_for_modules_not_taking_position_embeddings(model):
+    """A decoder layer accepting the split names itself must keep them and gain nothing."""
+
+    class SplitRopeDecoderLayer(nn.Module):
+        def forward(self, hidden_states, position_embeddings_global, position_embeddings_local, attention_mask=None):
+            return hidden_states
+
+    filtered = align_attention_mask_with_input(SplitRopeDecoderLayer(), _SPLIT_KWARGS)
+    assert filtered["position_embeddings_local"] is _LOCAL_ROPE
+    assert "position_embeddings" not in filtered
+
+    # And a module with neither (the DummyModel above) is unaffected.
+    assert "position_embeddings" not in align_attention_mask_with_input(model, _SPLIT_KWARGS)

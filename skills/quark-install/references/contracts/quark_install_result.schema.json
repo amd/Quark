@@ -82,10 +82,16 @@
       "type": "object",
       "properties": {
         "onnxruntime": {
-          "type": "boolean"
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "llm_ptq_deps": {
-          "type": "boolean"
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "additionalProperties": true

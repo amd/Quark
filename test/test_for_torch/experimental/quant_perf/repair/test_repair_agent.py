@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from test_for_torch.experimental.quant_perf.testing import mock_vllm_parser as _mock_vllm_parser  # noqa: F401
 
 from quark.experimental.torch.quant_perf.repair import agent_loop
 from quark.experimental.torch.quant_perf.repair.agent_loop import CandidateSnapshot
@@ -31,6 +32,9 @@ from quark.experimental.torch.quant_perf.repair.llm_repair import (
 from quark.experimental.torch.quant_perf.repair.signatures import (
     normalize_quant_signature,
 )
+from quark.experimental.torch.quant_perf.workspace.git import CommitResult
+
+pytestmark = pytest.mark.usefixtures("isolated_gpu_visibility")
 
 
 @pytest.fixture
@@ -42,10 +46,11 @@ def agent_runtime(monkeypatch):
             )
         ),
         dirty=MagicMock(return_value=False),
-        commit=MagicMock(return_value=True),
+        commit=MagicMock(return_value=CommitResult("commit", 0)),
         reset=MagicMock(),
         snapshot=CandidateSnapshot("", []),
     )
+    monkeypatch.setattr(agent_loop, "run_claude", runtime.run)
     monkeypatch.setattr(agent_loop.subprocess, "run", runtime.run)
     monkeypatch.setattr(agent_loop.config, "build_subprocess_env", lambda: {})
     monkeypatch.setattr(agent_loop, "commit_baseline", lambda *_args: "base-sha")
@@ -58,7 +63,7 @@ def agent_runtime(monkeypatch):
         "_read_candidate",
         lambda _repo, revision: empty if revision == "HEAD" and not runtime.dirty() else runtime.snapshot,
     )
-    monkeypatch.setattr(agent_loop, "commit_selected_changes", runtime.commit)
+    monkeypatch.setattr(agent_loop, "commit_selected_changes_result", runtime.commit)
     monkeypatch.setattr(agent_loop, "reset_hard_to", runtime.reset)
     return runtime
 
@@ -236,20 +241,57 @@ def test_verify_load_and_inference_preserves_runtime_settings(mock_run, tp, over
     assert ok
     cmd = mock_run.call_args.args[0]
     assert cmd[:2] == [overrides.get("runtime_python", "python3"), "-c"]
-    script = cmd[2]
-    assert f"tensor_parallel_size={tp}" in script
-    assert f"gpu_memory_utilization={overrides.get('gpu_memory_utilization', 0.85)}" in script
+    from ..evaluation.test_eval_utils import _llm_kwargs
+
+    options = _llm_kwargs(cmd[2])
+    assert options["tensor_parallel_size"] == tp
+    assert options["gpu_memory_utilization"] == overrides.get("gpu_memory_utilization", 0.85)
     executor = "PreparedMultiprocExecutor" if tp > 1 else "PreparedUniProcExecutor"
-    assert (
-        f"distributed_executor_backend='quark.experimental.torch.quant_perf.evaluation.vllm_executor.{executor}'"
-        in script
-    )
-    assert mock_run.call_args.kwargs["preparation_timeout"] == mock_run.call_args.kwargs["timeout"] == timeout
+    assert options["distributed_executor_backend"].endswith(executor)
+
+    assert mock_run.call_args.kwargs["timeout"] == timeout
+    assert mock_run.call_args.kwargs["preparation_timeout"] >= 2400
     assert mock_run.call_args.kwargs["preparation_status_path"].name == "preparation.json"
     env = mock_run.call_args.kwargs["env"]
     assert env["ROCR_VISIBLE_DEVICES"] == ",".join(str(i) for i in range(3, 3 + tp))
     if "runtime_env" in overrides:
         assert env["PYTHONPATH"] == "/session/overlay"
+
+
+def _write_checkpoint_config(path, config):
+    path.mkdir()
+    (path / "config.json").write_text(json.dumps(config))
+    return str(path)
+
+
+@patch("quark.experimental.torch.quant_perf.repair.verifiers.run_isolated_subprocess")
+@pytest.mark.parametrize(
+    ("config", "vllm_args", "expected_aiter", "expected_aiter_moe"),
+    [
+        ({"model_type": "llama"}, [], None, None),
+        ({"model_type": "mixtral", "num_local_experts": 8}, [], "1", None),
+        ({"model_type": "mixtral", "num_local_experts": 8}, ["--moe-backend=triton"], None, "0"),
+        ({"model_type": "mixtral", "num_local_experts": 8}, ["--moe-backend=aiter"], "1", "1"),
+    ],
+    ids=["dense", "moe-auto", "moe-triton", "moe-aiter"],
+)
+def test_verify_load_and_inference_uses_the_same_aiter_settings_as_the_real_runs(
+    mock_run, mock_vllm_parser, monkeypatch, tmp_path, config, vllm_args, expected_aiter, expected_aiter_moe
+):
+    mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
+    if vllm_args:
+        mock_vllm_parser((vllm_args, {"moe_backend": vllm_args[0].partition("=")[2]}))
+    # A session-level AITER default must not leak into the verification of a dense model.
+    for key in ("VLLM_ROCM_USE_AITER", "VLLM_ROCM_USE_AITER_MOE"):
+        monkeypatch.setenv(key, "1")
+    checkpoint = _write_checkpoint_config(tmp_path / "ckpt", config)
+
+    ok, _ = _verify_load_and_inference(checkpoint, gpu_id=0, vllm_args=vllm_args)
+
+    assert ok
+    env = mock_run.call_args.kwargs["env"]
+    assert env.get("VLLM_ROCM_USE_AITER") == expected_aiter
+    assert env.get("VLLM_ROCM_USE_AITER_MOE") == expected_aiter_moe
 
 
 @patch("quark.experimental.torch.quant_perf.repair.verifiers.run_isolated_subprocess")
@@ -319,7 +361,52 @@ def test_repair_agent_round_uses_configured_codegen_model(
     expected_ids = [] if knowledge_mode == "empty" else [knowledge_mode]
     assert json.loads(audit.read_text())["knowledge_ids"] == expected_ids
     assert attempt["knowledge_ids"] == expected_ids
-    assert cmd[-1] == ("fix it" if knowledge_mode == "empty" else f"fix it\n\n{knowledge_mode} guidance")
+    expected_prompt = "fix it" if knowledge_mode == "empty" else f"fix it\n\n{knowledge_mode} guidance"
+    assert cmd[-1].startswith(expected_prompt)
+
+
+@pytest.mark.parametrize("label", ["RuntimeRepair", "AccuracyRepair", "BenchmarkExecutionRepair"])
+def test_shared_repair_records_sent_and_reported_settings(agent_runtime, monkeypatch, tmp_path, label):
+    monkeypatch.setenv("QUARK_QUANT_PERF_LLM_CODEGEN_MODEL", "requested-model")
+    agent_runtime.run.return_value = SimpleNamespace(
+        returncode=0,
+        stdout=json.dumps(
+            {
+                "type": "result",
+                "is_error": False,
+                "result": '{"changed_files":[],"summary":"fixed","success":true}',
+                "modelUsage": {"reported-model": {"inputTokens": 10}},
+            }
+        ),
+        stderr="",
+    )
+
+    def verify():
+        monkeypatch.setenv("QUARK_QUANT_PERF_LLM_CODEGEN_MODEL", "later-model")
+        return True, ""
+
+    result = _run_agent_rounds(
+        "/repo", lambda *_args: "fix", verify, "test", label=label, effort="xhigh", session_dir=str(tmp_path)
+    )
+    assert result["success"]
+    command = agent_runtime.run.call_args.args[0]
+    assert command[command.index("--model") + 1] == "requested-model"
+    assert command[command.index("--effort") + 1] == "xhigh"
+    assert command.count("--output-format") == 1
+    assert command[command.index("--output-format") + 1] == "stream-json"
+    assert "Never modify Quark source" in command[-1]
+    row = json.loads((tmp_path / "llm_calls.jsonl").read_text())
+    assert (row["model"], row["effort"], row["reported_models"]) == ("requested-model", "xhigh", ["reported-model"])
+    assert result["attempts"][0]["effort"] == "xhigh"
+
+
+def test_invalid_repair_effort_precedes_workspace_changes(agent_runtime):
+    from quark.experimental.torch.quant_perf.config import ConfigError
+
+    with pytest.raises(ConfigError, match="effort"):
+        _run_agent_rounds("/repo", lambda *_args: "fix", lambda: (True, ""), "test", effort="invalid")
+    agent_runtime.run.assert_not_called()
+    agent_runtime.commit.assert_not_called()
 
 
 def test_repair_agent_timeout_carries_partial_progress_into_next_round(
@@ -349,6 +436,8 @@ def test_repair_agent_timeout_carries_partial_progress_into_next_round(
     def run(command, **kwargs):
         if command[0] == "git":
             return MagicMock(returncode=0, stdout="candidate diff")
+        assert kwargs["timeout"] == 900
+        assert kwargs["env"]["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"] == "0"
         result = next(agent_results)
         if isinstance(result, BaseException):
             raise result
@@ -415,7 +504,49 @@ def test_repair_agent_rounds_follow_verifier_progress(agent_runtime, verificatio
     assert agent_runtime.commit.call_count == int(result["success"])
 
 
+def test_commit_failure_diagnostics_reach_next_round(tmp_path, monkeypatch):
+    from test_for_torch.experimental.quant_perf.testing import init_git_repo
+
+    repo = init_git_repo(tmp_path / "repo", {"loader.py": "value = 1\n"})
+    hook = repo / ".git/hooks/pre-commit"
+    diagnostic = "check...Failed\n- hook id: check\n- exit code: 1\nloader.py:1: error: invalid value"
+    hook.write_text(
+        "#!/bin/sh\nif grep -q 'value = 2$' loader.py; then\n"
+        + "cat >&2 <<'OUTPUT'\n"
+        + diagnostic
+        + "\nOUTPUT\nexit 1\nfi\n"
+    )
+    hook.chmod(0o755)
+    contexts = []
+
+    def generate(command, **kwargs):
+        if contexts:
+            assert (repo / "loader.py").read_text() == "value = 2\n"
+            assert diagnostic in command[-1]
+        contexts.append(command[-1])
+        (repo / "loader.py").write_text(f"value = {len(contexts) + 1}\n")
+        return SimpleNamespace(returncode=0, stdout='{"success":true,"summary":"fix loader"}', stderr="")
+
+    monkeypatch.setattr(agent_loop, "run_claude", generate)
+    monkeypatch.setattr(agent_loop.config, "build_subprocess_env", lambda: {})
+    verified_sources = []
+
+    def verify():
+        verified_sources.append((repo / "loader.py").read_text())
+        return True, ""
+
+    result = agent_loop.run_agent_rounds(
+        str(repo), lambda _r, ctx, _e: ctx, verify, "fix loader", session_dir=str(tmp_path / "session")
+    )
+    assert result["success"]
+    assert len(contexts) == 2
+    assert verified_sources == ["value = 2\n", "value = 3\n"]
+    assert "restored" in contexts[1]
+    assert (repo / "loader.py").read_text() == "value = 3\n"
+
+
 @pytest.mark.parametrize("trust_options", [{}, {"trust_remote_code": False}, {"trust_remote_code": True}])
+@pytest.mark.parametrize("score,passed", [(0.78, True), (float("nan"), False), (float("inf"), False)])
 @patch(
     "quark.experimental.torch.quant_perf.repair.llm_repair._recent_managed_repair_context",
     return_value="commit repair-sha\ndiff --git a/loader.py b/loader.py",
@@ -427,7 +558,11 @@ def test_accuracy_fix_verification_preserves_tp_and_remote_code(
     mock_rounds,
     _mock_recent_repair,
     trust_options,
+    score,
+    passed,
 ):
+    mock_eval.return_value = score
+
     def _run(_repo, make_prompt, verify, **_kwargs):
         prompt = make_prompt(1, "")
         assert "Recent managed repair context" in prompt
@@ -443,7 +578,7 @@ def test_accuracy_fix_verification_preserves_tp_and_remote_code(
 
     mock_rounds.side_effect = _run
 
-    assert attempt_accuracy_repair(
+    fixed = attempt_accuracy_repair(
         source_gsm8k=0.8,
         quantized_gsm8k=0.4,
         gap=0.5,
@@ -454,6 +589,7 @@ def test_accuracy_fix_verification_preserves_tp_and_remote_code(
         tp=2,
         **trust_options,
     )
+    assert fixed is passed
     assert mock_eval.call_args.kwargs["tp"] == 2
     assert mock_eval.call_args.kwargs["trust_remote_code"] is trust_options.get("trust_remote_code", False)
 
@@ -583,3 +719,21 @@ def test_load_repair_prompt_keeps_current_error_authoritative_over_prior_cache(
         quant_ckpt_dir=str(tmp_path),
         knowledge_text=("Prior repair context:\nTP=8 reproduction timed out after 300 seconds"),
     )
+
+
+@pytest.mark.parametrize("completed", [False, True])
+def test_repair_cli_keeps_agent_text_separate_from_events(completed):
+    from quark.experimental.torch.quant_perf.repair.agent_loop import agent_text, parse_summary
+
+    summary = {"success": True, "changed_files": ["loader.py"]}
+    text = "note\u2028boundary\n" + json.dumps(summary)
+    events = [
+        {"type": "system"},
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}},
+        {"type": "user", "message": {"content": [{"type": "tool_result", "content": "large tool output"}]}},
+    ]
+    if completed:
+        events.append({"type": "result", "result": text})
+    assert agent_text("\n".join(json.dumps(event, ensure_ascii=False) for event in events)) == text
+    assert agent_text(text) == text
+    assert parse_summary(text) == summary

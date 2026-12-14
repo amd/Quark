@@ -6,9 +6,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from quark.experimental.torch.quant_perf.evaluation.gate import AccuracyGate
 from quark.experimental.torch.quant_perf.pipeline.candidate_validation import measure_quantized_candidate
@@ -23,6 +25,60 @@ from quark.experimental.torch.quant_perf.session.progress import write_progress
 from quark.experimental.torch.quant_perf.session.spec import Checkpoint, Spec, StageError
 from quark.experimental.torch.quant_perf.session.state import append_performance_measurement
 from quark.experimental.torch.quant_perf.workspace.git import get_head_sha
+
+
+def input_checkpoint_anchor_config(
+    spec: Spec,
+    model_dir: str,
+) -> dict[str, Any]:
+    """Identity of the serving launch and workload measured by the frozen anchor."""
+    model_path = Path(model_dir).resolve()
+
+    def file_hash(name: str) -> str:
+        path = model_path / name
+        return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else ""
+
+    config: dict[str, Any] = {
+        "model_dir": str(model_path),
+        "model_config_hash": file_hash("config.json"),
+        "model_index_hash": file_hash("model.safetensors.index.json"),
+        "server_args": list(spec.expanded_server_args),
+        "tp": spec.tp,
+        "kv_cache_dtype": spec.vllm_kv_cache_dtype,
+        "gpu_memory_utilization": spec.inference_gpu_memory_utilization,
+        "gpu_type": spec.gpu_type,
+        "gpu_arch": spec.gpu_arch,
+        "gpu_id": spec.gpu_id,
+        "runtime_python": spec.runtime_python,
+        "runtime_env": dict(sorted(spec.runtime_env.items())),
+        "framework_repo": spec.active_framework_repo,
+        "framework_version": spec.framework_version,
+        "kernel_repo": spec.active_kernel_repo,
+        "kernel_version": spec.kernel_version,
+        "mxfp4_moe_backend": spec.mxfp4_moe_backend,
+        "mxfp4_gemm_backend": spec.mxfp4_gemm_backend,
+        "w4a8_gemm_backend": spec.w4a8_gemm_backend,
+        "aiter_config_fmoe": spec.aiter_config_fmoe,
+        "isl": spec.isl,
+        "osl": spec.osl,
+        "concurrency": spec.bench_concurrency,
+    }
+    if spec.framework == "vllm":
+        # Atom serves the anchor from server_args; vLLM launches it from its engine arguments.
+        config["vllm_args"] = list(spec.inference_vllm_args)
+    return config
+
+
+def latest_input_anchor(ckpt: Checkpoint, anchor_config: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the newest input-checkpoint anchor recorded for ``anchor_config``."""
+    for measurement in reversed(ckpt.state.get("performance_measurements") or []):
+        if (
+            measurement.get("role") == "quant_only"
+            and measurement.get("mode") == "input_anchor"
+            and measurement.get("anchor_config") == anchor_config
+        ):
+            return dict(measurement)
+    return None
 
 
 class BenchmarkCoordinator:
@@ -51,12 +107,12 @@ class BenchmarkCoordinator:
     ) -> tuple[float, float, float]:
         """Measure one comparable baseline/quantized pair with recovery."""
         from quark.experimental.torch.quant_perf.evaluation.throughput import (
-            throughput_benchmark,
             throughput_gain,
         )
+        from quark.experimental.torch.quant_perf.runtime.inference import get_backend
 
         runtime = dict(ckpt.state.get("performance_runtime") or {})
-        requested_util = spec.vllm_gpu_memory_utilization
+        requested_util = spec.inference_gpu_memory_utilization
         effective_util = float(
             runtime.get(
                 "effective_gpu_memory_utilization",
@@ -76,7 +132,7 @@ class BenchmarkCoordinator:
             runtime_fingerprint = build_runtime_fingerprint(
                 spec,
                 framework_commit=framework_commit,
-                runtime_env={**os.environ, **retained_env},
+                runtime_env={**os.environ, **retained_env, **spec.runtime_env},
                 stage="throughput",
                 effective_gpu_memory_utilization=effective_util,
             )
@@ -102,20 +158,11 @@ class BenchmarkCoordinator:
                     stage_detail=(f"throughput benchmark: {role} (attempt {attempt}/3)"),
                 )
                 try:
-                    measurements[role] = throughput_benchmark(
+                    measurements[role] = get_backend(spec.framework).benchmark(
+                        spec,
                         model_dir,
-                        gpu_id=spec.gpu_id,
-                        isl=spec.isl,
-                        osl=spec.osl,
-                        tp=spec.tp,
-                        concurrency=spec.bench_concurrency,
                         gpu_memory_utilization=effective_util,
-                        moe_backend=spec.vllm_moe_backend,
-                        max_num_seqs=spec.vllm_max_num_seqs,
-                        trust_remote_code=spec.vllm_trust_remote_code,
-                        runtime_python=spec.runtime_python,
                         runtime_env=spec.runtime_env,
-                        kv_cache_dtype=spec.vllm_kv_cache_dtype,
                     )
                     continue
                 except Exception as exc:
@@ -226,14 +273,14 @@ class BenchmarkCoordinator:
         effective_util = float(
             runtime.get(
                 "effective_gpu_memory_utilization",
-                spec.vllm_gpu_memory_utilization,
+                spec.inference_gpu_memory_utilization,
             )
         )
         retained_env = dict(ckpt.state.get("retained_runtime_env") or runtime.get("runtime_env") or {})
         current_fingerprint = build_runtime_fingerprint(
             spec,
             framework_commit=self._current_framework_commit(spec),
-            runtime_env={**os.environ, **retained_env},
+            runtime_env={**os.environ, **retained_env, **spec.runtime_env},
             stage="throughput",
             effective_gpu_memory_utilization=effective_util,
         )
@@ -268,21 +315,43 @@ class BenchmarkCoordinator:
         ckpt: Checkpoint,
         quant_ckpt_dir: str,
     ) -> tuple[float, float, float, float]:
-        """Measure the final stack in ABBA order to balance temporal drift."""
+        """Measure the final stack in ABBA order to balance temporal drift.
+
+        Perfopt-only runs compare two final measurements with the frozen input
+        anchor instead, which provides no drift compensation.
+        """
+        from quark.experimental.torch.quant_perf.evaluation.throughput import (
+            ThroughputMeasurement,
+        )
         from quark.experimental.torch.quant_perf.pipeline.performance_policy import (
             abba_gain,
             effective_keep_floor,
         )
 
-        baseline_first = measure_quantized_candidate(
-            spec,
-            spec.base_model,
-        )
+        baseline_first: ThroughputMeasurement
+        if spec.skip_quantization:
+            anchor = latest_input_anchor(ckpt, input_checkpoint_anchor_config(spec, quant_ckpt_dir))
+            anchors = (anchor or {}).get("anchor_measurements") or []
+            if not anchors or not isinstance(anchors[0], dict):
+                raise StageError(
+                    "perfopt",
+                    "input checkpoint throughput anchor is missing",
+                )
+            baseline_first = ThroughputMeasurement.from_dict(anchors[0])
+        else:
+            baseline_first = measure_quantized_candidate(
+                spec,
+                spec.base_model,
+            )
         final_first = measure_quantized_candidate(spec, quant_ckpt_dir)
         final_second = measure_quantized_candidate(spec, quant_ckpt_dir)
-        baseline_second = measure_quantized_candidate(
-            spec,
-            spec.base_model,
+        baseline_second = (
+            baseline_first
+            if spec.skip_quantization
+            else measure_quantized_candidate(
+                spec,
+                spec.base_model,
+            )
         )
         baseline_tps = (baseline_first.median_tps * baseline_second.median_tps) ** 0.5
         final_tps = (final_first.median_tps * final_second.median_tps) ** 0.5
@@ -304,7 +373,7 @@ class BenchmarkCoordinator:
             {
                 "ts": datetime.now(UTC).isoformat(),
                 "role": "final_abba",
-                "mode": "abba",
+                "mode": "frozen_anchor" if spec.skip_quantization else "abba",
                 "baseline_tps": baseline_tps,
                 "final_tps": final_tps,
                 "gain": gain,

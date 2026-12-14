@@ -21,6 +21,10 @@ from typing import Any
 
 import torch
 
+from quark.experimental.speculative_decoding.utils.logging import get_logger
+
+logger = get_logger(__name__)
+
 
 def _load_best_into_draft(spec_model: Any, best_ckpt: str | None) -> None:
     if best_ckpt is None:
@@ -88,6 +92,15 @@ def export_hf(
         "eagle_aux_hidden_state_layer_ids": cfg.aux_hidden_state_layer_ids,
         "num_aux_hidden_states": cfg.num_aux_layers,
     }
+    if cfg.sliding_window is not None:
+        # Engines only window drafts whose architecture is LlamaForCausalLMEagle4; an EAGLE-3 loader would
+        # silently serve this draft with full attention.
+        logger.warning(
+            "draft was trained with sliding_window=%d but is exported as LlamaForCausalLMEagle3; "
+            "serving engines will not apply the window.",
+            cfg.sliding_window,
+        )
+        config["sliding_window"] = cfg.sliding_window
     with open(os.path.join(out_dir, "config.json"), "w", encoding="utf-8") as f:
         json.dump(config, f, indent=2)
 

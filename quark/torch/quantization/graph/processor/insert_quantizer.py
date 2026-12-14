@@ -200,6 +200,17 @@ def insert_quantizer(model: GraphModule) -> GraphModule:
     return model
 
 
+def _get_output_users(node: Node) -> list[Node]:
+    """
+    Return the users of node. The pixel shuffle and crop tail of a subpixel conv only moves data,
+    and the output quantizer of the conv (+ activation) sits at its end, so the tail is looked through.
+    """
+    users = list(node.users)
+    while len(users) == 1 and users[0].meta.get("_quark_subpixel_tail", False) is True:
+        users = list(users[0].users)
+    return users
+
+
 def apply_layer_quant_config(model: GraphModule, config: QConfig) -> None:
     """
     Override quantizers for nodes that match config.layer_quant_config, using
@@ -282,7 +293,7 @@ def apply_layer_quant_config(model: GraphModule, config: QConfig) -> None:
                     logger.info("apply_layer_quant_config: %s bias overridden", node.target)
                 # Output: replace if layer output != global output
                 if layer_cfg.output_tensors is not None and layer_cfg.output_tensors != global_output:
-                    for user in node.users:
+                    for user in _get_output_users(node):
                         if isinstance(user, Node) and is_quantizer_node(model, user):
                             replace_fake_quantizer_module(user, layer_cfg.output_tensors)
                             logger.info("apply_layer_quant_config: %s output overridden", node.target)
@@ -299,7 +310,7 @@ def apply_layer_quant_config(model: GraphModule, config: QConfig) -> None:
                     logger.info("apply_layer_quant_config: %s input overridden", node.name)
         # Output: find output fake_quantizer node and replace if layer output != global output
         if layer_cfg.output_tensors is not None and layer_cfg.output_tensors != global_output:
-            for user in node.users:
+            for user in _get_output_users(node):
                 if isinstance(user, Node) and is_quantizer_node(model, user):
                     replace_fake_quantizer_module(user, layer_cfg.output_tensors)
                     logger.info("apply_layer_quant_config: %s output overridden", node.name)

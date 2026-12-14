@@ -3,19 +3,20 @@
 # This file intentionally contains no model-specific layer search, private data
 # mix, vocabulary mapping, checkpoint cadence, or benchmark target. The common
 # runner patches the public target path, derived draft config, data paths,
-# topology and user-selected workload settings into a writable active copy.
+# topology and user-selected workload settings into a writable active copy. The paths below are placeholders
+# relative to the run directory; the active copy holds absolute host paths.
 
 model:
-  target_model_path: /models/target
+  target_model_path: models/target
   trust_remote_code: true
-  draft_model_config: /workspace/runtime/draft_config.json
+  draft_model_config: runtime/draft_config.json
   embedding_key: language_model.model.embed_tokens.weight
   lm_head_key: language_model.lm_head.weight
   norm_key: language_model.model.norm.weight
 
 dataset:
-  train_data_path: /data/onpolicy_train.jsonl
-  eval_data_path: /data/onpolicy_eval.jsonl
+  train_data_path: data/onpolicy_train.jsonl
+  eval_data_path: data/onpolicy_eval.jsonl
   eval_interval: 500
   chat_template: minimax-m3
   prompt_key: conversations
@@ -77,6 +78,6 @@ mooncake:
   local_buffer_size: 4GB
   max_seq_len: 8192
 
-output_dir: /workspace/training
-cache_dir: /workspace/cache
+output_dir: training
+cache_dir: cache
 model_download_dir: null

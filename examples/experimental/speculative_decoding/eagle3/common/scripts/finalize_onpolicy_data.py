@@ -14,6 +14,10 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+from quark.common.utils.log import ScreenLogger
+
+logger = ScreenLogger(__name__)
+
 
 def _stable_key(row: dict[str, Any], seed: int, namespace: str) -> str:
     identity = str(row.get("id") or row.get("data_id") or json.dumps(row, sort_keys=True))
@@ -165,7 +169,7 @@ def main() -> None:
         + "\n",
         encoding="utf-8",
     )
-    print(f"train {len(train_rows)} eval {len(eval_rows)}")
+    logger.info(f"train {len(train_rows)} eval {len(eval_rows)}")
 
 
 if __name__ == "__main__":

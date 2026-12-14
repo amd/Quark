@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 import re
 from typing import TYPE_CHECKING, Any
@@ -13,22 +14,36 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from quark.common.utils.import_utils import is_accelerate_available
+from quark.common.utils.import_utils import (
+    is_accelerate_available,
+    is_compressed_tensors_available,
+    is_package_lower_or_equal,
+)
 from quark.common.utils.log import ScreenLogger
 from quark.torch.quantization.config.config import QLayerConfig
 from quark.torch.quantization.config.type import QSchemeType
 
 if TYPE_CHECKING:
     from accelerate.hooks import AlignDevicesHook
+    from compressed_tensors.offload import OffloadCache
 
     from quark.torch.quantization.inverse_quantizer import InverseWeightQuantizer
+
+from quark.torch.quantization.tensor_quantize import FakeQuantizeBase, SequentialQuantize
+from quark.torch.utils.accelerate_helper import clone_align_devices_hook
 
 from .mixin import QuantMixin
 
 if is_accelerate_available():
     from accelerate.hooks import add_hook_to_module
-from quark.torch.quantization.tensor_quantize import FakeQuantizeBase, SequentialQuantize
-from quark.torch.utils.accelerate_helper import clone_align_devices_hook
+# compressed_tensors.offload only exists from 0.19 on. Some vLLM images ship an older version, and Quark must still
+# import there, e.g. for vLLM's `from quark.torch.kernel import mx`.
+_compressed_tensors_offload_available = is_compressed_tensors_available() and not is_package_lower_or_equal(
+    "compressed-tensors", "0.18.99"
+)
+if _compressed_tensors_offload_available:
+    from compressed_tensors.offload import OffloadCache as _OffloadCache
+    from compressed_tensors.offload import offload_module
 
 logger = ScreenLogger(__name__)
 
@@ -150,42 +165,61 @@ class QuantLinear(nn.Linear, QuantMixin):
         bias_tensor: torch.Tensor | None = None,
         device: torch.device | None = None,
     ) -> nn.Linear:
-        if device is None:
-            device = float_module.weight.device
+        # If float_module is offloaded via compressed-tensors (module._parameters is an
+        # OffloadCache), read its tensors with onloading disabled, same as from_prequantized:
+        # otherwise accessing float_module.weight/.bias below would force an onload to the
+        # execution device with no accelerate hook left to offload it back, so every
+        # ignored/non-quantized layer in a compressed-tensors offloaded model would end up
+        # permanently pinned on the execution device.
+        offload_cache = cls._get_compressed_tensors_offload_cache(float_module)
+        onloading_ctx = _OffloadCache.disable_onloading() if offload_cache is not None else contextlib.nullcontext()
 
-        # for multi_device
-        buffer_device = device
-        quark_hook = None
-        if hasattr(float_module, "_hf_hook"):
-            # if quant_linear.weight.data = weight_tensor.to(float_module.weight.device)
-            # Originally there was a value, but when it was created because it was created based on the device of the original module,
-            # then all these buffers of the offloaded module would be kicked to the meta and then these values are lost.
+        with onloading_ctx:
+            if device is None:
+                device = float_module.weight.device
 
-            # Note: on the other hand， due to the difference between cuda and cpu hardware architecture and calculation precision,
-            # it will lead to the difference in the last few bits of the value obtained from the calculation.
-            # So get the buffer to the right device in the first place.
-            hook = float_module._hf_hook
-            # Default of hook.offload_buffers is False, we can't actually offload scale and zero, which would cause their values to be lost, unless you write them in weight_map.
-            quark_hook = clone_align_devices_hook(hook)
-            if buffer_device == torch.device("meta"):
-                buffer_device = float_module._hf_hook.execution_device
+            # for multi_device
+            buffer_device = device
+            quark_hook = None
+            if offload_cache is not None:
+                buffer_device = offload_cache.onload_device
+            elif hasattr(float_module, "_hf_hook"):
+                # if quant_linear.weight.data = weight_tensor.to(float_module.weight.device)
+                # Originally there was a value, but when it was created because it was created based on the device of the original module,
+                # then all these buffers of the offloaded module would be kicked to the meta and then these values are lost.
 
-        bias = not (float_module.bias is None and (reload is False or bias_tensor is None))
-        quant_linear = cls(
-            float_module.in_features, float_module.out_features, buffer_device, bias, layer_quant_config, reload=reload
-        )
-        if reload is True and weight_tensor is not None:
-            quant_linear.weight.data = weight_tensor.to(device)
-        else:
-            quant_linear.weight = float_module.weight
+                # Note: on the other hand， due to the difference between cuda and cpu hardware architecture and calculation precision,
+                # it will lead to the difference in the last few bits of the value obtained from the calculation.
+                # So get the buffer to the right device in the first place.
+                hook = float_module._hf_hook
+                # Default of hook.offload_buffers is False, we can't actually offload scale and zero, which would cause their values to be lost, unless you write them in weight_map.
+                quark_hook = clone_align_devices_hook(hook)
+                if buffer_device == torch.device("meta"):
+                    buffer_device = float_module._hf_hook.execution_device
 
-        if reload is True and bias_tensor is not None:
-            quant_linear.bias.data = bias_tensor.to(device)
-        else:
-            quant_linear.bias = float_module.bias
-        # for multi_device
-        if quark_hook is not None:
-            add_hook_to_module(quant_linear, quark_hook)
+            bias = not (float_module.bias is None and (reload is False or bias_tensor is None))
+            quant_linear = cls(
+                float_module.in_features,
+                float_module.out_features,
+                buffer_device,
+                bias,
+                layer_quant_config,
+                reload=reload,
+            )
+            if reload is True and weight_tensor is not None:
+                quant_linear.weight.data = weight_tensor.to(device)
+            else:
+                quant_linear.weight = float_module.weight
+
+            if reload is True and bias_tensor is not None:
+                quant_linear.bias.data = bias_tensor.to(device)
+            else:
+                quant_linear.bias = float_module.bias
+            # for multi_device
+            if offload_cache is not None:
+                offload_module(quant_linear, offload_cache.onload_device, offload_cache.offload_device)
+            elif quark_hook is not None:
+                add_hook_to_module(quant_linear, quark_hook)  # pragma: no cover
         return quant_linear
 
     @classmethod
@@ -204,34 +238,63 @@ class QuantLinear(nn.Linear, QuantMixin):
         """
         from quark.torch.quantization.inverse_quantizer import create_inverse_quantizer
 
-        # Resolve device
-        device, buffer_device, quark_hook = cls._resolve_device_and_hook(prequant_module, device)
+        # If prequant_module is offloaded via compressed-tensors (module._parameters is an
+        # OffloadCache), read its tensors with onloading disabled so we get the offloaded
+        # tensors directly instead of forcing an onload to the execution device. Otherwise,
+        # attribute access below (weight_packed, bias, ...) would onload the weight and the
+        # new QuantLinear would be built from that onloaded copy, permanently losing the
+        # offloading (see _resolve_device_and_hook, which only knows about accelerate hooks).
+        offload_cache = cls._get_compressed_tensors_offload_cache(prequant_module)
+        onloading_ctx = _OffloadCache.disable_onloading() if offload_cache is not None else contextlib.nullcontext()
 
-        # Create QuantLinear
-        quant_linear = cls(
-            prequant_module.in_features,
-            prequant_module.out_features,
-            buffer_device,
-            bias=prequant_module.bias is not None,
-            quant_config=layer_quant_config,
-        )
+        with onloading_ctx:
+            # Resolve device
+            device, buffer_device, quark_hook = cls._resolve_device_and_hook(prequant_module, device)
+            if offload_cache is not None:
+                buffer_device = offload_cache.onload_device
 
-        # Store inverse quantizer BEFORE clearing original weights
-        quant_linear._weight_quantizer_inv = create_inverse_quantizer(prequant_module)
+            # Create QuantLinear
+            quant_linear = cls(
+                prequant_module.in_features,
+                prequant_module.out_features,
+                buffer_device,
+                bias=prequant_module.bias is not None,
+                quant_config=layer_quant_config,
+            )
 
-        # Copy bias if present
-        if prequant_module.bias is not None:
-            quant_linear.bias = prequant_module.bias
+            # Store inverse quantizer BEFORE clearing original weights
+            quant_linear._weight_quantizer_inv = create_inverse_quantizer(prequant_module)
 
-        # Setup weight storage and clear original module (memory-efficient)
-        # This must be done AFTER create_inverse_quantizer
-        cls._setup_prequant_weight(quant_linear, prequant_module)
+            # Copy bias if present
+            if prequant_module.bias is not None:
+                quant_linear.bias = prequant_module.bias
 
-        # Handle multi-device hook
-        if quark_hook is not None:
-            add_hook_to_module(quant_linear, quark_hook)
+            # Setup weight storage and clear original module (memory-efficient)
+            # This must be done AFTER create_inverse_quantizer
+            cls._setup_prequant_weight(quant_linear, prequant_module)
+
+            # Re-apply offloading: compressed-tensors offload cache, or accelerate hook
+            if offload_cache is not None:
+                offload_module(quant_linear, offload_cache.onload_device, offload_cache.offload_device)
+                # _weight_quantizer_inv is a separate submodule: its scale/zero_point buffers were
+                # also read from prequant_module while onloading was disabled, so they need their
+                # own offload cache too, otherwise they stay pinned on the offload device forever
+                # and dequantize() hits a device mismatch against the now-onloaded weight.
+                offload_module(
+                    quant_linear._weight_quantizer_inv, offload_cache.onload_device, offload_cache.offload_device
+                )
+            elif quark_hook is not None:
+                add_hook_to_module(quant_linear, quark_hook)  # pragma: no cover
 
         return quant_linear
+
+    @staticmethod
+    def _get_compressed_tensors_offload_cache(prequant_module: nn.Module) -> OffloadCache | None:
+        """Return the compressed-tensors offload cache backing ``prequant_module``, if any."""
+        if not _compressed_tensors_offload_available:
+            return None
+        parameters = prequant_module._parameters
+        return parameters if isinstance(parameters, _OffloadCache) else None
 
     @classmethod
     def _resolve_device_and_hook(
@@ -264,18 +327,19 @@ class QuantLinear(nn.Linear, QuantMixin):
         """Setup weight storage for pre-quantized module (memory-efficient).
 
         Transfers weight ownership from prequant_module to quant_linear's self.weight,
-        then clears the original module to free memory.
+        then clears the original module to free memory. Tensors are removed with ``del``
+        rather than assigned ``None``, which compressed-tensors offloaded modules reject.
         """
         has_packed = hasattr(prequant_module, "weight_packed") and prequant_module.weight_packed is not None
 
         if has_packed:
             # INT4 packed in INT32: store directly as self.weight
             quant_linear.weight = nn.Parameter(prequant_module.weight_packed.detach(), requires_grad=False)
-            prequant_module.weight_packed = None
+            del prequant_module.weight_packed
         elif hasattr(prequant_module, "weight") and prequant_module.weight is not None:
             # FP8 / INT8 / other: store directly as self.weight
             quant_linear.weight = nn.Parameter(prequant_module.weight.detach(), requires_grad=False)
-            prequant_module.weight = None
+            del prequant_module.weight
 
         # Clear remaining tensors from original module to free memory
         # (already copied into InverseWeightQuantizer by create_inverse_quantizer)
@@ -288,7 +352,7 @@ class QuantLinear(nn.Linear, QuantMixin):
             "weight_g_idx",
         ):
             if hasattr(prequant_module, attr):
-                setattr(prequant_module, attr, None)
+                delattr(prequant_module, attr)
 
     def get_dequantized_weight(self) -> torch.Tensor:
         """Get dequantized weight tensor (for debugging or export)."""

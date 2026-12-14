@@ -3,16 +3,13 @@
 # SPDX-License-Identifier: MIT
 #
 """Bridge the Quark CLI to the validated multi-GPU TorchSpec pipeline.
-
-The implementation deliberately keeps Docker/TorchSpec out of Quark's Python
-dependency graph.  The one-time setup command prepares those external
-dependencies, while this module translates a Quark YAML recipe into the
-environment consumed by the packaged end-to-end runner.
+Docker/TorchSpec stay out of Quark's Python deps; this translates a YAML recipe into the runner's environment.
 """
 
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import os
 import re
@@ -25,7 +22,7 @@ from typing import Any
 
 import yaml
 
-from quark.experimental.speculative_decoding.config import TorchSpecRunConfig
+from quark.experimental.speculative_decoding.config import DFLASH_FAMILY_METHODS, TorchSpecRunConfig, default_cache_dir
 from quark.experimental.speculative_decoding.data.domain_manifest import (
     build_domain_records,
     load_domain_manifest,
@@ -40,9 +37,17 @@ _EXAMPLE_REL = Path("examples") / "experimental" / "speculative_decoding"
 _INSTALLED_ASSET_DIR = "_torchspec_assets"
 _QWEN_RUNNER_PROFILE = "qwen3_8b_quick_start"
 _LARGE_MODEL_RUNNER_PROFILE = "minimax_m3_best_recipe"
+_QWEN3_8_27B_EAGLE4_RUNNER_PROFILE = "qwen3_8_27b_best_recipe"
+_QWEN3_5_4B_EAGLE4_RUNNER_PROFILE = "qwen3_5_4b_quick_start"
+# EAGLE-4 profiles live under ``eagle4/``; every other profile under ``eagle3/``. Both share ``eagle3/common``.
+_EAGLE4_RUNNER_PROFILES = frozenset({_QWEN3_8_27B_EAGLE4_RUNNER_PROFILE, _QWEN3_5_4B_EAGLE4_RUNNER_PROFILE})
+# Profile manifests, in lookup order: the generic name first, then the legacy large-model one.
+_PROFILE_MANIFEST_NAMES = ("runner_profile.yaml", "large_model_profile.yaml")
 _RUNNER_SCHEMA_VERSION = 1
-_PROFILE_KEYS = frozenset({"schema_version", "runner_profile", "model_adapter", "assets", "topology", "data_manifests"})
-_PROFILE_ASSET_KEYS = frozenset({"config_dir", "train_config"})
+_PROFILE_KEYS = frozenset(
+    {"schema_version", "runner_profile", "model_adapter", "assets", "topology", "data_manifests", "torchspec_commit"}
+)
+_PROFILE_ASSET_KEYS = frozenset({"config_dir", "train_config", "draft_config"})
 _PROFILE_TOPOLOGY_KEYS = frozenset({"world_size", "target_tp_size", "inference_num_gpus", "training_num_gpus"})
 _PROFILE_MANIFEST_KEYS = frozenset({"smoke", "full_template"})
 _ADAPTER_KEYS = frozenset({"schema_version", "model", "runner", "runtime"})
@@ -60,6 +65,14 @@ _RUNNER_PROFILE_ALIASES = {
     "minimax": _LARGE_MODEL_RUNNER_PROFILE,
     "minimax_m3": _LARGE_MODEL_RUNNER_PROFILE,
     _LARGE_MODEL_RUNNER_PROFILE: _LARGE_MODEL_RUNNER_PROFILE,
+    "eagle4": _QWEN3_5_4B_EAGLE4_RUNNER_PROFILE,
+    "eagle4_quick_start": _QWEN3_5_4B_EAGLE4_RUNNER_PROFILE,
+    "qwen3_5_4b": _QWEN3_5_4B_EAGLE4_RUNNER_PROFILE,
+    _QWEN3_5_4B_EAGLE4_RUNNER_PROFILE: _QWEN3_5_4B_EAGLE4_RUNNER_PROFILE,
+    "eagle4_best_recipe": _QWEN3_8_27B_EAGLE4_RUNNER_PROFILE,
+    "qwen3_8_27b": _QWEN3_8_27B_EAGLE4_RUNNER_PROFILE,
+    "qwen3_8_27b_eagle4": _QWEN3_8_27B_EAGLE4_RUNNER_PROFILE,  # the profile's name before it moved to eagle4/
+    _QWEN3_8_27B_EAGLE4_RUNNER_PROFILE: _QWEN3_8_27B_EAGLE4_RUNNER_PROFILE,
 }
 
 
@@ -86,6 +99,14 @@ class RunnerAssetProfile:
     default_training_num_gpus: int = 4
     default_max_model_len: int = 8192
     runtime_env: tuple[tuple[str, str], ...] = ()
+    # TorchSpec revision this profile was set up and validated against. ``None`` keeps the shared pin
+    # in ``setup.py``; a profile that needs another revision also needs its own cache directory.
+    torchspec_commit: str | None = None
+
+
+def profile_family(profile_name: str) -> str:
+    """The directory under the asset root that holds a profile: ``eagle4`` or ``eagle3``."""
+    return "eagle4" if profile_name in _EAGLE4_RUNNER_PROFILES else "eagle3"
 
 
 def _model_name(model: str) -> str:
@@ -122,8 +143,8 @@ def _runner_profile_name(cfg: dict[str, Any]) -> str:
     try:
         return _RUNNER_PROFILE_ALIASES[normalized]
     except KeyError as error:
-        known = ", ".join(sorted({_QWEN_RUNNER_PROFILE, _LARGE_MODEL_RUNNER_PROFILE}))
-        raise ValueError(f"unknown EAGLE-3 runner profile {requested!r}; expected one of: {known}") from error
+        known = ", ".join(sorted({_QWEN_RUNNER_PROFILE, _LARGE_MODEL_RUNNER_PROFILE, *_EAGLE4_RUNNER_PROFILES}))
+        raise ValueError(f"unknown runner profile {requested!r}; expected one of: {known}") from error
 
 
 def _yaml_mapping(path: Path, label: str) -> dict[str, Any]:
@@ -141,11 +162,7 @@ def _nested_mapping(value: dict[str, Any], key: str, label: str) -> dict[str, An
 
 
 def _check_keys(value: Mapping[str, Any], allowed: frozenset[str], label: str) -> None:
-    """Reject fields nothing reads, the way the domain manifest loader does.
-
-    Without this a key can sit in a profile or adapter looking like a setting
-    while having no effect, which is how several accumulated here before.
-    """
+    """Reject fields nothing reads, so no key sits in a profile looking like an inert setting."""
     unknown = sorted(set(value) - allowed)
     if unknown:
         raise ValueError(f"{label} has unknown fields: {', '.join(unknown)}")
@@ -187,7 +204,7 @@ def resolve_runner_asset_profile(
     """Resolve profile-specific assets without changing the Qwen CLI defaults."""
     root = asset_root or find_runner_assets()
     profile_name = _runner_profile_name(cfg)
-    profile_dir = root / "eagle3" / profile_name
+    profile_dir = root / profile_family(profile_name) / profile_name
     config_dir = profile_dir / "configs"
 
     if profile_name == _QWEN_RUNNER_PROFILE:
@@ -216,7 +233,10 @@ def resolve_runner_asset_profile(
             ),
         )
     else:
-        profile_manifest = profile_dir / "large_model_profile.yaml"
+        profile_manifest = next(
+            (profile_dir / name for name in _PROFILE_MANIFEST_NAMES if (profile_dir / name).is_file()),
+            profile_dir / _PROFILE_MANIFEST_NAMES[0],
+        )
         profile_values = _yaml_mapping(profile_manifest, "runner profile")
         _check_schema_version(profile_values, "runner profile")
         _check_keys(profile_values, _PROFILE_KEYS, "runner profile")
@@ -229,8 +249,23 @@ def resolve_runner_asset_profile(
         _check_keys(assets, _PROFILE_ASSET_KEYS, "runner profile.assets")
         topology = _nested_mapping(profile_values, "topology", "runner profile")
         _check_keys(topology, _PROFILE_TOPOLOGY_KEYS, "runner profile.topology")
-        manifests = _nested_mapping(profile_values, "data_manifests", "runner profile")
+        # Optional: a profile without a prompt-domain manifest draws its prompts from ``data.prompt_dataset``.
+        manifests = (
+            _nested_mapping(profile_values, "data_manifests", "runner profile")
+            if ("data_manifests" in profile_values)
+            else {}
+        )
         _check_keys(manifests, _PROFILE_MANIFEST_KEYS, "runner profile.data_manifests")
+        draft_config = (
+            _profile_asset_path(profile_dir, assets["draft_config"], "runner profile.assets.draft_config")
+            if "draft_config" in assets
+            else None
+        )
+        torchspec_commit = profile_values.get("torchspec_commit")
+        if torchspec_commit is not None and not re.fullmatch(r"[0-9a-f]{40}", str(torchspec_commit)):
+            raise ValueError(
+                f"runner profile.torchspec_commit must be a full 40-character commit hash, got {torchspec_commit!r}"
+            )
         model_adapter = _profile_asset_path(
             profile_dir,
             profile_values.get("model_adapter"),
@@ -282,13 +317,13 @@ def resolve_runner_asset_profile(
                 assets.get("train_config"),
                 "runner profile.assets.train_config",
             ),
-            draft_config=None,
+            draft_config=draft_config,
             model_adapter=model_adapter,
             profile_manifest=profile_manifest,
-            domain_manifest=_profile_asset_path(
-                profile_dir,
-                manifests.get("smoke"),
-                "runner profile.data_manifests.smoke",
+            domain_manifest=(
+                _profile_asset_path(profile_dir, manifests.get("smoke"), "runner profile.data_manifests.smoke")
+                if manifests
+                else None
             ),
             default_chat_template=_required_string(model, "chat_template", "model adapter"),
             default_target_tp_size=adapter_tp_size,
@@ -306,6 +341,7 @@ def resolve_runner_asset_profile(
                 topology.get("training_num_gpus"),
             ),
             runtime_env=tuple(merged_runtime_environment.items()),
+            torchspec_commit=str(torchspec_commit) if torchspec_commit is not None else None,
         )
 
     required = [profile.profile_dir, profile.config_dir, profile.train_config]
@@ -329,7 +365,7 @@ def resolve_torchspec_settings(cfg: dict[str, Any]) -> TorchSpecRunConfig:
     quick = profile == "quick"
     return TorchSpecRunConfig(
         profile=profile,
-        cache_dir=str(execution.get("cache_dir", "~/.cache/amd-quark/eagle3")),
+        cache_dir=str(execution.get("cache_dir") or default_cache_dir(profile_family(_runner_profile_name(cfg)))),
         image=str(execution.get("image", "quark-specdec-rocm:latest")),
         prompt_dataset=str(data.get("prompt_dataset", "allenai/tulu-3-sft-mixture")),
         num_prompts=int(data.get("quick_num_prompts", 2_000) if quick else data.get("num_prompts", 150_000)),
@@ -347,8 +383,14 @@ def resolve_torchspec_settings(cfg: dict[str, Any]) -> TorchSpecRunConfig:
     )
 
 
-def setup_hint(base_model: str) -> str:
-    return f"python3 -m quark.experimental.speculative_decoding.setup --base_model {base_model}"
+def setup_hint(base_model: str, runner_profile: str | None = None, cache_dir: Path | None = None) -> str:
+    """The setup command for a run. Pass ``cache_dir`` when it is not the default, or setup prepares another cache."""
+    hint = f"python3 -m quark.experimental.speculative_decoding.setup --base_model {base_model}"
+    if runner_profile and runner_profile not in (_QWEN_RUNNER_PROFILE, _LARGE_MODEL_RUNNER_PROFILE):
+        hint += f" --runner-profile {runner_profile}"
+    if cache_dir is not None:
+        hint += f" --cache-dir {cache_dir}"
+    return hint
 
 
 def _domain_manifest_fingerprint(path: Path) -> str:
@@ -373,6 +415,7 @@ def _data_cache_path(
     settings: TorchSpecRunConfig,
     chat_template: str,
     domain_manifest: Path | None = None,
+    oversample_pct: int = 110,
 ) -> Path:
     identity: dict[str, Any] = {
         "base_model": base_model,
@@ -381,7 +424,7 @@ def _data_cache_path(
         "eval_size": settings.eval_size,
         "temperature": 0,
         "max_tokens": settings.generation_max_tokens,
-        "generation_reserve_ratio": 1.10,
+        "generation_reserve_ratio": oversample_pct / 100,
         "chat_template": chat_template,
     }
     # Added only when a manifest drives the prompts, so profiles without one
@@ -409,6 +452,25 @@ def _environment_ready(cache_dir: Path, image: str, base_model: str) -> bool:
     return True
 
 
+def _check_torchspec_revision(cache_dir: Path, expected: str, runner_profile: str, base_model: str) -> None:
+    """Refuse to run a profile against a TorchSpec checkout at another revision.
+
+    Profiles may pin different revisions, and ``00_setup.sh`` moves whatever checkout it finds to the
+    revision it is asked for, so a shared cache can silently hold the wrong one.
+    """
+    checkout = cache_dir / "TorchSpec"
+    try:
+        actual = subprocess.check_output(["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True).strip()
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise RuntimeError(f"cannot read the TorchSpec revision of {checkout}: {error}") from error
+    if actual != expected:
+        raise RuntimeError(
+            f"runner profile {runner_profile!r} needs TorchSpec {expected} but {checkout} is at {actual}. "
+            f"Use a separate cache directory for this profile and prepare it with:\n  "
+            f"{setup_hint(base_model, runner_profile, cache_dir)}"
+        )
+
+
 def _file_sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -434,11 +496,7 @@ def _public_gpu_summary(inventory: object) -> dict[str, object] | None:
 
 
 def _publishable_report(report: dict[str, Any], large_model: bool) -> dict[str, Any]:
-    """Return the copy that goes to disk, without machine-local detail.
-
-    Only the file is redacted. The caller keeps the original so it can still
-    tell an operator where the draft actually landed.
-    """
+    """Return the copy that goes to disk, without machine-local detail (the caller keeps the original)."""
     published = deepcopy(report)
     if not large_model:
         return published
@@ -484,11 +542,8 @@ def _augment_report(
     report["output_dir"] = str(output_dir)
     report["active_config_sha256"] = _file_sha256(active_config) if active_config.is_file() else None
     resolved_recipe = deepcopy(cfg)
-    # A user-supplied serve environment can hold credentials, and an endpoint
-    # names a host. Neither is worth keeping even in memory, so this is not
-    # conditioned on the profile: the redactions in `_publishable_report` trade
-    # local convenience for publishability, but these two would be a credential
-    # leak in a file the operator is invited to share.
+    # A serve environment can hold credentials and an endpoint names a host: always
+    # drop both (unconditioned on profile) so a shared file cannot leak them.
     if isinstance(resolved_recipe.get("inference"), dict):
         resolved_recipe["inference"].pop("target_endpoint", None)
         resolved_recipe["inference"].pop("env", None)
@@ -530,6 +585,39 @@ def _profile_reference(profile: RunnerAssetProfile, value: Any, default: Path | 
     return _profile_asset_path(profile.profile_dir, str(path), "profile-relative reference")
 
 
+_CANDIDATE_HEAD_PROFILES = _EAGLE4_RUNNER_PROFILES
+_CANDIDATE_HEAD_DEFAULTS = {"rank": 128, "num_candidates": 128, "cache_rows": 4096, "epochs": 3}
+
+
+def _candidate_head_environment(cfg: dict[str, Any], runner_profile: str) -> dict[str, str]:
+    """``STAGE2_*`` variables for the opt-in EAGLE-4 candidate-head phase; empty when the recipe does not enable it."""
+    section = cfg.get("candidate_head") or {}
+    if not isinstance(section, dict):
+        raise ValueError("candidate_head must be a mapping")
+    if not section.get("enabled", False):
+        return {}
+    if runner_profile not in _CANDIDATE_HEAD_PROFILES:
+        raise ValueError(
+            f"candidate_head.enabled needs a runner profile with a trained dense EAGLE-4 draft "
+            f"({', '.join(sorted(_CANDIDATE_HEAD_PROFILES))}), not {runner_profile!r}"
+        )
+    values = {
+        key: _positive_int(f"candidate_head.{key}", section.get(key, default))
+        for key, default in _CANDIDATE_HEAD_DEFAULTS.items()
+    }
+    learning_rate = float(section.get("learning_rate", 1e-3))
+    if not 0 < learning_rate < 1:
+        raise ValueError(f"candidate_head.learning_rate must be in (0, 1), got {learning_rate}")
+    return {
+        "STAGE2": "1",
+        "STAGE2_RANK": str(values["rank"]),
+        "STAGE2_K": str(values["num_candidates"]),
+        "STAGE2_CACHE_ROWS": str(values["cache_rows"]),
+        "STAGE2_EPOCHS": str(values["epochs"]),
+        "STAGE2_LR": repr(learning_rate),
+    }
+
+
 def build_runner_environment(cfg: dict[str, Any]) -> tuple[dict[str, str], Path]:
     """Build the subprocess environment without launching the expensive run."""
     settings = resolve_torchspec_settings(cfg)
@@ -550,7 +638,15 @@ def build_runner_environment(cfg: dict[str, Any]) -> tuple[dict[str, str], Path]
         data.get("domain_manifest"),
         default=asset_profile.domain_manifest,
     )
-    data_dir = _data_cache_path(cache_dir, base_model, settings, chat_template, domain_manifest)
+    # Shell-exported value first, then the profile's, matching how the runtime variables are applied below.
+    oversample_pct = _positive_int(
+        "GENERATE_OVERSAMPLE_PCT",
+        os.environ.get("GENERATE_OVERSAMPLE_PCT")
+        or dict(asset_profile.runtime_env).get("GENERATE_OVERSAMPLE_PCT", 110),
+    )
+    if oversample_pct < 100:
+        raise ValueError(f"GENERATE_OVERSAMPLE_PCT must be at least 100, got {oversample_pct}")
+    data_dir = _data_cache_path(cache_dir, base_model, settings, chat_template, domain_manifest, oversample_pct)
     report_path = output_dir / "report.json"
     epochs = (
         int(training.get("quick_num_epochs", 1)) if settings.profile == "quick" else int(training.get("num_epochs", 2))
@@ -603,11 +699,19 @@ def build_runner_environment(cfg: dict[str, Any]) -> tuple[dict[str, str], Path]
             asset_profile.default_max_model_len,
         ),
     )
-    draft_config = (
-        asset_profile.draft_config
-        if asset_profile.draft_config is not None and _model_name(base_model) == "Qwen3-8B"
-        else None
-    )
+    # A shipped draft config describes one target. The Qwen3-8B quick start quietly derives a config for
+    # any other target; a profile with its own adapter has no sensible derivation (an EAGLE-4 draft is not
+    # derivable from the target), so a mismatch is an error there.
+    profile_model = _model_name(asset_profile.default_base_model)
+    draft_config = None
+    if asset_profile.draft_config is not None:
+        if _model_name(base_model) == profile_model:
+            draft_config = asset_profile.draft_config
+        elif asset_profile.model_adapter is not None:
+            raise ValueError(
+                f"runner profile {asset_profile.name!r} ships a draft config for {profile_model} but the target is "
+                f"{_model_name(base_model)!r}; use a profile for that target."
+            )
 
     env = os.environ.copy()
     env.update(
@@ -624,6 +728,8 @@ def build_runner_environment(cfg: dict[str, Any]) -> tuple[dict[str, str], Path]
             "CONFIG_DIR": str(asset_profile.config_dir),
             "TRAIN_CONFIG": str(asset_profile.train_config),
             "DRAFT_CONFIG_SOURCE": str(draft_config) if draft_config else "",
+            "DRAFT_CONFIG_MODEL": profile_model,
+            "DRAFT_CONFIG_REQUIRED": "1" if draft_config and asset_profile.model_adapter is not None else "0",
             "TARGET_TP_SIZE": str(target_tp_size),
             "target_tp_size": str(target_tp_size),
             "WORLD_SIZE": str(world_size),
@@ -647,11 +753,8 @@ def build_runner_environment(cfg: dict[str, Any]) -> tuple[dict[str, str], Path]
             "REPORT_PATH": str(report_path),
         }
     )
-    # Serving knobs are defaults, not overrides: `_common.sh` writes them as
-    # `: "${VAR:=...}"` and honours the caller's shell, so overwriting them here
-    # would make the same variable behave differently depending on which entry
-    # point the operator used. Recipe values are applied first so they win over
-    # the profile, and an exported value wins over both.
+    # Serving knobs are defaults (`_common.sh` uses `: "${VAR:=...}"`): recipe values
+    # win over the profile, and an exported shell value wins over both.
     runtime_env = inference.get("env", {})
     if isinstance(runtime_env, dict):
         for key, value in runtime_env.items():
@@ -661,6 +764,17 @@ def build_runner_environment(cfg: dict[str, Any]) -> tuple[dict[str, str], Path]
         env.setdefault(key, value)
     if domain_manifest is not None:
         env["DOMAIN_MANIFEST"] = str(domain_manifest)
+    # Always set or cleared here, like the pin below, so a variable left in the operator's shell cannot switch the
+    # candidate-head phase on for a recipe that did not ask for it.
+    for key in ("STAGE2", "STAGE2_RANK", "STAGE2_K", "STAGE2_CACHE_ROWS", "STAGE2_EPOCHS", "STAGE2_LR"):
+        env.pop(key, None)
+    env.update(_candidate_head_environment(cfg, asset_profile.name))
+    # Read back by the launcher, which verifies the checkout. Always set or cleared here, so a variable left in the
+    # operator's shell cannot switch the check on for a profile that does not pin a revision.
+    if asset_profile.torchspec_commit is not None:
+        env["QSD_TORCHSPEC_PIN"] = asset_profile.torchspec_commit
+    else:
+        env.pop("QSD_TORCHSPEC_PIN", None)
     return env, report_path
 
 
@@ -676,10 +790,7 @@ def _prepare_domain_manifest_prompts(env: dict[str, str]) -> None:
     train_path = data_dir / "onpolicy_train.jsonl"
     eval_path = data_dir / "onpolicy_eval.jsonl"
     if train_path.is_file() and eval_path.is_file():
-        # Reported counts have to describe the cached rows that will actually be
-        # trained on. Returning early without them leaves the profile defaults
-        # in place, and every downstream log then names a prompt count the run
-        # never uses.
+        # Counts must describe the cached rows actually trained on, not profile defaults.
         train_rows = _count_lines(train_path)
         eval_rows = _count_lines(eval_path)
         env["NUM_PROMPTS"] = str(train_rows + eval_rows)
@@ -727,8 +838,22 @@ def _load_and_augment_report(
     return report
 
 
+def _run_dflash_family_from_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Run a DSpark or DFlash2 recipe; resolve strictly first so a bad recipe fails before Docker or a GPU."""
+    from quark.experimental.speculative_decoding.dflash_family.settings import resolve
+
+    resolved = resolve(cfg)
+    orchestrator = importlib.import_module("quark.experimental.speculative_decoding.dflash_family.orchestrator")
+    report = orchestrator.run(resolved)
+    if not isinstance(report, dict):
+        raise TypeError(f"the DFlash-family orchestrator returned {type(report).__name__}, expected a report dict")
+    return report
+
+
 def run_torchspec_from_config(cfg: dict[str, Any]) -> dict[str, Any]:
     """Run data generation, 8-GPU training, export, and speedup validation."""
+    if cfg.get("method") in DFLASH_FAMILY_METHODS:
+        return _run_dflash_family_from_config(cfg)
     settings = resolve_torchspec_settings(cfg)
     if settings.profile != "full":
         logger.warning(
@@ -741,8 +866,11 @@ def run_torchspec_from_config(cfg: dict[str, Any]) -> dict[str, Any]:
     cache_dir = Path(env["CACHE_DIR"])
     if not _environment_ready(cache_dir, settings.image, base_model):
         raise RuntimeError(
-            f"EAGLE-3 environment is not prepared for {base_model!r}. Run this once first:\n  {setup_hint(base_model)}"
+            f"EAGLE-3 environment is not prepared for {base_model!r}. Run this once first:\n  "
+            f"{setup_hint(base_model, env['RUNNER_PROFILE'], cache_dir)}"
         )
+    if env.get("QSD_TORCHSPEC_PIN"):
+        _check_torchspec_revision(cache_dir, env["QSD_TORCHSPEC_PIN"], env["RUNNER_PROFILE"], base_model)
 
     assets = find_runner_assets()
     output_dir = Path(env["EX_DIR"])
@@ -763,7 +891,12 @@ def run_torchspec_from_config(cfg: dict[str, Any]) -> dict[str, Any]:
     # above the profiles would have to re-implement the name aliasing that
     # `_runner_profile_name` already performed, and the two would drift.
     subprocess.run(
-        ["bash", str(assets / "eagle3" / env["RUNNER_PROFILE"] / "run.sh"), "--base_model", base_model],
+        [
+            "bash",
+            str(assets / profile_family(env["RUNNER_PROFILE"]) / env["RUNNER_PROFILE"] / "run.sh"),
+            "--base_model",
+            base_model,
+        ],
         check=True,
         env=env,
     )
@@ -775,7 +908,14 @@ def run_torchspec_from_config(cfg: dict[str, Any]) -> dict[str, Any]:
         Path(env["DATA_DIR"]),
         base_model,
     )
-    if report.get("status") == "failed":
+    head = report.get("candidate_head")
+    if report.get("status") == "benchmark_skipped":
+        logger.info("trained draft (no serving benchmark for this profile): %s", report["draft_path"])
+    if isinstance(head, dict):
+        logger.info("EAGLE-4 draft with the trained candidate head: %s", Path(output_dir) / str(head["draft_path"]))
+    elif report.get("status") == "benchmark_skipped":
+        pass  # logged above; there is no benchmark to report
+    elif report.get("status") == "failed":
         served_al = report.get("served_al")
         served_al_text = "unavailable" if served_al is None else f"{float(served_al):.3f}"
         logger.warning(

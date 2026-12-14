@@ -26,7 +26,7 @@ import unittest
 
 import torch
 
-from quark.torch.utils.numerics import safe_log2, safe_max, safe_min, to_e8m0_uint8
+from quark.torch.utils.numerics import e8m0_scale_to_float, safe_log2, safe_max, safe_min, to_e8m0_uint8
 
 
 class TestSafeLog2(unittest.TestCase):
@@ -161,6 +161,34 @@ class TestToE8M0Uint8(unittest.TestCase):
         # [0, 254]; safe_log2 guarantees the input to round() is finite.
         bytes_ = to_e8m0_uint8(torch.tensor([2.0**100, 2.0**-100])).tolist()
         self.assertEqual(bytes_, [227, 27])
+
+
+class TestE8M0ScaleToFloat(unittest.TestCase):
+    """Covers ``e8m0_scale_to_float`` and, indirectly, the e8m0 import call site in
+    ``realquantizer.StaticRealQuantizer.unpack_params`` that delegates to it.
+    """
+
+    def test_decodes_biased_exponents(self):
+        scale_bytes = torch.tensor([0, 1, 119, 126, 127, 128, 254], dtype=torch.uint8)
+        expected = torch.tensor([2.0**-127, 2.0**-126, 2.0**-8, 0.5, 1.0, 2.0, 2.0**127])
+        self.assertTrue(torch.equal(e8m0_scale_to_float(scale_bytes), expected))
+
+    def test_byte_255_is_nan(self):
+        decoded = e8m0_scale_to_float(torch.tensor([127, 255], dtype=torch.uint8))
+        self.assertEqual(decoded[0].item(), 1.0)
+        self.assertTrue(torch.isnan(decoded[1]).item())
+
+    @unittest.skipUnless(hasattr(torch, "float8_e8m0fnu"), "torch.float8_e8m0fnu is unavailable")
+    def test_float8_e8m0fnu_matches_uint8(self):
+        scale_bytes = torch.tensor([119, 127, 255], dtype=torch.uint8)
+        from_uint8 = e8m0_scale_to_float(scale_bytes)
+        from_e8m0 = e8m0_scale_to_float(scale_bytes.view(torch.float8_e8m0fnu))
+        torch.testing.assert_close(from_e8m0, from_uint8, rtol=0, atol=0, equal_nan=True)
+
+    def test_output_dtype(self):
+        decoded = e8m0_scale_to_float(torch.tensor([126], dtype=torch.uint8), dtype=torch.bfloat16)
+        self.assertEqual(decoded.dtype, torch.bfloat16)
+        self.assertEqual(decoded.item(), 0.5)
 
 
 class TestPerTensorHistogramObserverConstantInput(unittest.TestCase):

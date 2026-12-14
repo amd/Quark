@@ -10,27 +10,26 @@ Pipeline (all modes):
     2. Build tokenizer and ``AutoProcessor`` when needed (multimodal checkpoints).
     3. Build calibration dataloader and call ``preprocess_for_quantization`` (see ``llm_ptq/quantize_quark.py`` order).
     4. Build ``ModelQuantizer`` and run ``quantize_model`` to obtain a PTQ student.
-    5. Enable QAD (``QADTrainer`` + teacher) or QAT (``Trainer``), with or without QLoRA + merge.
+    5. Enable QAD (``QADTrainer`` + teacher) or QAT (``QATTrainer``), with or without QLoRA + merge.
 
 ``--training_mode`` (after PTQ):
     * ``qad`` — train ``QuantLinear`` with ``QADTrainer`` and a full-precision teacher.
     * ``qad_qlora`` — QLoRA layers, ``QADTrainer``, merge adapters after training.
-    * ``qat`` — train ``QuantLinear`` with ``Trainer`` and label loss (no teacher).
-    * ``qat_qlora`` — QLoRA + ``Trainer``, merge adapters after training.
+    * ``qat`` — train ``QuantLinear`` with ``QATTrainer`` and label loss (no teacher).
+    * ``qat_qlora`` — QLoRA + ``QATTrainer``, merge adapters after training.
 """
 
 from pathlib import Path
 
 import torch
 import transformers
-from transformers import AutoProcessor, Trainer
+from transformers import AutoProcessor
 from utils import (  # type: ignore
     DataArguments,
     FineTuneArguments,
     PTQQuantArguments,
     TrainingArguments,
     disable_adapters,
-    freeze_all_parameters,
     make_supervised_data_module,
     mark_only_qlora_adapter_as_trainable,
     mark_only_quant_linear_as_trainable,
@@ -41,7 +40,7 @@ from utils import (  # type: ignore
 from quark.common.utils.log import ScreenLogger
 from quark.contrib.llm_eval import eval_model
 from quark.torch import LLMTemplate, ModelQuantizer, export_safetensors
-from quark.torch.algorithm.qad_trainer import QADTrainer
+from quark.torch.training import KDLoss, QADTrainer, QATTrainer
 from quark.torch.utils.llm import get_calib_dataloader, get_model, get_tokenizer, preprocess_for_quantization
 
 logger = ScreenLogger(__name__)
@@ -160,19 +159,18 @@ def fine_tune_process() -> None:
                 torch_dtype="auto",
                 trust_remote_code=quant_args.trust_remote_code,
             )
-            teacher_model.eval()
             teacher_model.config.use_cache = False
-            freeze_all_parameters(teacher_model)
-            model.teacher = teacher_model
             trainer = QADTrainer(
                 model=model,
+                teacher_model=teacher_model,  # put in eval mode and frozen by the trainer
+                loss_fn=KDLoss.KL_BATCHMEAN,  # the loss of the removed legacy `QADTrainer`
                 processing_class=tokenizer,
                 temperature=training_args.kd_temperature,
                 args=training_args,
                 **data_module,
             )
         else:
-            trainer = Trainer(
+            trainer = QATTrainer(
                 model=model,
                 processing_class=tokenizer,
                 args=training_args,
@@ -181,8 +179,6 @@ def fine_tune_process() -> None:
         trainer.train()
         if use_qlora_finetune:
             merge_qlora_adapters_into_weights(trainer.model)
-        if getattr(model, "teacher", None) is not None:
-            model.teacher = None
 
     model = quantizer.freeze(model)
     if torch.cuda.is_available():

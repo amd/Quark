@@ -1,0 +1,16 @@
+version = 1
+revision = 5
+requires-python = ">=3.11, <3.14"
+conflicts = [[
+    { package = "quark-cli-demo-skill", extra = "cpu" },
+    { package = "quark-cli-demo-skill", extra = "cuda" },
+    { package = "quark-cli-demo-skill", extra = "rocm" },
+]]
+
+[[package]]
+name = "quark-cli-demo-skill"
+version = "0"
+source = { virtual = "." }
+
+[package.metadata]
+provides-extras = ["cpu", "cuda", "rocm"]

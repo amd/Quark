@@ -4,9 +4,14 @@
 # ASSET_DIR is the read-only common runner. EX_DIR is the writable run root,
 # CACHE_DIR holds reusable dependencies, and CONFIG_DIR selects one profile's
 # training assets.
+#
+# Containers see every host directory at the same path it has on the host
+# (-v "$DIR":"$DIR"), so a path built here is valid inside the container and no
+# container mount point is hard-coded anywhere.
 
 : "${ASSET_DIR:=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 : "${EAGLE3_DIR:=$(cd "$ASSET_DIR/.." && pwd)}"
+: "${EAGLE4_DIR:=$(cd "$EAGLE3_DIR/../eagle4" && pwd)}"
 : "${RUNNER_PROFILE:=qwen3_8b_quick_start}"
 # Neither default may land inside the asset tree: these hold multi-GB
 # checkpoints, drafts and model snapshots, and the tree is packaged into the
@@ -16,6 +21,8 @@
 : "${CACHE_DIR:=${XDG_CACHE_HOME:-$HOME/.cache}/amd-quark/eagle3}"
 : "${TORCHSPEC_DIR:=$CACHE_DIR/TorchSpec}"
 : "${IMG:=quark-specdec-rocm:latest}"
+# Devices and groups a ROCm container needs. QSD_DOCKER_GPU_ARGS replaces the whole set, e.g. with a CDI device.
+read -r -a GPU_ARGS <<< "${QSD_DOCKER_GPU_ARGS:---device=/dev/kfd --device=/dev/dri --group-add video --group-add render}"
 : "${MODELS:=$CACHE_DIR/models}"
 : "${DATA_DIR:=$EX_DIR/data}"
 : "${BASE_MODEL:=Qwen/Qwen3-8B}"
@@ -51,6 +58,34 @@ case "$RUNNER_PROFILE" in
     : "${TARGET_NORM_KEY:=language_model.model.norm.weight}"
     : "${REQUIRED_FREE_GB:=600}"
     ;;
+  qwen3_8_27b_best_recipe|qwen3_8_27b_eagle4|eagle4_best_recipe|qwen3_8_27b)
+    RUNNER_PROFILE="qwen3_8_27b_best_recipe"
+    : "${CONFIG_DIR:=$EAGLE4_DIR/qwen3_8_27b_best_recipe/configs}"
+    : "${TRAIN_CONFIG:=$CONFIG_DIR/qwen3_8_27b_eagle4.yaml}"
+    : "${DRAFT_CONFIG_SOURCE:=$CONFIG_DIR/qwen3_8_27b_eagle4_draft.json}"
+    : "${TARGET_TP_SIZE:=${target_tp_size:-1}}"
+    # The vision tower is not needed to generate text or to read hidden states.
+    : "${SERVE_EXTRA_ARGS:=--language-model-only}"
+    : "${SERVE_PARSER_ARGS:=}"
+    : "${TARGET_EMBEDDING_KEY:=model.language_model.embed_tokens.weight}"
+    : "${TARGET_LM_HEAD_KEY:=lm_head.weight}"
+    : "${TARGET_NORM_KEY:=model.language_model.norm.weight}"
+    : "${REQUIRED_FREE_GB:=300}"
+    ;;
+  qwen3_5_4b_quick_start|eagle4|eagle4_quick_start|qwen3_5_4b)
+    RUNNER_PROFILE="qwen3_5_4b_quick_start"
+    : "${CONFIG_DIR:=$EAGLE4_DIR/qwen3_5_4b_quick_start/configs}"
+    : "${TRAIN_CONFIG:=$CONFIG_DIR/qwen3_5_4b_eagle4.yaml}"
+    : "${DRAFT_CONFIG_SOURCE:=$CONFIG_DIR/qwen3_5_4b_eagle4_draft.json}"
+    : "${TARGET_TP_SIZE:=${target_tp_size:-1}}"
+    : "${SERVE_EXTRA_ARGS:=--language-model-only}"
+    : "${SERVE_PARSER_ARGS:=}"
+    : "${TARGET_EMBEDDING_KEY:=model.language_model.embed_tokens.weight}"
+    # The 4B target ties its output head to the embedding, so the checkpoint has no lm_head tensor.
+    : "${TARGET_LM_HEAD_KEY:=model.language_model.embed_tokens.weight}"
+    : "${TARGET_NORM_KEY:=model.language_model.norm.weight}"
+    : "${REQUIRED_FREE_GB:=150}"
+    ;;
   *)
     : "${CONFIG_DIR:?CONFIG_DIR is required for custom RUNNER_PROFILE=$RUNNER_PROFILE}"
     : "${TRAIN_CONFIG:?TRAIN_CONFIG is required for custom RUNNER_PROFILE=$RUNNER_PROFILE}"
@@ -65,6 +100,13 @@ case "$RUNNER_PROFILE" in
     ;;
 esac
 
+# The EAGLE-4 profiles (they live under eagle4/, not eagle3/).
+case "$RUNNER_PROFILE" in
+  qwen3_8_27b_best_recipe|qwen3_5_4b_quick_start) IS_EAGLE4=1 ;;
+  *) IS_EAGLE4=0 ;;
+esac
+export IS_EAGLE4
+
 : "${WORLD_SIZE:=8}"
 : "${INFERENCE_NUM_GPUS:=4}"
 : "${TRAINING_NUM_GPUS:=4}"
@@ -77,11 +119,11 @@ esac
 : "${MC_STORE_MEMCPY:=0}"
 
 MODEL_NAME="$(basename "$BASE_MODEL")"
-: "${MODEL:=/models/$MODEL_NAME}"
+: "${MODEL:=$MODELS/$MODEL_NAME}"
 : "${SERVED_NAME:=target}"
 MODEL_SLUG="$(printf '%s' "$MODEL_NAME" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9._-' '-' | sed -E 's/-+/-/g; s/^-//; s/-$//')"
 
-export ASSET_DIR EAGLE3_DIR RUNNER_PROFILE CONFIG_DIR TRAIN_CONFIG DRAFT_CONFIG_SOURCE
+export ASSET_DIR EAGLE3_DIR EAGLE4_DIR RUNNER_PROFILE CONFIG_DIR TRAIN_CONFIG DRAFT_CONFIG_SOURCE
 export EX_DIR CACHE_DIR TORCHSPEC_DIR IMG MODELS DATA_DIR
 export BASE_MODEL MODEL_NAME MODEL SERVED_NAME MODEL_SLUG
 export WORLD_SIZE TARGET_TP_SIZE INFERENCE_NUM_GPUS TRAINING_NUM_GPUS TARGET_MAX_MODEL_LEN
@@ -126,20 +168,22 @@ free_gb() { df -PB1 "$1" 2>/dev/null | awk 'NR==2{printf "%d", $4/1024/1024/1024
 assert_container_writable() {
   local dir="${1:?directory}" label="${2:-directory}"
   mkdir -p "$dir" || die "cannot create $label: $dir"
-  docker run --rm -v "$dir":/probe --entrypoint sh "$IMG" \
-    -c 'touch /probe/.quark_write_probe && rm -f /probe/.quark_write_probe' >/dev/null 2>&1 || \
+  docker run --rm -v "$dir":"$dir" --entrypoint sh "$IMG" \
+    -c 'touch "$1/.quark_write_probe" && rm -f "$1/.quark_write_probe"' sh "$dir" >/dev/null 2>&1 || \
     die "the container cannot write to $label: $dir
-       Use a local-disk path (NFS root_squash refuses container root):
-         QUARK_EAGLE3_CACHE=/scratch/\$USER/amd-quark/eagle3
-         training.output_dir=/scratch/\$USER/eagle3-runs/<run-name>"
+       Use a local-disk path (NFS root_squash refuses container root), e.g.
+         QUARK_EAGLE3_CACHE=<local-disk dir>/amd-quark/eagle3
+         training.output_dir=<local-disk dir>/eagle3-runs/<run-name>"
 }
 
 preflight_setup() {
   have_cmd docker || die "docker not found. Install Docker with ROCm GPU access."
   docker info >/dev/null 2>&1 || die "cannot reach the docker daemon (is it running? are you in the 'docker' group?)."
   have_cmd git || die "git not found (needed to clone TorchSpec)."
-  { [ -e /dev/kfd ] && [ -e /dev/dri ]; } || \
-    warn "/dev/kfd or /dev/dri is missing — ROCm GPUs may not be visible inside containers."
+  if [ -z "${QSD_DOCKER_GPU_ARGS:-}" ]; then
+    { [ -e /dev/kfd ] && [ -e /dev/dri ]; } || \
+      warn "/dev/kfd or /dev/dri is missing — ROCm GPUs may not be visible inside containers."
+  fi
   local g; g="$(gpu_count)"
   mkdir -p "$CACHE_DIR"
   info "Detected $g GPU render node(s); $(free_gb "$CACHE_DIR")GB free at $CACHE_DIR."

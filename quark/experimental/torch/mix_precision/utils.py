@@ -16,7 +16,7 @@ import re
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch.nn as nn
 
@@ -27,7 +27,7 @@ from quark.torch.quantization.observer import PerTensorMinMaxObserver
 from .config import QuantConfig, get_layer_config, get_partition_mode, is_native_mode, normalize_quant_mode
 
 if TYPE_CHECKING:
-    pass
+    from .checkpoint_metadata import CheckpointMetadata
 
 
 # =============================================================================
@@ -71,6 +71,26 @@ _LINEAR_ATTN_STANDARD = [
 
 # KV projection layer patterns (for kv_cache_quant_config and kv_cache_group)
 _KV_PROJ_PATTERNS = ["*k_proj", "*v_proj"]
+
+MLA_FP8_KV_UNSUPPORTED = (
+    "MLA FP8 KV-cache calibration/export is not supported: compressed cache is written after "
+    "kv_a_layernorm and RoPE, not at k_proj/v_proj or the kv_a_proj_with_mqa output. "
+    "Use native KV for mixed-precision search; for analytical runtime FP8 cache estimates, "
+    "use RooflineScenario(kv_cache_dtype='fp8')."
+)
+
+
+def supports_fp8_kv_cache(model: nn.Module) -> bool:
+    """Whether the existing K/V projection calibration path covers this model.
+
+    MLA needs post-normalization compressed-cache calibration and a compatible
+    export scale mapping. Adding its A projection to the ordinary K/V globs
+    would calibrate the wrong tensor and does not supply that runtime mapping.
+    """
+    if not isinstance(model, nn.Module):
+        return model.supports_fp8_kv
+    return not any(name.rsplit(".", 1)[-1] == "kv_a_proj_with_mqa" for name, _ in model.named_modules())
+
 
 # Standard patterns for shared experts. This check runs before generic MLP
 # patterns because shared-expert projections also contain gate/up/down_proj.
@@ -175,9 +195,11 @@ LAYER_PATTERNS: dict[str, dict[str, list[str]]] = {
 # Default layer patterns to exclude from quantization
 DEFAULT_EXCLUDE_PATTERNS = [
     "lm_head",
+    "*.lm_head",
     "model.visual.*",
     "mtp.*",
     "*mlp.gate",
+    "*block_sparse_moe.gate",
     "*shared_expert_gate*",
     # REMOVED: "*.self_attn.*" - this would exclude ALL self_attn layers, breaking functionality
 ]
@@ -232,13 +254,14 @@ def _get_layer_partition_from_config(model: nn.Module, layer_name: str) -> str |
         "self_attn" if layer_types[idx] == "full_attention"
         None if detection fails or config unavailable
     """
-    if not hasattr(model, "config"):
+    config = model if isinstance(model, dict) else getattr(model, "config", None)
+    if config is None:
         return None
 
-    config = model.config
-    # Support nested text_config (Qwen 3.5 MoE)
-    if hasattr(config, "text_config"):
-        config = config.text_config
+    def field(name: str, default: Any = None) -> Any:
+        return config.get(name, default) if isinstance(config, dict) else getattr(config, name, default)
+
+    config = field("text_config", config)
 
     # Extract layer index from name
     # Example: "model.layers.15.self_attn.q_proj" -> 15
@@ -250,7 +273,7 @@ def _get_layer_partition_from_config(model: nn.Module, layer_name: str) -> str |
 
     # Kimi-K3 stores one-based KDA/full-attention layer numbers in a nested
     # linear_attn_config instead of exposing a zero-based layer_types list.
-    linear_attn_config = getattr(config, "linear_attn_config", None)
+    linear_attn_config = field("linear_attn_config")
     if linear_attn_config is not None:
         if isinstance(linear_attn_config, dict):
             kda_layers = linear_attn_config.get("kda_layers", [])
@@ -264,12 +287,11 @@ def _get_layer_partition_from_config(model: nn.Module, layer_name: str) -> str |
         if one_based_layer in full_attn_layers:
             return "self_attn"
 
-    if not hasattr(config, "layer_types"):
-        return None
-    if layer_idx >= len(config.layer_types):
+    layer_types = field("layer_types", [])
+    if layer_idx >= len(layer_types):
         return None
 
-    layer_type = config.layer_types[layer_idx]
+    layer_type = layer_types[layer_idx]
     if layer_type == "linear_attention":
         return "linear_attn"
     elif layer_type == "full_attention":
@@ -293,7 +315,7 @@ def get_model_type(model: nn.Module) -> str:
 
 
 def categorize_layers(
-    model: nn.Module,
+    model: nn.Module | CheckpointMetadata,
     model_type: str | None = None,
     exclude_patterns: list[str] | None = None,
 ) -> dict[str, set[str]]:
@@ -319,6 +341,24 @@ def categorize_layers(
          "routed_moe": {...}, "shared_expert": {...}}
         For traditional models: {"self_attn": {...}, "dense_mlp": {...}}
     """
+    if not isinstance(model, nn.Module):
+        return {
+            partition: filtered
+            for partition, names in model.partition_layers.items()
+            if (filtered := {name for name in names if not _should_exclude(name, exclude_patterns)})
+        }
+    names = [
+        name
+        for name, module in model.named_modules()
+        if _is_routed_expert_container(name, module) or _is_quantizable_linear_module(module)
+    ]
+    return categorize_layer_names(names, model, model_type, exclude_patterns)
+
+
+def categorize_layer_names(
+    names: list[str], model: Any, model_type: str | None = None, exclude_patterns: list[str] | None = None
+) -> dict[str, set[str]]:
+    """Classify known projection names using the same model and checkpoint rules."""
     if model_type is None:
         model_type = get_model_type(model)
 
@@ -332,19 +372,8 @@ def categorize_layers(
         "shared_expert": set(),
     }
 
-    for name, module in model.named_modules():
+    for name in names:
         if _should_exclude(name, exclude_patterns):
-            continue
-
-        # Some pre-quantized MoE checkpoints keep routed expert weights in one
-        # fused Experts container instead of exposing per-expert nn.Linear
-        # children. Treat the structural container as the routed MLP partition;
-        # shared experts remain separate through their Linear children.
-        if _is_routed_expert_container(name, module):
-            categories["routed_moe"].add(name)
-            continue
-
-        if not _is_quantizable_linear_module(module):
             continue
 
         # Try pattern matching first (fast path)
@@ -488,7 +517,7 @@ def _with_output_tensors(
 
 
 def _moe_global_config_from_prefixes(
-    model: nn.Module, layer_configs: Mapping[str, QLayerConfig]
+    model: nn.Module | CheckpointMetadata, layer_configs: Mapping[str, QLayerConfig]
 ) -> QLayerConfig | None:
     """Resolve actual expert containers from their configured projections.
 
@@ -499,19 +528,25 @@ def _moe_global_config_from_prefixes(
     """
     resolved: list[QLayerConfig] = []
     projection_names = {"gate_up_proj", "gate_proj", "up_proj", "down_proj", "w1", "w2", "w3"}
-    for prefix, container in model.named_modules():
-        if prefix.rsplit(".", 1)[-1] != "experts":
-            continue
-        names = [
-            f"{prefix}.{expert_index}.{projection}"
-            for expert_index, expert in container.named_children()
-            if expert_index.isdigit()
-            for projection, module in expert.named_children()
-            if projection in projection_names and _is_quantizable_linear_module(module)
-        ]
-        if not names and _is_routed_expert_container(prefix, container):
-            # Fused HF weights are configured at the container itself.
-            names = [prefix]
+    projection_groups = []
+    if isinstance(model, nn.Module):
+        for prefix, container in model.named_modules():
+            if prefix.rsplit(".", 1)[-1] != "experts":
+                continue
+            names = [
+                f"{prefix}.{expert_index}.{projection}"
+                for expert_index, expert in container.named_children()
+                if expert_index.isdigit()
+                for projection, module in expert.named_children()
+                if projection in projection_names and _is_quantizable_linear_module(module)
+            ]
+            if not names and _is_routed_expert_container(prefix, container):
+                # Fused HF weights are configured at the container itself.
+                names = [prefix]
+            projection_groups.append(names)
+    else:
+        projection_groups = [list(group) for group in model.expert_groups]
+    for names in projection_groups:
         configs = [layer_configs.get(name) for name in names]
         if not configs or any(config is None or config.weight is None for config in configs):
             continue
@@ -526,7 +561,7 @@ def _moe_global_config_from_prefixes(
 
 
 def create_qconfig_from_quant_config(
-    model: nn.Module,
+    model: nn.Module | CheckpointMetadata,
     config: QuantConfig,
     layer_sensitivity: dict[str, int] | None = None,
     min_kv_scale: float = 0.0,
@@ -567,17 +602,22 @@ def create_qconfig_from_quant_config(
 
     # Build layer configs
     layer_configs: dict[str, QLayerConfig] = {}
-    # Keep user globs as well as resolved HF names. Runtime-only modules such
+    # Keep default or user globs as well as resolved HF names. Runtime-only modules such
     # as vLLM's fused router gate do not exist as nn.Linear in the meta model.
-    exclude: list[str] = list(exclude_patterns or [])
+    exclude: list[str] = list(DEFAULT_EXCLUDE_PATTERNS if exclude_patterns is None else exclude_patterns)
     native_partition_excludes: list[str] = []
 
     # Collect all Linear layers matching the requested exclude patterns so they are kept
     # out of quantization; categorize_layers skips them but they would otherwise fall
     # through to global_config.
-    for name, module in model.named_modules():
-        if isinstance(module, nn.Linear) and _should_exclude(name, exclude_patterns):
-            exclude.append(name)
+    if isinstance(model, nn.Module):
+        for name, module in model.named_modules():
+            if isinstance(module, nn.Linear) and _should_exclude(name, exclude_patterns):
+                exclude.append(name)
+    else:
+        exclude.extend(model.excluded_layers)
+        names = set(model.module_types)
+        exclude.extend(name for name in sorted(names) if _should_exclude(name, exclude_patterns))
 
     # Mode map for all layer partitions (dynamic construction based on actual categories)
     # Exclude output-only partitions (kv_cache, attention) which are handled separately
@@ -636,6 +676,8 @@ def create_qconfig_from_quant_config(
     kv_cache_mode = normalize_quant_mode(config.get("kv_cache_mode", "native"))
 
     if kv_cache_mode == "fp8":
+        if not supports_fp8_kv_cache(model):
+            raise NotImplementedError(MLA_FP8_KV_UNSUPPORTED)
         # Set kv_cache_group for export-time k_scale/v_scale generation
         kv_cache_group = _KV_PROJ_PATTERNS.copy()
 

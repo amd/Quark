@@ -60,6 +60,8 @@ class SpecModel(nn.Module):
         aux_layer_ids: list[int],
         ttt_length: int,
         target: nn.Module | None = None,
+        ttt_kv_cache: bool = False,
+        ttt_serving_alignment: bool = False,
         target_model_path: str | None = None,
         embedding_key: str | None = None,
         trust_remote_code: bool = True,
@@ -69,6 +71,8 @@ class SpecModel(nn.Module):
         self.eagle_config = eagle_config
         self.aux_layer_ids = aux_layer_ids
         self.ttt_length = ttt_length
+        self.ttt_kv_cache = ttt_kv_cache
+        self.ttt_serving_alignment = ttt_serving_alignment
         self.target = target  # may be None (offline/streaming)
         self.target_model_path = target_model_path
         self.embedding_key = embedding_key  # explicit override for nested targets
@@ -165,9 +169,10 @@ def convert(
 
     # Some multimodal targets nest the text config.
     text_cfg = getattr(target_hf_cfg, "text_config", target_hf_cfg)
-    num_layers = getattr(text_cfg, "num_hidden_layers", target_hf_cfg.num_hidden_layers)
-    target_hidden = getattr(text_cfg, "hidden_size", target_hf_cfg.hidden_size)
-    target_vocab = getattr(text_cfg, "vocab_size", target_hf_cfg.vocab_size)
+    # ``text_cfg`` is the text tower for multimodal wrappers, which do not expose these at top level.
+    num_layers = text_cfg.num_hidden_layers
+    target_hidden = text_cfg.hidden_size
+    target_vocab = text_cfg.vocab_size
 
     arch = cfg.eagle_config().merged_with_target(text_cfg)
     aux_ids = _resolve_aux_layer_ids(cfg.aux_hidden_layers, num_layers)
@@ -189,11 +194,12 @@ def convert(
         num_hidden_layers=arch.num_hidden_layers,
         num_attention_heads=num_heads,
         num_key_value_heads=arch.num_key_value_heads,
-        head_dim=getattr(text_cfg, "head_dim", None) or (hidden_size // num_heads),
+        head_dim=arch.head_dim,
         attention_bias=getattr(text_cfg, "attention_bias", False),
         max_position_embeddings=arch.max_position_embeddings,
         rms_norm_eps=arch.rms_norm_eps,
-        rope_theta=getattr(text_cfg, "rope_theta", 10000.0),
+        rope_theta=arch.rope_theta,
+        sliding_window=arch.sliding_window,
         fc_norm=arch.fc_norm,
         norm_output=arch.norm_output,
         aux_hidden_state_layer_ids=aux_ids,
@@ -208,6 +214,8 @@ def convert(
         eagle_config=eagle_config,
         aux_layer_ids=aux_ids,
         ttt_length=cfg.ttt_length,
+        ttt_kv_cache=cfg.ttt_kv_cache,
+        ttt_serving_alignment=cfg.ttt_serving_alignment,
         target=target_model,
         target_model_path=target_path,
         embedding_key=embedding_key,

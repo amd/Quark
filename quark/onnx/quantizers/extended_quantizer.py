@@ -217,7 +217,6 @@ class ExtendedQDQQuantizer(BaseExtendedQDQQuantizer):
         scale_name: str,
         zp_name: str,
         axis: Any = None,
-        convert_to: Any = None,
     ) -> None:
         """
         create a functional QuantizeDequantize node for BFP and MX quantization
@@ -226,8 +225,6 @@ class ExtendedQDQQuantizer(BaseExtendedQDQQuantizer):
         for key in fn_attrs:
             if key == "axis" and isinstance(axis, int):
                 fn_attrs[key] = axis
-            if key == "convert_to_bfloat_before_bfp" and convert_to is not None:
-                fn_attrs[key] = convert_to
 
         fn_node = onnx.helper.make_node(
             fn_name,
@@ -310,7 +307,6 @@ class ExtendedQDQQuantizer(BaseExtendedQDQQuantizer):
                 scale_name,
                 zp_name,
                 axis=0 if len(weight_proto.dims) <= 1 else None,
-                convert_to=0,  # Initializer is a constant, no conversion required
             )
         elif self.add_qdq_pair_to_weight:
             weight_quant_output = add_quant_output_suffix(weight_name)

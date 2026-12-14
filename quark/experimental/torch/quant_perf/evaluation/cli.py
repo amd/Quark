@@ -16,7 +16,10 @@ from typing import Any
 
 from quark.experimental.torch.quant_perf import config
 from quark.experimental.torch.quant_perf.evaluation.service import EvaluationService
-from quark.experimental.torch.quant_perf.runtime.backends import configure_runtime_env
+from quark.experimental.torch.quant_perf.runtime.backends import (
+    configure_runtime_env,
+    validation_runtime_env_for_spec,
+)
 from quark.experimental.torch.quant_perf.session.spec import RuntimeContext, Spec
 from quark.experimental.torch.quant_perf.workspace.git import get_head_sha
 from quark.experimental.torch.quant_perf.workspace.sources import (
@@ -167,6 +170,9 @@ def eval_spec_from_args(args: argparse.Namespace) -> tuple[Spec, str]:
         quant_model = str(checkpoint.state.get("quant_ckpt_dir") or "")
         if not quant_model or not Path(quant_model).is_dir():
             raise SystemExit(f"session {source_dir} has no usable quantized checkpoint")
+        retained_env = {
+            str(key): str(value) for key, value in (checkpoint.state.get("retained_runtime_env") or {}).items()
+        }
     else:
         if not args.base_model:
             raise SystemExit("--base-model is required with --model")
@@ -189,6 +195,7 @@ def eval_spec_from_args(args: argparse.Namespace) -> tuple[Spec, str]:
             model_arch=str(base_config.get("model_type") or text_config.get("model_type") or "unknown"),
         )
         quant_model = args.model_dir
+        retained_env = {}
 
     source_framework_repo = spec.framework_source_repo
     source_kernel_repo = spec.kernel_source_repo
@@ -257,7 +264,7 @@ def eval_spec_from_args(args: argparse.Namespace) -> tuple[Spec, str]:
     spec = replace(
         spec,
         **updates,
-        runtime=RuntimeContext(runtime_python=sys.executable),
+        runtime=RuntimeContext(runtime_python=sys.executable, runtime_env=retained_env),
     )
     return spec, quant_model
 
@@ -281,11 +288,16 @@ def run_eval_command(
             )
         spec = replace(spec, eval_runtime_drift=drift)
     Path(spec.session_dir).mkdir(parents=True, exist_ok=True)
+    retained_env = dict(spec.runtime_env)
     configure_runtime_env(spec)
     runtime = activate_runtime(spec)
+    spec.runtime.runtime_env = validation_runtime_env_for_spec(spec, retained_env)
+    from quark.experimental.torch.quant_perf.runtime.inference import get_backend
+
     runtime_origin_evidence = verify_runtime_origins(runtime)
     if spec.active_framework_repo:
         preflight_framework_imports(spec.active_framework_repo)
+    get_backend(spec.framework).prepare(spec)
     result = EvaluationService().run(
         spec,
         quant_model,

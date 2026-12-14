@@ -11,7 +11,6 @@ from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
-import transformers
 from packaging import version
 
 from quark.common.utils.log import ScreenLogger
@@ -43,6 +42,8 @@ class TransformersCompatibilityChecker:
     """
 
     def __init__(self) -> None:
+        import transformers  # peer dependency: only needed once a model is checked
+
         self.issues: list[CompatibilityIssue] = []
         self.transformers_version = transformers.__version__
 
@@ -168,8 +169,8 @@ class TransformersCompatibilityChecker:
             self.issues.append(
                 CompatibilityIssue(
                     category="version_mismatch",
-                    message=f"Model forward failed during compatibility check: {type(e).__name__}",
-                    suggestion=f"This may indicate a compatibility issue. {self._get_version_hint(model)}",
+                    message=f"Model forward failed during compatibility check: {type(e).__name__}: {e}",
+                    suggestion="",
                 )
             )
 
@@ -181,7 +182,10 @@ class TransformersCompatibilityChecker:
 
         logger.warning(f"Found {len(self.issues)} compatibility issue(s):")
         for i, issue in enumerate(self.issues, 1):
-            logger.warning(f"Issue {i} [{issue.category}]\n   {issue.message}\n   {issue.suggestion}")
+            text = f"Issue {i} [{issue.category}]\n   {issue.message}"
+            if issue.suggestion:
+                text += f"\n   {issue.suggestion}"
+            logger.warning(text)
 
 
 def check_compatibility_before_quantization(model: nn.Module, raise_on_error: bool = False) -> bool:

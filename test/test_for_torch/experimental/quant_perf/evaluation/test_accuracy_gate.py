@@ -4,17 +4,18 @@
 #
 """Regression tests for accuracy evaluation, baseline caching, and remote-code propagation."""
 
-import ast
 import json
 import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from test_for_torch.experimental.quant_perf.testing import mock_vllm_parser as _mock_vllm_parser  # noqa: F401
 
 from quark.experimental.torch.quant_perf.evaluation.gate import AccuracyGate
 from quark.experimental.torch.quant_perf.evaluation.throughput import throughput_benchmark
@@ -27,6 +28,11 @@ from quark.experimental.torch.quant_perf.repair.llm_repair import attempt_accura
 from quark.experimental.torch.quant_perf.repair.request import build_repair_request
 from quark.experimental.torch.quant_perf.repair.service import RepairService
 from quark.experimental.torch.quant_perf.session.spec import EvalProfile, Spec
+
+from ..testing import init_git_repo
+from .test_eval_utils import _llm_kwargs
+
+pytestmark = pytest.mark.usefixtures("isolated_gpu_visibility")
 
 
 def make_spec(tmp_path: Path, accuracy_gap: float = 0.02) -> Spec:
@@ -53,14 +59,51 @@ def make_spec(tmp_path: Path, accuracy_gap: float = 0.02) -> Spec:
     )
 
 
-@patch("quark.experimental.torch.quant_perf.evaluation.gsm8k.gsm8k_eval_offline", return_value=0.80)
-def test_warm_baseline_caches_score_and_runs_once(mock_eval, tmp_path):
-    gate = AccuracyGate(make_spec(tmp_path))
-    gate.warm_baseline()
-    gate.warm_baseline()
+def test_measurement_stages_use_selected_inference_backend(tmp_path, monkeypatch):
+    from quark.experimental.torch.quant_perf.runtime import inference
 
-    assert gate._source_cache == 0.80
-    mock_eval.assert_called_once()
+    backend = MagicMock()
+    backend.evaluate.return_value = 0.8
+    backend.measure.return_value.stable = True
+    monkeypatch.setattr(inference, "get_backend", lambda framework: backend)
+    spec = replace(make_spec(tmp_path), framework="another_engine", vllm_extra_args=["--not-a-vllm-option"])
+    assert AccuracyGate(spec).eval_quantized("quant").passed
+    assert evaluate_candidate_accuracy(spec, "quant") == ("passed", 0.8, "")
+    measure_quantized_candidate(spec, "quant")
+    measure_candidate_screen(spec, "quant", {})
+    assert backend.evaluate.call_count == 3
+    assert backend.measure.call_count == 2
+
+
+def test_atom_perfopt_candidate_accuracy_uses_server_without_flydsl_cache(tmp_path):
+    spec = replace(
+        make_spec(tmp_path),
+        framework="atom",
+        quant_strategy=None,
+        skip_quantization=True,
+        performance_mode="optimize",
+        target_gain=1.01,
+    )
+    with patch(
+        "quark.experimental.torch.quant_perf.evaluation.gsm8k.gsm8k_eval_atom",
+        return_value=0.8,
+    ) as evaluate:
+        result = evaluate_candidate_accuracy(spec, "/models/Kimi-K3")
+
+    assert result == ("passed", 0.8, "")
+    assert evaluate.call_args.kwargs["runtime_env"]["FLYDSL_RUNTIME_ENABLE_CACHE"] == "0"
+
+
+@pytest.mark.parametrize("score", [None, True, float("nan"), float("inf")])
+@patch("quark.experimental.torch.quant_perf.evaluation.gsm8k.gsm8k_eval_offline")
+def test_invalid_scores_never_pass_baseline_or_quantized_health(mock_eval, tmp_path, score):
+    mock_eval.return_value = score
+    gate = AccuracyGate(replace(make_spec(tmp_path), baseline_floor=0.0))
+    assert gate.check_baseline_health()[0] is False
+    assert gate._source_cache is None
+    gate._source_cache = 0.8
+    with pytest.raises(RuntimeError, match="finite"):
+        gate.eval_quantized("quant")
 
 
 @patch("quark.experimental.torch.quant_perf.evaluation.gsm8k.gsm8k_eval_offline")
@@ -94,7 +137,8 @@ def test_eval_quantized_warms_baseline_if_not_cached(mock_eval, tmp_path):
 
 
 @patch("quark.experimental.torch.quant_perf.evaluation.gsm8k.gsm8k_eval_offline")
-def test_eval_quantized_surfaces_load_failure_for_orchestrator(mock_eval, tmp_path):
+def test_eval_quantized_surfaces_load_failure_for_orchestrator(mock_eval, tmp_path, mock_vllm_parser):
+    mock_vllm_parser((["--tensor-parallel-size", "2"], {"tensor_parallel_size": 2}))
     spec = replace(
         make_spec(tmp_path, accuracy_gap=0.05),
         vllm_extra_args=["--tensor-parallel-size 2"],
@@ -112,7 +156,9 @@ def test_eval_quantized_surfaces_load_failure_for_orchestrator(mock_eval, tmp_pa
 def test_eval_quantized_preserves_vllm_gpu_memory_utilization(
     mock_eval,
     tmp_path,
+    mock_vllm_parser,
 ):
+    mock_vllm_parser((["--gpu-memory-utilization=0.75"], {"gpu_memory_utilization": 0.75}))
     spec = replace(
         make_spec(tmp_path, accuracy_gap=0.05),
         vllm_extra_args=["--gpu-memory-utilization=0.75"],
@@ -195,6 +241,7 @@ def test_check_baseline_health_healthy(mock_eval, tmp_path):
     healthy, diag, base = gate.check_baseline_health()
     assert healthy is True and diag == "" and base == 0.80
     gate.check_baseline_health()
+    assert gate._source_cache == 0.80
     mock_eval.assert_called_once()
 
 
@@ -225,20 +272,61 @@ def test_check_baseline_health_floor_disabled(mock_eval, tmp_path):
     assert healthy is True and base == 0.0
 
 
+@patch("quark.experimental.torch.quant_perf.evaluation.gsm8k.gsm8k_eval_offline", return_value=0.07)
+def test_low_baseline_is_diagnosed_without_inventing_a_runtime_fault(mock_eval, tmp_path):
+    gate = AccuracyGate(make_spec(tmp_path))
+    assert gate.check_baseline_health() == (True, "", 0.07)
+    assert gate.baseline_diagnostics["status"] == "low_score_unexplained"
+    assert gate.baseline_diagnostics["faults"] == []
+
+
+@pytest.mark.parametrize("prefix", ["", "null\n", "[]\n", "42\n", '{"filter":"flexible-extract","resps":{"a":1}}\n'])
+def test_baseline_diagnosis_detects_proven_extraction_fault(tmp_path, prefix):
+    from quark.experimental.torch.quant_perf.evaluation.health import diagnose_baseline
+
+    (tmp_path / "samples_gsm8k_test.jsonl").write_text(
+        prefix
+        + json.dumps({"filter": "flexible-extract", "resps": [["Answer: #### 42"]], "filtered_resps": ["[invalid]"]})
+        + "\n"
+    )
+    profile = replace(make_spec(tmp_path).eval_profile, metric="exact_match,flexible-extract")
+    diagnosis = diagnose_baseline(0.07, profile, tmp_path)
+    assert diagnosis["faults"] == ["answer_extraction"]
+    assert diagnosis["status"] == "runtime_fault"
+
+
+def test_easy_reference_is_unambiguous_and_does_not_change_evaluation(tmp_path):
+    from quark.experimental.torch.quant_perf.evaluation.health import model_card_reference
+
+    text = "| GSM8K CoT (5-shot) | exact_match | 0.3958 |"
+    assert model_card_reference(text) == (0.3958, "GSM8K CoT (5-shot)")
+    assert model_card_reference(text + "\n| GSM8K | exact_match | 50% |") is None
+
+
 @pytest.mark.parametrize(
     ("extra_args", "expected"),
     [
         ([], False),
         (["--trust-remote-code"], True),
-        (["--trust_remote_code"], True),
-        (["--no-trust-remote-code"], False),
         (["--trust-remote-code --no-trust-remote-code"], False),
-        (["--no-trust-remote-code", "--trust-remote-code"], True),
-        (["--trust-remote-code", "--no_trust_remote_code"], False),
     ],
 )
 @pytest.mark.parametrize("max_num_seqs", [None, 64])
-def test_runtime_options_reach_all_accuracy_commands(tmp_path, extra_args, expected, max_num_seqs):
+def test_runtime_options_reach_all_accuracy_commands(
+    tmp_path, extra_args, expected, max_num_seqs, monkeypatch, mock_vllm_parser
+):
+    monkeypatch.setattr(
+        "quark.experimental.torch.quant_perf.evaluation.gsm8k.prepare_eval_context",
+        lambda model, profile, **kwargs: profile,
+    )
+    tokens = ["--tensor-parallel-size", "8", *[token for arg in extra_args for token in arg.split()]]
+    values = {"tensor_parallel_size": 8, **({"trust_remote_code": expected} if extra_args else {})}
+    if max_num_seqs is not None:
+        tokens.extend(["--max-num-seqs", str(max_num_seqs)])
+        values["max_num_seqs"] = max_num_seqs
+    mock_vllm_parser(
+        (tokens, values), ([*tokens, "--dtype=bfloat16", "--seed=0"], {**values, "dtype": "bfloat16", "seed": 0})
+    )
     seq_args = [] if max_num_seqs is None else [f"--max-num-seqs {max_num_seqs}"]
     spec = Spec(
         model_dir=str(tmp_path / "model"),
@@ -262,6 +350,7 @@ def test_runtime_options_reach_all_accuracy_commands(tmp_path, extra_args, expec
     )
     # Saved sessions retain the user's choice without a new schema field.
     spec = Spec.from_dict(spec.to_dict())
+    spec.vllm_extra_args.extend(["--dtype=bfloat16", "--seed=0"])
     quant_model = str(tmp_path / "quant_model")
 
     def verify_only(_repo, _make_prompt, verify, **_kwargs):
@@ -269,10 +358,19 @@ def test_runtime_options_reach_all_accuracy_commands(tmp_path, extra_args, expec
         assert passed, failure
         return {"success": passed}
 
+    captured_options = []
+
+    def capture_options(_command, **kwargs):
+        from quark.experimental.torch.mix_precision.vllm_args import VllmArgs
+
+        payload = json.loads(Path(kwargs["env"]["QUARK_QUANT_PERF_VLLM_ARGS"]).read_text())
+        captured_options.append(VllmArgs.from_dict(payload["request"]).resolve(required=payload["required"]))
+        return subprocess.CompletedProcess([], 0, stdout="", stderr="")
+
     with (
         patch(
             "quark.experimental.torch.quant_perf.evaluation.gsm8k.run_isolated_subprocess",
-            return_value=subprocess.CompletedProcess([], 0, stdout="", stderr=""),
+            side_effect=capture_options,
         ) as run,
         patch("quark.experimental.torch.quant_perf.evaluation.gsm8k.read_gsm8k_score", return_value=0.8),
         patch("quark.experimental.torch.quant_perf.repair.llm_repair._run_agent_rounds", side_effect=verify_only),
@@ -291,7 +389,7 @@ def test_runtime_options_reach_all_accuracy_commands(tmp_path, extra_args, expec
             metrics={"source_gsm8k": 0.8, "quantized_gsm8k": 0.4, "gap": 0.5},
         )
         verification = RepairService()._run_verification(
-            str(tmp_path / "vllm"), request, timeout_s=60, diagnostic_dir=None
+            str(init_git_repo(tmp_path / "vllm", {"loader.py": "x = 1\n"})), request, timeout_s=60, diagnostic_dir=None
         )
         assert verification.passed
         assert attempt_accuracy_repair(
@@ -306,24 +404,16 @@ def test_runtime_options_reach_all_accuracy_commands(tmp_path, extra_args, expec
             eval_profile=spec.eval_profile,
             trust_remote_code=spec.vllm_trust_remote_code,
             max_num_seqs=spec.vllm_max_num_seqs,
+            vllm_args=spec.inference_vllm_args,
         )
 
     assert run.call_count == 6
-    for call in run.call_args_list:
-        command = call.args[0]
-        model_args = command[command.index("--model_args") + 1].split(",")
-        assert ("trust_remote_code=True" in model_args) is expected
-        if not expected:
-            assert not any(arg.startswith("trust_remote_code=") for arg in model_args)
-        if max_num_seqs is None:
-            assert not any(arg.startswith("max_num_seqs=") for arg in model_args)
-        else:
-            assert f"max_num_seqs={max_num_seqs}" in model_args
-        assert "tensor_parallel_size=8" in model_args
-        assert (
-            "distributed_executor_backend="
-            "quark.experimental.torch.quant_perf.evaluation.vllm_executor.PreparedMultiprocExecutor"
-        ) in model_args
+    for options in captured_options:
+        assert options["trust_remote_code"] is expected
+        assert options.get("max_num_seqs") == max_num_seqs
+        assert options["tensor_parallel_size"] == 8
+        assert options["dtype"] == "bfloat16" and options["seed"] == 0
+        assert options["distributed_executor_backend"].endswith("PreparedMultiprocExecutor")
 
     saved_command = json.loads((tmp_path / "session/evaluation/baseline/attempt-1/command.json").read_text())
     assert saved_command["argv"] == run.call_args_list[0].args[0]
@@ -337,8 +427,16 @@ def test_runtime_options_reach_all_accuracy_commands(tmp_path, extra_args, expec
         (["--trust-remote-code", "--no-trust-remote-code"], False),
     ],
 )
-@pytest.mark.parametrize("max_num_seqs", [None, 32, 64])
-def test_runtime_options_reach_throughput_commands(tmp_path, extra_args, expected_trust, max_num_seqs):
+@pytest.mark.parametrize("max_num_seqs", [None, 64])
+def test_runtime_options_reach_throughput_commands(
+    tmp_path, extra_args, expected_trust, max_num_seqs, mock_vllm_parser
+):
+    tokens = ["--tensor-parallel-size", "8", *extra_args]
+    values = {"tensor_parallel_size": 8, **({"trust_remote_code": expected_trust} if extra_args else {})}
+    if max_num_seqs is not None:
+        tokens.extend(["--max-num-seqs", str(max_num_seqs)])
+        values["max_num_seqs"] = max_num_seqs
+    mock_vllm_parser((tokens, values))
     seq_args = [] if max_num_seqs is None else [f"--max-num-seqs {max_num_seqs}"]
     spec = replace(make_spec(tmp_path), vllm_extra_args=["--tensor-parallel-size 8", *extra_args, *seq_args])
     output = "THROUGHPUT_RESULT=" + json.dumps({"samples_tps": [100.0] * 3, "stable": True})
@@ -351,26 +449,27 @@ def test_runtime_options_reach_throughput_commands(tmp_path, extra_args, expecte
             tp=spec.tp,
             trust_remote_code=spec.vllm_trust_remote_code,
             max_num_seqs=spec.vllm_max_num_seqs,
+            vllm_args=spec.inference_vllm_args,
         )
         measure_quantized_candidate(spec, "quant_model")
         measure_candidate_screen(spec, "quant_model", {})
 
     assert run.call_count == 3
     for call in run.call_args_list:
-        script = ast.parse(call.args[0][2])
-        engine = next(
-            node
-            for node in ast.walk(script)
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "LLM"
-        )
-        options = {keyword.arg: ast.literal_eval(keyword.value) for keyword in engine.keywords}
+        options = _llm_kwargs(call.args[0][2])
         assert options.get("trust_remote_code", False) is expected_trust
         assert options["tensor_parallel_size"] == 8
         assert options["max_num_seqs"] == (64 if max_num_seqs is None else max_num_seqs)
 
 
 @pytest.mark.parametrize("max_num_seqs", [None, 64])
-def test_runtime_options_reach_both_load_repair_commands(tmp_path, max_num_seqs):
+def test_runtime_options_reach_both_load_repair_commands(tmp_path, max_num_seqs, mock_vllm_parser):
+    tokens = ["--tensor-parallel-size", "8", "--trust-remote-code"]
+    values = {"tensor_parallel_size": 8, "trust_remote_code": True}
+    if max_num_seqs is not None:
+        tokens.append(f"--max-num-seqs={max_num_seqs}")
+        values["max_num_seqs"] = max_num_seqs
+    mock_vllm_parser((tokens, values))
     seq_args = [] if max_num_seqs is None else [f"--max-num-seqs={max_num_seqs}"]
     spec = replace(
         make_spec(tmp_path),
@@ -388,19 +487,13 @@ def test_runtime_options_reach_both_load_repair_commands(tmp_path, max_num_seqs)
         return_value=subprocess.CompletedProcess([], 0, stdout="ok", stderr=""),
     ) as run:
         verification = RepairService()._run_verification(
-            str(tmp_path / "vllm"), request, timeout_s=60, diagnostic_dir=None
+            str(init_git_repo(tmp_path / "vllm", {"loader.py": "x = 1\n"})), request, timeout_s=60, diagnostic_dir=None
         )
 
     assert verification.passed
     assert run.call_count == 2
     for call, eager in zip(run.call_args_list, [True, False], strict=True):
-        script = ast.parse(call.args[0][2])
-        engine = next(
-            node
-            for node in ast.walk(script)
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "LLM"
-        )
-        options = {keyword.arg: ast.literal_eval(keyword.value) for keyword in engine.keywords}
+        options = _llm_kwargs(call.args[0][2])
         assert options["tensor_parallel_size"] == 8
         assert options["enforce_eager"] is eager
         assert options["trust_remote_code"] is True

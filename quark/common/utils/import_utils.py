@@ -59,18 +59,22 @@ def _version_meets_min(current: str, minimum: str) -> bool:
 
 def _is_package_available(pkg_name: str) -> tuple[bool, str]:  # pragma: no cover
     # This function is licensed under Apache 2.0, Copyright 2022 The HuggingFace Team. All rights reserved.
-    # It is unmodified and comes from https://github.com/huggingface/transformers/blob/93352e81f5019abaa52f7bdc2e3284779e864367/src/transformers/utils/import_utils.py#L42.
+    # It is adapted from https://github.com/huggingface/transformers/blob/93352e81f5019abaa52f7bdc2e3284779e864367/src/transformers/utils/import_utils.py#L42.
 
     # Check if the package spec exists and grab its version to avoid importing a local directory
     package_exists = importlib.util.find_spec(pkg_name) is not None
     package_version = "N/A"
     if package_exists:
-        try:
-            # Primary method to get the package version
-            package_version = importlib.metadata.version(pkg_name)
-        except importlib.metadata.PackageNotFoundError:
+        distributions = ("amd-aiter", "aiter") if pkg_name == "aiter" else (pkg_name,)
+        for distribution in distributions:
+            try:
+                package_version = importlib.metadata.version(distribution)
+                break
+            except importlib.metadata.PackageNotFoundError:
+                pass
+        else:
             # Fallback method: packages that may be importable without metadata.
-            if pkg_name in ["torch", "triton", "PIL", "aiter"]:
+            if pkg_name in ["torch", "triton", "PIL"]:
                 try:
                     package = importlib.import_module(pkg_name)
                     temp_version = getattr(package, "__version__", "N/A")
@@ -79,7 +83,7 @@ def _is_package_available(pkg_name: str) -> tuple[bool, str]:  # pragma: no cove
                 except ImportError:
                     # If the package can't be imported, it's not available
                     package_exists = False
-            else:
+            elif pkg_name != "aiter":
                 # For packages other than "torch", don't attempt the fallback and set as not available
                 package_exists = False
         logger.debug(f"Detected {pkg_name} version: {package_version}")
@@ -224,7 +228,8 @@ def is_onnxruntime_genai_available() -> bool:  # pragma: no cover
 
 
 def is_package_lower_or_equal(package_name: str, target_version: str) -> bool:
-    _, package_version = _is_package_available(package_name)
+    # find_spec needs the module name, so a distribution name such as "compressed-tensors" would never be found.
+    _, package_version = _is_package_available(package_name.replace("-", "_"))
 
     if package_version != "N/A":
         return version.parse(package_version) <= version.parse(target_version)

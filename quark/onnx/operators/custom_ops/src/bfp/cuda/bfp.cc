@@ -25,11 +25,11 @@ void to_bfp(
   );
 }
 
-void to_bfloat(Ort::Value& tensor) {
+void to_bfloat(Ort::Value& tensor, int rounding_mode) {
   float* input = tensor.GetTensorMutableData<float>();
   size_t element_count = tensor.GetTensorTypeAndShapeInfo().GetElementCount();
 
-  LaunchBFloatCUDAKernel(input, element_count);
+  LaunchBFloatCUDAKernel(input, element_count, rounding_mode);
 }
 
 void to_bfp_prime_cuda(

@@ -77,6 +77,15 @@ SEARCH_MOE_ADAPTERS = (
         vllm_backend="emulation",
         automatic=False,
     ),
+    SearchMoeAdapter(
+        "nvfp4_emulation",
+        _EXPERTS + "nvfp4_emulation_moe.Nvfp4QuantizationEmulationTritonExperts",
+        ("nvfp4",),
+        ("EMULATION",),
+        "moe_kernel_quantize_input",
+        vllm_backend="emulation",
+        weight_conversion=True,
+    ),
 )
 
 _SELECTORS = (
@@ -84,6 +93,7 @@ _SELECTORS = (
     ("fp8", "select_fp8_moe_backend", "fp8"),
     ("mxfp4", "select_mxfp4_moe_backend", "mxfp4"),
     ("mxfp4", "select_deepseek_v4_mxfp4_moe_backend", "mxfp4"),
+    ("nvfp4", "select_nvfp4_moe_backend", "nvfp4"),
 )
 
 
@@ -140,7 +150,7 @@ class SearchMoeSelector:
         # Match create_qconfig_from_quant_config's per-layer precision floor.
         # In a heterogeneous checkpoint a W4 layer may see an FP8 candidate,
         # which keeps its W4 weights and changes only activation precision.
-        source_bits = {"mxfp4": 4, "fp8": 8}.get(source_kind)
+        source_bits = {"mxfp4": 4, "nvfp4": 4, "fp8": 8}.get(source_kind)
         targets = []
         for target in self.targets:
             weight = target.weight
@@ -308,6 +318,7 @@ class SearchMoeSelector:
                     (kind, getattr(method, attr))
                     for kind, attr in (
                         ("mxfp4", "mxfp4_backend"),
+                        ("nvfp4", "nvfp4_backend"),
                         ("fp8", "fp8_backend"),
                         ("unquantized", "unquantized_backend"),
                     )

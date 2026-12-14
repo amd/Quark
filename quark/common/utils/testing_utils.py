@@ -13,6 +13,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+import warnings
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from functools import wraps
@@ -66,9 +67,6 @@ TEST_WITH_SLOW = os.getenv("QUARK_TEST_WITH_SLOW", "0") == "1"
 # Disables non-slow tests (enabled by default)
 # Used with TEST_WITH_SLOW to run either slow or fast tests **only**.
 TEST_SKIP_FAST = os.getenv("QUARK_TEST_SKIP_FAST", "0") == "1"
-
-# Enables extensive/local-only tests (disabled by default)
-TEST_WITH_EXTENSIVE = os.getenv("QUARK_EXTENSIVE_TEST", "0") == "1"
 
 
 def find_repo_root(start_path: Path | None = None) -> Path:
@@ -232,6 +230,28 @@ def require_accelerate(test_case: Any) -> Any:  # pragma: no cover
 def require_linux(test_case: Any) -> Any:  # pragma: no cover
     """Decorator marking a test that requires Linux."""
     return unittest.skipUnless(platform.system() == "Linux", "test requires Linux")(test_case)
+
+
+def skip_if_gpu_lacks_bfloat16() -> pytest.MarkDecorator:  # pragma: no cover
+    """Skip mark for a test that needs native bfloat16 on the GPU, which NVIDIA GPUs have from compute
+    capability 8.0 on. On older ones, such as a V100, bfloat16 kernels print an error on every call
+    instead of failing, so a test can run into its timeout. AMD GPUs and the CPU are never skipped.
+
+    Use it as a decorator, or on one parameter:
+    ``pytest.param(torch.bfloat16, marks=skip_if_gpu_lacks_bfloat16())``.
+    """
+    old_nvidia = (
+        torch.cuda.is_available() and torch.version.cuda is not None and torch.cuda.get_device_capability() < (8, 0)
+    )
+    return pytest.mark.skipif(old_nvidia, reason="needs native bfloat16 on the GPU (NVIDIA compute capability 8.0+)")
+
+
+def skip_if_gpu_memory_below(gib: float) -> pytest.MarkDecorator:  # pragma: no cover
+    """Skip mark for a test that needs a GPU with at least ``gib`` GiB of memory, e.g. one holding several
+    multi-GiB tensors, which runs out of memory on a smaller GPU (CI has 16 GiB ones). Not skipped without
+    a GPU. Use it like :func:`skip_if_gpu_lacks_bfloat16`."""
+    small = torch.cuda.is_available() and torch.cuda.get_device_properties(0).total_memory < gib * 2**30
+    return pytest.mark.skipif(small, reason=f"needs a GPU with at least {gib} GiB of memory")
 
 
 def require_torch_higher_or_equal(min_version: str) -> Callable[[Any], Any]:
@@ -428,20 +448,6 @@ def slow_test_if(condition: bool) -> Callable[[Any], Any]:
     return slow_test if condition else lambda fn: fn
 
 
-def local_test_only(fn: Callable[[Any], Any]) -> Callable[[Any], Any]:  # pragma: no cover
-    """Marks the test as local-only (extensive) and skips it unless QUARK_EXTENSIVE_TEST=1 is set.
-    These tests are too heavy or environment-specific for CI and are useful only for local debugging.
-    """
-
-    @wraps(fn)
-    def wrapper(*args: tuple[Any] | None, **kwargs: dict[Any, Any] | None) -> None:
-        if not TEST_WITH_EXTENSIVE:
-            pytest.skip("Skipping extensive test; set QUARK_EXTENSIVE_TEST=1 to enable.")
-        return fn(*args, **kwargs)
-
-    return wrapper
-
-
 def skip_if_no_gpu(fn: Callable[[Any], Any]) -> Callable[[Any], Any]:
     """Decorator to skip the test if no GPU is available."""
 
@@ -632,6 +638,15 @@ def assert_outputs_equivalent(
     )
 
 
+def _is_windows_rocm_torch() -> bool:
+    """``True`` on Windows with a ROCm build of PyTorch."""
+    if sys.platform != "win32" or not is_torch_available():
+        return False
+    import torch
+
+    return torch.version.hip is not None
+
+
 def run_op_variants(
     pipeline_fn: Callable[[], Any],
     *,
@@ -651,7 +666,9 @@ def run_op_variants(
     Raises ``RuntimeError`` when ``legacy_ctx is None`` on a torch that
     supports the stable ABI (see :func:`torch_supports_stable_abi`): the
     legacy surface is expected to be loadable there too, and silently
-    skipping it would drop the bit-exact cross-check.
+    skipping it would drop the bit-exact cross-check. The exception is Windows
+    ROCm, where the legacy module cannot be built yet (QUARK-1582): there the
+    stable-ABI variant runs alone with a ``RuntimeWarning``.
 
     :param pipeline_fn: Zero-argument callable returning the comparison
         target.
@@ -673,6 +690,18 @@ def run_op_variants(
         # Gate explicitly so a caller that synthesizes stable_ctx on older
         # torch doesn't get a spurious error.
         if is_torch_available() and torch_supports_stable_abi():
+            # TODO(QUARK-1582): drop this once Windows ROCm torch ships the hipify
+            # fixes (pytorch/pytorch#199665): until then the legacy module is
+            # JIT-built from un-hipified sources and cannot load there.
+            if _is_windows_rocm_torch():
+                warnings.warn(
+                    "run_op_variants: legacy pybind11 ops module unavailable on Windows ROCm "
+                    "(QUARK-1582); running the stable-ABI variant without the stable-vs-legacy "
+                    "cross-check.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                return _run(stable_ctx)
             raise RuntimeError(
                 "run_op_variants: legacy_ctx is None on PyTorch supporting the stable ABI; "
                 "refusing to run stable-ABI variant only because that would skip the "

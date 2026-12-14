@@ -5,24 +5,23 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from torch import nn
 
 from quark.torch.quantization.config.config import QConfig
 
 from .candidates import Candidates
-from .data import TokenDataset
+from .data import PromptDataset, TokenDataset
 from .decision_space import DecisionSpace, build_decision_space
 from .errors import ArtifactCompatibilityError
-from .evaluator import CandidateEvaluator
-from .linear_programming import search_candidates
+from .evaluators.base import CandidateEvaluator, ModelFactory
+from .evaluators.factory import EvaluationRuntimeContext, create_evaluator
+from .evaluators.hf import FreshModelEvaluator
+from .fingerprints import model_behavior_fingerprint, model_state_fingerprint
 from .mixed_precision_plan import MixedPrecisionPlan
 from .mixed_precision_strategy import MixedPrecisionStrategy
-from .plan_selection import (
-    ModelFactory,
-    select_best_plan,
-    select_best_plan_with_evaluator,
-    validate_plan_selection_inputs,
-)
+from .plan_selection import select_best_plan_with_evaluator, validate_plan_selection_inputs
 from .qconfig_builder import (
     build_qconfig as build_candidate_qconfig,
 )
@@ -30,12 +29,10 @@ from .qconfig_builder import (
     compile_qconfig,
     qconfig_semantic_hash,
 )
-from .runtime import EvaluationRuntimeContext, create_evaluator
+from .search_algorithms import run_search
 from .sensitivity_profile import (
     SensitivityProfile,
     build_sensitivity_profile,
-    model_behavior_fingerprint,
-    model_state_fingerprint,
 )
 
 
@@ -52,13 +49,21 @@ class MixedPrecisionPlanner:
         """Build the post-preprocess fine-grained Decision Space."""
         return build_decision_space(model, self.strategy)
 
-    def sensitivity_profile(self, model: nn.Module, decision_space: DecisionSpace) -> SensitivityProfile:
-        """Measure Weight-MSE and storage cost for every unit-scheme pair."""
-        return build_sensitivity_profile(model, decision_space, self.strategy)
+    def sensitivity_profile(
+        self,
+        model: nn.Module,
+        decision_space: DecisionSpace,
+        calibration_tokens: TokenDataset | None = None,
+    ) -> SensitivityProfile:
+        """Measure sensitivity and storage cost for every unit-scheme pair.
+
+        ``calibration_tokens`` is required only by sensitivity methods that run the model on data.
+        """
+        return build_sensitivity_profile(model, decision_space, self.strategy, calibration_tokens)
 
     def search(self, decision_space: DecisionSpace, profile: SensitivityProfile) -> Candidates:
-        """Run fixed-budget PuLP/CBC Top-K search without accessing a model."""
-        return search_candidates(decision_space, profile, self.strategy)
+        """Run the Strategy-selected search algorithm without accessing a model."""
+        return run_search(decision_space, profile, self.strategy)
 
     def select_best_plan(
         self,
@@ -66,19 +71,21 @@ class MixedPrecisionPlanner:
         decision_space: DecisionSpace,
         candidates: Candidates,
         calibration_tokens: TokenDataset,
-        ppl_tokens: TokenDataset,
+        eval_tokens: TokenDataset,
         *,
         device: str,
+        prompts: Mapping[str, PromptDataset] | None = None,
     ) -> MixedPrecisionPlan:
-        """Quantize/evaluate fresh candidate models and select the winner."""
-        return select_best_plan(
+        """Quantize/evaluate fresh HF candidate models and select the winner."""
+        evaluator = FreshModelEvaluator(
             model_factory,
             decision_space,
-            candidates,
-            self.strategy,
-            calibration_tokens,
-            ppl_tokens,
+            candidates.payload.model_state_fingerprint,
+            candidates.payload.model_behavior_fingerprint,
             device=device,
+        )
+        return self.select_best_plan_with_evaluator(
+            evaluator, decision_space, candidates, calibration_tokens, eval_tokens, prompts
         )
 
     def build_qconfig(
@@ -93,7 +100,12 @@ class MixedPrecisionPlanner:
             raise ArtifactCompatibilityError("Model weights differ from the checkpoint used to build the Plan.")
         if model_behavior_fingerprint(model) != plan.payload.model_behavior_fingerprint:
             raise ArtifactCompatibilityError("Model behavior differs from the checkpoint used to build the Plan.")
-        qconfig, audit = compile_qconfig(model, decision_space, plan.payload.selected_candidate)
+        qconfig, audit = compile_qconfig(
+            model,
+            decision_space,
+            plan.payload.selected_candidate,
+            sync_moe_expert_input_amax=self.strategy.calibration.sync_moe_expert_input_amax,
+        )
         if expected_qconfig_hash != audit.qconfig_hash:
             raise ArtifactCompatibilityError("Current Quark QConfig recipe differs from the evaluated Plan.")
         return qconfig
@@ -104,7 +116,8 @@ class MixedPrecisionPlanner:
         decision_space: DecisionSpace,
         candidates: Candidates,
         calibration_tokens: TokenDataset,
-        ppl_tokens: TokenDataset,
+        eval_tokens: TokenDataset,
+        prompts: Mapping[str, PromptDataset] | None = None,
     ) -> MixedPrecisionPlan:
         """Select a plan using an injected evaluation backend."""
         return select_best_plan_with_evaluator(
@@ -113,7 +126,8 @@ class MixedPrecisionPlanner:
             candidates,
             self.strategy,
             calibration_tokens,
-            ppl_tokens,
+            eval_tokens,
+            prompts=prompts,
         )
 
     def select_best_plan_with_runtime(
@@ -122,7 +136,8 @@ class MixedPrecisionPlanner:
         decision_space: DecisionSpace,
         candidates: Candidates,
         calibration_tokens: TokenDataset,
-        ppl_tokens: TokenDataset,
+        eval_tokens: TokenDataset,
+        prompts: Mapping[str, PromptDataset] | None = None,
     ) -> MixedPrecisionPlan:
         """Construct the Strategy-selected evaluator and select a plan."""
         validate_plan_selection_inputs(
@@ -130,7 +145,8 @@ class MixedPrecisionPlanner:
             candidates,
             self.strategy,
             calibration_tokens,
-            ppl_tokens,
+            eval_tokens,
+            prompts,
         )
         evaluator = create_evaluator(self.strategy, decision_space, candidates, runtime)
         return self.select_best_plan_with_evaluator(
@@ -138,7 +154,8 @@ class MixedPrecisionPlanner:
             decision_space,
             candidates,
             calibration_tokens,
-            ppl_tokens,
+            eval_tokens,
+            prompts,
         )
 
     def build_qconfig_from_plan(
@@ -148,7 +165,11 @@ class MixedPrecisionPlanner:
     ) -> QConfig:
         """Rebuild an already-audited Plan's QConfig without loading its model."""
         expected_qconfig_hash = self._validate_plan(decision_space, plan)
-        qconfig = build_candidate_qconfig(decision_space, plan.payload.selected_candidate)
+        qconfig = build_candidate_qconfig(
+            decision_space,
+            plan.payload.selected_candidate,
+            sync_moe_expert_input_amax=self.strategy.calibration.sync_moe_expert_input_amax,
+        )
         if expected_qconfig_hash != qconfig_semantic_hash(qconfig):
             raise ArtifactCompatibilityError("Current Quark QConfig recipe differs from the evaluated Plan.")
         return qconfig
@@ -162,9 +183,11 @@ class MixedPrecisionPlanner:
             model_fingerprint=decision_space.model_fingerprint,
             inputs={
                 "plan_selection": self.strategy.plan_selection,
+                "sync_moe_expert_input_amax": self.strategy.calibration.sync_moe_expert_input_amax,
                 "evaluator": plan.payload.evaluator,
                 "calibration_token_hash": plan.payload.calibration_token_hash,
-                "ppl_token_hash": plan.payload.ppl_token_hash,
+                "eval_token_hash": plan.payload.eval_token_hash,
+                "prompt_hashes": plan.payload.prompt_hashes,
             },
             upstream={
                 "decision_space": decision_space.artifact_id,

@@ -1,0 +1,12 @@
+#!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# SPDX-License-Identifier: MIT
+"""Mock `quark-quant-perf` entry point (web UI --mock mode puts this directory first on PATH)."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from fake_quant_perf import main  # noqa: E402
+
+sys.exit(main())

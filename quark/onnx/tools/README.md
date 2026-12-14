@@ -171,7 +171,7 @@ python -m quark.onnx.tools.remove_bf16_cast --input_model_path [INPUT_PATH] --ou
 
 ## Convert the opset version of input model
 
-Convert the opset version of input model to the target version.
+Convert the opset version of input model to the target version. By default the target is an exact version and the model is converted to it whether that raises or lowers its opset. Pass `--upgrade_only` to treat the target as a minimum instead, so a model whose `ai.onnx` opset is already at or above it is left unchanged.
 
 Use the convert_opset_version tool:
 

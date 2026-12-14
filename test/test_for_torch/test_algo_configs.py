@@ -4,6 +4,8 @@
 #
 
 
+import fnmatch
+
 import pytest
 import torch
 import torch.nn as nn
@@ -370,8 +372,14 @@ def test_error_message():
     """Test that error messages contain expected specific text"""
     with pytest.raises(ValueError) as exc_info:
         get_algo_config("invalid", "llama")
-    assert "Unsupported algorithm type: invalid" in str(exc_info.value)
-    assert "Supported types: awq, gptq, gptaq, qronos, smoothquant, autosmoothquant, rotation" in str(exc_info.value)
+    message = str(exc_info.value)
+    assert "Unsupported algorithm type: invalid" in message
+    assert "Supported types: " in message
+    # Checked name by name rather than as one run of text: core's own algorithms are listed first
+    # and the registry's after them, so `rotation` -- registered rather than built in -- is no
+    # longer adjacent to `autosmoothquant`. The names being present is what this test is about.
+    for algorithm_name in ("awq", "gptq", "gptaq", "qronos", "smoothquant", "autosmoothquant", "rotation"):
+        assert algorithm_name in message
 
 
 def test_config_consistency_across_maps():
@@ -565,6 +573,88 @@ def test_qwen3_5_moe_qronos_excludes_router_projections():
     inside = QRONOS_MAP[QWEN3_5_MOE_MODEL_TYPE].inside_layer_modules
     for m in QWEN3_5_MOE_ROUTER_MODULES:
         assert m not in inside
+
+
+GEMMA4_MODEL_TYPE = "gemma4"
+GEMMA4_UNFUSED_EXPERT_MODULES = [
+    "experts.*.up_proj",
+    "experts.*.gate_proj",
+    "experts.*.down_proj",
+]
+
+
+def test_gemma4_and_qwen3_5_moe_gptaq_via_get_algo_config():
+    for model_type in (GEMMA4_MODEL_TYPE, QWEN3_5_MOE_MODEL_TYPE):
+        config = get_algo_config("gptaq", model_type)
+        assert config is not None, f"gptaq has no {model_type} config"
+        assert isinstance(config, GPTAQConfig)
+        assert config.model_decoder_layers == "model.language_model.layers"
+
+
+def test_qwen3_5_moe_gptaq_covers_hybrid_attention_and_experts():
+    inside = GPTAQ_MAP[QWEN3_5_MOE_MODEL_TYPE].inside_layer_modules
+    for linear_attention_module in QWEN3_5_LINEAR_ATTENTION_MODULES:
+        assert linear_attention_module in inside
+    for expert_module in QWEN3_5_MOE_EXPERT_MODULES:
+        assert expert_module in inside
+
+
+def test_gemma4_qronos_via_get_algo_config():
+    config = get_algo_config("qronos", GEMMA4_MODEL_TYPE)
+    assert config is not None
+    assert isinstance(config, QronosConfig)
+    assert config.model_decoder_layers == "model.language_model.layers"
+    inside = QRONOS_MAP[GEMMA4_MODEL_TYPE].inside_layer_modules
+    for expert_module in GEMMA4_UNFUSED_EXPERT_MODULES:
+        assert expert_module in inside
+    assert "mlp.gate_proj" in inside
+    assert "experts.gate_up_proj" not in inside
+
+
+@pytest.fixture
+def glm5_next_decoder_layer():
+    layer = nn.Module()
+    layer.post_attention_layernorm = nn.LayerNorm(2)
+    layer.mlp = nn.Module()
+    layer.mlp.gate = nn.Linear(2, 2)
+    layer.mlp.experts = nn.ModuleList([nn.Module(), nn.Module()])
+    layer.mlp.shared_experts = nn.Module()
+    for expert in [*layer.mlp.experts, layer.mlp.shared_experts]:
+        expert.gate_proj = nn.Linear(2, 2)
+        expert.up_proj = nn.Linear(2, 2)
+        expert.down_proj = nn.Linear(2, 2)
+    return layer
+
+
+def test_glm5_next_scaling_layers_reference_real_modules(glm5_next_decoder_layer):
+    layer = glm5_next_decoder_layer
+    input_feat = {name: torch.zeros(1, 2) for name, module in layer.named_modules() if isinstance(module, nn.Linear)}
+    resolved = get_layers_for_scaling(layer, input_feat, {}, AWQ_MAP["glm5_next"].scaling_layers)
+    experts = {f"mlp.experts.{i}": expert for i, expert in enumerate(layer.mlp.experts)}
+    experts["mlp.shared_experts"] = layer.mlp.shared_experts
+
+    assert len(resolved) == len(experts)
+    for name, expert in experts.items():
+        matches = [entry for entry in resolved if entry["layers"] == [expert.down_proj]]
+        assert len(matches) == 1
+        assert matches[0]["prev_op"] is expert.up_proj
+        assert matches[0]["inp"] is input_feat[f"{name}.down_proj"]
+
+
+def test_glm5_next_inside_layer_modules_cover_routed_and_shared_experts(glm5_next_decoder_layer):
+    layer = glm5_next_decoder_layer
+    modules = dict(layer.named_modules())
+    linear_names = [name for name, module in modules.items() if isinstance(module, nn.Linear)]
+    selected = set()
+    for pattern in GPTQ_MAP["glm5_next"].inside_layer_modules:
+        selected.update(fnmatch.filter(linear_names, "*" + pattern))
+
+    expected = {
+        projection
+        for expert in [*layer.mlp.experts, layer.mlp.shared_experts]
+        for projection in (expert.gate_proj, expert.up_proj, expert.down_proj)
+    }
+    assert {modules[name] for name in selected} == expected
 
 
 @pytest.mark.parametrize("num_experts", [2, 32, 512])

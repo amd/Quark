@@ -34,7 +34,7 @@ imatrix consists of two algorithms, which run in the same ``quantize_model`` cal
 
 ``imatrix_apply`` weights the scales of per-group integer weights (``int2``/``uint2``, ``int4``/``uint4``, ``int8``/``uint8``) and of MXFP4 and NVFP4 weights. Other weights, and all activations, are quantized as they are without imatrix.
 
-On a Mixture-of-Experts model, each expert is collected and weighted on its own, and a llama.cpp imatrix holds one row per expert. Experts kept fused in one module (the GPTQ family with packed experts) are not supported: both algorithms raise an error on them.
+On a Mixture-of-Experts model, each expert is collected and weighted on its own, and a llama.cpp imatrix holds one row per expert. Experts kept fused in one module (``QUARK_FUSED_MOE_ALGO=1``) are not supported: both algorithms raise an error on them.
 
 ----
 

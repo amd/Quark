@@ -159,8 +159,8 @@ def fix_signature(app, what, name, obj, options, signature, return_annotation):
                         break
 
                 if default is None:
-                    # Any other factory that is a plain class (`pins: ~quark.experimental.eval.pins.PinTable =
-                    # <factory>`) is shown as a call of that class. Anything else is still an error.
+                    # Any other factory that is a plain class (`pins: ~quark.eval.pins.PinTable = <factory>`) is shown
+                    # as a call of that class. Anything else is still an error.
                     annotation = arg.split(":", 1)[-1].rsplit("=", 1)[0].strip()
                     if re.fullmatch(r"~?[\w.]+", annotation):
                         default = annotation.rsplit(".", 1)[-1].lstrip("~") + "()"
@@ -184,11 +184,8 @@ def fix_signature(app, what, name, obj, options, signature, return_annotation):
 
 nitpick_ignore_regex = [
     (r'py:class', r'.*'),
-    # quark.experimental.eval's pydantic fields: the `Annotated[int, ...]` of a signature is not a reference to
-    # anything.
+    # quark.eval's pydantic fields: the `Annotated[int, ...]` of a signature is not a reference to anything.
     (r'py:obj', r'typing\.Annotated\[.*'),
-    # Nor is a `Literal["image", "managed"]`, which Sphinx splits at its comma (`typing.Literal['image'`).
-    (r'py:obj', r'typing\.Literal\[.*'),
 ]
 
 # TODO: Remove once https://github.com/sphinx-doc/sphinx/issues/4961 is addressed.
@@ -247,14 +244,10 @@ exclude_patterns.append('*autoapi/quark/index.rst')
 # rendered docs). Exclude them so Sphinx doesn't warn they're not in a toctree.
 exclude_patterns.append('tutorials/**/README.md')
 
-# quark-eval's tutorials (tutorials/eval) install an evaluator, and one needs Docker and a model server: they are
-# rendered as they are, never run by the docs build. Here, not in the myst_nb settings below, so Read the Docs too.
-nb_execution_excludepatterns = ['tutorials/eval/*']
-
 nitpicky = True
 
-# quark.experimental.eval's docstrings are Google style; `Args:` and `Returns:` sections render as such. Numpy style is
-# left as it is, since Quark's own docstrings are not written in it.
+# quark.eval's docstrings are Google style; `Args:` and `Returns:` sections render as such. Numpy style is left
+# as it is, since Quark's own docstrings are not written in it.
 napoleon_google_docstring = True
 napoleon_numpy_docstring = False
 
@@ -266,7 +259,7 @@ myst_heading_anchors = 4
 # SchemaClass is spelled out because the `type[...]` it stands for would be an ambiguous reference to every `type` field.
 autodoc_type_aliases = {
     'EngineServerClass': 'EngineServerClass',
-    'SchemaClass': 'quark.experimental.eval.upstream.SchemaClass',
+    'SchemaClass': 'quark.eval.upstream.SchemaClass',
     'RuntimeClass': 'RuntimeClass',
     'SpecClass': 'SpecClass',
 }

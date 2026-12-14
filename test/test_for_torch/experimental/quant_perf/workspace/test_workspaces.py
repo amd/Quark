@@ -4,6 +4,7 @@
 #
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -55,6 +56,275 @@ def test_prepare_rejects_dirty_source_repo(tmp_path):
     assert (repo / "local.txt").read_text() == "uncommitted\n"
 
 
+def test_framework_replacement_preserves_kernel_history_and_owned_cleanup(tmp_path):
+    ckpt = _ckpt()
+    manager = _manager(tmp_path, ckpt)
+    framework = manager.prepare("framework", _repo(tmp_path / "original"))
+    kernel = manager.prepare("kernel", _repo(tmp_path / "kernel"))
+    records = ckpt.state["repo_workspaces"]
+    records["framework-history-0"] = records.pop("framework")
+    replacement = manager.prepare("framework", _repo(tmp_path / "released"))
+    assert replacement.integration_path == manager.root_dir / "framework/gen-1/integration/worktree"
+    restored = _manager(tmp_path, ckpt)
+    assert restored.prepare("kernel", kernel.source_repo).integration_path == kernel.integration_path
+    assert framework.integration_path.is_dir()
+    restored.cleanup_terminal()
+    assert ckpt.state["cleanup"]["status"] == "complete"
+    assert not ckpt.state["cleanup"]["errors"]
+    assert all(not Path(record["integration_path"]).exists() for record in records.values())
+
+
+@pytest.mark.parametrize("marker_matches", [False, True])
+def test_legacy_workspace_root_preserves_ownership_and_removed_history(tmp_path, marker_matches):
+    from quark.experimental.torch.quant_perf.orchestration.orchestrator import Orchestrator
+
+    spec = Spec(
+        model_dir="original",
+        base_model="original",
+        framework="vllm",
+        gpu_type="mi350x",
+        gpu_arch="MI350X",
+        isl=128,
+        osl=128,
+        quant_strategy=None,
+        session_dir=str(tmp_path / "session"),
+    )
+    ckpt = Checkpoint.fresh(spec)
+    root = Path(spec.session_dir) / "workspaces/managed"
+    manager = RepoWorkspaceManager(
+        session_dir=spec.session_dir, session_id=ckpt.state["session_id"], ckpt=ckpt, root_dir=root
+    )
+    workspace = manager.prepare("framework", _repo(tmp_path))
+    ckpt.state["repo_workspaces"]["framework-history-0"] = {
+        "integration_path": str(root / "removed/worktree"),
+        "status": "removed",
+    }
+    ckpt.state["workspace_root"] = str(root / "compatible-1")
+    if not marker_matches:
+        marker = workspace.integration_path.parent / ".quark-quant-perf-owned.json"
+        data = json.loads(marker.read_text())
+        marker.write_text(json.dumps({**data, "session_id": "other-session"}))
+        with pytest.raises(WorkspaceError, match="ownership session mismatch"):
+            Orchestrator._workspace_root(spec, ckpt)
+    else:
+        assert Orchestrator._workspace_root(spec, ckpt) == root
+
+
+def test_vllm_worktrees_preserve_build_outputs_without_sharing_writable_files(tmp_path):
+    repo = init_git_repo(
+        tmp_path / "repo",
+        {"vllm/__init__.py": "", ".gitignore": "*.so\n_version.py\nnotes.txt\n"},
+    )
+    installed_binary = tmp_path / "installed_C.so"
+    installed_binary.write_bytes(b"\x7fELFcompiled-vllm")
+    (repo / "vllm/_C.abi3.so").symlink_to(installed_binary)
+    (repo / "vllm/_version.py").write_text("__version__ = '0.25.0'\n")
+    (repo / "vllm/notes.txt").write_text("unrelated local file\n")
+    for folder in ("vllm_flash_attn", "build", "__pycache__"):
+        (repo / "vllm" / folder).mkdir()
+        (repo / "vllm" / folder / "nested.so").write_bytes(b"nested extension")
+    manager = _manager(tmp_path)
+
+    def check_outputs(worktree):
+        binary = worktree / "vllm/_C.abi3.so"
+        assert binary.is_file()
+        assert not binary.is_symlink()
+        assert binary.read_bytes() == installed_binary.read_bytes()
+        assert (worktree / "vllm/_version.py").read_text() == "__version__ = '0.25.0'\n"
+        assert not (worktree / "vllm/notes.txt").exists()
+        assert (worktree / "vllm/vllm_flash_attn/nested.so").read_bytes() == b"nested extension"
+        assert not (worktree / "vllm/build").exists()
+        assert not (worktree / "vllm/__pycache__").exists()
+
+    integration = manager.prepare("framework", repo)
+    check_outputs(integration.integration_path)
+    with manager.candidate("framework", "kernel-test") as candidate:
+        check_outputs(candidate.path)
+        (candidate.path / "vllm/_C.abi3.so").write_bytes(b"rebuilt-candidate")
+    check_outputs(integration.integration_path)
+    _git(repo, "worktree", "remove", "--force", str(integration.integration_path))
+    check_outputs(manager.prepare("framework", repo).integration_path)
+    assert installed_binary.read_bytes() == b"\x7fELFcompiled-vllm"
+    assert _git(repo, "status", "--porcelain") == ""
+
+
+@pytest.fixture
+def vllm_repo(tmp_path):
+    repo = init_git_repo(
+        tmp_path / "repo",
+        {"vllm/__init__.py": "", "vllm/envs.py": "VALUE = 1\n", ".gitignore": "*.so\n_version.py\n"},
+    )
+    (repo / "vllm/_C.so").write_bytes(b"original extension")
+    (repo / "vllm/_version.py").write_text("__version__ = '0.25.0'\n")
+    return repo
+
+
+@pytest.mark.parametrize(
+    "changed_path,compatible",
+    [
+        ("README.md", True),
+        ("benchmarks/README.md", True),
+        ("vllm/layer.py", True),
+        ("vllm/layer.pyi", True),
+        ("vllm/envs.py", False),
+        ("csrc/kernel.cu", False),
+        ("csrc/generate.py", False),
+        ("cmake/hipify.py", False),
+        ("tools/build_deepgemm_C.py", False),
+        ("setup.py", False),
+        ("unknown.toml", False),
+    ],
+)
+def test_vllm_resume_checks_content_when_outputs_are_missing(tmp_path, vllm_repo, changed_path, compatible):
+    manager = _manager(tmp_path)
+    worktree = manager.prepare("framework", vllm_repo).integration_path
+    (worktree / "vllm/_C.so").unlink()
+    changed = vllm_repo / changed_path
+    changed.parent.mkdir(parents=True, exist_ok=True)
+    changed.write_text("new source revision\n")
+    _git(vllm_repo, "add", changed_path)
+    _git(vllm_repo, "commit", "-m", "advance source")
+
+    if compatible:
+        manager.prepare("framework", vllm_repo)
+        assert (worktree / "vllm/_C.so").read_bytes() == b"original extension"
+    else:
+        with pytest.raises(WorkspaceError, match="matching.*build artifacts"):
+            manager.prepare("framework", vllm_repo)
+        assert not (worktree / "vllm/_C.so").exists()
+
+
+def test_vllm_reuse_rejects_uncommitted_source_changes(tmp_path, vllm_repo):
+    manager = _manager(tmp_path)
+    worktree = manager.prepare("framework", vllm_repo).integration_path
+    (worktree / "vllm/_C.so").unlink()
+    (worktree / "vllm/envs.py").write_text("# uncommitted build input change\n")
+    _git(worktree, "add", "vllm/envs.py")
+
+    with pytest.raises(WorkspaceError, match="matching.*build artifacts"):
+        manager.prepare("framework", vllm_repo)
+    assert not (worktree / "vllm/_C.so").exists()
+
+
+@pytest.mark.parametrize("commit_source", [False, True])
+def test_vllm_resume_preserves_existing_outputs_after_source_changes(tmp_path, vllm_repo, commit_source):
+    manager = _manager(tmp_path)
+    worktree = manager.prepare("framework", vllm_repo).integration_path
+    binary = worktree / "vllm/_C.so"
+    binary.write_bytes(b"rebuilt in worktree")
+    if commit_source:
+        (vllm_repo / "vllm/envs.py").write_text("# a different build configuration\n")
+        _git(vllm_repo, "commit", "-am", "advance source")
+    (vllm_repo / "vllm/new.so").write_bytes(b"new source extension")
+
+    manager.prepare("framework", vllm_repo)
+    assert binary.read_bytes() == b"rebuilt in worktree"
+    with manager.candidate("framework", "resume") as candidate:
+        assert (candidate.path / "vllm/_C.so").read_bytes() == b"rebuilt in worktree"
+        assert not (candidate.path / "vllm/new.so").exists()
+    assert not (worktree / "vllm/new.so").exists()
+
+
+def test_vllm_recreated_worktree_keeps_manifest_and_runtime_patch(tmp_path, vllm_repo):
+    manager = _manager(tmp_path)
+    workspace = manager.prepare("framework", vllm_repo)
+    original_outputs = ["vllm/_C.so", "vllm/_version.py"]
+    assert manager.ckpt.state["repo_workspaces"]["framework"]["build_outputs"] == original_outputs
+    (workspace.integration_path / "vllm/__init__.py").write_text("# retained runtime optimization\n")
+    _git(workspace.integration_path, "commit", "-am", "retain runtime optimization")
+    manager.cleanup_terminal()
+    (vllm_repo / "vllm/new.so").write_bytes(b"later extension")
+
+    resumed = manager.prepare("framework", vllm_repo).integration_path
+    assert (resumed / "vllm/__init__.py").read_text() == "# retained runtime optimization\n"
+    assert (resumed / "vllm/_C.so").read_bytes() == b"original extension"
+    assert not (resumed / "vllm/new.so").exists()
+    assert manager.ckpt.state["repo_workspaces"]["framework"]["build_outputs"] == original_outputs
+
+
+@pytest.mark.parametrize("has_outputs", [False, True])
+def test_vllm_legacy_shared_records_initialize_manifest_once(tmp_path, vllm_repo, has_outputs):
+    if not has_outputs:
+        (vllm_repo / "vllm/_C.so").unlink()
+        (vllm_repo / "vllm/_version.py").unlink()
+    manager = _manager(tmp_path)
+    workspace = manager.prepare("framework", vllm_repo)
+    manager.prepare("kernel", vllm_repo)
+    records = manager.ckpt.state["repo_workspaces"]
+    for record in records.values():
+        record.pop("build_outputs", None)
+    manager.prepare("framework", vllm_repo)
+    expected = ["vllm/_C.so", "vllm/_version.py"] if has_outputs else []
+    assert all(record["build_outputs"] == expected for record in records.values())
+    (vllm_repo / "vllm/new.so").write_bytes(b"later source extension")
+    (workspace.integration_path / "vllm/rebuilt.so").write_bytes(b"session rebuild")
+    manager.prepare("kernel", vllm_repo)
+    with manager.candidate("kernel", "shared") as candidate:
+        assert not (candidate.path / "vllm/new.so").exists()
+        assert (candidate.path / "vllm/rebuilt.so").read_bytes() == b"session rebuild"
+    assert all(record["build_outputs"] == expected for record in records.values())
+
+
+@pytest.mark.parametrize("kind", ["directory", "dangling_link"])
+def test_vllm_resume_rejects_invalid_artifact_paths(tmp_path, vllm_repo, kind):
+    manager = _manager(tmp_path)
+    worktree = manager.prepare("framework", vllm_repo).integration_path
+    binary = worktree / "vllm/_C.so"
+    binary.unlink()
+    if kind == "directory":
+        binary.mkdir()
+    else:
+        binary.symlink_to(tmp_path / "missing.so")
+
+    with pytest.raises(WorkspaceError, match="not a file"):
+        manager.prepare("framework", vllm_repo)
+    assert binary.is_dir() if kind == "directory" else binary.is_symlink()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_vllm_failed_copy_leaves_no_partial_output(tmp_path, vllm_repo, monkeypatch, legacy):
+    from quark.experimental.torch.quant_perf.workspace import manager as implementation
+
+    manager = _manager(tmp_path)
+    worktree = manager.prepare("framework", vllm_repo).integration_path
+    binary = worktree / "vllm/_C.so"
+    binary.unlink()
+    record = manager.ckpt.state["repo_workspaces"]["framework"]
+    if legacy:
+        record.pop("build_outputs", None)
+
+    def fail_copy(source, target):
+        Path(target).write_bytes(b"partial extension")
+        raise OSError("copy interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(implementation.shutil, "copy2", fail_copy)
+        with pytest.raises(WorkspaceError, match="copy interrupted"):
+            manager.prepare("framework", vllm_repo)
+    assert not binary.exists()
+    assert ("build_outputs" in record) is not legacy
+    assert not list(worktree.rglob(".quark-build-*"))
+    manager.prepare("framework", vllm_repo)
+    assert binary.read_bytes() == b"original extension"
+    assert record["build_outputs"] == ["vllm/_C.so", "vllm/_version.py"]
+
+
+def test_vllm_reuse_does_not_write_through_directory_symlinks(tmp_path, vllm_repo):
+    manager = _manager(tmp_path)
+    (vllm_repo / "vllm/nested").mkdir()
+    (vllm_repo / "vllm/nested/extension.so").write_bytes(b"nested extension")
+    worktree = manager.prepare("framework", vllm_repo).integration_path
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (worktree / "vllm/nested/extension.so").unlink()
+    (worktree / "vllm/nested").rmdir()
+    (worktree / "vllm/nested").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(WorkspaceError, match="outside.*worktree"):
+        manager.prepare("framework", vllm_repo)
+    assert not (outside / "extension.so").exists()
+
+
 def test_commit_selected_changes_excludes_unrelated_files(tmp_path):
     repo = _repo(tmp_path)
     (repo / "kernel.py").write_text("VALUE = 2\n")
@@ -70,6 +340,131 @@ def test_commit_selected_changes_excludes_unrelated_files(tmp_path):
     assert committed
     assert _git(repo, "show", "--name-only", "--format=") == "kernel.py"
     assert _git(repo, "status", "--porcelain") == "?? profile.log"
+
+
+def test_commit_diagnostics_create_nested_directory(tmp_path):
+    repo = _repo(tmp_path)
+    (repo / "kernel.py").write_text("VALUE = 2\n")
+    diagnostic = tmp_path / "session/retention/saves/1.json"
+
+    assert commit_selected_changes(str(repo), ["kernel.py"], "retain", diagnostic_path=diagnostic)
+
+    saved = json.loads(diagnostic.read_text())
+    assert saved["success"] and saved["committed"] and saved["index_synchronized"]
+    assert saved["head_after"] == _git(repo, "rev-parse", "HEAD")
+    assert saved["commands"][0]["step"] == "head_before"
+    assert any(command["step"] == "commit" for command in saved["commands"])
+
+
+def test_unwritable_diagnostics_fail_before_saving_source(tmp_path):
+    repo = _repo(tmp_path)
+    baseline = _git(repo, "rev-parse", "HEAD")
+    (repo / "kernel.py").write_text("VALUE = 2\n")
+    before = _git(repo, "status", "--porcelain")
+    blocked = tmp_path / "blocked"
+    blocked.write_text("not a directory\n")
+
+    with pytest.raises(FileExistsError):
+        commit_selected_changes(str(repo), ["kernel.py"], "retain", diagnostic_path=blocked / "1.json")
+
+    assert _git(repo, "rev-parse", "HEAD") == baseline
+    assert _git(repo, "status", "--porcelain") == before
+    assert (repo / "kernel.py").read_text() == "VALUE = 2\n"
+
+
+def _unrecorded_kernel_save(tmp_path):
+    repo = _repo(tmp_path)
+    manager = _manager(tmp_path)
+    workspace = manager.prepare("framework", repo)
+    worktree = workspace.integration_path
+    (worktree / "kernel.py").write_text("VALUE = 2\n")
+    patch = manager.session_dir / "geak/artifacts/final_patch.diff"
+    patch.parent.mkdir(parents=True)
+    patch.write_text(_git(worktree, "diff", "--binary") + "\n")
+    (patch.parent / "result.json").write_text(
+        json.dumps({"patch_sha256": hashlib.sha256(patch.read_bytes()).hexdigest()})
+    )
+    _git(worktree, "commit", "-am", "Quark Quant-Perf kernel patch (retained, gain 1.000->1.033x)")
+    saved = _git(worktree, "rev-parse", "HEAD")
+    manager.ckpt.state.update(
+        stage="perfopt",
+        geak_patches=[
+            {
+                "status": "candidate",
+                "kernel_sig": "kernel-candidate",
+                "kernel_repo": str(worktree),
+                "best_patch": str(patch),
+                "patch_changed_files": ["kernel.py"],
+                "patch_requires_rebuild": False,
+            }
+        ],
+    )
+    return manager, workspace, patch, saved
+
+
+def test_unrecorded_kernel_save_restores_baseline_and_preserves_backup(tmp_path):
+    manager, workspace, patch, saved = _unrecorded_kernel_save(tmp_path)
+    worktree = workspace.integration_path
+    (worktree / "notes.txt").write_text("preserve untracked work\n")
+
+    manager.recover_unrecorded_kernel_saves()
+
+    assert _git(worktree, "rev-parse", "HEAD") == workspace.base_sha
+    assert (worktree / "kernel.py").read_text() == "VALUE = 1\n"
+    assert (worktree / "notes.txt").read_text() == "preserve untracked work\n"
+    recovery = manager.ckpt.state["source_save_recoveries"][0]
+    assert _git(worktree, "rev-parse", recovery["backup_ref"]) == saved
+    assert recovery["patch_sha256"] == hashlib.sha256(patch.read_bytes()).hexdigest()
+    assert recovery["status"] == "awaiting_revalidation"
+    assert not manager.ckpt.state.get("retention_stack")
+    assert not manager.ckpt.state.get("retain_trials")
+    manager.recover_unrecorded_kernel_saves()
+    assert manager.ckpt.state["source_save_recoveries"] == [recovery]
+
+
+@pytest.mark.parametrize("change", ["dirty", "wrong_patch", "unrecorded_file", "changed_patch_hash"])
+def test_unrecorded_kernel_recovery_preserves_unknown_changes(tmp_path, change):
+    manager, workspace, patch, _ = _unrecorded_kernel_save(tmp_path)
+    worktree = workspace.integration_path
+    if change in {"dirty", "wrong_patch"}:
+        (worktree / "kernel.py").write_text("VALUE = 3\n")
+        if change == "wrong_patch":
+            _git(worktree, "commit", "--amend", "-a", "--no-edit")
+    elif change == "unrecorded_file":
+        (worktree / "extra.py").write_text("unrecorded production change\n")
+        _git(worktree, "add", "extra.py")
+        _git(worktree, "commit", "--amend", "--no-edit")
+    else:
+        patch.write_text(patch.read_text() + "changed evidence\n")
+    head = _git(worktree, "rev-parse", "HEAD")
+    content = (worktree / "kernel.py").read_bytes()
+
+    with pytest.raises(WorkspaceError, match="unknown|differs|matching|intact"):
+        manager.recover_unrecorded_kernel_saves()
+
+    assert _git(worktree, "rev-parse", "HEAD") == head
+    assert (worktree / "kernel.py").read_bytes() == content
+    assert not manager.ckpt.state.get("source_save_recoveries")
+
+
+def test_recorded_kernel_stack_is_not_recovered_as_unrecorded(tmp_path):
+    manager, workspace, _, saved = _unrecorded_kernel_save(tmp_path)
+    manager.ckpt.state["retention_stack"] = [{"active": True, "repo_after_sha": saved}]
+
+    manager.recover_unrecorded_kernel_saves()
+
+    assert _git(workspace.integration_path, "rev-parse", "HEAD") == saved
+    assert not manager.ckpt.state.get("source_save_recoveries")
+
+
+def test_unrecorded_kernel_recovery_requires_owned_worktree(tmp_path):
+    manager, workspace, _, saved = _unrecorded_kernel_save(tmp_path)
+    (workspace.integration_path.parent / ".quark-quant-perf-owned.json").unlink()
+
+    with pytest.raises(WorkspaceError, match="ownership marker"):
+        manager.recover_unrecorded_kernel_saves()
+
+    assert _git(workspace.integration_path, "rev-parse", "HEAD") == saved
 
 
 def test_prepare_ignores_untracked_codex_runtime_metadata(tmp_path):
@@ -120,6 +515,29 @@ def test_prepare_allows_dirty_files_inside_clean_submodule(
 
     assert workspace.integration_path.is_dir()
     assert (repo / "deps" / "child" / "generated.tmp").is_file()
+
+
+def test_resumed_prepare_restores_missing_submodules(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    child = init_git_repo(tmp_path / "child", {"tracked.txt": "tracked\n"})
+    repo = _repo(tmp_path)
+    subprocess.run(
+        ["git", "-c", "protocol.file.allow=always", "submodule", "add", str(child), "deps/child"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    _git(repo, "commit", "-am", "add submodule")
+    ckpt = _ckpt()
+    workspace = _manager(tmp_path, ckpt).prepare("framework", repo)
+    _git(workspace.integration_path, "submodule", "deinit", "-f", "deps/child")
+    assert not (workspace.integration_path / "deps" / "child" / "tracked.txt").exists()
+
+    resumed = _manager(tmp_path, ckpt).prepare("framework", repo)
+
+    assert resumed.integration_path == workspace.integration_path
+    assert (resumed.integration_path / "deps" / "child" / "tracked.txt").read_text() == "tracked\n"
 
 
 def test_prepare_failure_removes_partial_worktree_and_branch(tmp_path):
@@ -391,6 +809,27 @@ def test_candidate_worktree_is_removed_when_geak_raises(tmp_path):
 
     assert candidate_path is not None
     assert not candidate_path.exists()
+
+
+def test_candidate_busy_cleanup_preserves_outcome_and_can_retry(tmp_path, monkeypatch):
+    import errno
+
+    manager = _manager(tmp_path)
+    manager.prepare("kernel", _repo(tmp_path))
+    remove = manager._remove_worktree
+    monkeypatch.setattr(manager, "_remove_worktree", lambda *_: (_ for _ in ()).throw(OSError(errno.EBUSY, "busy")))
+    with pytest.raises(RuntimeError, match="repair failed"):
+        with manager.candidate("kernel", "busy", intent="repair") as candidate:
+            raise RuntimeError("repair failed")
+    resource = manager.ckpt.state["transient_resources"][0]
+    assert resource["cleanup_status"] == "failed"
+    assert "busy" in resource["cleanup_error"]
+    assert candidate.path.exists()
+    assert (candidate.path.parent / ".quark-quant-perf-owned.json").is_file()
+    monkeypatch.setattr(manager, "_remove_worktree", remove)
+    manager.cleanup_terminal()
+    assert not candidate.path.exists()
+    assert not manager.ckpt.state["transient_resources"]
 
 
 def test_candidate_reclaims_owned_stale_worktree(tmp_path):

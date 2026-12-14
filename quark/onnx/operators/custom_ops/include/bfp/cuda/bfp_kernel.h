@@ -33,7 +33,7 @@ void LaunchBFPCUDAKernel(
   int use_compiler_version_cpu_kernel
 );
 
-void LaunchBFloatCUDAKernel(float* input, int n);
+void LaunchBFloatCUDAKernel(float* input, int n, int rounding_mode);
 
 void LaunchBFPPrimeCUDAKernel(
   const float* input, float* output, const int n, const int axis_size,

@@ -127,6 +127,17 @@ Launch an agent from the repository root to discover the skills through `.claude
 AMD Quark is not set up to accept community contributions (bug reports, feature requests, or Pull Requests) just yet.
 Please watch this space!
 
+> [!IMPORTANT]
+> **Quark developers:** after cloning, run the git-hooks installer **once** to get a local lint check (`pre-commit`, on staged files), a branch-name policy check (`pre-push`), and a Quark resources banner:
+>
+> ```bash
+> python tools/dev/install_git_hooks.py
+> ```
+>
+> Git cannot install hooks on clone, so this is a manual, one-time step. See [CONTRIBUTING.md](CONTRIBUTING.md#setup-the-development-environment) for details.
+>
+> **Issue tracking:** Quark uses **Jira (the QUARK project)** as its issue tracker; **GitHub Issues are not used.** GitHub (`AMD-NeuralOpt/Quark`) is the repository and pull-request tracker. Put the `QUARK-<id>` key in your branch name or commit title to auto-link the work to its Jira ticket. See [CONTRIBUTING.md](CONTRIBUTING.md#issues).
+
 ## License and Copyright
 
 Copyright (C) 2025, Advanced Micro Devices, Inc. All rights reserved. SPDX-License-Identifier: MIT.

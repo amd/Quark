@@ -1,0 +1,209 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
+# TorchSpec 076a738 training template for a cold-start DSpark draft (Qwen3-4B, Qwen3.8-27B). Not runnable as is:
+# Quark's train_config.py fills each "<<qsd:NAME>>" from the recipe or stage plan; no key falls to a TorchSpec default.
+# Keys the DSpark trainer never reads are pinned to the schema value and marked "unused by DSpark"; `decode` is omitted.
+
+model:
+  target_model_path: "<<qsd:target_model_path>>"   # the local snapshot, mounted read-only
+  target_model_backend: vllm
+  trust_remote_code: "<<qsd:trust_remote_code>>"
+  draft_model_config: "<<qsd:draft_model_config>>"   # <stage>/draft_config.json written by geometry.py
+  # Cold start only: TorchSpec >= #197 warm-starts from any value here.
+  initial_draft_model_path: null
+  keep_initial_vocab_mapping: false
+  # Qwen3-4B ties its embeddings (no lm_head.weight), so the frozen head is read from the embedding;
+  # all three keys are checked against the safetensors index before launch.
+  embedding_key: "<<qsd:embedding_key>>"
+  lm_head_key: "<<qsd:lm_head_key>>"
+  norm_key: "<<qsd:norm_key>>"
+  freeze_lm_head: false   # EAGLE-3 only; unused by DSpark (the target head is always frozen)
+
+dataset:
+  # Pretokenized Parquet rows (input_ids + loss_mask) from finalize_parquet.py,
+  # built with the serving token contract (non-thinking, no system prompt).
+  train_data_path: "<<qsd:train_data_path>>"
+  eval_data_path: "<<qsd:eval_data_path>>"
+  # No chat template: a null template makes TorchSpec refuse a corpus that is
+  # not pretokenized instead of re-rendering it with a template whose system
+  # prompt the serving side never sends.
+  chat_template: null
+  renderer: null
+  defer_tokenization: false
+  prompt_key: conversations       # unused: pretokenized rows carry no messages
+  eval_prompt_key: null           # unused: pretokenized rows carry no messages
+  last_turn_loss_only: false      # unused: loss masks come from the corpus
+  # Rows are filtered at finalize time; TorchSpec also needs >= 2 x block_size.
+  min_loss_tokens: "<<qsd:min_loss_tokens>>"
+  # Reshuffled every epoch (seed + epoch) before length grouping (recipe training.shuffle_dataset).
+  shuffle_dataset: "<<qsd:shuffle_dataset>>"
+  length_group_size: 32
+  eval_interval: "<<qsd:eval_interval>>"
+  eval_micro_batch_size: null     # = training.micro_batch_size
+
+training:
+  # --- DSpark objective (recipe `dspark` section) ---
+  dflash_block_size: "<<qsd:block_size>>"   # REQUIRED: TorchSpec's default is 16
+  dspark_num_anchors: "<<qsd:num_anchors>>"
+  dspark_num_target_layers: "<<qsd:num_target_layers>>"
+  dspark_loss_decay_gamma: "<<qsd:loss_decay_gamma>>"
+  dspark_ce_loss_alpha: "<<qsd:ce_loss_alpha>>"
+  dspark_l1_loss_alpha: "<<qsd:l1_loss_alpha>>"
+  dspark_confidence_head_alpha: "<<qsd:confidence_head_alpha>>"
+  # --- optimizer and schedule (recipe `training` section + stage budget) ---
+  learning_rate: "<<qsd:learning_rate>>"
+  min_lr: "<<qsd:min_lr>>"
+  weight_decay: "<<qsd:weight_decay>>"
+  lr_decay_style: "<<qsd:lr_decay_style>>"
+  warmup_ratio: "<<qsd:warmup_ratio>>"
+  max_grad_norm: "<<qsd:max_grad_norm>>"
+  # Explicit steps: num_train_steps = n_epoch x floor(rows / GBS).
+  num_train_steps: "<<qsd:num_train_steps>>"
+  lr_total_steps: "<<qsd:lr_total_steps>>"
+  num_epochs: "<<qsd:num_epochs>>"   # = training.n_epoch; TorchSpec recomputes it from num_train_steps
+  micro_batch_size: "<<qsd:micro_batch_size>>"
+  draft_accumulation_steps: "<<qsd:draft_accumulation_steps>>"   # GBS / (micro x trainers)
+  max_seq_length: "<<qsd:max_seq_length>>"
+  seed: "<<qsd:seed>>"
+  # --- checkpoints: Quark owns retention; TorchSpec rotation can delete the best ---
+  save_interval: "<<qsd:save_interval>>"
+  save_per_epoch: false
+  max_checkpoints: 0
+  # A crash resume reloads this stage's own checkpoints; a continue stage loads
+  # weights only from its lineage-internal load root (new optimizer/schedule).
+  continual_training: false   # a run trains from scratch and only resumes its own checkpoints
+  load_path: "<<qsd:load_path>>"
+  # --- topology ---
+  training_num_gpus_per_node: "<<qsd:trainers>>"
+  training_num_nodes: 1
+  train_backend: fsdp
+  fsdp_strategy: FULL_SHARD
+  fsdp_reduce_dtype: bfloat16
+  prefetch_depth: 4   # CPU-staged batches ahead of each trainer (bring-up smoke value)
+  max_concurrent_batches: 1
+  colocate: false
+  placement_strategy: training_first
+  training_node_ips: null
+  training_node_selectors: null
+  distributed_backend: nccl
+  distributed_timeout_minutes: 30
+  train_env_vars: "<<qsd:train_env_vars>>"
+  train_with_decode: false
+  compile_model: false
+  # On GPU the DFlash family always builds a compiled FlexAttention block mask;
+  # SDPA exists only as an unmasked CPU fallback. Recorded for honesty: the
+  # DSpark trainer reads this key only to reject `usp`.
+  attention_backend: "<<qsd:attention_backend>>"
+  sp_ring_size: 1
+  sp_ulysses_size: 1
+  gradient_checkpointing: false   # unused by DSpark
+  # --- unused by DSpark (EAGLE-3 / DFlash-family keys, TorchSpec schema values) ---
+  ttt_length: 7
+  ploss_weights: null
+  loss_type: forward_kl
+  lk_eta: 3.0
+  eagle3_num_anchors: 0
+  eagle3_anchor_max_gap: null
+  lr_wsd_decay_ratio: 0.2
+  lr_wsd_decay_style: cosine
+  wsd_decay_ratio: 0.2
+  wsd_decay_style: null
+  dflash_dpace_alpha: 0.5
+  dflash_loss_decay_gamma: 7.0
+  dflash_loss_objective: decay
+  dflash_ce_loss_alpha: 1.0
+  dflash_l1_loss_alpha: 0.0
+  dflash_num_anchors: 512
+  dflash_num_target_layers: 5
+  dflash2_selector_loss_alpha: 1.0
+
+inference:
+  inference_engine_type: vllm
+  inference_num_gpus: "<<qsd:extractors>>"
+  inference_num_gpus_per_engine: 1   # = vLLM tensor parallelism
+  inference_num_gpus_per_node: 8
+  inference_node_ips: null
+  inference_node_selectors: null
+  # Equal to the draft's target_layer_ids (0-based "output of layer i");
+  # TorchSpec's vLLM extractor adds +1 and appends the final layer itself.
+  aux_hidden_states_layers: "<<qsd:aux_hidden_states_layers>>"
+  # The L1 and confidence losses need the target distribution at each anchor.
+  store_last_hidden_states: true
+  last_hidden_states_prenorm: true   # vLLM captures the final layer before the norm
+  inference_batch_size: 8
+  inference_buffer_threshold: 32
+  inference_fetch_batch: 1
+  max_sample_pool_size: 64
+  vllm:
+    tp_size: 1   # unused: tensor parallelism comes from inference_num_gpus_per_engine
+    pp_size: 1
+    nnodes: 1
+    mem_fraction_static: null   # TorchSpec reserves room for the hidden-state connector
+    enable_metrics: false
+    enable_multimodal: false
+    dist_init_addr: null
+    dist_timeout: 60
+    init_timeout: 600
+    # Never max_model_len here: TorchSpec forces it to training.max_seq_length.
+    # max_num_batched_tokens 8192 plus the target's own extractor flags (e.g.
+    # language_model_only and enforce_eager for the hybrid multimodal Qwen3.8-27B).
+    extra_args: "<<qsd:vllm_extra_args>>"
+
+mooncake:
+  protocol: tcp
+  master_server_address: null   # TorchSpec starts a master on a free port
+  metadata_server: null
+  metadata_port: null
+  http_host: 0.0.0.0
+  local_hostname: null          # resolved to the Ray node address
+  device_name: ""
+  global_segment_size: 32GB
+  local_buffer_size: 4GB
+  host_buffer_size: null        # sized from max_seq_len x hidden_dim x taps
+  gpu_buffer_size: null
+  enable_gpu_direct: false
+  # Master-side TTL off; TorchSpec frees every sample with batch_remove(force=True).
+  # As in all upstream DFlash-family configs (needs Mooncake >= 0.3.10.post1).
+  enable_hard_pin: true
+  async_put_pool_size: 8   # = inference.inference_batch_size, TorchSpec's value when the key is absent
+  get_batch_size: "<<qsd:micro_batch_size>>"            # = per-rank batch, likewise
+  kv_lease_ttl_s: 5.0
+  max_seq_len: "<<qsd:max_seq_length>>"
+  hidden_dim: "<<qsd:hidden_dim>>"
+
+logging:
+  # Offline W&B: no network and no credentials; Quark tees every logged payload
+  # to <stage>/metrics.jsonl.
+  report_to: wandb
+  use_wandb: false        # report_to already enables it
+  use_tensorboard: false  # tensorboard is not installed in the training image
+  wandb_mode: offline
+  wandb_dir: "<<qsd:wandb_dir>>"
+  wandb_project: qsd
+  wandb_group: "<<qsd:wandb_group>>"
+  wandb_random_suffix: false
+  wandb_run_id: null
+  wandb_team: null
+  wandb_host: null
+  wandb_key: null
+
+debug:
+  enable_perf_metrics: true   # perf/infer_capacity and perf/train_capacity pick the topology
+  max_dump_steps: 5
+  memory_recorder: torch
+  memory_snapshot_dir: .
+  memory_snapshot_num_steps: null
+  memory_snapshot_path: ""
+  profile_dir_name: torchspec_profiles   # used only by the (disabled) torch profiler
+  profile_step_end: 0
+  profile_step_start: 0
+  profile_target: [train_overall]
+  record_memory_history: false
+  save_debug_train_data: null
+  use_pytorch_profiler: false
+
+output_dir: "<<qsd:output_dir>>"   # <stage>/train; never reused by another stage
+cache_dir: "<<qsd:cache_dir>>"
+cache_key: null
+model_download_dir: null

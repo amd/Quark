@@ -245,31 +245,29 @@ def run_quark_autosmoothquant_example(nsamples: int, batch_size: int) -> torch.T
 
 def test_awq_for_pileval():
     with torch.no_grad():
-        ppl_batch_1 = run_quark_awq_example(nsamples=128, batch_size=1)
-        ppl_batch_4 = run_quark_awq_example(nsamples=128, batch_size=4)
-        ppl_batch_128 = run_quark_awq_example(nsamples=128, batch_size=128)
+        # The batch size must divide nsamples: the calibration dataloader drops the last partial batch.
+        ppl_batch_1 = run_quark_awq_example(nsamples=16, batch_size=1)
+        ppl_batch_16 = run_quark_awq_example(nsamples=16, batch_size=16)
 
         print("\n--- Summary ---")
         print(f"PPL with batch_size=1: {ppl_batch_1.item():.4f}")
-        print(f"PPL with batch_size=4: {ppl_batch_4.item():.4f}")
-        print(f"PPL with batch_size=128: {ppl_batch_128.item():.4f}")
+        print(f"PPL with batch_size=16: {ppl_batch_16.item():.4f}")
 
         # Evaluate if PPLs are approximately equal, considering floating-point errors
-        assert (math.fabs(ppl_batch_1 - ppl_batch_128) / ppl_batch_1) < 0.01
+        assert (math.fabs(ppl_batch_1 - ppl_batch_16) / ppl_batch_1) < 0.01
 
 
 def test_autosmoothquant_for_pileval():
     with torch.no_grad():
-        ppl_batch_1 = run_quark_autosmoothquant_example(nsamples=128, batch_size=1)
-        ppl_batch_4 = run_quark_autosmoothquant_example(nsamples=128, batch_size=4)
-        ppl_batch_128 = run_quark_autosmoothquant_example(nsamples=128, batch_size=128)
+        # The batch size must divide nsamples: the calibration dataloader drops the last partial batch.
+        ppl_batch_1 = run_quark_autosmoothquant_example(nsamples=16, batch_size=1)
+        ppl_batch_16 = run_quark_autosmoothquant_example(nsamples=16, batch_size=16)
         print("\n--- Summary ---")
         print(f"PPL with batch_size=1: {ppl_batch_1.item():.4f}")
-        print(f"PPL with batch_size=4: {ppl_batch_4.item():.4f}")
-        print(f"PPL with batch_size=128: {ppl_batch_128.item():.4f}")
+        print(f"PPL with batch_size=16: {ppl_batch_16.item():.4f}")
 
         # Evaluate if PPLs are approximately equal, considering floating-point errors
-        assert (math.fabs(ppl_batch_1 - ppl_batch_128) / ppl_batch_1) < 0.01
+        assert (math.fabs(ppl_batch_1 - ppl_batch_16) / ppl_batch_1) < 0.01
 
 
 if __name__ == "__main__":

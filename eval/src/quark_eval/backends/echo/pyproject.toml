@@ -1,0 +1,12 @@
+# The echo backend's own environment: it needs nothing beyond Python, but it runs in a
+# managed venv like every backend. quark-eval builds it with `uv sync --frozen` from the
+# uv.lock next to this file; update pins with `uv lock --project <this dir>`.
+[project]
+name = "quark-eval-env-echo"
+version = "0"
+# Any Python quark-eval supports, so building it never needs a download.
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.uv]
+package = false

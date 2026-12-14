@@ -1,0 +1,96 @@
+# DFlash-family (DSpark / DFlash2) TorchSpec training image for AMD ROCm, built by the `setup --method dspark|dflash2` CLI.
+# The tag is content-addressed from the build args below (also written as LABELs).
+# TorchSpec is bind-mounted, never pip-installed: that would pull the CUDA Mooncake wheel over the ROCm one.
+# Runs put the mounted checkout on PYTHONPATH; the image bakes in no absolute path of its own, and the lock files
+# below sit in a qsd/ directory relative to the base image's working directory.
+
+ARG VLLM_ROCM_IMAGE=vllm/vllm-openai-rocm:nightly-rocm100-77154ca6116ae34cbfe314beef1016bde9b63989@sha256:7164f874815b44cfd639126cee25d80a5c4872a6f8e59c4495a2b172cc7e5d15
+FROM ${VLLM_ROCM_IMAGE}
+
+ARG QSD_BASE_DIGEST
+ARG QSD_TORCHSPEC_COMMIT
+ARG QSD_DEPS_LOCK_SHA256
+
+RUN set -e; \
+    if ! echo "${QSD_BASE_DIGEST}" | grep -Eq '^sha256:[0-9a-f]{64}$'; then \
+      echo "QSD_BASE_DIGEST must be the base image digest (sha256:<64 hex>)" >&2; exit 1; fi; \
+    if ! echo "${QSD_TORCHSPEC_COMMIT}" | grep -Eq '^[0-9a-f]{40}$'; then \
+      echo "QSD_TORCHSPEC_COMMIT must be the full 40-hex TorchSpec commit" >&2; exit 1; fi; \
+    if ! echo "${QSD_DEPS_LOCK_SHA256}" | grep -Eq '^[0-9a-f]{64}$'; then \
+      echo "QSD_DEPS_LOCK_SHA256 must be the sha256 of torchspec-deps-lock.json" >&2; exit 1; fi
+
+COPY torchspec-deps-lock.json qsd/torchspec-deps-lock.json
+
+# The label must describe the lock that is actually installed.
+RUN echo "${QSD_DEPS_LOCK_SHA256}  qsd/torchspec-deps-lock.json" | sha256sum -c -
+
+# Freeze the base image's packages as pip constraints and snapshot them for the audit below.
+RUN python3 - <<'PY'
+import importlib.metadata as m
+import json
+import re
+
+def norm(name):
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+snapshot = {}
+for dist in m.distributions():
+    name = dist.metadata["Name"]
+    if name and norm(name) not in snapshot:
+        snapshot[norm(name)] = dist.version
+with open("qsd/base-packages.json", "w") as f:
+    json.dump(snapshot, f, indent=2, sort_keys=True)
+with open("qsd/base-constraints.txt", "w") as f:
+    f.writelines(f"{name}=={version}\n" for name, version in sorted(snapshot.items()))
+lock = json.load(open("qsd/torchspec-deps-lock.json"))["packages"]
+with open("qsd/requirements.lock.txt", "w") as f:
+    f.writelines(f"{name}=={version}\n" for name, version in sorted(lock.items()))
+PY
+
+RUN pip install --no-cache-dir -c qsd/base-constraints.txt -r qsd/requirements.lock.txt
+
+# Audit: only the locked packages were added, no base package changed, ROCm Mooncake is present.
+RUN python3 - <<'PY'
+import importlib.metadata as m
+import json
+import re
+import sys
+
+def norm(name):
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+before = json.load(open("qsd/base-packages.json"))
+after = {}
+for dist in m.distributions():
+    name = dist.metadata["Name"]
+    if name and norm(name) not in after:
+        after[norm(name)] = dist.version
+lock = {norm(k): v for k, v in json.load(open("qsd/torchspec-deps-lock.json"))["packages"].items()}
+added = {k: v for k, v in after.items() if k not in before}
+changed = {k: [before[k], after[k]] for k in before if k in after and before[k] != after[k]}
+removed = sorted(k for k in before if k not in after)
+errors = []
+if added != lock:
+    errors.append(f"installed packages differ from torchspec-deps-lock.json: added={added} lock={lock}")
+if changed:
+    errors.append(f"base image packages changed version: {changed}")
+if removed:
+    errors.append(f"base image packages were removed: {removed}")
+if "mooncake-transfer-engine-rocm" not in after:
+    errors.append("ROCm Mooncake (mooncake-transfer-engine-rocm) is missing from the base image")
+for cuda_pkg in ("mooncake-transfer-engine", "mooncake-transfer-engine-cuda13", "nvidia-cuda-runtime-cu12"):
+    if cuda_pkg in after:
+        errors.append(f"{cuda_pkg} must not be installed in the ROCm image")
+if errors:
+    print("\n".join(errors), file=sys.stderr)
+    sys.exit(1)
+from mooncake.engine import TransferEngine
+from mooncake.store import MooncakeDistributedStore
+import omegaconf
+import ray
+print("qsd: locked TorchSpec deps verified:", json.dumps(lock, sort_keys=True))
+PY
+
+LABEL qsd.base_digest="${QSD_BASE_DIGEST}" \
+      qsd.torchspec_commit="${QSD_TORCHSPEC_COMMIT}" \
+      qsd.deps_lock_sha256="${QSD_DEPS_LOCK_SHA256}"

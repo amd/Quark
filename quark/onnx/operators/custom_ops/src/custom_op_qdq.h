@@ -10,6 +10,8 @@
 #include "onnxruntime_cxx_api.h"
 #undef ORT_API_MANUAL_INIT
 
+#include "qdq/round_mode.h"
+
 namespace quark_onnx {
 
 // Since onnxruntime has no conversion for MLFloat16,
@@ -35,6 +37,8 @@ struct KernelCustomQuantizeLinear {
   Ort::KernelInfo info_{nullptr};
 
   int64_t axis_ = 1;
+  QDQRoundMode round_mode_ =
+    QDQRoundMode::kHalfEven;  // BF16 only; IEEE 754 default
 
 #ifdef USE_NATIVE_OP_CAST
   Ort::Op cast_to_float16_{nullptr};
@@ -59,6 +63,8 @@ struct KernelCustomDequantizeLinear {
   Ort::KernelInfo info_{nullptr};
 
   int64_t axis_ = 1;
+  QDQRoundMode round_mode_ =
+    QDQRoundMode::kHalfEven;  // reserved for future use
 
 #ifdef USE_NATIVE_OP_CAST
   Ort::Op cast_from_float16_{nullptr};

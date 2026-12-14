@@ -10,15 +10,19 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from test_for_torch.experimental.quant_perf.testing import mock_vllm_parser as _mock_vllm_parser  # noqa: F401
 
 from ..testing import init_git_repo
 from ..testing import run_git as _git
+
+pytestmark = pytest.mark.usefixtures("isolated_gpu_visibility")
 
 
 def _request(**overrides):
     from quark.experimental.torch.quant_perf.repair import RepairRequest
 
     values = {
+        "target_role": "framework",
         "failure_class": "load_run",
         "error": "RuntimeError: failed",
         "model_dir": "/model",
@@ -35,6 +39,39 @@ def _request(**overrides):
     }
     values.update(overrides)
     return RepairRequest(**values)
+
+
+@pytest.mark.parametrize("day0", [False, True])
+def test_source_router_permissions_apply_to_explicit_transformers_targets(day0):
+    from quark.experimental.torch.quant_perf.repair.source_router import resolve_repair_target
+
+    request = _request(target_role="transformers", immutable_constraints={"day0_support": day0})
+    request.source_repos = {"transformers": "/repos/transformers"}
+    target = resolve_repair_target(request)
+    assert target.repo == ("/repos/transformers" if day0 else "")
+
+
+@pytest.mark.parametrize("extra_source", [False, True])
+def test_checkpoint_data_repair_cannot_modify_source_files(tmp_path, extra_source):
+    from quark.experimental.torch.quant_perf.repair.service import RepairService
+    from quark.experimental.torch.quant_perf.repair.source_router import resolve_repair_target
+
+    repo = init_git_repo(tmp_path / "data", {"checkpoint_adapter.json": "{}", "source.py": "original"})
+    (repo / "checkpoint_adapter.json").write_text('{"schema_version":1}')
+    if extra_source:
+        (repo / "source.py").write_text("changed")
+    request = _request(
+        target_role="checkpoint_adapter",
+        source_repos={"checkpoint_adapter": str(repo)},
+        allowed_files=("checkpoint_adapter.json",),
+        immutable_constraints={"day0_support": True},
+        error='File "/workspace/Quark/quark/experimental/torch/mix_precision/checkpoint_metadata.py", line 1\nValueError: missing mapping',
+    )
+    assert resolve_repair_target(request).repo == str(repo)
+    result = RepairService(verifier=lambda *_args: (True, ""))._run_verification(
+        str(repo), request, timeout_s=10, diagnostic_dir=None
+    )
+    assert result.passed is not extra_source
 
 
 @patch(
@@ -97,6 +134,7 @@ def test_repair_refreshes_knowledge_from_each_verifier_failure(tmp_path, monkeyp
 
     failures = iter([(False, "KeyError: 'layers.0.self_attn.indexer.wk_weights_proj.weight_scale'"), (True, "")])
     monkeypatch.setattr("quark.experimental.torch.quant_perf.repair.agent_loop.config.build_subprocess_env", lambda: {})
+    monkeypatch.setattr("quark.experimental.torch.quant_perf.repair.agent_loop.run_claude", run)
     monkeypatch.setattr("quark.experimental.torch.quant_perf.repair.agent_loop.subprocess.run", run)
     result = RepairService(verifier=lambda *_args: next(failures), allow_in_place_repair=True).repair(
         _request(
@@ -154,6 +192,7 @@ def test_repair_interrupt_is_not_a_verifier_rejection(tmp_path, monkeypatch, int
         raise KeyboardInterrupt
 
     monkeypatch.setattr("quark.experimental.torch.quant_perf.repair.agent_loop.config.build_subprocess_env", lambda: {})
+    monkeypatch.setattr("quark.experimental.torch.quant_perf.repair.agent_loop.run_claude", run)
     monkeypatch.setattr("quark.experimental.torch.quant_perf.repair.agent_loop.subprocess.run", run)
     with pytest.raises(KeyboardInterrupt):
         run_agent_rounds(
@@ -167,20 +206,22 @@ def test_repair_interrupt_is_not_a_verifier_rejection(tmp_path, monkeypatch, int
 def test_source_router_selects_kernel_repo_from_aiter_traceback():
     from quark.experimental.torch.quant_perf.repair.source_router import resolve_repair_target
 
-    target = resolve_repair_target(_request(error='File "/workspace/aiter/aiter/ops/flydsl/gemm.py", line 7'))
+    target = resolve_repair_target(
+        _request(target_role="", error='File "/workspace/aiter/aiter/ops/flydsl/gemm.py", line 7')
+    )
 
     assert target.role == "kernel"
     assert target.repo == "/repos/aiter"
     assert target.reason == "error_path"
 
 
-def test_source_router_defaults_to_framework_repo():
+def test_source_router_rejects_unknown_target():
     from quark.experimental.torch.quant_perf.repair.source_router import resolve_repair_target
 
-    target = resolve_repair_target(_request(error="ValueError: quant method missing"))
+    target = resolve_repair_target(_request(target_role="", error="ValueError: quant method missing"))
 
-    assert target.role == "framework"
-    assert target.repo == "/repos/vllm"
+    assert target.role == ""
+    assert target.repo == ""
 
 
 def test_source_router_uses_root_frame_when_trace_contains_aiter_imports():
@@ -196,7 +237,7 @@ Traceback (most recent call last):
 AttributeError: 'NoneType' object has no attribute 'to'
 """
 
-    target = resolve_repair_target(_request(error=error))
+    target = resolve_repair_target(_request(target_role="", error=error))
 
     assert target.role == "framework"
     assert target.repo == "/repos/vllm"
@@ -208,12 +249,13 @@ def test_source_router_uses_kernel_repo_for_missing_flydsl_backend():
 
     target = resolve_repair_target(
         _request(
+            target_role="",
             error=(
                 'File "/repos/vllm/vllm/quark_w4a8.py", line 99\n'
                 "RuntimeError: W4A8 FlyDSL backend is unavailable in the "
                 "installed AITER build.\n"
                 "UserWarning: leaked shared_memory"
-            )
+            ),
         )
     )
 
@@ -389,7 +431,10 @@ def test_repair_round_records_phase_and_candidate_before_rollback(tmp_path, monk
         contexts.append(context)
         return "repair"
 
-    with patch("quark.experimental.torch.quant_perf.repair.agent_loop.subprocess.run", side_effect=run):
+    with (
+        patch("quark.experimental.torch.quant_perf.repair.agent_loop.run_claude", side_effect=run),
+        patch("quark.experimental.torch.quant_perf.repair.agent_loop.subprocess.run", side_effect=run),
+    ):
         result = run_agent_rounds(
             str(repo), prompt, verify, "test", session_dir=str(session), phase_callback=phases.append
         )
@@ -605,7 +650,7 @@ def test_repair_service_dispatches_aiter_load_failure_with_kernel_role(
     from quark.experimental.torch.quant_perf.repair import RepairService
 
     result = RepairService(allow_in_place_repair=True).repair(
-        _request(error=("W4A8 FlyDSL backend is unavailable in the installed AITER build."))
+        _request(target_role="kernel", error=("W4A8 FlyDSL backend is unavailable in the installed AITER build."))
     )
 
     assert result.status == "fixed"
@@ -692,11 +737,13 @@ def test_repair_service_injects_verifier_and_knowledge_into_llm_fallback(
 
 
 @patch(
-    "quark.experimental.torch.quant_perf.repair.service.verify_load_and_inference",
+    "quark.experimental.torch.quant_perf.repair.verifiers.verify_load_and_inference",
     return_value=(True, ""),
 )
+@pytest.mark.parametrize("validate_search_bindings", [False, True])
 def test_load_verifier_preserves_requested_gpu_memory_utilization(
     mock_verify,
+    validate_search_bindings,
 ):
     from quark.experimental.torch.quant_perf.repair import RepairService
 
@@ -705,6 +752,7 @@ def test_load_verifier_preserves_requested_gpu_memory_utilization(
             "gpu_memory_utilization": 0.60,
             "max_model_len": 8192,
             "original_enforce_eager": True,
+            "validate_search_bindings": validate_search_bindings,
         }
     )
 
@@ -718,6 +766,74 @@ def test_load_verifier_preserves_requested_gpu_memory_utilization(
     assert mock_verify.call_count == 1
     assert mock_verify.call_args.kwargs["gpu_memory_utilization"] == 0.60
     assert mock_verify.call_args.kwargs["max_model_len"] == 8192
+    assert mock_verify.call_args.kwargs["validate_search_bindings"] is validate_search_bindings
+
+
+@pytest.mark.parametrize(
+    "validate_search_bindings,backend", [(False, None), (True, None), (True, "auto"), (True, "triton")]
+)
+@patch("quark.experimental.torch.quant_perf.repair.verifiers.run_isolated_subprocess")
+def test_load_verifier_checks_day0_search_bindings_in_the_loaded_engine(mock_run, validate_search_bindings, backend):
+    from quark.experimental.torch.quant_perf.repair.verifiers import verify_load_and_inference
+
+    policy = {"requested": backend, "target_modes": ["mxfp4"]} if backend else None
+    runtime_env = {"VLLM_ROCM_USE_AITER": "0", "VLLM_ROCM_USE_AITER_MOE": "0", "VLLM_ROCM_USE_AITER_FLYDSL_MOE": "1"}
+
+    def run(command, **kwargs):
+        env = kwargs["env"]
+        assert env.get("VLLM_ROCM_USE_AITER_FLYDSL_MOE") is None
+        assert env["VLLM_ROCM_USE_AITER_MOE"] == ("1" if backend == "auto" else "0")
+        if policy:
+            assert json.loads(env["QUARK_SEARCH_MOE_POLICY"]) == policy
+            assert env["VLLM_ROCM_USE_AITER"] == ("1" if backend == "auto" else "0")
+        return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+    mock_run.side_effect = run
+    assert verify_load_and_inference(
+        "/quant",
+        0,
+        validate_search_bindings=validate_search_bindings,
+        runtime_env=runtime_env,
+        search_moe_policy=policy,
+    )[0]
+    script = mock_run.call_args.args[0][2]
+    assert ("llm.collective_rpc('validate_source_bindings'" in script) is validate_search_bindings
+    from ..evaluation.test_eval_utils import _llm_kwargs
+
+    assert ("worker_cls" in _llm_kwargs(script)) is validate_search_bindings
+
+
+@patch("quark.experimental.torch.quant_perf.repair.verifiers.verify_load_and_inference", return_value=(True, ""))
+@pytest.mark.parametrize("prepared_model", [None, "/prepared-source"])
+def test_repair_uses_prepared_search_runtime_and_inventory(mock_verify, mock_vllm_parser, prepared_model):
+    from quark.experimental.torch.quant_perf.landing.vllm_adapter import VllmBackend
+
+    args = ["--max-model-len=3256", "--gpu-memory-utilization=0.75"]
+    mock_vllm_parser((args, {"max_model_len": 3256, "gpu_memory_utilization": 0.75}))
+    metadata = {"excluded_layers": ["model.visual.pos_embed"]}
+    policy = {"requested": "auto", "target_modes": ["mxfp4", "fp8"]}
+    preparation = {"metadata": metadata, "runtime_args": args, "moe_backend_resolution": policy}
+    if prepared_model is not None:
+        preparation["model_path"] = prepared_model
+    request = _request(
+        immutable_constraints={
+            "max_model_len": 3006,
+            "original_enforce_eager": False,
+            "validate_search_bindings": True,
+            "search_preparation": preparation,
+        }
+    )
+    assert VllmBackend().verify_repair(request, runtime_env={}, timeout_s=900, diagnostic_dir=None).passed
+    search_check = mock_verify.call_args.kwargs
+    source_model = prepared_model or request.model_dir
+    assert [call.kwargs["quant_ckpt_dir"] for call in mock_verify.call_args_list] == ["/quant", "/quant", source_model]
+    assert search_check["source_model_dir"] == source_model
+    assert search_check["vllm_args"] == args
+    assert search_check["gpu_memory_utilization"] == 0.75
+    assert search_check["source_metadata"] == metadata
+    assert search_check["search_moe_policy"] is policy
+    assert mock_verify.call_args_list[0].kwargs["max_model_len"] == 3006
+    assert mock_verify.call_args_list[0].kwargs.get("search_moe_policy") is None
 
 
 def test_quant_config_summary_prioritizes_quantization_metadata(tmp_path):
@@ -795,15 +911,30 @@ def test_load_verifier_preserves_stdout_root_cause_and_stderr_tail(
         max_num_seqs=8,
     )
 
-    assert "kv_cache_dtype='fp8'" in mock_run.call_args.args[0][2]
-    assert "trust_remote_code=True" in mock_run.call_args.args[0][2]
-    assert "max_num_seqs=8" in mock_run.call_args.args[0][2]
+    from ..evaluation.test_eval_utils import _llm_kwargs
+
+    options = _llm_kwargs(mock_run.call_args.args[0][2])
+    assert options["kv_cache_dtype"] == "fp8"
+    assert options["trust_remote_code"] is True
+    assert options["max_num_seqs"] == 8
     assert passed is False
     assert "wk_weights_proj.input_scale" in failure
     assert "Engine core initialization failed" in failure
 
 
-def test_repair_request_does_not_infer_eager_from_aiter_requirement(tmp_path):
+def test_perfopt_only_requests_are_not_repaired():
+    from quark.experimental.torch.quant_perf.repair import RepairService
+
+    request = _request(unsupported_reason="repair is not supported with --skip-quantization yet")
+
+    assert RepairService.can_repair(request) is False
+    assert RepairService().repair(request).status == "unsupported"
+
+
+@pytest.mark.parametrize("skip_quantization", [False, True])
+@pytest.mark.parametrize("day0", [False, True])
+@pytest.mark.parametrize("quant_strategy", [None, "fp8"])
+def test_repair_request_does_not_infer_eager_from_aiter_requirement(tmp_path, skip_quantization, day0, quant_strategy):
     from quark.experimental.torch.quant_perf.repair.request import (
         build_repair_request,
     )
@@ -819,6 +950,12 @@ def test_repair_request_does_not_infer_eager_from_aiter_requirement(tmp_path):
     spec = SimpleNamespace(
         model_dir=str(tmp_path),
         framework="vllm",
+        skip_quantization=skip_quantization,
+        day0_support=day0,
+        quant_strategy=quant_strategy,
+        fix_base_framework=False,
+        workspace_source="auto",
+        runtime=SimpleNamespace(package_worktrees={}),
         session_dir=str(tmp_path / "session"),
         active_framework_repo="/repos/vllm",
         can_modify_framework=True,
@@ -839,12 +976,17 @@ def test_repair_request_does_not_infer_eager_from_aiter_requirement(tmp_path):
         eval_profile=None,
         vllm_gpu_memory_utilization=0.6,
         vllm_trust_remote_code=False,
+        vllm_moe_backend="",
         vllm_max_num_seqs=None,
         vllm_kv_cache_dtype="fp8",
-        gsm8k_num_samples=1319,
+        requested_vllm_kv_cache_dtype="fp8",
+        gsm8k_num_samples=200,
+        baseline_floor=0.03,
         runtime_python="/usr/bin/python",
         runtime_env={},
         expanded_vllm_args=["--tensor-parallel-size=8"],
+        inference_vllm_args=["--tensor-parallel-size=8"],
+        vllm_engine_options={"tensor_parallel_size": 8},
     )
 
     request = build_repair_request(
@@ -853,12 +995,16 @@ def test_repair_request_does_not_infer_eager_from_aiter_requirement(tmp_path):
         error="KeyError",
         quant_ckpt_dir="/quant",
         verifier_profile="load_inference",
+        validate_search_bindings=True,
     )
 
     assert request.immutable_constraints["original_enforce_eager"] is False
-    assert request.immutable_constraints["gsm8k_num_samples"] == 1319
-    assert request.immutable_constraints["accuracy_repair_num_samples"] == 50
+    assert bool(request.unsupported_reason) is skip_quantization
+    assert request.immutable_constraints["gsm8k_num_samples"] == 200
     assert request.immutable_constraints["kv_cache_dtype"] == "fp8"
+    assert request.immutable_constraints["validate_search_bindings"] is (
+        day0 and quant_strategy is None and not skip_quantization
+    )
 
 
 @pytest.mark.parametrize("trust_options", [{}, {"trust_remote_code": False}, {"trust_remote_code": True}])
@@ -904,7 +1050,7 @@ def test_accuracy_verifier_uses_candidate_runtime_and_full_threshold(
             "accuracy_gap": 0.03,
             "eval_profile": None,
             "gpu_memory_utilization": 0.8,
-            "gsm8k_num_samples": 1319,
+            "gsm8k_num_samples": 200,
             "accuracy_repair_num_samples": 50,
             "runtime_python": "/session/bin/python",
             "runtime_env": {
@@ -922,7 +1068,7 @@ def test_accuracy_verifier_uses_candidate_runtime_and_full_threshold(
 
     assert passed is True
     assert failure == ""
-    assert mock_eval.call_args.kwargs["num_questions"] == 50
+    assert mock_eval.call_args.kwargs["num_questions"] == 200
     assert mock_eval.call_args.kwargs["runtime_python"] == ("/session/bin/python")
     assert mock_eval.call_args.kwargs["trust_remote_code"] is False
     assert mock_eval.call_args.kwargs["runtime_env"]["PYTHONPATH"].split(":")[0] == "/candidate/vllm"
@@ -937,6 +1083,7 @@ def test_repair_service_routes_aiter_benchmark_failure_to_kernel_repo(mock_fix):
     from quark.experimental.torch.quant_perf.repair import RepairService
 
     request = _request(
+        target_role="kernel",
         failure_class="benchmark_execution",
         error="/repos/aiter/aiter/ops/flydsl/gemm.py failed",
         verifier_profile="benchmark_execution",
@@ -1003,7 +1150,7 @@ def test_repair_service_uses_candidate_worktree_and_promotes(mock_fix, tmp_path)
 
 
 @patch(
-    "quark.experimental.torch.quant_perf.repair.service.verify_load_and_inference",
+    "quark.experimental.torch.quant_perf.repair.verifiers.verify_load_and_inference",
     return_value=(True, ""),
 )
 def test_load_verifier_prepends_candidate_runtime_pythonpath(
@@ -1035,7 +1182,7 @@ def test_load_verifier_prepends_candidate_runtime_pythonpath(
 
 
 @patch(
-    "quark.experimental.torch.quant_perf.repair.service.verify_load_and_inference",
+    "quark.experimental.torch.quant_perf.repair.verifiers.verify_load_and_inference",
     side_effect=[(True, ""), (True, "")],
 )
 def test_load_verifier_preserves_memory_budget_in_both_runtime_modes(
@@ -1065,7 +1212,7 @@ def test_load_verifier_preserves_memory_budget_in_both_runtime_modes(
 
 
 @patch(
-    "quark.experimental.torch.quant_perf.repair.service.verify_load_and_inference",
+    "quark.experimental.torch.quant_perf.repair.verifiers.verify_load_and_inference",
     side_effect=[(True, ""), (True, "")],
 )
 def test_load_verifier_does_not_raise_low_requested_memory_for_eager_probe(
@@ -1091,7 +1238,7 @@ def test_load_verifier_does_not_raise_low_requested_memory_for_eager_probe(
 
 
 @patch(
-    "quark.experimental.torch.quant_perf.repair.service.verify_load_and_inference",
+    "quark.experimental.torch.quant_perf.repair.verifiers.verify_load_and_inference",
     side_effect=[(True, ""), (False, "compiled runtime failed")],
 )
 def test_load_verifier_rejects_eager_only_repair(mock_verify):
@@ -1116,7 +1263,7 @@ def test_load_verifier_rejects_eager_only_repair(mock_verify):
 
 @patch("quark.experimental.torch.quant_perf.repair.service.llm_repair.attempt_load_repair")
 @patch(
-    "quark.experimental.torch.quant_perf.repair.service.verify_load_and_inference",
+    "quark.experimental.torch.quant_perf.repair.verifiers.verify_load_and_inference",
     side_effect=[(True, ""), (True, "")],
 )
 def test_load_repair_records_each_runtime_verification(
@@ -1282,6 +1429,7 @@ def test_repair_promotes_exact_verified_source_despite_incomplete_agent_summary(
         return True, ""
 
     monkeypatch.setattr("quark.experimental.torch.quant_perf.repair.agent_loop.config.build_subprocess_env", lambda: {})
+    monkeypatch.setattr("quark.experimental.torch.quant_perf.repair.agent_loop.run_claude", run)
     monkeypatch.setattr("quark.experimental.torch.quant_perf.repair.agent_loop.subprocess.run", run)
     result = RepairService(workspace_manager=manager, verifier=verify).repair(
         _request(
@@ -1379,3 +1527,126 @@ def test_verified_recipe_guides_current_source_repair_without_patch_replay(
     assert ckpt.state["repair_journey"][0]["changed_files"] == [
         "vllm/model_executor/layers/quantization/quark/quark_moe.py"
     ]
+
+
+@pytest.mark.parametrize("profile", ["baseline_accuracy", "accuracy"])
+@pytest.mark.parametrize("score,passed", [(0.01, False), (0.8, True), (float("nan"), False), (float("inf"), False)])
+def test_accuracy_repair_uses_formal_samples_and_candidate_runtime(monkeypatch, score, passed, profile):
+    from quark.experimental.torch.quant_perf.repair import RepairService
+
+    evaluate = MagicMock(return_value=score)
+    monkeypatch.setattr("quark.experimental.torch.quant_perf.evaluation.gsm8k.gsm8k_eval_offline", evaluate)
+    request = _request(
+        failure_class=profile,
+        verifier_profile=profile,
+        metrics={"source_gsm8k": 0.8},
+        immutable_constraints={"baseline_floor": 0.03, "accuracy_gap": 0.03, "gsm8k_num_samples": 200},
+    )
+    result = RepairService()._run_verification("/candidate/vllm", request, timeout_s=900, diagnostic_dir=None)
+    assert result.passed is passed
+    assert evaluate.call_args.kwargs["num_questions"] == 200
+    assert evaluate.call_args.kwargs["runtime_env"]["PYTHONPATH"].split(":")[0] == "/candidate/vllm"
+
+
+def test_transformers_repair_requires_native_structure_not_file_metadata(monkeypatch):
+    from quark.experimental.torch.quant_perf.repair import RepairService
+
+    probe = MagicMock(return_value={"status": "supported"})
+    monkeypatch.setattr("quark.experimental.torch.quant_perf.runtime.compatibility.probe_runtime", probe)
+    request = _request(
+        verifier_profile="structure", target_role="transformers", immutable_constraints={"day0_support": True}
+    )
+    assert (
+        RepairService()._run_verification("/candidate/transformers", request, timeout_s=900, diagnostic_dir=None).passed
+    )
+    assert probe.call_args.kwargs["payload"]["day0_support"] is False
+
+
+@pytest.mark.parametrize("day0", [False, True])
+def test_quark_source_is_never_a_repair_target(day0):
+    from quark.experimental.torch.quant_perf.repair import RepairService
+
+    request = _request(
+        target_role="quantizer",
+        source_repos={"quantizer": "/repos/Quark"},
+        immutable_constraints={"day0_support": day0},
+    )
+    assert not RepairService.can_repair(request)
+
+
+def test_quark_origin_cannot_be_routed_to_framework_repair():
+    from quark.experimental.torch.quant_perf.repair.source_router import resolve_repair_target
+
+    request = _request(
+        target_role="framework",
+        error="Traceback (most recent call last):\n"
+        '  File "/workspace/Quark/quark/torch/quantization/api.py", line 20\n'
+        "    quantize()\nValueError: unsupported model",
+    )
+    assert resolve_repair_target(request).reason == "quark_source_repair_prohibited"
+
+
+@pytest.mark.parametrize("validate_search_bindings", [False, True])
+def test_repair_request_uses_search_preparation_only_when_requested(
+    tmp_path, mock_vllm_parser, validate_search_bindings
+):
+    from test_for_torch.experimental.quant_perf.testing import make_spec
+
+    from quark.experimental.torch.quant_perf.quantize.search import _persist_preparation
+    from quark.experimental.torch.quant_perf.repair.request import build_repair_request
+    from quark.experimental.torch.quant_perf.session.spec import Checkpoint
+
+    args = ["--max-model-len=3256"]
+    mock_vllm_parser(([], {}), (args, {"max_model_len": 3256}))
+    spec = make_spec(tmp_path, day0_support=True)
+    ckpt = Checkpoint.fresh(spec)
+    preparation = {
+        "runtime_args": args,
+        "metadata": {"excluded_layers": ["pos_embed"]},
+        "moe_backend_resolution": {},
+    }
+    _persist_preparation(ckpt, preparation, spec.session_dir)
+    request = build_repair_request(
+        spec,
+        failure_class="load_run",
+        error="unsupported",
+        quant_ckpt_dir="/exported",
+        verifier_profile="load_inference",
+        **({"validate_search_bindings": True} if validate_search_bindings else {}),
+    )
+    assert request.immutable_constraints["validate_search_bindings"] is validate_search_bindings
+    assert request.immutable_constraints["search_preparation"] == (preparation if validate_search_bindings else None)
+    assert request.immutable_constraints["max_model_len"] == (3256 if validate_search_bindings else 4096)
+
+    from quark.experimental.torch.quant_perf.landing.vllm_adapter import VllmBackend
+
+    with patch(
+        "quark.experimental.torch.quant_perf.repair.verifiers.verify_load_and_inference",
+        side_effect=[(True, ""), (True, ""), (False, "source search binding failed")],
+    ) as verify:
+        result = VllmBackend().verify_repair(request, runtime_env={}, timeout_s=60, diagnostic_dir=None)
+    assert result.passed is not validate_search_bindings
+    assert [call.kwargs["quant_ckpt_dir"] for call in verify.call_args_list] == (
+        ["/exported", "/exported", spec.model_dir] if validate_search_bindings else ["/exported", "/exported"]
+    )
+    assert all(not call.kwargs["validate_search_bindings"] for call in verify.call_args_list[:2])
+
+
+@patch("quark.experimental.torch.quant_perf.repair.verifiers.run_isolated_subprocess")
+def test_load_verifier_transports_large_source_inventory(mock_run):
+    from quark.experimental.torch.quant_perf.repair.verifiers import verify_load_and_inference
+
+    metadata = {"config": {"note": "x" * 200_000}, "excluded_layers": ["pos_embed"]}
+
+    def run(command, **kwargs):
+        script = command[2]
+        assert len(script.encode()) < 131072
+        bindings = kwargs["preparation_status_path"].with_name("source_bindings.json")
+        assert json.loads(bindings.read_text()) == ["/source", "", metadata]
+        assert str(bindings) in script
+        return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+    mock_run.side_effect = run
+    assert verify_load_and_inference(
+        "/quant", 0, validate_search_bindings=True, source_model_dir="/source", source_metadata=metadata
+    )[0]

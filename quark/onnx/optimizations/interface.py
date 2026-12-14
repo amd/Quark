@@ -40,6 +40,7 @@ def optimize_model(
     convert_clip_to_relu: bool = True,
     fold_batch_norm_after_concat: bool = True,
     dedicate_dq_node: bool = False,
+    fold_div_into_matmul: bool = False,
 ) -> onnx.ModelProto:
     """
     Optimize an ONNX model to improve accuracy, meet specific constraints and requirements for deployment on an CPU/NPU.
@@ -62,6 +63,8 @@ def optimize_model(
     :param bool fold_batch_norm: Flag indicating whether to fold BatchNorm layers into preceding Conv layers.
     :param bool convert_clip_to_relu: Flag indicating whether to convert Clip layers to ReLU layers.
     :param bool fold_batch_norm_after_concat: Flag indicating whether to fold BatchNorm layers after concatenation operations.
+    :param bool dedicate_dq_node: Flag indicating whether to give each consumer its own DequantizeLinear node.
+    :param bool fold_div_into_matmul: Flag indicating whether to fold a scalar Div into the upstream MatMul or Gemm projection.
 
     :return: The optimized ONNX model.
     """
@@ -120,6 +123,10 @@ def optimize_model(
     # Only for quantization post-processing
     if dedicate_dq_node:
         optimizer.dedicate_dq_node()
+
+    if fold_div_into_matmul:
+        logger.info("Folding scalar Div into upstream MatMul/Gemm projections.")
+        optimizer.fold_div_into_matmul()
 
     return optimizer.model
 

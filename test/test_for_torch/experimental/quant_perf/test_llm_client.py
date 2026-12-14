@@ -66,3 +66,23 @@ def test_direct_api_call_uses_client_and_throttles_repeated_tag(monkeypatch) -> 
     assert result == "decision"
     assert throttled == "fallback"
     assert len(calls) == 1
+
+
+def test_api_persists_usage_even_when_text_is_malformed(tmp_path, monkeypatch):
+    from quark.experimental.torch.quant_perf.llm.usage import Invocation, summarize_usage
+
+    response = SimpleNamespace(
+        id="native-response",
+        model="unknown",
+        content=[object()],
+        usage={"input_tokens": 10, "output_tokens": 2, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+    )
+    monkeypatch.setattr(
+        llm_client, "_get_client", lambda: SimpleNamespace(messages=SimpleNamespace(create=lambda **kwargs: response))
+    )
+    monkeypatch.setattr(llm_client, "_throttle", llm_client._Throttle())
+    call = Invocation(tmp_path, stage="decision", call_type="decision", source="api")
+    assert llm_client.direct_api_call(tag="usage", system="s", user="u", usage=call, default="fallback") == "fallback"
+    result = summarize_usage(tmp_path)
+    assert result["total"]["total_tokens"]["complete_total"] == 12
+    assert result["usage"][0]["model"] == "unknown"
