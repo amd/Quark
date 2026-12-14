@@ -12,6 +12,14 @@ Pier is used rather than Harbor because DeepSWE's tasks are air-gapped: Harbor b
 traffic there, and Pier adds a per-agent network allowlist (an egress proxy per trial) that lets the
 agent in the task container reach your model server.
 
+```{warning}
+The agent calls the model many times per task. A model behind a hosted API gets every request, the
+task's environment included (the task's instructions, the repository's code and the output of every
+command the agent runs in the task's container), and its provider bills every call; the spend is
+neither capped nor recorded by quark-eval. See [Data sent to models, and
+costs](backends.md#data-sent-to-models-and-costs).
+```
+
 ```yaml
 services:
   model:

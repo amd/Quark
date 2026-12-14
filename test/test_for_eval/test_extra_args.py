@@ -9,7 +9,6 @@ import warnings
 
 import pytest
 
-from quark_eval.backends.nemo import NemoBackend
 from quark_eval.config import EvalRequest, Workload
 from quark_eval.errors import ConfigError, UnvalidatedArgsWarning
 from quark_eval.evaluator import Evaluator
@@ -49,13 +48,6 @@ def _argv_lines(err):
         ("lm-eval", "--num_few=0", "sets --num_fewshot"),
         ("lm-eval", "-o", "sets --output_path, which is set by quark-eval"),
         ("lm-eval", "--output", "sets --output_path, which is set by quark-eval"),
-        ("nemo", "--max-problems", "sets --max-problems: set it as args.max-problems"),
-        ("nemo", "--submit", "sets --submit, which would run nemo outside quark-eval"),
-        ("nemo", "-n3", "sets --repeats: set it as args.repeats"),
-        ("nemo", "-vn3", "sets --verbose"),
-        ("nemo", "-O", "sets --override: set it as args.override"),
-        ("nemo", "-b", "sets --bench: set it as args.bench"),
-        ("nemo", "-o", "sets --output-dir, which is set by quark-eval"),
         ("bfcl", "--num-threads=4", "sets --num-threads: set it as args.num-threads"),
         ("bfcl", "--result-dir", "sets --result-dir, which is set by quark-eval"),
         ("bfcl", "-o", "sets --allow-overwrite: set it as args.allow-overwrite"),
@@ -74,7 +66,6 @@ def test_extra_args_cannot_shadow_typed_or_owned_options(backend, token, message
     ("backend", "tokens"),
     [
         ("lm-eval", ["--brand_new_flag", "7", "-1"]),  # a negative number is a value, not a short form
-        ("nemo", ["--max-prob", "3"]),  # click takes no abbreviations: nemo itself rejects it
         ("bfcl", ["--num-thr", "3"]),
         ("evalscope", ["--no-collect-perf", "--enable-prog"]),  # argparse prefix of an option args do not cover
     ],
@@ -101,22 +92,14 @@ def test_appended_in_order_to_the_lm_eval_command_with_a_warning(tmp_path):
     assert "lm-eval accepts or rejects them" in err
 
 
-def test_nemo_gets_them_on_its_one_run_and_bfcl_on_generate_only(tmp_path, monkeypatch):
-    monkeypatch.setattr(NemoBackend, "unsupported_hosts", {})  # the command, as it is where nel runs
-    nemo = {
-        "runtime": {"kind": "subprocess"},
-        "backend": "nemo",
-        "tasks": ["gsm8k", "mmlu"],
-        "extra_args": ["--new-nemo-flag"],
-    }
+def test_bfcl_gets_them_on_generate_only(tmp_path):
     bfcl = {
         "runtime": {"kind": "subprocess"},
         "backend": "bfcl",
         "tasks": ["simple_python"],
         "extra_args": ["--new-bfcl-flag"],
     }
-    nemo_line, generate, evaluate = _argv_lines(_dry_run(_request(tmp_path, nemo, bfcl)))
-    assert nemo_line.endswith("eval run nemo_eval.yaml --new-nemo-flag")
+    generate, evaluate = _argv_lines(_dry_run(_request(tmp_path, bfcl)))
     assert generate.endswith("--new-bfcl-flag") and "--new-bfcl-flag" not in evaluate
 
 

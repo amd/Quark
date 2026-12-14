@@ -244,6 +244,9 @@ class SubprocessRuntime(ServerRuntime):
         self.var = override_var(self.engine.type)
         self.pid_path = log_dir / f"server-{name}.pid"
         self._record: Path | None = None
+        # The cache current when the server is planned (an Evaluator's cache_dir), not whichever is current when
+        # it is asked later, outside that Evaluator (``plan.installs`` after ``plan()`` returns).
+        self._cache = VenvCache.default()
         self.interpreter = self._interpreter()
 
     def _interpreter(self) -> Path | None:
@@ -255,7 +258,7 @@ class SubprocessRuntime(ServerRuntime):
             override = os.environ.get(self.var)
             return Path(override).absolute() if override else None
         assert self.server.lock is not None
-        return VenvCache.default().interpreter(self.engine.type, self.server.lock, accelerator)
+        return self._cache.interpreter(self.engine.type, self.server.lock, accelerator)
 
     @property
     def unmanaged_interpreter(self) -> Path | None:
@@ -269,7 +272,12 @@ class SubprocessRuntime(ServerRuntime):
         if self.unmanaged_interpreter is not None or accelerator not in self.server.accelerators:
             return None
         assert self.server.lock is not None
-        return VenvCache.default().venv(self.engine.type, self.server.lock, accelerator)
+        return self._cache.venv(self.engine.type, self.server.lock, accelerator)
+
+    @property
+    def needs_install(self) -> bool:
+        venv, lock = self.managed_venv, self.server.lock
+        return venv is not None and lock is not None and not venv.is_ready and Venv.installs_packages(lock)
 
     @property
     def env(self) -> dict[str, str]:
@@ -360,7 +368,7 @@ class SubprocessRuntime(ServerRuntime):
                 "server '%s': checking the %s venv (a first build is in %s)", self.name, self.engine.type, self.log_path
             )
         with self._open_log() as out:
-            VenvCache.default().ensure(
+            self._cache.ensure(
                 self.engine.type, python, self.server.lock, Accelerator.detect(), (self.engine.type,), output=out
             )
         self._check_installed(python)

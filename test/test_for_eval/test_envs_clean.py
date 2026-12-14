@@ -39,7 +39,7 @@ def cache(tmp_path, monkeypatch):
         "current": _venv(envs.VenvCache.default().venv("bfcl", BfclBackend.lock).path.name),
         "stale": _venv("bfcl-000000000000"),
         "incomplete": _venv("lm-eval-111111111111-cpu", ready=False),
-        "building": _venv("nemo-222222222222", ready=False),
+        "building": _venv("evalscope-222222222222", ready=False),
         "building-unknown": _venv("gone-plugin-444444444444", ready=False),
         "unknown": _venv("gone-plugin-333333333333"),
     }
@@ -70,7 +70,7 @@ def _entries(current):
 
 
 def test_classification(cache):
-    current = {"bfcl": {cache["current"]}, "lm-eval": set(), "nemo": set()}
+    current = {"bfcl": {cache["current"]}, "lm-eval": set(), "evalscope": set()}
     found = {e.path: e for e in _entries(current)}
     assert {label: found[path].status for label, path in cache.items()} == EXPECTED
     assert found[cache["incomplete"]].backend == "lm-eval"

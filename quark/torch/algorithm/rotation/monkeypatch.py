@@ -7,7 +7,7 @@
 # This file is from https://github.com/spcl/QuaRot/blob/main/fake_quant/monkeypatch.py
 #
 # Modifications copyright(c) 2024 Advanced Micro Devices,Inc. All rights reserved.
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: Apache-2.0 AND MIT
 
 import copy
 import functools

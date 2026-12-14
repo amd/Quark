@@ -16,5 +16,4 @@ pycocotools
 safetensors
 timm
 transformers>=5.0,<6
-Ultralytics
 zstd

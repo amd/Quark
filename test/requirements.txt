@@ -1,5 +1,5 @@
 accelerate<1.12
-click>=8.0  # quark.eval (the eval extra): `quark-cli eval` is tested here
+click>=8.0  # quark.experimental.eval (the eval extra): `quark-cli eval` is tested here
 compressed-tensors>=0.19.0
 # The ONNX encryption tests need it. It is the [crypto] extra, so nothing else installs it: it only
 # arrived by accident through transformers[kernels] on transformers 5.x. Keep the floor of the extra.
@@ -62,4 +62,4 @@ packaging
 sympy
 typing-extensions>=3.7.4
 unfoldNd
-uv>=0.12  # quark.eval (the eval extra)
+uv>=0.12  # quark.experimental.eval (the eval extra)

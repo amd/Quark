@@ -1,14 +1,28 @@
-#
-# Modifications copyright(c) 2024 Advanced Micro Devices,Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
+# Copyright (c) 2020 Jun Li
+# Modifications copyright(c) 2024 Advanced Micro Devices,Inc. All rights reserved.
 #
+# Adapted from stiefel_optimizer.py, gutils.py, and utils.py at commit
+# 214f16c222fe9a2a8217d33019ac301a004d18c7 of:
+# https://github.com/JunLi-Galios/Optimization-on-Stiefel-Manifold-via-Cayley-Transform
 #
-# This file was adapted from a file in a repository
-# licensed under the Creative Commons Attribution-NonCommercial 4.0 International (CC BY-NC 4.0).
-# Original author: (c) Meta Platforms, Inc. and affiliates.
-# Source: https://github.com/facebookresearch/SpinQuant/blob/main/train_utils/optimizer.py
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
 #
-# This code is originally from: https://github.com/JunLi-Galios/Optimization-on-Stiefel-Manifold-via-Cayley-Transform/blob/master/stiefel_optimizer.py
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
 
 import random
 from collections.abc import Callable
@@ -22,14 +36,14 @@ from quark.common.utils.log import ScreenLogger
 logger = ScreenLogger(__name__)
 
 
-def unit(v: torch.Tensor, dim: int = 1, eps: float = 1e-8) -> tuple[torch.Tensor, Any]:
-    vnorm = norm(v, dim)
-    return v / vnorm.add(eps), vnorm
-
-
 def norm(v: torch.Tensor, dim: int = 1) -> Any:
     assert len(v.size()) == 2
     return v.norm(p=2, dim=dim, keepdim=True)
+
+
+def unit(v: torch.Tensor, dim: int = 1, eps: float = 1e-8) -> tuple[torch.Tensor, Any]:
+    vnorm = norm(v, dim)
+    return v / vnorm.add(eps), vnorm
 
 
 def matrix_norm_one(W: torch.Tensor) -> torch.Tensor:
@@ -51,6 +65,7 @@ def Cayley_loop(X: torch.Tensor, W: torch.Tensor, tan_vec: torch.Tensor, t: floa
 def qr_retraction(tan_vec: torch.Tensor) -> torch.Tensor:  # tan_vec, p-by-n, p <= n
     [p, n] = tan_vec.size()
     tan_vec.t_()
+    # Use torch.linalg.qr in place of upstream's deprecated torch.qr.
     q, r = torch.linalg.qr(tan_vec)
     d = torch.diag(r, 0)
     ph = d.sign()
@@ -64,26 +79,20 @@ episilon = 1e-8
 
 
 class SGDG(Optimizer):
-    r"""This optimizer updates variables with two different routines
-        based on the boolean variable 'stiefel'.
-        If stiefel is True, the variables will be updated by SGD-G proposed
-        as decorrelated weight matrix.
-        If stiefel is False, the variables will be updated by SGD.
-        This routine was taken from https://github.com/pytorch/pytorch/blob/master/torch/optim/sgd.py.
-    Args:
-        params (iterable): iterable of parameters to optimize or dicts defining
-            parameter groups
-        -- common parameters
-        lr (float): learning rate
-        momentum (float, optional): momentum factor (default: 0)
-        stiefel (bool, optional): whether to use SGD-G (default: False)
-        -- parameters in case stiefel is False
-        weight_decay (float, optional): weight decay (L2 penalty) (default: 0)
-        dampening (float, optional): dampening for momentum (default: 0)
-        nesterov (bool, optional): enables Nesterov momentum (default: False)
-        -- parameters in case stiefel is True
-        omega (float, optional): orthogonality regularization factor (default: 0)
-        grad_clip (float, optional): threshold for gradient norm clipping (default: None)
+    """Cayley SGD for weight matrices with orthonormal rows.
+
+    Only Stiefel parameter groups are supported. Use :class:`torch.optim.SGD`
+    for unconstrained parameters.
+
+    :param Iterable params: Parameters to optimize or dictionaries defining parameter groups.
+    :param float lr: Learning rate.
+    :param int momentum: Momentum factor. Defaults to ``0``.
+    :param int dampening: Legacy plain-SGD option. Does not affect the Cayley update. Defaults to ``0``.
+    :param int weight_decay: Legacy plain-SGD option. Ignored. Defaults to ``0``.
+    :param bool nesterov: Legacy plain-SGD option. If enabled, requires positive momentum and zero dampening but does not affect the Cayley update. Defaults to ``False``.
+    :param bool stiefel: Enable Stiefel updates. Must be ``True`` for each parameter group, even though the legacy default is ``False``.
+    :param int omega: Reserved orthogonality regularization factor. Ignored. Defaults to ``0``.
+    :param float | None grad_clip: Reserved gradient clipping threshold. Ignored. Defaults to ``None``.
     """
 
     def __init__(
@@ -98,18 +107,20 @@ class SGDG(Optimizer):
         omega: int = 0,
         grad_clip: float | None = None,
     ) -> None:
-        defaults = dict(
-            lr=lr,
-            momentum=momentum,
-            dampening=dampening,
-            weight_decay=weight_decay,
-            nesterov=nesterov,
-            stiefel=stiefel,
-            omega=0,
-            grad_clip=grad_clip,
-        )
         if nesterov and (momentum <= 0 or dampening != 0):
             raise ValueError("Nesterov momentum requires a momentum and zero dampening")
+
+        # Keep upstream's group defaults, including zero for the unused omega option.
+        defaults = {
+            "lr": lr,
+            "momentum": momentum,
+            "dampening": dampening,
+            "weight_decay": weight_decay,
+            "nesterov": nesterov,
+            "stiefel": stiefel,
+            "omega": 0,
+            "grad_clip": grad_clip,
+        }
         super().__init__(params, defaults)
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -118,10 +129,11 @@ class SGDG(Optimizer):
             group.setdefault("nesterov", False)
 
     def step(self, closure: Callable | None = None) -> Any:  # type: ignore[type-arg]
-        """Performs a single optimization step.
-        Arguments:
-            closure (callable, optional): A closure that reevaluates the model
-                and returns the loss.
+        """Perform a single optimization step.
+
+        :param Callable | None closure: Optional callable that reevaluates the model and returns the loss.
+        :returns: The closure's return value, or ``None`` if no closure was supplied.
+        :raises ValueError: If a parameter with a gradient is not in a Stiefel group or its matrix has more rows than columns.
         """
         loss = None
         if closure is not None:
@@ -139,10 +151,6 @@ class SGDG(Optimizer):
 
                 unity, _ = unit(p.data.view(p.size()[0], -1))
                 if stiefel and unity.size()[0] <= unity.size()[1]:
-                    weight_decay = group["weight_decay"]
-                    dampening = group["dampening"]
-                    nesterov = group["nesterov"]
-
                     rand_num = random.randint(1, 101)
                     if rand_num == 1:
                         unity = qr_retraction(unity)
@@ -174,28 +182,6 @@ class SGDG(Optimizer):
                     V.copy_(V_new)
 
                 else:
-                    d_p = p.grad.data
-                    #  defined.
-                    try:
-                        if weight_decay != 0:
-                            #  defined.
-                            d_p.add_(weight_decay, p.data)
-                    except Exception:
-                        pass
-                    if momentum != 0:
-                        param_state = self.state[p]
-                        if "momentum_buffer" not in param_state:
-                            buf = param_state["momentum_buffer"] = d_p.clone()
-                        else:
-                            buf = param_state["momentum_buffer"]
-                            #  always defined.
-                            buf.mul_(momentum).add_(1 - dampening, d_p)
-                        #  defined.
-                        if nesterov:
-                            d_p = d_p.add(momentum, buf)
-                        else:
-                            d_p = buf
-
-                    p.data.add_(-group["lr"], d_p)
+                    raise ValueError("SGDG requires stiefel=True and at least as many columns as rows")
 
         return loss

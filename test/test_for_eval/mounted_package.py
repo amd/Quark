@@ -1,11 +1,12 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
-"""Run the test suite against quark-eval as a host project mounts it (Quark: ``quark.eval``), unchanged.
+"""Run the test suite against quark-eval as a host project mounts it (Quark: ``quark.experimental.eval``),
+unchanged.
 
 The tests say ``import quark_eval`` and name modules by string (``monkeypatch.setattr("quark_eval.x.y", ...)``,
-``-W ignore::quark_eval.errors.SomeWarning``). With ``QUARK_EVAL_TEST_PACKAGE=quark.eval`` every ``quark_eval[.x]``
-resolves to the very same module object as ``quark.eval[.x]``, so patches and warning filters land on the code the
-host ships.
+``-W ignore::quark_eval.errors.SomeWarning``). With ``QUARK_EVAL_TEST_PACKAGE=quark.experimental.eval`` every
+``quark_eval[.x]`` resolves to the very same module object as ``quark.experimental.eval[.x]``, so patches and warning
+filters land on the code the host ships.
 """
 
 from __future__ import annotations

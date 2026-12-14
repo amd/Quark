@@ -798,38 +798,6 @@ def test_files_only_extensions_need_a_volume_in_an_image(tmp_path):
     _plan(EvalRequest.model_validate(data))
 
 
-def test_nemo_refuses_a_sandbox_or_a_config_file_its_container_would_not_see(tmp_path):
-    from quark_eval.backends.nemo import NemoBackend
-    from quark_eval.config import Workload
-
-    conf = tmp_path / "conf"
-    conf.mkdir()
-    config = conf / "nemo.yaml"
-    config.write_text("sandboxes:\n  box: {type: docker}\n", encoding="utf-8")
-
-    def workload(args, volumes=()):
-        runtime = {"kind": "docker", "image": IMAGE, "volumes": list(volumes)}
-        return Workload.model_validate(
-            {"id": "n", "backend": "nemo", "tasks": ["gsm8k"], "args": args, "runtime": runtime}
-        )
-
-    nemo = NemoBackend()
-    refused = (
-        "nemo: args.sandboxes selects a sandbox, whose containers NeMo starts on the host's Docker daemon, which a "
-        "backend's own container does not reach. Use runtime: {kind: subprocess} to run NeMo with its managed venv."
-    )
-    with pytest.raises(ValueError, match=re.escape(refused)):
-        nemo.check(workload({"sandboxes": {"box": {"type": "docker"}}}), None)
-    with pytest.raises(
-        ValueError, match=rf'args.config_file {config} is not in the backend\'s container .*add "{conf}:{conf}:ro"'
-    ):
-        nemo.check(workload({"config_file": str(config)}), None)
-    with pytest.raises(
-        ValueError, match=r"config_file .* selects a sandbox"
-    ):  # mounted: now its sandbox is what stops it
-        nemo.check(workload({"config_file": str(config)}, [f"{conf}:{conf}:ro"]), None)
-
-
 def test_evalscope_refuses_a_local_dataset_its_container_would_not_see(tmp_path):
     from quark_eval.backends.evalscope import EvalScopeBackend
     from quark_eval.config import Workload

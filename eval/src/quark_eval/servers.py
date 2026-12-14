@@ -850,6 +850,12 @@ class ServerRuntime(ServiceRuntime):
         ``versions``)."""
         return None
 
+    @property
+    def needs_install(self) -> bool:
+        """Whether preparing the server would install its engine into quark-eval's venv, not built yet:
+        only a runtime that launches it from one can (subprocess); an image brings its own."""
+        return False
+
     def local_image_id(self) -> str | None:
         """The id of the image this server would start from, as this machine has it now, without
         pulling it: what a rerun compares with the image a finished workload's server ran
@@ -1296,6 +1302,10 @@ class LaunchedServers:
             ]
             found.append((server, ignored, users))
         return found
+
+    def needs_install(self) -> list[str]:
+        """The engines (``engine.type``) whose venv preparing these servers would install, in order."""
+        return list(dict.fromkeys(server.engine.type for server in self.servers.values() if server.needs_install))
 
     def unmanaged_interpreters(self) -> dict[str, str]:
         """The interpreters of the user's own that replace a server's managed environment, by

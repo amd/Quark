@@ -51,9 +51,9 @@ CONFIG = {
         },
         {
             "runtime": {"kind": "subprocess"},
-            "backend": "nemo",
+            "backend": "evalscope",
             "tasks": ["gsm8k"],
-            "args": {"bench": "gsm8k", "max-problems": 200},
+            "args": {"bench": "gsm8k", "limit": 200},
         },
     ],
 }
@@ -67,8 +67,8 @@ def _apply(*texts: str, data: dict | None = None) -> dict:
 
 
 def test_the_first_equals_outside_brackets_splits_key_from_value():
-    item = Override.parse("workloads[backend=nemo].args.max-problems=20")
-    assert item.path == (Key("workloads"), Match("backend", "nemo"), Key("args"), Key("max-problems"))
+    item = Override.parse("workloads[backend=evalscope].args.limit=20")
+    assert item.path == (Key("workloads"), Match("backend", "evalscope"), Key("args"), Key("limit"))
     assert item.value == 20
     assert Override.parse("a.b=x=y; z").value == "x=y; z"
 
@@ -100,7 +100,7 @@ def test_positions_dotted_or_bracketed():
         ("output_dir", "expected <path>=<value>"),
         ("=x", "expected <path>=<value>"),
         ("workloads[0.args.x=1", "unclosed"),
-        ("workloads[nemo].x=1", r"\[nemo\] .* is not \[<n>\] or \[<field>=<value>\]"),
+        ("workloads[evalscope].x=1", r"\[evalscope\] .* is not \[<n>\] or \[<field>=<value>\]"),
         ("a..b=1", "empty key"),
         ("a=[1", "-O 'a=\\[1'"),
     ],
@@ -135,7 +135,7 @@ def test_a_nested_path_changes_one_leaf_and_keeps_its_siblings():
 
 
 def test_missing_mappings_are_created_and_lists_are_replaced_whole():
-    out = _apply("services.main.runtime.env.X=1", "workloads[backend=nemo].tasks=[a, b]")
+    out = _apply("services.main.runtime.env.X=1", "workloads[backend=evalscope].tasks=[a, b]")
     assert out["services"]["main"]["runtime"] == {"env": {"X": 1}}
     assert out["workloads"][1]["tasks"] == ["a", "b"]
 
@@ -145,7 +145,7 @@ def test_an_override_reaches_one_workload_even_when_yaml_aliases_share_its_args(
     config.write_text(
         "workloads:\n"
         "  - {backend: lm-eval, tasks: [a], args: &shared {limit: 2}}\n"
-        "  - {backend: nemo, tasks: [a], args: *shared}\n"
+        "  - {backend: evalscope, tasks: [a], args: *shared}\n"
     )
     out = _apply("workloads[0].args.limit=1", data=yaml.safe_load(config.read_text()))
     assert [wl["args"] for wl in out["workloads"]] == [{"limit": 1}, {"limit": 2}]
@@ -156,9 +156,9 @@ def test_a_later_override_wins():
 
 
 def test_selectors_pick_the_same_workload():
-    expected = _apply("workloads.1.args.max-problems=20")
-    for path in ("workloads[1]", "workloads[backend=nemo]", "workloads[id=nemo]"):
-        assert _apply(f"{path}.args.max-problems=20") == expected
+    expected = _apply("workloads.1.args.limit=20")
+    for path in ("workloads[1]", "workloads[backend=evalscope]", "workloads[id=evalscope]"):
+        assert _apply(f"{path}.args.limit=20") == expected
 
 
 def test_an_id_selector_takes_a_given_id_and_a_backends_own_name():
@@ -166,20 +166,20 @@ def test_an_id_selector_takes_a_given_id_and_a_backends_own_name():
         "workloads": [
             {"runtime": {"kind": "subprocess"}, "backend": "echo"},
             {"runtime": {"kind": "subprocess"}, "backend": "echo", "id": "second"},
-            {"runtime": {"kind": "subprocess"}, "backend": "nemo"},
+            {"runtime": {"kind": "subprocess"}, "backend": "evalscope"},
         ]
     }
-    out = _apply("workloads[id=second].tasks=[y]", "workloads[id=nemo].tasks=[z]", data=data)
+    out = _apply("workloads[id=second].tasks=[y]", "workloads[id=evalscope].tasks=[z]", data=data)
     assert [wl.get("tasks") for wl in out["workloads"]] == [None, ["y"], ["z"]]
 
 
 def test_an_id_selector_matches_ignoring_case_as_ids_are_unique_ignoring_case():
-    data = {"workloads": [{"backend": "echo", "id": "Foo"}, {"backend": "echo", "id": "bar"}, {"backend": "nemo"}]}
+    data = {"workloads": [{"backend": "echo", "id": "Foo"}, {"backend": "echo", "id": "bar"}, {"backend": "evalscope"}]}
     out = _apply(
-        "workloads[id=foo].tasks=[y]", "workloads[id=BAR].tasks=[z]", "workloads[id=NEMO].tasks=[w]", data=data
+        "workloads[id=foo].tasks=[y]", "workloads[id=BAR].tasks=[z]", "workloads[id=EVALSCOPE].tasks=[w]", data=data
     )
     assert [wl["tasks"] for wl in out["workloads"]] == [["y"], ["z"], ["w"]]
-    with pytest.raises(OverrideError, match=r"workloads\[id=baz\] matches nothing; id values: Foo, bar, nemo"):
+    with pytest.raises(OverrideError, match=r"workloads\[id=baz\] matches nothing; id values: Foo, bar, evalscope"):
         _apply("workloads[id=baz].tasks=[x]", data=data)
 
 
@@ -190,9 +190,9 @@ def test_an_id_selector_still_refuses_a_numbered_default_id_in_any_case():
 
 
 def test_only_a_workloads_id_matches_ignoring_case():
-    data = {"workloads": [{"backend": "echo"}, {"backend": "nemo"}]}
-    with pytest.raises(OverrideError, match=r"matches nothing; backend values: echo, nemo"):
-        _apply("workloads[backend=NEMO].tasks=[x]", data=data)
+    data = {"workloads": [{"backend": "echo"}, {"backend": "evalscope"}]}
+    with pytest.raises(OverrideError, match=r"matches nothing; backend values: echo, evalscope"):
+        _apply("workloads[backend=EVALSCOPE].tasks=[x]", data=data)
     with pytest.raises(OverrideError, match=r"matches nothing"):  # not a workload list: exact
         _apply("items[id=a].x=1", data={"items": [{"id": "A"}]})
 
@@ -220,7 +220,7 @@ def test_an_id_selector_refuses_a_numbered_default_id():
     [
         (
             "workloads[backend=bfcl].args.x=1",
-            r"workloads\[backend=bfcl\] matches nothing; backend values: lm-eval, nemo",
+            r"workloads\[backend=bfcl\] matches nothing; backend values: evalscope, lm-eval",
         ),
         ("workloads[5].tasks=[x]", r"workloads\[5\] is out of range: workloads has 2"),
         ("workloads.args.x=1", r"workloads is a list: pick an item with \[<n>\]"),
@@ -238,7 +238,7 @@ def test_an_ambiguous_selector_lists_the_candidates():
     data = {
         "workloads": [
             {"runtime": {"kind": "subprocess"}, "backend": "echo"},
-            {"runtime": {"kind": "subprocess"}, "backend": "nemo"},
+            {"runtime": {"kind": "subprocess"}, "backend": "evalscope"},
             {"runtime": {"kind": "subprocess"}, "backend": "echo"},
         ]
     }
@@ -288,7 +288,7 @@ def test_changes_list_each_field_the_command_line_set(tmp_path):
     request = _cli(
         str(_config(tmp_path)),
         "output_dir=runs/x",
-        "workloads[backend=nemo].args.max-problems=20",
+        "workloads[backend=evalscope].args.limit=20",
         "workloads.0.args.limit=10",
         "services.main.engine.api_key=k",
     )
@@ -296,7 +296,7 @@ def test_changes_list_each_field_the_command_line_set(tmp_path):
         "services.main.engine.api_key: (unset) → <not recorded>",
         "output_dir: out → runs/x",
         "workloads[0].args.limit: (unset) → 10",
-        "workloads[1].args.max-problems: 200 → 20",
+        "workloads[1].args.limit: 200 → 20",
     ]
     assert request.changes[0].record() == {
         "path": "services.main.engine.api_key",

@@ -209,7 +209,6 @@ def test_the_runs_quark_eval_env_is_in_its_config(tmp_path, monkeypatch):
     monkeypatch.setenv("QUARK_EVAL_ACCELERATOR", "cpu")
     monkeypatch.setenv("QUARK_EVAL_CACHE", str(tmp_path / "cache"))
     monkeypatch.setenv("QUARK_EVAL_E2E_RUN_ID", "ci-42")  # a test harness's, not quark-eval's
-    monkeypatch.setenv("QUARK_EVAL_NEMO_API_KEY", "s3cret")  # one quark-eval sets for NeMo, never reads
     env = EnvSpec(python=Path(sys.executable), backend="fake")
     result = _result(tmp_path, _Backend(env))
     assert result.config["quark_eval_env"] == {

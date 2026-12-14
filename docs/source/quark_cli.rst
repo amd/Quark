@@ -5,7 +5,7 @@ Quark Command Line Interface (CLI)
 
 The Quark command-line interface (CLI) provides tools for interacting with the Quark framework.
 
-``quark-cli eval`` evaluates models on benchmarks with Quark Eval; see :doc:`eval/index`.
+``quark-cli eval`` evaluates models on benchmarks with Quark Eval, an experimental feature; see :doc:`eval/index`.
 
 Recipes
 -------

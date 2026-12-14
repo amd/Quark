@@ -15,8 +15,8 @@ import pytest
 
 from quark_eval.backend import BackendAdapter, Capabilities, Invocation, Phase
 from quark_eval.backends.echo import EchoBackend
+from quark_eval.backends.evalscope import EvalScopeBackend
 from quark_eval.backends.lmeval import LmEvalBackend
-from quark_eval.backends.nemo import NemoBackend
 from quark_eval.config import EvalRequest
 from quark_eval.host import Host
 from quark_eval.registry import BackendRegistry
@@ -46,14 +46,14 @@ def test_register_extensions_defaults_to_a_no_op():
 def test_registry_rejects_a_class_that_is_not_an_adapter():
     reg = BackendRegistry()
     reg._extra["bogus"] = object
-    package = BackendRegistry.__module__.rpartition(".")[0]  # quark_eval, or quark.eval when mounted
+    package = BackendRegistry.__module__.rpartition(".")[0]  # quark_eval, or quark.experimental.eval when mounted
     with pytest.raises(TypeError, match=f"must subclass {re.escape(package)}.backend.BackendAdapter"):
         reg.resolve("bogus")
 
 
 def test_builtin_backends_are_adapters():
     reg = BackendRegistry()
-    for name in ("echo", "lm-eval", "nemo", "bfcl"):
+    for name in ("echo", "lm-eval", "evalscope", "bfcl"):
         assert isinstance(reg.resolve(name), BackendAdapter)
 
 
@@ -177,19 +177,18 @@ def test_each_workload_runs_where_its_own_service_says(tmp_path):
                 "local": {"engine": {"type": "pytorch", "model": "/m"}},
             },
             "workloads": [
-                {"runtime": {"kind": "subprocess"}, "backend": "nemo", "service": "served", "tasks": ["gsm8k"]},
+                {"runtime": {"kind": "subprocess"}, "backend": "evalscope", "service": "served", "tasks": ["gsm8k"]},
                 {"runtime": {"kind": "subprocess"}, "backend": "lm-eval", "service": "local", "tasks": ["t"]},
             ],
         }
     )
-    nemo = NemoBackend().build_invocation(r, r.workloads[0], tmp_path).phases[0]
-    assert "url: http://h/v1/chat/completions" in next(iter(nemo.generated_files.values()))
+    assert "--api-url http://h/v1 " in _argv(EvalScopeBackend(), r, r.workloads[0], tmp_path)
     assert "--model hf --model_args pretrained=/m" in _argv(LmEvalBackend(), r, r.workloads[1], tmp_path)
 
 
 def test_capabilities_are_the_url_and_the_containers():
     # The universal, enforced requirements: a served endpoint, and labels on the backend's containers.
-    for adapter, needs in [(EchoBackend(), False), (LmEvalBackend(), False), (NemoBackend(), True)]:
+    for adapter, needs in [(EchoBackend(), False), (LmEvalBackend(), False), (EvalScopeBackend(), True)]:
         caps = adapter.capabilities()
         assert isinstance(caps, Capabilities)
         assert caps.needs_url is needs

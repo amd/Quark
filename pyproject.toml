@@ -118,8 +118,8 @@ quant_perf = [
   "transformers>=5.5.3,<5.14",
 ]
 
-# quark.eval (the quark-eval git submodule at eval/). Must equal eval/pyproject.toml's [project].dependencies
-# for Python >= 3.11; test/test_for_cli/test_eval_extra.py checks it.
+# quark.experimental.eval (the quark-eval git submodule at eval/). Must equal eval/pyproject.toml's
+# [project].dependencies for Python >= 3.11; test/test_for_cli/test_eval_extra.py checks it.
 eval = [
   "click>=8.0",
   "pydantic>=2.7",
@@ -352,20 +352,17 @@ module = "transformers.*"
 follow_imports = "skip"
 
 [tool.coverage.paths]
-# Treat the quark package wherever it was measured as the in-repo quark/ tree so
-# coverage reports repo-relative paths that diff-cover can match against the PR
-# git diff -- even when tests run against a wheel install (the CI coverage legs
-# install the prebuilt/built wheel, not an editable checkout, so the package is
-# imported from site-packages). The first entry is canonical and must exist on
-# the reporting machine (the repo checkout); a remap is only applied when the
-# rewritten path exists there. '*/site-packages/...' is auto-promoted to
-# '**/site-packages/...' by coverage, so it matches the full absolute path.
-# Applied at `coverage combine` (torch/onnx/contrib/all legs) and at single-file
-# reporting (`coverage xml`) for the cli/ci legs. Pairs with relative_files below.
-# quark.eval is the eval/ submodule's src/quark_eval in the checkout (setup.py's package_dir), not quark/eval/.
+# Treat the quark package wherever it was measured as the in-repo quark/ tree so coverage reports repo-relative paths
+# that diff-cover can match against the PR git diff -- even when tests run against a wheel install (the CI coverage legs
+# install the prebuilt/built wheel, not an editable checkout, so the package is imported from site-packages). The first
+# entry is canonical and must exist on the reporting machine (the repo checkout); a remap is only applied when the
+# rewritten path exists there. '*/site-packages/...' is auto-promoted to '**/site-packages/...' by coverage, so it
+# matches the full absolute path. Applied at `coverage combine` (torch/onnx/contrib/all legs) and at single-file
+# reporting (`coverage xml`) for the cli/ci legs. Pairs with relative_files below. quark.experimental.eval is the eval/
+# submodule's src/quark_eval in the checkout (setup.py's package_dir), not quark/experimental/eval/.
 eval = [
   "eval/src/quark_eval/",
-  "*/site-packages/quark/eval/",
+  "*/site-packages/quark/experimental/eval/",
 ]
 source = [
   "quark/",

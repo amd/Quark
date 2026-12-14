@@ -156,7 +156,7 @@ Known limits:
 ### `pytorch`, `onnxruntime`, `onnxruntime-genai`: a model the backend loads itself
 
 No server, no URL, nothing for quark-eval to launch. Backends that need a served endpoint
-(nemo, bfcl, evalscope) reject it. See the [overview](overview.md#input-schema-lean-v1) for
+(bfcl, evalscope, ...) reject it. See the [overview](overview.md#input-schema-lean-v1) for
 their fields and [Served and in-process models side by side](overview.md#served-and-in-process-models-side-by-side).
 
 ## Runtimes
@@ -204,7 +204,7 @@ runtime:
 ```
 
 `gpus` is a list of indices, the way Docker's `--gpus '"device=2,3"'`, Docker Compose's
-`device_ids` and NeMo Evaluator's `gpus: [2, 3]` name GPUs; it is not a count. The list is of
+and `device_ids` name GPUs; it is not a count. The list is of
 distinct indices, at least one; leave `gpus` out for every GPU. On a machine detected as having
 no GPU, `gpus` is an error.
 
@@ -632,9 +632,9 @@ required) and, when it does, whether they carry these labels (`honors_container_
 the run is planned (`--dry-run` too), as is a service whose runtime does: no container of the
 run goes unlabeled. swe-bench starts a container per instance (its agent and its harness) and
 harbor one per trial, which do not carry them yet, so both are refused in such a run. The other built-in backends
-start none, with one known gap: a NeMo config with a `type: docker` sandbox makes NeMo start
-sandbox containers, which take no labels; quark-eval does not refuse it yet (QUARK-1930), so keep
-such configs out of runs whose containers must be labeled.
+start none, with one known gap: EvalScope's Docker sandbox (`args.sandbox`, which SciCode-Verified
+grades in) starts containers that quark-eval does not label, and does not refuse yet (QUARK-1930),
+so keep such workloads out of runs whose containers must be labeled.
 
 On Spur, run quark-eval inside the job (`sbatch`, `srun`): `SPUR_JOB_ID` exists only there, and
 quark-eval starts its containers through the docker daemon of the machine it runs on. On a login
@@ -786,12 +786,12 @@ the run is planned, dry runs included, naming the entry to add:
 - quark-eval's own inputs: the Hugging Face cache the container's environment names (`HF_HOME` and
   `HF_HUB_CACHE` in `runtime.env`, read-write),
   the local model directory of the workload's service, and the `ext` bundle (read-only);
-- the paths a backend's own arguments name, checked by the backend: a NeMo `args.config_file` and
-  the `conf/` beside it, an EvalScope `args.dataset-args.<task>.local_path` that is absolute.
+- the paths a backend's own arguments name, checked by the backend: an EvalScope
+  `args.dataset-args.<task>.local_path` that is absolute.
 
 ```text
-workload 'nemo': args.config_file /home/u/conf/eval.yaml is not in the backend's container
-(/home/u/conf/eval.yaml is not mounted); add "/home/u/conf:/home/u/conf:ro" to runtime.volumes.
+workload 'evalscope': args.dataset-args.gsm8k.local_path /data/gsm8k is not in the backend's container;
+add '/data/gsm8k:/data/gsm8k:ro' to runtime.volumes.
 ```
 
 A `runtime.volumes` host path that does not exist (Docker would create it as an empty directory),
@@ -842,13 +842,10 @@ Refused before anything runs, dry runs included:
   Harbor and Pier, whose trials are docker compose projects, and SWE-bench, whose agent and harness
   start one container per instance);
 - an `ext` extension that registers through entry points (lm-eval models, filters, metrics and
-  aggregations; NeMo scorers and environments): it would have to be installed into the image.
-  Files-only extensions (task YAMLs, `--bench` files) are used from a `runtime.volumes` entry;
+  aggregations): it would have to be installed into the image. Files-only extensions (task YAMLs)
+  are used from a `runtime.volumes` entry;
 - a docker daemon on another machine (`DOCKER_HOST`, or the endpoint of the selected docker
   context: `DOCKER_CONTEXT`, `docker context use`), which cannot mount this machine's files;
-- a NeMo sandbox (`args.sandboxes`, a benchmark's `sandbox`, an `override` that sets one, or one in
-  the `config_file`): NeMo starts its containers on the host's daemon, which the backend's container
-  does not reach;
 - `runtime.gpus` on a machine with no GPU, a GPU past the ones the process sees, or a GPU selection
   made twice (`runtime.gpus` and the workload's `env` both selecting them);
 - a Windows host, for now: the files are mounted at the same path, and a Windows path is not a path

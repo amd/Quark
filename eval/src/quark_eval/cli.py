@@ -32,10 +32,11 @@ import click
 from .command import Command
 from .config import DockerRuntimeSpec, EvalRequest, Runtime, SubprocessRuntimeSpec
 from .envs import CachedVenv, EnvStatus
-from .errors import ConfigError, QuarkEvalError, QuarkEvalWarning
+from .errors import ConfigError, ExperimentalWarning, QuarkEvalError, QuarkEvalWarning
 from .evaluator import Evaluator
 from .host import Host
 from .overrides import Override, OverrideError, Overrides
+from .planning import Plan
 from .result import BackendRun
 
 
@@ -294,6 +295,13 @@ def _run_options(f: Callable[..., None]) -> Callable[..., None]:
         click.option("--ext", help="Path to a quark_ext/ custom-extension dir."),
         click.option("--dry-run", is_flag=True, help="Print resolved plan + native argv; don't run."),
         click.option(
+            "--accept-backend-install",
+            is_flag=True,
+            help="Install the backends (and the vLLM server) this run needs that are not installed yet, without "
+            "asking: for scripts and CI. Without it a terminal asks, and no terminal refuses the run. "
+            "Also QUARK_EVAL_ACCEPT_BACKEND_INSTALL=1.",
+        ),
+        click.option(
             "--fresh",
             is_flag=False,
             flag_value=_ALL,
@@ -351,6 +359,12 @@ def _not_ready(run: BackendRun) -> str:
 
 def _execute(backend: str | None, *, dry_run: bool, backend_plugin: str | None, **flags: Any) -> None:
     fresh = _fresh(flags.pop("fresh", None))
+    accept = flags.pop("accept_backend_install", False)
+    if dry_run and accept:
+        raise click.UsageError(
+            "--accept-backend-install accepts what a run installs, and a dry run installs nothing, so it would "
+            "change nothing: leave it out (the dry run lists what a run would install)."
+        )
     _refuse_empty(
         {
             "--backend-plugin": backend_plugin,
@@ -358,15 +372,17 @@ def _execute(backend: str | None, *, dry_run: bool, backend_plugin: str | None, 
         }
     )
     with _Console.attached(flags["override"]):
-        ev = Evaluator(plugins=[backend_plugin] if backend_plugin else [])
+        ev = Evaluator(plugins=[backend_plugin] if backend_plugin else [], accept_backend_install=accept or None)
         if backend is None and ev.plugin_backends and flags["config"] is None:
             backend = ev.plugin_backends[0]  # `run --backend-plugin` without a config runs that backend
         request = _request(backend, **flags)
         _check_plugins_used(ev, request.backends())
+        plan = ev.plan(request, fresh=fresh)
         if dry_run:
-            click.echo(ev.plan(request, fresh=fresh).commands())
+            click.echo(plan.commands())
             return
-        result = ev.run(request, fresh=fresh)
+        _confirm_installs(ev, plan)
+        result = ev.run(plan)
     for runs, what in ((result.failed, "failed"), (result.interrupted, "were interrupted (their server was lost)")):
         if runs:
             ids = ", ".join(f"{run.id}{_not_ready(run)}" for run in runs)
@@ -379,6 +395,23 @@ def _execute(backend: str | None, *, dry_run: bool, backend_plugin: str | None, 
         click.get_current_context().exit(ExitCode.INTERRUPTED)
     if result.failed:
         click.get_current_context().exit(ExitCode.FAILED)
+
+
+def _confirm_installs(ev: Evaluator, plan: Plan) -> None:
+    """Ask, on a terminal, before a run installs backends nobody accepted installing yet; with no
+    terminal, the run itself refuses (``InstallNotAcceptedError``), naming the ways to accept."""
+    installs = plan.installs
+    if not installs or ev.accepts_backend_install or not _interactive():
+        return
+    # On stderr, the question too: with stdout redirected (`run ... > log`) the user still sees what is asked.
+    click.echo(
+        f"This run installs {', '.join(installs)}, not installed yet, with their dependencies, into quark-eval's "
+        f"virtualenvs under {ev.cache.root}. No evaluator comes with quark-eval: it installs one only if you accept "
+        "(--accept-backend-install or QUARK_EVAL_ACCEPT_BACKEND_INSTALL=1 accept without asking).",
+        err=True,
+    )
+    click.confirm("Install them?", abort=True, err=True)
+    ev.accept_backend_install = True
 
 
 def _check_plugins_used(ev: Evaluator, backends: Iterable[str]) -> None:
@@ -464,7 +497,9 @@ def cli() -> None:
 
 # The help functions are set after the commands are made: click 8.0's decorators clean a ``help`` up as text when
 # the command is defined, and a function there fails at import.
-cli.help = lambda: f"{Command.name} — a backend-neutral evaluation broker."
+cli.help = lambda: f"{Command.name} — a backend-neutral evaluation broker." + (
+    f"\n\n{ExperimentalWarning.of(__package__ or '', Command.name)}" if Command.experimental else ""
+)
 
 
 @cli.command("ls", cls=_Command)
@@ -551,7 +586,7 @@ def envs_clean(backends: tuple[str, ...], remove_all: bool, force: bool) -> None
     if not force:
         if not _interactive():
             raise click.UsageError("no terminal to confirm on; pass --force to remove without asking.")
-        click.confirm(f"Remove {len(doomed)} virtualenv(s), {total}?", abort=True)
+        click.confirm(f"Remove {len(doomed)} virtualenv(s), {total}?", abort=True, err=True)
     report = ev.remove_environments(doomed)
     for e in report.skipped:
         click.echo(f"skipped {e.path}: a run started building it")
@@ -574,7 +609,8 @@ def envs_build(backends: tuple[str, ...]) -> None:
 
 
 def _interactive() -> bool:
-    return sys.stdin.isatty()
+    """Whether a user types into stdin, so a command may ask: a terminal (on Windows a console, not ``NUL``)."""
+    return Host.current().is_terminal(sys.stdin)
 
 
 @cli.command("run", cls=_Command, epilog=ExitCode.describe)

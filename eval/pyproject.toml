@@ -5,12 +5,12 @@ build-backend = "hatchling.build"
 [project]
 name = "quark-eval"
 dynamic = ["version"]
-description = "Quark-branded, vendor-neutral evaluation broker that dispatches benchmark requests to pluggable evaluation backends (lm-eval-harness, NeMo Evaluator)."
+description = "Quark-branded, vendor-neutral evaluation broker that dispatches benchmark requests to pluggable evaluation backends (lm-eval-harness, EvalScope, BFCL, ...)."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 authors = [{ name = "AMD Quark" }]
-keywords = ["evaluation", "benchmarks", "llm", "lm-eval", "nemo", "broker"]
+keywords = ["evaluation", "benchmarks", "llm", "lm-eval", "broker"]
 dependencies = [
     "click>=8.0",
     "pyyaml>=6.0",

@@ -29,6 +29,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
+import warnings
 from collections import deque
 from collections.abc import Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
@@ -42,11 +43,13 @@ from urllib.parse import urlsplit
 
 from uv import find_uv_bin
 
-from .errors import EnvironmentBuildError, InterpreterOverrideError
+from .command import Command
+from .errors import BackendInstallWarning, ConfigError, EnvironmentBuildError, InterpreterOverrideError
 from .host import Host
 
 ACCELERATOR_VAR = "QUARK_EVAL_ACCELERATOR"
 CACHE_VAR = "QUARK_EVAL_CACHE"
+ACCEPT_INSTALL_VAR = "QUARK_EVAL_ACCEPT_BACKEND_INSTALL"
 
 # Settings that would point a backend's venv or process at another Python: UV_PYTHON overrides
 # the lock's requires-python, PYTHONPATH/PYTHONHOME pull in another interpreter's packages.
@@ -279,18 +282,15 @@ def override_var(name: str) -> str:
 
 class QuarkEvalEnv:
     """quark-eval's own environment variables, declared once: what it reads from this machine's
-    environment (:py:attr:`READ`) and what it only sets in a backend's environment, for that
-    backend to read (:py:attr:`SET`). A result records the ones read that are set
+    environment (:py:attr:`READ`). A result records the ones that are set
     (``provenance.quark_eval_env``), so a variable another tool shares the prefix with (a test
     harness's ``QUARK_EVAL_E2E_*``) is not recorded; the one that changes results, the
-    accelerator, is also compared on a re-run (``ComparedEnv.CORE``). A test keeps both lists
-    whole: every ``QUARK_EVAL_*`` name the source spells must be in one of them."""
+    accelerator, is also compared on a re-run (``ComparedEnv.CORE``). A test keeps the list
+    whole: every ``QUARK_EVAL_*`` name the source spells must be in it."""
 
-    READ: ClassVar[tuple[str, ...]] = (ACCELERATOR_VAR, CACHE_VAR, override_var("*"))
-    """The accelerator, the cache, and an interpreter override per backend or engine
-    (``QUARK_EVAL_<NAME>_PYTHON``), as ``fnmatch`` patterns."""
-    SET: ClassVar[tuple[str, ...]] = ("QUARK_EVAL_NEMO_API_KEY",)
-    """The key of a served model, which NeMo's config names by variable (``${QUARK_EVAL_NEMO_API_KEY}``)."""
+    READ: ClassVar[tuple[str, ...]] = (ACCELERATOR_VAR, CACHE_VAR, ACCEPT_INSTALL_VAR, override_var("*"))
+    """The accelerator, the cache, the consent to install backends (:py:class:`InstallConsent`), and an
+    interpreter override per backend or engine (``QUARK_EVAL_<NAME>_PYTHON``), as ``fnmatch`` patterns."""
 
     @classmethod
     def read(cls, environ: Mapping[str, str]) -> dict[str, str]:
@@ -498,16 +498,33 @@ class Venv:
         someone else holds it. The OS releases it if the holder dies, so it never goes stale."""
         return Host.current().file_lock(self.lock_file).hold(wait=wait)
 
+    @staticmethod
+    def installs_packages(lock: Path) -> bool:
+        """Whether a venv built from ``lock`` gets any package: echo's lock, say, requires none."""
+        project = tomllib.loads((lock / "pyproject.toml").read_text(encoding="utf-8")).get("project", {})
+        return bool(project.get("dependencies") or project.get("optional-dependencies"))
+
     def build(self, backend: str, lock: Path, accelerator: Accelerator | None, output: IO[bytes] | None = None) -> None:
         """Build the venv from ``lock`` with ``uv sync --frozen`` (plus ``--extra
-        <accelerator>``) unless it is ready. Concurrent builds run once: the others wait,
-        then find it ready. With ``output``, what the build printed is also written to it (a
-        server's log), whether it succeeded or not."""
+        <accelerator>``) unless it is ready. A lock that installs packages says so first with a
+        ``BackendInstallWarning``; whether the user accepted the install is checked before a run
+        starts (:py:class:`InstallConsent`), not here. Concurrent builds
+        run once: the others wait, then find it ready. With ``output``, what the build printed is
+        also written to it (a server's log), whether it succeeded or not."""
         if self.is_ready:
             return
         with self.lock(wait=True):
             if self.is_ready:
                 return
+            if self.installs_packages(lock):
+                warnings.warn(
+                    BackendInstallWarning(
+                        f"installing '{backend}' and its dependencies, as its lock pins them (and the Python it "
+                        f"needs, if this machine has none), into {self.path}, as accepted. Later runs reuse it while "
+                        f"its lock is unchanged; `{Command.of('envs clean')}` removes what no run uses."
+                    ),
+                    stacklevel=2,
+                )
             # --system-certs: trust what the machine trusts, as pip and curl do. lm-eval's ROCm
             # build comes partly from pypi.quark.amd.com, whose AMD-IAM certificate is in AMD
             # machines' certificate store but not in the roots uv ships with.
@@ -556,6 +573,28 @@ class Venv:
             shutil.rmtree(self.path, ignore_errors=True)
             lock.discard()
         return True
+
+
+class InstallConsent:
+    """Whether the user accepts that quark-eval installs the backends, and the engines it launches
+    servers with, that a run needs and that are not installed yet: no evaluator comes with
+    quark-eval, so it installs one only with consent. Given by ``Evaluator(accept_backend_install=)``
+    (the CLI's ``--accept-backend-install``, or its prompt), else by ``QUARK_EVAL_ACCEPT_BACKEND_INSTALL``:
+    ``1`` accepts, ``0`` or unset does not."""
+
+    VAR: ClassVar[str] = ACCEPT_INSTALL_VAR
+
+    @classmethod
+    def from_environ(cls, environ: Mapping[str, str] | None = None) -> bool:
+        """What ``QUARK_EVAL_ACCEPT_BACKEND_INSTALL`` says; any value but ``1``, ``0`` or empty is an error,
+        never read as one or the other."""
+        value = (os.environ if environ is None else environ).get(cls.VAR, "")
+        if value not in ("", "0", "1"):
+            raise ConfigError(
+                f"{cls.VAR}={value!r}: set it to 1 to accept that quark-eval installs the backends a run needs, "
+                "or to 0 (or unset it) to be asked."
+            )
+        return value == "1"
 
 
 @dataclass(frozen=True)

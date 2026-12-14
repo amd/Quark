@@ -70,6 +70,7 @@ def test_the_public_surface_is_exactly_this():
             *["CleanReport", "BackendAdapter", "BackendArgs", "BackendInfo", "Capabilities", "Invocation", "Phase"],
             *["QuarkEvalError", "ConfigError", "FieldError", "OverrideError", "UnknownBackendError", "PluginError"],
             *["UnsupportedError", "EnvironmentBuildError", "InterpreterOverrideError", "ServerStartError"],
+            *["InstallNotAcceptedError"],
             *["BackendRunError", "PinError"],
             *["Layer", "Pin", "PinKind", "PinTable"],
             *["QuarkEvalWarning", "UnvalidatedArgsWarning", "UnmanagedInterpreterWarning", "ImageEnvironmentWarning"],
@@ -80,6 +81,8 @@ def test_the_public_surface_is_exactly_this():
                 "MovedOutputDirWarning",
                 "FreshUnusedWarning",
                 "EvaluatorMismatchWarning",
+                "BackendInstallWarning",
+                "ExperimentalWarning",
             ],
             *["ServerWarning", "OverrideReplacedWarning", "UnvalidatedDatasetWarning", "PartialResultWarning"],
         ]
@@ -206,7 +209,6 @@ def test_backends_are_described(tmp_path):
         "evalscope",
         "harbor",
         "lm-eval",
-        "nemo",
         "pier",
         "swe-bench",
     ]

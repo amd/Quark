@@ -354,7 +354,7 @@ def test_bfcl_pins_its_data_by_the_lock_its_data_ships_in_and_the_others_say_the
     bfcl = registry.resolve("bfcl")
     pin = bfcl.declared_pins(request("bfcl"), request("bfcl").workloads[0])[Layer.BENCHMARK]
     assert pin.kind is PinKind.LOCK and pin.value == bfcl.native_env().managed_venv.lock_digest
-    for name in ("lm-eval", "nemo", "evalscope"):
+    for name in ("lm-eval", "evalscope"):
         adapter = registry.resolve(name)
         pin = adapter.declared_pins(request(name), request(name).workloads[0])[Layer.BENCHMARK]
         assert pin.kind is PinKind.UNPINNED and "revision" in pin.reason, name

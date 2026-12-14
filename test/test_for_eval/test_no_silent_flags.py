@@ -13,7 +13,6 @@ import yaml
 from click.testing import CliRunner
 
 from quark_eval import ApiEngine, ConfigError, EvalRequest, Evaluator, ServiceConfig
-from quark_eval.backends.nemo import NemoBackend
 from quark_eval.cli import ExitCode, cli
 from quark_eval.config import DockerRuntimeSpec, SubprocessRuntimeSpec
 from quark_eval.errors import OverrideReplacedWarning
@@ -257,18 +256,6 @@ def test_a_workload_with_no_tasks_is_refused(tmp_path):
                 "lm-eval", [], service=ServiceConfig(engine=ApiEngine(url="http://h")), runtime=SubprocessRuntimeSpec()
             )
         )
-
-
-def test_nemo_quick_mode_runs_its_bench_without_tasks(monkeypatch):
-    monkeypatch.setattr(NemoBackend, "unsupported_hosts", {})  # the plan, as it is where nel runs
-    request = EvalRequest.for_backend(
-        "nemo",
-        [],
-        service=ServiceConfig(engine=ApiEngine(url="http://h/v1", id="M")),
-        args={"bench": "gsm8k"},
-        runtime=SubprocessRuntimeSpec(),
-    )
-    assert Evaluator().plan(request).workload("nemo").phases
 
 
 # ---- a value that replaces one set earlier says so -----------------------------------------

@@ -15,10 +15,10 @@ build:
    tools:
       python: "3.13"
    jobs:
-     # eval/ is the quark-eval git submodule (quark.eval, a private repo); setup.py needs it to install the package.
-     # RTD's own submodule fetch cannot read it, so docs/fetch_eval_submodule.sh mints a token for it. Not
-     # post_checkout: RTD withholds the project's environment variables (the app key) during checkout.
-     # The public mirror has eval/ as plain files and does not carry the script, hence the test.
+     # eval/ is the quark-eval git submodule (quark.experimental.eval, a private repo); setup.py needs it to install the
+     # package. RTD's own submodule fetch cannot read it, so docs/fetch_eval_submodule.sh mints a token for it. Not
+     # post_checkout: RTD withholds the project's environment variables (the app key) during checkout. The public mirror
+     # has eval/ as plain files and does not carry the script, hence the test.
      pre_create_environment:
        - bash -c "[ ! -f docs/fetch_eval_submodule.sh ] || bash docs/fetch_eval_submodule.sh"
      pre_install:

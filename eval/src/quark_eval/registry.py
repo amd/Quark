@@ -9,9 +9,9 @@ Two-tier discovery (mirrors lm-eval's own model-plugin pattern):
    local/unpublished code.
 
 The built-in backends are listed in ``_BUILTIN`` below, relative to this package so the same sources work as
-``quark_eval`` and as ``quark.eval``; they load exactly like an installed plugin's entry point, so the discovery
-path is identical for first-party and third-party backends. A plugin whose name is a built-in's, by either of the
-two ways to register one, is an error.
+``quark_eval`` and as ``quark.experimental.eval``; they load exactly like an installed plugin's entry point, so the
+discovery path is identical for first-party and third-party backends. A plugin whose name is a built-in's, by either
+of the two ways to register one, is an error.
 """
 
 from __future__ import annotations
@@ -26,11 +26,10 @@ from .errors import PluginError, UnknownBackendError
 ENTRY_POINT_GROUP = "quark_eval.backends"
 
 # Built-in backends, named relative to this package so they resolve whether it is mounted as ``quark_eval``
-# or as ``quark.eval``. They are loaded exactly like an installed plugin's entry point.
+# or as ``quark.experimental.eval``. They are loaded exactly like an installed plugin's entry point.
 _BUILTIN = {
     "echo": ".backends.echo:EchoBackend",
     "lm-eval": ".backends.lmeval:LmEvalBackend",
-    "nemo": ".backends.nemo:NemoBackend",
     "evalscope": ".backends.evalscope:EvalScopeBackend",
     "bfcl": ".backends.bfcl:BfclBackend",
     "harbor": ".backends.harbor:HarborBackend",

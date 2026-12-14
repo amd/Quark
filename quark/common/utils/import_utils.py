@@ -1,6 +1,6 @@
 #
 # Modifications copyright(c) 2024 Advanced Micro Devices,Inc. All rights reserved.
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: Apache-2.0 AND MIT
 #
 # Copyright 2022 The HuggingFace Team. All rights reserved.
 #

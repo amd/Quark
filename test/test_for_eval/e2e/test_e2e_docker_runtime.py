@@ -446,7 +446,10 @@ def test_a_server_whose_image_cannot_be_pulled_fails_its_workload_and_starts_no_
     path = tmp_path / "unpullable.yaml"
     path.write_text(json.dumps(config))  # JSON is YAML
     proc = subprocess.run(
-        [sys.executable, "-m", "quark_eval.cli", "run", "--config", str(path)], capture_output=True, encoding="utf-8"
+        [sys.executable, "-m", "quark_eval.cli", "run", "--config", str(path), "--accept-backend-install"],
+        capture_output=True,
+        encoding="utf-8",
+        stdin=subprocess.DEVNULL,
     )
     LOG.info("quark-eval run (unpullable image):\n%s", proc.stderr[-3000:])
     log = out / "logs" / f"server-{name}.log"

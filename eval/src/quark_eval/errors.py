@@ -166,6 +166,18 @@ class EnvironmentBuildError(QuarkEvalError, RuntimeError):
     """A backend's virtualenv could not be built, or the interpreter that replaces it cannot run it."""
 
 
+class InstallNotAcceptedError(QuarkEvalError):
+    """A run would install backends (or an engine it launches a server with) that are not installed
+    yet, and nobody accepted it: no evaluator comes with quark-eval, so it installs one only with
+    the user's consent (``Evaluator(accept_backend_install=True)``,
+    ``QUARK_EVAL_ACCEPT_BACKEND_INSTALL=1``, the CLI's ``--accept-backend-install`` or its prompt).
+    Raised before anything runs; ``names`` are what the run would install."""
+
+    def __init__(self, message: str, names: Iterable[str] = ()) -> None:
+        super().__init__(message)
+        self.names = tuple(names)
+
+
 class InterpreterOverrideError(EnvironmentBuildError):
     """An interpreter a ``QUARK_EVAL_<NAME>_PYTHON`` override names cannot run what it is for:
     it does not exist, is not an executable Python 3 or lacks the evaluator's package."""
@@ -210,6 +222,21 @@ class QuarkEvalWarning(UserWarning):
     """Base of every warning quark-eval issues."""
 
 
+class ExperimentalWarning(QuarkEvalWarning):
+    """The package is mounted by a host that ships it as an experimental feature (Quark:
+    ``quark.experimental.eval``): raised once, when it is imported, as ``pydantic.experimental`` does. The
+    standalone package raises none."""
+
+    @classmethod
+    def of(cls, package: str, command: str) -> ExperimentalWarning:
+        """The warning for ``package``, reached by ``command``."""
+        return cls(
+            f"{package} is an experimental feature: its Python API, command line ({command}), configuration and "
+            'result formats may change or be removed at any time, without notice. It is provided "as is", without '
+            "warranty of any kind, and you use it at your own risk."
+        )
+
+
 class UnvalidatedArgsWarning(QuarkEvalWarning):
     """A workload's ``extra_args`` reach the backend unchecked."""
 
@@ -224,6 +251,12 @@ class ImageEnvironmentWarning(UnmanagedInterpreterWarning):
     (``workloads[].runtime: {kind: docker, environment: image}``), not its pinned venv: the run
     records the image's digest and what it has installed, but what the image holds is not what
     quark-eval's lock pins."""
+
+
+class BackendInstallWarning(QuarkEvalWarning):
+    """quark-eval is installing a backend (or an engine it launches a server with) and its
+    dependencies into a managed venv, which is not built yet: a run the user accepted the install
+    for (:py:class:`InstallNotAcceptedError`), or ``quark-eval envs build``."""
 
 
 class EvaluatorMismatchWarning(QuarkEvalWarning):

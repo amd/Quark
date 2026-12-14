@@ -37,7 +37,7 @@ from .envs import (
     override_var,
 )
 from .errors import ConfigError, FieldError, PinError, QuarkEvalWarning
-from .host import Host, HostSupport
+from .host import HostSupport
 from .pins import Layer, Pin
 
 if TYPE_CHECKING:
@@ -91,6 +91,19 @@ class EnvSpec:
         any other interpreter, e.g. a ``QUARK_EVAL_<BACKEND>_PYTHON`` override: such a run
         is outside the pinned environment and may not be reproducible."""
         return self.managed_venv is not None
+
+    @property
+    def needs_install(self) -> bool:
+        """Whether :py:meth:`ensure` would install packages: quark-eval's venv, not built yet, from a lock
+        that installs some (echo's installs none). Never for an override or an ``image``."""
+        venv, lock = self.managed_venv, self.lock
+        return (
+            venv is not None
+            and lock is not None
+            and self.image is None
+            and not venv.is_ready
+            and Venv.installs_packages(lock)
+        )
 
     def ensure(self) -> Path:
         """Build the backend's venv if it is not ready yet, and return its interpreter. Nothing to
@@ -156,9 +169,7 @@ class Phase:
     """One run-to-completion subprocess step within an Invocation.
 
     argv[0] is the interpreter/entrypoint; ``generated_files`` are native config files
-    written before the phase runs, and ``links`` links (link → existing target; see
-    ``Host.link``) made before it runs, for a file or directory of the user's that must appear next to them;
-    ``output_glob`` locates this phase's artifacts. ``takes_extra_args`` marks the phase
+    written before the phase runs; ``output_glob`` locates this phase's artifacts. ``takes_extra_args`` marks the phase
     that runs the backend's main command: the workload's ``extra_args`` are appended to
     its argv. A backend with no such phase rejects ``extra_args``.
     """
@@ -168,17 +179,12 @@ class Phase:
     env: dict[str, str] = field(default_factory=dict)
     output_glob: str = ""
     takes_extra_args: bool = False
-    links: dict[Path, Path] = field(default_factory=dict)
 
     def stage(self) -> None:
-        """Write the generated files and make the links, replacing a link left by an earlier run."""
+        """Write the generated files."""
         for path, contents in self.generated_files.items():
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(contents, encoding="utf-8")
-        host = Host.current()
-        for link, target in self.links.items():
-            link.parent.mkdir(parents=True, exist_ok=True)
-            host.link(link, target)
 
 
 @dataclass
@@ -202,8 +208,8 @@ class Invocation:
 
     def argv_sha256(self, served_at: Mapping[str, str] | None = None) -> str:
         """SHA-256 of the command that runs: every phase's argv, in order and as run (``extra_args``
-        and extension flags included), and the files quark-eval writes for it, which an argv such
-        as ``nel eval run nemo_eval.yaml`` only names. A run records it as ``backend.argv_sha256``,
+        and extension flags included), and the files quark-eval writes for it, which an argv that
+        takes a config file only names. A run records it as ``backend.argv_sha256``,
         and ``PlannedWorkload.argv_sha256`` is the same hash before it runs.
 
         ``served_at`` maps where a server quark-eval launches is reached (its base,
@@ -471,9 +477,6 @@ class BackendAdapter(HostSupport, DeclaresResultEnv, ABC):
     args_model: ClassVar[type[BackendArgs]] = BackendArgs
     """The schema of the workload's ``args``; the default accepts none."""
     info: ClassVar[BackendInfo] = BackendInfo(summary="")
-    tasks_required: ClassVar[bool] = True
-    """A workload with no tasks fails ``check``, rather than run nothing. Set False only for a
-    backend that can run without them and checks that itself (nemo's quick mode takes ``bench``)."""
     """What the backend is and where it comes from."""
     layers: ClassVar[frozenset[Layer]]
     """The layers only a backend knows that this one uses: any of ``Layer.BENCHMARK`` (its dataset
@@ -535,7 +538,7 @@ class BackendAdapter(HostSupport, DeclaresResultEnv, ABC):
         for checks on other fields, such as tasks or the service's engine on this machine."""
         schema = self.args_model
         schema.parse(wl)
-        if self.tasks_required and not wl.tasks:
+        if not wl.tasks:
             raise ConfigError(
                 f"{wl.backend}: workload {wl.id or wl.backend!r} has no tasks, so it would run nothing. "
                 f"Set its tasks (--tasks on '{Command.of(f'{wl.backend} run')}')."
@@ -633,7 +636,7 @@ class BackendAdapter(HostSupport, DeclaresResultEnv, ABC):
         """Wire a quark_ext bundle into this backend and return an updated Invocation.
 
         Adds whatever the backend needs to see the custom code — e.g. lm-eval
-        ``--include_path``/``--plugins`` flags, or nemo ``--bench``/explicit-import.
+        ``--include_path``/``--plugins`` flags.
         The default returns ``inv`` unchanged, for backends with no extension surface.
         """
         return inv

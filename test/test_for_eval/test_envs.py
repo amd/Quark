@@ -14,6 +14,7 @@ import re
 import subprocess
 import sys
 import time
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -22,6 +23,8 @@ from packaging.requirements import Requirement
 
 from quark_eval import envs
 from quark_eval.backend import BackendAdapter, EnvSpec
+from quark_eval.command import Command
+from quark_eval.errors import BackendInstallWarning
 from quark_eval.host import Host
 from quark_eval.registry import BackendRegistry
 
@@ -184,16 +187,41 @@ def test_builds_the_venv_from_the_lock_once(cache, monkeypatch, tmp_path):
     calls = _fake_uv(monkeypatch)
     lock = _lock(tmp_path)
     py = cache.interpreter("demo-be", lock)
-    assert cache.ensure("demo-be", py, lock) == py
+    with pytest.warns(BackendInstallWarning) as warned:
+        assert cache.ensure("demo-be", py, lock) == py
     assert calls == [
         (
             ["/usr/bin/uv", "sync", "--frozen", "--quiet", "--system-certs", "--project", str(lock)],
             str(py.parent.parent),
         )
     ]
-    cache.ensure("demo-be", py, lock)
+    # The install the user accepted says so, where, and only when it installs.
+    assert [str(w.message) for w in warned] == [
+        f"installing 'demo-be' and its dependencies, as its lock pins them (and the Python it needs, if this machine "
+        f"has none), into {py.parent.parent}, as accepted. Later runs reuse it while its lock is unchanged; "
+        f"`{Command.of('envs clean')}` removes what no run uses."
+    ]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", BackendInstallWarning)
+        cache.ensure("demo-be", py, lock)
     assert len(calls) == 1
     assert not envs.Venv(py.parent.parent).is_being_built
+
+
+def test_a_lock_that_installs_no_package_builds_without_a_warning(cache, monkeypatch, tmp_path):
+    calls = _fake_uv(monkeypatch)
+    lock = _lock(tmp_path)
+    (lock / "pyproject.toml").write_text('[project]\nname = "x"\ndependencies = []\n')
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", BackendInstallWarning)
+        cache.ensure("demo-be", cache.interpreter("demo-be", lock), lock)
+    assert len(calls) == 1
+
+
+def test_every_backend_but_echo_installs_packages():
+    # echo is quark-eval's own demo: its venv is Python alone, so building it is no install to opt in to.
+    installs = {name: envs.Venv.installs_packages(BackendRegistry().resolve(name).lock) for name in BACKENDS}
+    assert {name for name, does in installs.items() if not does} == {"echo"}
 
 
 def test_the_lock_picks_the_python_not_the_callers_settings(cache, monkeypatch, tmp_path):
@@ -608,7 +636,7 @@ def _quark_eval_names(paths) -> dict[str, list[str]]:
 
 
 def _undeclared(found: dict[str, list[str]]) -> dict[str, list[str]]:
-    declared = (*envs.QuarkEvalEnv.READ, *envs.QuarkEvalEnv.SET)
+    declared = envs.QuarkEvalEnv.READ
     return {
         name: where
         for name, where in found.items()
@@ -618,13 +646,12 @@ def _undeclared(found: dict[str, list[str]]) -> dict[str, list[str]]:
 
 def test_every_quark_eval_variable_the_package_spells_is_declared():
     """``QuarkEvalEnv`` cannot go stale: a ``QUARK_EVAL_*`` name read or set anywhere in the package
-    must be declared, in ``READ`` (quark-eval reads it from this machine's environment, so a result
-    records it) or ``SET`` (quark-eval only sets it for a backend)."""
+    must be declared in ``READ`` (quark-eval reads it from this machine's environment, so a result
+    records it)."""
     found = _quark_eval_names(sorted(Path(envs.__file__).parent.rglob("*.py")))
     assert {"QUARK_EVAL_ACCELERATOR", "QUARK_EVAL_CACHE", "QUARK_EVAL_*_PYTHON"} <= set(found)  # the scan sees them
     assert not _undeclared(found), (
-        f"undeclared quark-eval variables: {_undeclared(found)}; add each to QuarkEvalEnv.READ (read from "
-        "this machine's environment) or QuarkEvalEnv.SET (set only for a backend)"
+        f"undeclared quark-eval variables: {_undeclared(found)}; add each to QuarkEvalEnv.READ"
     )
 
 
@@ -649,7 +676,6 @@ def test_quark_eval_reads_its_declared_variables_and_no_other_with_its_prefix():
         "QUARK_EVAL_ACCELERATOR": "cpu",
         "QUARK_EVAL_LM_EVAL_PYTHON": "/venv/bin/python",
         "QUARK_EVAL_E2E_RUN_ID": "ci-42",
-        "QUARK_EVAL_NEMO_API_KEY": "k",
         "HF_HOME": "/hf",
     }
     assert envs.QuarkEvalEnv.read(environ) == {

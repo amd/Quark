@@ -3,6 +3,14 @@
 This page runs [SWE-bench](https://www.swebench.com/) Lite through quark-eval, against a model
 server you already run or one quark-eval starts for the run.
 
+```{warning}
+The agent calls the model many times per instance. A model behind a hosted API gets every request,
+the task's environment included (the issue's text, the repository's code and the output of every
+command the agent runs in the instance's container), and its provider bills every call; the spend is
+neither capped nor recorded by quark-eval. See [Data sent to models, and
+costs](backends.md#data-sent-to-models-and-costs).
+```
+
 ## What it measures
 
 Each instance is a real GitHub issue. An agent reads the repository, edits it, and submits a

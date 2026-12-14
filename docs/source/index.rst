@@ -81,13 +81,6 @@ Key Features
    ONNX Tutorials <tutorials_onnx>
    ONNX Examples <onnx/onnx_examples>
 
-.. toctree::
-   :hidden:
-   :caption: Evaluating models
-   :maxdepth: 1
-
-   Quark Eval <eval/index>
-
 .. supported-accelerators:
 .. toctree::
    :hidden:
@@ -152,6 +145,7 @@ Key Features
    :maxdepth: 1
 
    Quark CLI <quark_cli>
+   Quark Eval <eval/index>
    Writing Quark Agent Skills <agent_skills>
    Mix Precision Auto-Search <mix_precision>
    Blockwise Joint Tuning <pytorch/blockwise_joint_tuning>

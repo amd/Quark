@@ -1,6 +1,6 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
-"""Running the suite against the package a host mounts as ``quark.eval`` (``QUARK_EVAL_TEST_PACKAGE``)."""
+"""Running the suite against the package a host mounts as ``quark.experimental.eval`` (``QUARK_EVAL_TEST_PACKAGE``)."""
 
 from __future__ import annotations
 
@@ -23,10 +23,13 @@ SCRIPT = ROOT / "ci" / "run_tests.sh"
 
 @pytest.fixture(scope="module")
 def host(tmp_path_factory):
-    """A project that mounts quark-eval as ``quark.eval``: a copy of the package under ``quark/eval``."""
+    """A project that mounts quark-eval as ``quark.experimental.eval``: a copy of the package under
+    ``quark/experimental/eval``."""
     root = tmp_path_factory.mktemp("host")
-    shutil.copytree(ROOT / "src" / "quark_eval", root / "quark" / "eval", ignore=shutil.ignore_patterns("__pycache__"))
-    (root / "quark" / "__init__.py").write_text("", encoding="utf-8")
+    mounted = root / "quark" / "experimental" / "eval"
+    shutil.copytree(ROOT / "src" / "quark_eval", mounted, ignore=shutil.ignore_patterns("__pycache__"))
+    for parent in (root / "quark", root / "quark" / "experimental"):
+        (parent / "__init__.py").write_text("", encoding="utf-8")
     return root
 
 
@@ -40,14 +43,15 @@ _ALIASED = """
 import importlib, sys, warnings
 sys.path[:0] = [sys.argv[1], sys.argv[2]]
 from mounted_package import MountedPackage
-MountedPackage.install("quark.eval")
-import quark_eval, quark.eval
-import quark_eval.errors, quark.eval.errors
+MountedPackage.install("quark.experimental.eval")
+import quark_eval, quark.experimental.eval
+import quark_eval.errors, quark.experimental.eval.errors
 from quark_eval.config import EvalRequest as Standalone
-from quark.eval.config import EvalRequest as Mounted
-assert quark_eval is quark.eval
-assert quark_eval.errors is quark.eval.errors and Standalone is Mounted
-assert quark.eval.errors.__spec__.name == "quark.eval.errors", "importing the alias replaced the real __spec__"
+from quark.experimental.eval.config import EvalRequest as Mounted
+assert quark_eval is quark.experimental.eval
+assert quark_eval.errors is quark.experimental.eval.errors and Standalone is Mounted
+real = quark.experimental.eval.errors.__spec__.name
+assert real == "quark.experimental.eval.errors", "importing the alias replaced the real __spec__"
 assert not hasattr(quark_eval, "__version__")
 try:
     importlib.import_module("quark_eval.no_such_module")
@@ -82,7 +86,7 @@ def test_a_quark_eval_already_imported_as_another_copy_is_a_usage_error(host):
         "import sys; sys.path[:0] = [sys.argv[1], sys.argv[2], sys.argv[3]]\n"
         "import quark_eval\n"  # the standalone copy, from src/
         "from mounted_package import MountedPackage\n"
-        "MountedPackage.install('quark.eval')"
+        "MountedPackage.install('quark.experimental.eval')"
     )
     done = _run(code, str(host), str(TESTS), str(ROOT / "src"))
     assert done.returncode != 0
@@ -126,14 +130,15 @@ def test_a_mounted_package_has_a_parent():
 
 @pytest.mark.skipif(sys.platform == "win32", reason="ci/run_tests.sh is a bash script, run on Linux")
 def test_a_mount_directory_kept_from_an_earlier_run_does_not_keep_deleted_modules(tmp_path):
-    stale = tmp_path / "quark" / "eval"
+    stale = tmp_path / "quark" / "experimental" / "eval"
     stale.mkdir(parents=True)
-    (tmp_path / "quark" / "__init__.py").write_text("", encoding="utf-8")
+    for parent in (tmp_path / "quark", tmp_path / "quark" / "experimental"):
+        (parent / "__init__.py").write_text("", encoding="utf-8")
     (stale / "deleted_since.py").write_text("", encoding="utf-8")
     (stale / "__pycache__").mkdir()
     done = subprocess.run(
         [
-            *("bash", str(SCRIPT), "--mounted-as", "quark.eval", "--mount-in", str(tmp_path)),
+            *("bash", str(SCRIPT), "--mounted-as", "quark.experimental.eval", "--mount-in", str(tmp_path)),
             *("-p", "no:cacheprovider", "--collect-only", "-q", "-k", "no_test_has_this_name"),
         ],
         capture_output=True,

@@ -17,10 +17,10 @@ workloads:
     service: main
     tasks: [hellaswag, mmlu]
     args: { apply_chat_template: true, limit: 100, gen_kwargs: { temperature: 0.0, max_gen_toks: 256 } }
-  - backend: nemo
+  - backend: evalscope
     runtime: { kind: subprocess }
     service: main
     tasks: [gsm8k]
-    args:                    # NeMo's own config sections (config mode)
-      services: { model: { generation: { temperature: 0.0 } } }
-      benchmarks: [ { name: gsm8k, max_problems: 25 } ]
+    args:                    # EvalScope's own option names
+      limit: 25
+      generation-config: { temperature: 0.0 }

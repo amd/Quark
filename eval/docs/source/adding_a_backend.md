@@ -40,7 +40,7 @@ An out-of-tree package registers its adapter as an entry point of the `quark_eva
 mybench = "my_package.mybench:MyBenchBackend"
 ```
 
-The adapter subclasses `quark_eval.backend.BackendAdapter` (`quark.eval.backend.BackendAdapter` where quark-eval is
+The adapter subclasses `quark_eval.backend.BackendAdapter` (`quark.experimental.eval.backend.BackendAdapter` where quark-eval is
 mounted in Quark): the class of the package that loads it, so a plugin written for one name works under that one.
 
 ## The adapter
@@ -112,8 +112,8 @@ class MyBenchBackend(BackendAdapter):
 | `name` | The backend's name; must equal its entry point name. |
 | `lock` | The directory with `pyproject.toml` + `uv.lock`, normally `Path(__file__).parent`. A backend with no dependencies overrides `native_env()` instead (see `echo`). |
 | `accelerated` | `True` when the evaluator runs models itself and its lock has `cpu` / `cuda` / `rocm` extras, one torch build each; the virtualenv then gets the machine's accelerator. |
-| `unsupported_hosts` | The hosts the evaluator does not run on (`"Windows"`, `"POSIX"`, spelt so: another name fails when the class is defined), each with the reason, for example NeMo's `{"Windows": "NeMo Evaluator imports the POSIX-only fcntl module ..."}`. A workload for the backend fails there before anything runs, dry runs included, and `info` shows it. The default: it runs everywhere quark-eval does. Every pluggable part of quark-eval declares its hosts this way (`HostSupport`), so a combination that cannot run here fails in one place, before any work. |
-| `result_env` | The environment variables that change this backend's results, as upper-case glob patterns: `("LMEVAL_*",)`, `("NEMO_*",)`, `("BFCL_*",)`. A re-run of a snapshot compares the ones the run's components declare and warns when one differs from the run that wrote it, so two runs of the same snapshot cannot differ with nothing saying why. Declare the prefixes of the variables your evaluator (or the libraries only it uses) reads and that can change a score, and say why in a comment; not a variable that only says where something is (`*_DIR`, `*_PATH`, `*_HOME`, `*_ROOT` and anything with `CACHE` in it are never compared, whoever declares them). The core adds the ones every backend has (`QUARK_EVAL_ACCELERATOR` and the model stack's `HF_*`, `TORCH_*`, ...). A backend that reads none declares `()`; every built-in backend declares its own, which a test checks. See [the environment a re-run compares](overview.md#the-environment-a-re-run-compares). |
+| `unsupported_hosts` | The hosts the evaluator does not run on (`"Windows"`, `"POSIX"`, spelt so: another name fails when the class is defined), each with the reason, for example Harbor's `{"Windows": "Harbor runs every trial as Linux containers through docker compose, ..."}`. A workload for the backend fails there before anything runs, dry runs included, and `info` shows it. The default: it runs everywhere quark-eval does. Every pluggable part of quark-eval declares its hosts this way (`HostSupport`), so a combination that cannot run here fails in one place, before any work. |
+| `result_env` | The environment variables that change this backend's results, as upper-case glob patterns: `("LMEVAL_*",)`, `("BFCL_*",)`. A re-run of a snapshot compares the ones the run's components declare and warns when one differs from the run that wrote it, so two runs of the same snapshot cannot differ with nothing saying why. Declare the prefixes of the variables your evaluator (or the libraries only it uses) reads and that can change a score, and say why in a comment; not a variable that only says where something is (`*_DIR`, `*_PATH`, `*_HOME`, `*_ROOT` and anything with `CACHE` in it are never compared, whoever declares them). The core adds the ones every backend has (`QUARK_EVAL_ACCELERATOR` and the model stack's `HF_*`, `TORCH_*`, ...). A backend that reads none declares `()`; every built-in backend declares its own, which a test checks. See [the environment a re-run compares](overview.md#the-environment-a-re-run-compares). |
 | `unsupported_runtimes` | The `workloads[].runtime` kinds the backend cannot run in, each with the reason. A backend that starts containers of its own on the host's docker daemon sets `{"docker": "..."}`: it cannot run in a container itself (mounting the daemon's socket into it would give it root on the host). A workload that names one fails before anything runs, and `info` shows it. The default: none. |
 | `args_model` | The `BackendArgs` subclass describing `args`. The default accepts no keys. |
 | `layers` | The layers only a backend knows that this one uses: any of `Layer.BENCHMARK` (its dataset or tasks), `Layer.AGENT` (the software of an agent benchmark) and `Layer.IMAGES` (the containers its harness starts); `frozenset()` for one with none. Required: a backend that does not declare it is refused. See [Layers and pins](#layers-and-pins). |
@@ -128,7 +128,7 @@ class MyBenchBackend(BackendAdapter):
 | `pins(request, wl)` | Return a `Pin` for exactly each layer in `layers`: how it is pinned for this workload, or `None` for one this workload does not use. See [Layers and pins](#layers-and-pins). | Up front, for every workload, after `check`; dry runs too. |
 | `build_invocation(request, wl, workdir)` | Return the `Invocation`: the native argv of each phase, generated files, environment. Read where the model is from `request.endpoint_for(wl)` (see [Reaching the model](#reaching-the-model)), never from the service's config. Raise `ValueError` for anything only the resolved config reveals. Must not run anything or write files. | Up front, for every workload, after all checks. |
 | `client_networks(wl)` | Optional. Return the `ClientNetwork`s the model clients of `wl` run in; the default is the host's own network (`HostNetwork()`: the backend's process calls the model). A backend whose client runs in a container of its own returns `DockerBridgeNetwork()`, and gives that client `network.resolve(request.endpoint_for(wl))` (see [Clients in containers](services.md#clients-in-containers)). Must not run anything. | Up front, for every workload, dry runs too. |
-| `register_extensions(manifest, inv)` | Optional. Wire a `quark_ext` bundle into the evaluator (e.g. lm-eval `--include_path`, nemo `--bench`). The default changes nothing. | Before the workload runs, when the request has `ext`. |
+| `register_extensions(manifest, inv)` | Optional. Wire a `quark_ext` bundle into the evaluator (e.g. lm-eval `--include_path` and `--plugins`). The default changes nothing. | Before the workload runs, when the request has `ext`. |
 | `parse_output(request, wl, run_dir)` | Read the evaluator's own output under `run_dir` and return a `BackendRun`. `request` is the same one `build_invocation` got, with the launched servers' endpoints, so `request.endpoint_for(wl)` gives the same answer. | After every phase exited 0. |
 | `native_env()` | Optional override. Return the `EnvSpec` of the evaluator's interpreter; the default builds the locked virtualenv. | When building the invocation (path only) and before running (built if missing). |
 | `describe()` | Inherited; rarely overridden. Everything `quark-eval <backend> info` prints, as a dict: `info`, the main package as pinned in the `uv.lock` (`pinned`) and as installed in the interpreter (`installed`), each package's name, pin and installed version (`packages`, one entry per `info.packages`), what `args` were checked against (`checked_against`), the interpreter (`python`: its path, whether it is quark-eval's venv, an override or the adapter's own, and whether it is ready), `needs_url`, and each `args` key with its type and description. | On `quark-eval <backend> info`. |
@@ -173,14 +173,14 @@ the reference for `args`. Each schema lists them in `upstream` (`quark_eval.upst
 | Source | For | Example |
 |---|---|---|
 | `ArgparseCommand(module, parser, command)` | an argparse command; `parser` is evaluated in `module` | lm-eval: `ArgparseCommand("lm_eval._cli.harness", "HarnessCLI()._parser", ("run",))` |
-| `ClickCommand(module, app, command)` | a click command or a typer app | nemo: `ClickCommand("nemo_evaluator.cli.main", "cli", ("eval", "run"), prog="nel")` |
-| `PydanticModel(module, model)` | a config model's fields | nemo: `PydanticModel("nemo_evaluator.config.eval_config", "EvalConfig")` |
+| `ClickCommand(module, app, command)` | a click command or a typer app | pier: `ClickCommand("pier.cli.main", "app", ("run",), prog="pier")` |
+| `PydanticModel(module, model)` | a config model's fields | evalscope: `PydanticModel("evalscope.config", "JudgeConfig")` |
 | `SourceLiterals(package, {field: literal})` | an input that is not an option (a file, an environment variable) the package's source reads by that literal | bfcl: `{"REMOTE_OPENAI_TOKENIZER_PATH": "REMOTE_OPENAI_TOKENIZER_PATH"}` |
 
 A command is the main one (`main=True`, the default) unless it is another phase's, such as
 bfcl's `evaluate` (`main=False`). A nested section of `args` that mirrors one of the
 evaluator's models subclasses `NativeSchema` and declares its own `upstream` and `refused`
-(nemo's `NemoBenchmark`, `NemoOutput`). A schema for values that are not fields of their own,
+(evalscope's `EvalScopeJudge`, `EvalScopeSandbox`). A schema for values that are not fields of their own,
 such as the `key=value` entries of a list that the evaluator reads as config, goes in the parent
 schema's `sections`: the parent's validator checks the values against it, and the upstream check
 compares it with the evaluator like a nested section (swe-bench's `config` entries, checked
@@ -247,7 +247,6 @@ An `Invocation` is a list of `Phase`s run in order, all in `cwd`:
 |---|---|
 | `Phase.argv` | The command; `argv[0]` is the evaluator's interpreter (`self.native_env().python`). |
 | `Phase.generated_files` | `{path: contents}` written just before the phase runs (a config file the evaluator reads). |
-| `Phase.links` | `{link: target}` symlinks made just before the phase runs, for a file or directory of the user's the evaluator looks for next to a generated file (nemo links a `config_file`'s `conf/`). A dry run prints them. |
 | `Phase.env` / `Invocation.env` | Environment for one phase / for every phase. |
 | `Phase.output_glob` / `Invocation.output_glob` | Where the phase's / the run's results appear. |
 | `Phase.takes_extra_args` | Marks the phase(s) running the evaluator's main command: the workload's `extra_args` are appended to its argv. With no such phase, `extra_args` is rejected. |
@@ -373,7 +372,7 @@ that your backend uses**, and you do not invent `provenance` keys for them.
   workload's `runtime.volumes` (see [A backend in a container](services.md#a-backend-in-a-container)).
   When your `args` name a file of this machine (a config file, a local dataset), check it in `check`:
   for a `DockerRuntimeSpec` runtime, `wl.runtime.missing_volume(path)` gives the `runtime.volumes`
-  entry it needs, or None; raise a `ValueError` that names it, as NeMo and EvalScope do.
+  entry it needs, or None; raise a `ValueError` that names it, as EvalScope does.
 - **Failures.** A phase that exits non-zero stops the workload: the tail of its error becomes the
   run's `error`, verbatim, and `raw_backend_output_ref` points at its stderr log. Other workloads
   still run. Do not re-word the evaluator's errors.

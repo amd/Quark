@@ -14,7 +14,6 @@ from quark_eval.backends.bfcl import BfclArgs
 from quark_eval.backends.evalscope import EvalScopeArgs
 from quark_eval.backends.harbor import HarborArgs
 from quark_eval.backends.lmeval import LmEvalArgs
-from quark_eval.backends.nemo import NemoArgs
 from quark_eval.backends.pier import PierArgs
 from quark_eval.backends.swebench import SweBenchArgs
 from quark_eval.registry import BackendRegistry
@@ -33,7 +32,6 @@ def _keys(heading: str) -> set[str]:
     ("backend", "schema"),
     [
         ("lm-eval", LmEvalArgs),
-        ("nemo", NemoArgs),
         ("bfcl", BfclArgs),
         ("evalscope", EvalScopeArgs),
         ("harbor", HarborArgs),

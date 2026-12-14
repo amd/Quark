@@ -12,7 +12,6 @@ from quark_eval import envs
 from quark_eval.backends.bfcl import BfclBackend
 from quark_eval.backends.evalscope import EvalScopeBackend
 from quark_eval.backends.lmeval import LmEvalBackend
-from quark_eval.backends.nemo import NemoBackend
 from quark_eval.config import EvalRequest
 from quark_eval.endpoint import InProcessEndpoint, LiteLLM, ServedEndpoint, ServerNotUp
 from quark_eval.orchestrator import RunOrchestrator
@@ -122,10 +121,9 @@ def _command(backend, request, tmp_path):
 @pytest.mark.parametrize(
     ("backend", "name", "tasks", "args", "url"),
     [
-        # Each backend's own form of the address: lm-eval and NeMo post to the full route, BFCL takes
-        # the /v1 root, EvalScope the base URL.
+        # Each backend's own form of the address: lm-eval posts to the full route, BFCL takes the /v1
+        # root, EvalScope the base URL.
         (LmEvalBackend(), "lm-eval", ["hellaswag"], {}, "base_url=http://127.0.0.1:41234/v1/completions,"),
-        (NemoBackend(), "nemo", ["gsm8k"], {}, "http://127.0.0.1:41234/v1/chat/completions"),
         (BfclBackend(), "bfcl", ["simple_python"], {}, "http://127.0.0.1:41234/v1"),
         (
             EvalScopeBackend(),

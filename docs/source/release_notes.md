@@ -78,7 +78,8 @@ See `examples/torch/experimental/mixed_precision_planner/README.md`.
 #### Quark-cli (experimental)
 
 - Added the `quark-cli torch-llm-ptq llama` recipe for PTQ of Llama checkpoints. It accepts only validated combinations and runs in an environment of its own by default. See the Quark CLI guide.
-- Added `quark-cli eval` for benchmark evaluation with Quark Eval (`eval` extra), `quark-cli gguf-to-safetensors` for converting GGUF checkpoints to Safetensors, and `quark-cli skill` for commands that agent skills ship.
+- Added `quark-cli eval` for benchmark evaluation with Quark Eval (`quark.experimental.eval`, `eval` extra), `quark-cli gguf-to-safetensors` for converting GGUF checkpoints to Safetensors, and `quark-cli skill` for commands that agent skills ship.
+- Quark Eval is an experimental feature: its Python API, command line, configuration and result formats may change or be removed at any time, without notice. It is provided "as is", without warranty of any kind, and you use it at your own risk. No evaluator is installed with it: a run that needs one asks before installing it.
 
 #### Speculative Decoding (experimental)
 

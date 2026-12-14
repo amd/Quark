@@ -31,12 +31,14 @@ from quark_eval.engines.vllm import VllmServer
 from quark_eval.envs import Accelerator, VenvCache
 from quark_eval.errors import (
     EnvironmentBuildError,
+    InstallNotAcceptedError,
     InterpreterChangedWarning,
     InterpreterOverrideError,
     ServerStartError,
     ServerWarning,
     UnmanagedInterpreterWarning,
 )
+from quark_eval.evaluator import Evaluator
 from quark_eval.glibc_floor import GlibcFloor
 from quark_eval.host import Host, HostSupport
 from quark_eval.orchestrator import RunOrchestrator
@@ -1885,7 +1887,7 @@ def test_a_run_that_launches_no_server_leaves_the_stop_signals_alone(monkeypatch
     monkeypatch.setattr(
         RunOrchestrator,
         "_run_in_phases",
-        lambda self, plan: seen.append(signal.getsignal(signum)) or plan_run(self, plan),
+        lambda self, plan, *rest: seen.append(signal.getsignal(signum)) or plan_run(self, plan, *rest),
     )
     before = signal.getsignal(signum)
     request = EvalRequest.model_validate(
@@ -1974,3 +1976,25 @@ def test_the_engines_interpreter_variable_with_every_server_in_a_container_exits
             "runtime.kind: subprocess only. Unset it."
         ) in " ".join(result.output.split())
     assert not out.exists()
+
+
+def test_a_run_that_launches_vllm_from_its_venv_not_built_yet_installs_it(tmp_path):
+    plan = RunOrchestrator(_registry()).plan(_request(tmp_path))
+    assert plan.installs == ["vllm"]  # the served backend runs in this interpreter: nothing of its own
+    with pytest.raises(InstallNotAcceptedError) as info:
+        Evaluator(accept_backend_install=False).run(plan)
+    assert info.value.names == ("vllm",)
+    assert not (tmp_path / "out").exists()
+
+
+def test_a_plan_checks_the_engine_venv_in_the_cache_it_was_made_with(tmp_path):
+    # Planned under another cache (an Evaluator's cache_dir), asked after: that cache's venv is the one, not the
+    # default cache's, whose vLLM venv is ready here.
+    default = VenvCache.default().venv("vllm", VllmServer.lock, Accelerator.ROCM)
+    default.python.parent.mkdir(parents=True)
+    default.python.touch()
+    (default.path / default.READY).touch()
+    with VenvCache.under(tmp_path / "other").activate():
+        plan = RunOrchestrator(_registry()).plan(_request(tmp_path))
+    assert plan.installs == ["vllm"]
+    assert RunOrchestrator(_registry()).plan(_request(tmp_path)).installs == []  # the default cache has it

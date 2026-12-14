@@ -26,7 +26,7 @@ from huggingface_hub.errors import LocalEntryNotFoundError
 
 from quark_eval.backends.swebench import _DATASETS as SWE_BENCH_DATASETS
 
-# lm-eval's lambada_openai and gsm8k tasks, NeMo's gsm8k benchmark and EvalScope's gsm8k and ifbench
+# lm-eval's lambada_openai and gsm8k tasks and EvalScope's gsm8k and ifbench
 # load these with `datasets`, which offline needs the hub files and its prepared cache ($HF_HOME/datasets).
 DATASETS = {"EleutherAI/lambada_openai": "default", "openai/gsm8k": "main", "allenai/IFBench_test": "default"}
 # The swe-bench cases read SWE-bench Lite at the commit the backend pins. They need only the

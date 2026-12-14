@@ -8,7 +8,7 @@
 # Licensed under Apache License 2.0.
 #
 # Modifications copyright(c) 2025 Advanced Micro Devices,Inc. All rights reserved.
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: Apache-2.0 AND MIT
 
 """
 Data augmentation functionality. Passed as callable transformations to

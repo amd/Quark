@@ -42,7 +42,7 @@ class TestQuarkEvalCli(unittest.TestCase):
     def test_ls_lists_the_builtin_backends(self) -> None:
         code, out, _ = run_eval("ls")
         self.assertEqual(code, 0)
-        for backend in ("echo", "lm-eval", "nemo", "evalscope", "bfcl"):
+        for backend in ("echo", "lm-eval", "evalscope", "bfcl"):
             self.assertIn(backend, out)
 
     def test_a_leading_option_reaches_quark_eval_not_argparse(self) -> None:
@@ -64,10 +64,14 @@ class TestQuarkEvalCli(unittest.TestCase):
         self.assertNotIn("quark-eval <backend>", out)
 
     def test_the_python_api_names_quark_cli_eval_without_the_command_line(self) -> None:
-        # A user of `from quark.eval import ...` never runs quark-cli; the snapshot header and the hints quark-eval
-        # writes must still name a command a Quark install has.
+        # A user of `from quark.experimental.eval import ...` never runs quark-cli; the snapshot header and the hints
+        # quark-eval writes must still name a command a Quark install has.
         done = subprocess.run(
-            [sys.executable, "-c", "from quark.eval.command import Command; print(Command.of('run --config x.yaml'))"],
+            [
+                sys.executable,
+                "-c",
+                "from quark.experimental.eval.command import Command; print(Command.of('run --config x.yaml'))",
+            ],
             capture_output=True,
             encoding="utf-8",
             errors="replace",
@@ -75,12 +79,39 @@ class TestQuarkEvalCli(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stdout.strip(), "quark-cli eval run --config x.yaml")
 
+    def test_quark_cli_eval_says_it_is_experimental(self) -> None:
+        # In a process of its own: the package warns once, when it is first imported.
+        done = subprocess.run(
+            [sys.executable, "-c", "from quark.experimental.cli.main import main; main(['eval', '--help'])"],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        warning = "quark.experimental.eval is an experimental feature: its Python API, command line (quark-cli eval)"
+        self.assertIn(f"quark-cli eval: warning: {warning}", done.stderr)
+        self.assertIn("you use it at your own risk", done.stderr)
+        self.assertIn(warning, " ".join(done.stdout.split()))  # and its help says it too
+
+    def test_importing_quark_experimental_eval_warns_that_it_is_experimental(self) -> None:
+        code = (
+            "import warnings\n"
+            "with warnings.catch_warnings(record=True) as raised:\n"
+            "    warnings.simplefilter('always')\n"
+            "    import quark.experimental.eval\n"
+            "print([type(w.message).__name__ for w in raised])"
+        )
+        done = subprocess.run([sys.executable, "-c", code], capture_output=True, encoding="utf-8", errors="replace")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.strip(), "['ExperimentalWarning']")
+
     def _run_with_import_failing(self, missing: str) -> BaseException:
-        """What `quark-cli eval ls` does when importing quark.eval raises ModuleNotFoundError for `missing`."""
+        """What `quark-cli eval ls` does when importing quark.experimental.eval raises ModuleNotFoundError for
+        `missing`."""
         real_import_module = importlib.import_module
 
         def failing(name, *args, **kwargs):
-            if name.startswith("quark.eval"):
+            if name.startswith("quark.experimental.eval"):
                 raise ModuleNotFoundError(f"No module named {missing!r}", name=missing)
             return real_import_module(name, *args, **kwargs)
 

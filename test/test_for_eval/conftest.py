@@ -3,8 +3,8 @@
 """Shared fixtures. Ensures ``src/`` is importable when tests run from the repo root
 without an editable install (CI installs the package, but local `pytest` should work too).
 
-With ``QUARK_EVAL_TEST_PACKAGE=<package>`` (``quark.eval``) the suite runs against quark-eval as a host project
-mounts it instead: see ``mounted_package.py``."""
+With ``QUARK_EVAL_TEST_PACKAGE=<package>`` (``quark.experimental.eval``) the suite runs against quark-eval as a host
+project mounts it instead: see ``mounted_package.py``."""
 
 from __future__ import annotations
 

@@ -14,10 +14,3 @@ extensions:
     kind: task
     backends: [lm-eval]
     path: quark_ext/lmeval/tasks
-
-  # A custom NeMo scorer (entry-point group nemo_evaluator.scorers; fork PR #1).
-  - name: quark_contains
-    kind: scorer
-    backends: [nemo]
-    module: quark_ext.nemo.quark_scorer
-    attr: quark_contains

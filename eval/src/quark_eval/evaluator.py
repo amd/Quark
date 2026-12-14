@@ -30,7 +30,7 @@ from pathlib import Path
 
 from .config import EvalRequest
 from .description import BackendDescription
-from .envs import Accelerator, CachedVenv, EnvStatus, Venv, VenvCache
+from .envs import Accelerator, CachedVenv, EnvStatus, InstallConsent, Venv, VenvCache
 from .errors import EnvironmentBuildError, QuarkEvalError
 from .orchestrator import RunOrchestrator, log
 from .planning import Plan
@@ -60,14 +60,34 @@ class Evaluator:
     ``plugins`` are backend adapters to load besides the installed ones (``module:Class``,
     the CLI's ``--backend-plugin``). ``cache_dir`` is where the backends' virtualenvs live
     (under ``<cache_dir>/envs``); by default ``$QUARK_EVAL_CACHE``, or ``~/.cache/quark-eval``.
+    ``accept_backend_install`` says whether :py:meth:`run` may install the backends (and the
+    engines it launches servers with) a run needs that are not installed yet: no evaluator comes
+    with quark-eval, so without consent such a run raises ``InstallNotAcceptedError`` before
+    anything runs. None (the default) reads ``QUARK_EVAL_ACCEPT_BACKEND_INSTALL`` (``1`` accepts).
     """
 
-    def __init__(self, *, plugins: Iterable[str] = (), cache_dir: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        plugins: Iterable[str] = (),
+        cache_dir: str | Path | None = None,
+        accept_backend_install: bool | None = None,
+    ) -> None:
         self.registry = BackendRegistry()
         self.plugin_backends = tuple(self.registry.register_plugin(spec) for spec in plugins)
         """The backend name each plugin registered, in order."""
         self.cache_dir = Path(cache_dir) if cache_dir is not None else None
+        self.accept_backend_install = accept_backend_install
+        """Whether a run may install what it needs; None: as ``QUARK_EVAL_ACCEPT_BACKEND_INSTALL`` says."""
         self._orchestrator = RunOrchestrator(self.registry)
+
+    @property
+    def accepts_backend_install(self) -> bool:
+        """Whether a run may install what it needs: ``accept_backend_install``, or when that is None,
+        ``QUARK_EVAL_ACCEPT_BACKEND_INSTALL``. The variable is checked either way: a value other than 1,
+        0 or empty is a ``ConfigError`` on every run, whatever the argument says."""
+        from_environ = InstallConsent.from_environ()
+        return from_environ if self.accept_backend_install is None else self.accept_backend_install
 
     @property
     def cache(self) -> VenvCache:
@@ -93,15 +113,20 @@ class Evaluator:
         run in the result, and the others still run (``result.raise_for_failures()`` turns that
         into an error): a failed server start raises no ``ServerStartError`` here. Writes the
         effective config and ``quark_eval_result.yaml`` into the request's ``output_dir``.
-        ``fresh`` is as for :py:meth:`plan`; a plan already says what it reuses."""
+        ``fresh`` is as for :py:meth:`plan`; a plan already says what it reuses.
+
+        Raises ``InstallNotAcceptedError``, before anything runs, when the run would install
+        backends (``plan.installs``, as the run finds its ``output_dir`` when it starts) and
+        :py:attr:`accepts_backend_install` is False."""
         with self.cache.activate():
+            accepted = self.accepts_backend_install  # a bad variable fails every run, before planning
             if isinstance(request, Plan):
                 if fresh:
                     raise ValueError("fresh is decided when planning: pass it to plan(), not with a plan to run()")
                 plan = request
             else:
                 plan = self._orchestrator.plan(request, fresh)
-            return self._orchestrator.run(plan)
+            return self._orchestrator.run(plan, accept_backend_install=accepted)
 
     # ---- backends ----------------------------------------------------------------------------
 
@@ -162,7 +187,8 @@ class Evaluator:
         """Build the venvs of the backends in ``names`` (every installed one by default) for
         this machine's accelerator, ahead of a run, as a run would: ``quark-eval envs build``.
         A name may also be an engine quark-eval launches (``vllm``): its venv is big, so it is
-        built only when named. Returns each one's interpreter. Raises ``EnvironmentBuildError``
+        built only when named. Calling it is the consent to install them: it does not read
+        ``accept_backend_install``. Returns each one's interpreter. Raises ``EnvironmentBuildError``
         when a build fails."""
         built = {}
         engines = {tag: server for tag, server in EngineServer.registered().items() if server.lock is not None}

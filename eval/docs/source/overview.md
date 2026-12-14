@@ -32,7 +32,7 @@ Only genuine broker concepts live at the top level:
     `--model_args` (the workload's own `args.model_args` win). Device and dtype are lm-eval's
     defaults, the GPU when the machine has one and the model's own dtype, unless the workload
     sets `args.device` or the engine sets `load_options.dtype`. Backends that need a served
-    endpoint (nemo, bfcl, evalscope) reject an in-process service.
+    endpoint (bfcl, evalscope, ...) reject an in-process service.
   - `engine.type: onnxruntime` / `onnxruntime-genai` (`model`, `load_options`, `provider`) is
     an ONNX model the evaluation backend loads the same way, with ONNX Runtime or ONNX Runtime
     GenAI. lm-eval runs it as `--model onnxruntime` / `--model onnxruntime-genai` with
@@ -108,8 +108,8 @@ services:
   served: { engine: { type: api, url: http://127.0.0.1:8000/v1, id: Qwen/Qwen3-8B } }
   local:  { engine: { type: pytorch, model: Qwen/Qwen3-8B } }
 workloads:
-  - { backend: nemo,    service: served, tasks: [gsm8k], runtime: { kind: subprocess } }      # needs a served endpoint
-  - { backend: lm-eval, service: local,  tasks: [hellaswag], runtime: { kind: subprocess } }  # --model hf --model_args pretrained=Qwen/Qwen3-8B
+  - { backend: evalscope, service: served, tasks: [gsm8k], runtime: { kind: subprocess } }    # needs a served endpoint
+  - { backend: lm-eval,   service: local,  tasks: [hellaswag], runtime: { kind: subprocess } }  # --model hf --model_args pretrained=Qwen/Qwen3-8B
 ```
 
 The `local` model loads on the GPU when the machine has one, in the model's own dtype. A
@@ -217,9 +217,9 @@ runs more than once, so directories and results say which run is which:
 
 | Workloads (`backend`, `id`) | Their ids and working directories, under `workloads/` |
 |---|---|
-| `lm-eval`; `nemo` | `lm-eval/`, `nemo/` |
+| `lm-eval`; `evalscope` | `lm-eval/`, `evalscope/` |
 | `lm-eval`, `id: llama-8b` | `llama-8b/` |
-| `lm-eval`; `lm-eval`; `nemo` | `lm-eval-1/`, `lm-eval-2/`, `nemo/` |
+| `lm-eval`; `lm-eval`; `evalscope` | `lm-eval-1/`, `lm-eval-2/`, `evalscope/` |
 | `lm-eval`, `id: llama-8b`; `lm-eval`, `id: qwen-8b` | `llama-8b/`, `qwen-8b/` |
 | `lm-eval`, `id: llama-8b`; `lm-eval` | `llama-8b/`, `lm-eval-2/` |
 
@@ -483,8 +483,7 @@ runs:
 - Neither is part of the effective config: the snapshot, `config_hash` and `argv_sha256` do not
   change with them.
 - A backend's own record of the same things stays where the backend put it: lm-eval's
-  `provenance.total_evaluation_time_seconds`, NeMo's `extensions.nemo.<task>.run_id` (its
-  own id for that task, not this one).
+  `provenance.total_evaluation_time_seconds`, for one.
 
 #### The services a run depended on
 
@@ -671,20 +670,17 @@ workloads:
     runtime: { kind: subprocess }
     tasks: [simple_python]
     args: { num-threads: 8, allow-overwrite: true }   # bfcl generate --num-threads 8 --allow-overwrite
-  - backend: nemo
+  - backend: evalscope
     runtime: { kind: subprocess }
     tasks: [gsm8k]
-    args: { bench: gsm8k, max-problems: 20 }          # nel eval run --bench gsm8k --max-problems 20
+    args: { limit: 20, eval-batch-size: 8 }           # evalscope eval --limit 20 --eval-batch-size 8
 ```
 
 - **Exact native names.** A key is the backend's long flag without its leading `--`, spelled
-  exactly as the backend spells it: lm-eval's `num_fewshot` (underscores), nemo's, bfcl's and
-  evalscope's `max-problems` / `num-threads` / `eval-batch-size` (hyphens). quark-eval never
-  renames an option, and short forms (`-O`, `-n`) are not accepted. nemo's default config mode takes NeMo's own config
-  file sections under their YAML key names (`benchmarks: [{name: gsm8k, max_problems: 20}]`),
-  merged into the file quark-eval writes; see the [nemo reference](backends.md#nemo). A few
-  bfcl inputs are not flags: they keep the name of the file or environment variable bfcl
-  reads (`test_case_ids_to_generate`,
+  exactly as the backend spells it: lm-eval's `num_fewshot` (underscores), bfcl's and
+  evalscope's `num-threads` / `eval-batch-size` (hyphens). quark-eval never renames an option,
+  and short forms (lm-eval's `-f`) are not accepted. A few bfcl inputs are not flags: they keep
+  the name of the file or environment variable bfcl reads (`test_case_ids_to_generate`,
   `REMOTE_OPENAI_TOKENIZER_PATH`).
 - **A closed, typed schema per backend.** Each backend declares every option it accepts with
   its type, mirroring the pinned version of the backend. An unknown key, a misspelled one or a
@@ -695,8 +691,8 @@ workloads:
   workload runs and before any virtualenv is built, so a mistake in the last workload never
   costs you the first one. `--dry-run` runs the same checks.
 - **Options quark-eval owns are refused.** Options quark-eval sets itself (the tasks, the
-  model endpoint, the output directory) or that would take the run out of its hands (nemo's
-  `submit` / `background`, the backend's own `dry-run`) are rejected with the reason. Use the
+  model endpoint, the output directory) or that would take the run out of its hands (the
+  backend's own `dry-run`) are rejected with the reason. Use the
   workload's `tasks`, its `service`, `output_dir` and quark-eval's `--dry-run` instead.
 - **Unset means the backend's default.** quark-eval passes only the options you set, so an
   option you leave out keeps the backend's own default.
@@ -708,7 +704,7 @@ How values reach the command line:
 | `true` | the bare switch: `--log_samples` |
 | `false`, unset | nothing (lm-eval's `fewshot_as_multiturn` is the exception: `false` is passed, since it turns an automatic default off) |
 | a number or string | `--flag value` |
-| a list | `--flag a b`, or `--flag a --flag b` for an option the backend takes once per value (nemo `override`); an empty list, nothing |
+| a list | `--flag a b`, or `--flag a --flag b` for an option the backend takes once per value (pier `artifact`); an empty list, nothing |
 | a mapping | one JSON value: `--gen_kwargs '{"temperature": 0.0}'` |
 
 Side effects worth knowing:
@@ -717,8 +713,6 @@ Side effects worth knowing:
   the full route under a base URL, and `model` for an `api` engine; `pretrained`, `dtype` and `load_options` for a `pytorch`
   one). What you write in `args.model` / `args.model_args` wins. An in-process model runs
   with `--device cpu` unless you set `device`.
-- **nemo** in config mode writes NeMo's config file (`nemo_eval.yaml` in the workdir) and runs
-  every task in one `nel eval run`; in quick mode (`bench`) it runs `nel eval run --bench`.
 - **bfcl** writes `test_case_ids_to_generate` to bfcl's `test_case_ids_to_generate.json` and
   then also passes `--run-ids` to `bfcl generate` and `--partial-eval` to `bfcl evaluate`
   (set `partial-eval: false` to grade the whole category). `REMOTE_OPENAI_TOKENIZER_PATH` is
@@ -801,7 +795,6 @@ workloads:
   | Backend | Command that gets them |
   |---|---|
   | lm-eval | `lm_eval run` |
-  | nemo | `nel eval run` (one run for every task) |
   | bfcl | `bfcl generate` only (`bfcl evaluate` takes different options) |
   | evalscope | `evalscope eval` (one run for every task) |
   | pier | `pier run` (one run for the dataset) |
@@ -832,8 +825,8 @@ workloads:
   | Spelling | Example (lm-eval) | Accepted by |
   |---|---|---|
   | long, with or without `=` | `--num_fewshot 0`, `--num_fewshot=0` | every backend |
-  | short, separate or attached, or first in a group of short flags | `-f 0`, `-f0`, `-f=0`, `-sf0` | lm-eval, nemo, bfcl `generate`, pier (evalscope has no short options) |
-  | abbreviated long | `--num_few 0`, `--output /tmp/x` | lm-eval and evalscope; nemo, bfcl and pier reject abbreviations themselves |
+  | short, separate or attached, or first in a group of short flags | `-f 0`, `-f0`, `-f=0`, `-sf0` | lm-eval, bfcl `generate`, pier (evalscope has no short options) |
+  | abbreviated long | `--num_few 0`, `--output /tmp/x` | lm-eval and evalscope; bfcl and pier reject abbreviations themselves |
 - Prefer `args` whenever they cover the option: they are typed, checked before the run, and
   documented in the [reference](backends.md). An option you keep needing in `extra_args`
   belongs in the backend's schema.
@@ -853,8 +846,7 @@ Nothing on the command line is silently ignored: `--tasks` without a backend, `-
 without `--runtime docker`, `--model-*` when no
 workload uses the service `main` they set (or it is not an `api` service), and a
 `--backend-plugin` the command does not run are usage errors (exit 2), each naming where the
-value belongs instead. A workload with no tasks is refused, since it would run nothing; nemo's
-quick mode, whose `args.bench` is the benchmark, is the exception.
+value belongs instead. A workload with no tasks is refused, since it would run nothing.
 
 ```bash
 # a backend arg, a nested one, and one the YAML does not set
@@ -869,7 +861,7 @@ quark-eval run -C served.yaml \
   -O output_dir=./runs/qwen3-14b
 
 # one workload among several, by position, backend or id
-quark-eval run -C exp.yaml -O 'workloads[backend=nemo].args.max-problems=20'
+quark-eval run -C exp.yaml -O 'workloads[backend=evalscope].args.limit=20'
 quark-eval run -C exp.yaml -O 'workloads[id=qwen-8b].tasks=[gsm8k, mmlu]'
 ```
 
@@ -878,7 +870,7 @@ quark-eval run -C exp.yaml -O 'workloads[id=qwen-8b].tasks=[gsm8k, mmlu]'
 - **A list item** is picked by position, `workloads.0` or `workloads[0]`, or by a field,
   `workloads[backend=lm-eval]` or `workloads[id=qwen-8b]`. A field must match exactly one
   item; otherwise the error lists the matches. `[id=…]` takes an `id` the config gives, or a
-  backend's own name for its only workload (`workloads[id=nemo]`). It matches ignoring case,
+  backend's own name for its only workload (`workloads[id=evalscope]`). It matches ignoring case,
   as ids are unique ignoring case: `workloads[id=foo]` selects the workload `Foo`; any other
   field (`[backend=…]`) matches exactly. It refuses a numbered default such as `lm-eval-2`
   ([Workload ids](#workload-ids-and-the-output-layout)): that one follows config order like an
@@ -894,7 +886,7 @@ quark-eval run -C exp.yaml -O 'workloads[id=qwen-8b].tasks=[gsm8k, mmlu]'
   a number in the config file gets none. The hint is the command line's: from Python, a value
   is used as given (it is not YAML), and the error's `errors` say which override set each field
   ([Python API](python_api.md#output-warnings-and-errors)).
-- **Splitting**: the first `=` outside brackets ends the path, so `[backend=nemo]` stays in it
+- **Splitting**: the first `=` outside brackets ends the path, so `[backend=evalscope]` stays in it
   and the value can hold `=`. Quote the whole argument for the shell when it has brackets,
   spaces or shell characters.
 - **Precedence**: defaults < the config file < the uniform flags (`--model-url`,
@@ -1028,7 +1020,6 @@ What each part declares, kept in step with the code by a test:
 | Backend `evalscope` | `EVALSCOPE_*` |
 | Backend `harbor` | `HARBOR_*` |
 | Backend `lm-eval` | `LMEVAL_*` |
-| Backend `nemo` | `NEMO_*` |
 | Backend `pier` | `PIER_*` |
 | Backend `swe-bench` | `SWEBENCH_*` |
 | Engine `sglang` | `SGLANG_*`, `SGL_*` |
@@ -1086,8 +1077,8 @@ output_dir: ./runs/job-${SPUR_JOB_ID}
   a label is not private (see [Labels](services.md#labels)).
 - **Only the snapshot masks a secret.** Elsewhere a variable's value is used as it is: the dry
   run prints it, a validation error can quote it, and a backend writes it into the files it
-  generates (NeMo's `nemo_eval.yaml`). Pass a secret in an `env` field, or write `$${VAR}` where
-  the backend expands variables itself (NeMo does), so the value never reaches its file.
+  generates. Pass a secret in an `env` field, or write `$${VAR}` where the backend expands
+  variables itself, so the value never reaches its file.
   Masking these too is QUARK-1931.
 
 ## Exit codes

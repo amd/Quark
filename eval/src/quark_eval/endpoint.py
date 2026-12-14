@@ -190,8 +190,7 @@ class ClientNetwork(ABC):
     for the same server, and the server must listen where that address leads. A backend names
     the networks its clients run in (``BackendAdapter.client_networks``); the planner binds the
     server beyond loopback when any of them is not the host's own network, and the backend
-    gives each client ``resolve(endpoint)``. This is how NeMo Evaluator's sandbox kinds work
-    (``Sandbox.resolve_outside_endpoint``): one subclass per way of reaching the host.
+    gives each client ``resolve(endpoint)``: one subclass per way of reaching the host.
     """
 
     @abstractmethod

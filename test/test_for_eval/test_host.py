@@ -7,6 +7,7 @@ Nothing here names an OS; CI runs it on Linux and on Windows.
 
 from __future__ import annotations
 
+import io
 import os
 import shutil
 import signal
@@ -130,20 +131,6 @@ def test_the_venv_interpreter_is_where_a_venv_puts_it(tmp_path):
     assert (tmp_path / "v" / Host.current().venv_python).is_file()
 
 
-def test_a_directory_link_shows_its_target_and_is_replaced_by_the_next_one(tmp_path):
-    first, second = tmp_path / "first", tmp_path / "second"
-    for target in (first, second):
-        target.mkdir()
-        (target / "which.txt").write_text(target.name, encoding="utf-8")
-    link = tmp_path / "work" / "conf"
-    link.parent.mkdir()
-    Host.current().link(link, first)
-    assert (link / "which.txt").read_text(encoding="utf-8") == "first"
-    Host.current().link(link, second)
-    assert (link / "which.txt").read_text(encoding="utf-8") == "second"
-    assert (first / "which.txt").exists()  # replacing the link leaves its old target alone
-
-
 def test_what_quark_eval_prints_survives_a_pipe():
     # A pipe is not a console: Python writes to it in the OS's default encoding, which on
     # Windows is an ANSI code page that cannot encode the dry run's box-drawing characters.
@@ -263,3 +250,28 @@ def test_a_combination_is_checked_part_by_part_skipping_what_declares_nothing():
     HostSupport.check_all([object(), Other(), _Widget()])  # this machine: fine
     with pytest.raises(ValueError, match=f"runtime 'r' does not run on {_ELSEWHERE}"):  # the first that refuses
         HostSupport.check_all([object(), Other(), _Widget()], _Elsewhere())  # type: ignore[arg-type]
+
+
+def test_a_file_a_pipe_a_null_device_or_no_file_is_not_a_terminal(tmp_path):
+    """A command asks only a user at a terminal. On Windows, isatty() is true for any character
+    device, NUL included (a CI job's or a scheduled task's stdin): that is no terminal either."""
+    host = Host.current()
+    with open(os.devnull, encoding="utf-8") as null, (tmp_path / "f").open("w", encoding="utf-8") as file:
+        assert not host.is_terminal(null)
+        assert not host.is_terminal(file)
+    read, write = os.pipe()
+    with os.fdopen(read) as pipe:
+        assert not host.is_terminal(pipe)
+    os.close(write)
+    assert not host.is_terminal(io.StringIO())
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a pseudo-terminal is POSIX's")
+def test_a_pseudo_terminal_is_a_terminal():
+    primary, secondary = os.openpty()
+    try:
+        with os.fdopen(secondary, closefd=False) as stream:
+            assert Host.current().is_terminal(stream)
+    finally:
+        os.close(primary)
+        os.close(secondary)

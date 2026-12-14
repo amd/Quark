@@ -19,7 +19,7 @@ from quark_eval.description import BackendDescription
 from quark_eval.envs import CACHE_VAR, LockedPackage, Venv, VenvCache, override_var
 from quark_eval.registry import BackendRegistry
 
-BUILTIN = ["bfcl", "echo", "evalscope", "harbor", "lm-eval", "nemo", "pier", "swe-bench"]
+BUILTIN = ["bfcl", "echo", "evalscope", "harbor", "lm-eval", "pier", "swe-bench"]
 
 _SHA = "b48eea3d6dabb7a082f0fe3d234672da2aadcff4"
 _LOCK = f"""
@@ -174,12 +174,12 @@ def test_every_builtin_backend_describes_itself(name):
 def test_args_are_described_with_their_types():
     types = {
         backend: {arg["name"]: arg["type"] for arg in BackendRegistry().resolve(backend).describe()["args"]}
-        for backend in ("lm-eval", "nemo", "bfcl")
+        for backend in ("lm-eval", "evalscope", "bfcl")
     }
     assert types["lm-eval"]["num_fewshot"] == "integer"
     assert types["lm-eval"]["cache_requests"] == "true/false or true / refresh / delete"
     assert types["lm-eval"]["plugins"] == "list of string"
-    assert types["nemo"]["override"] == "list of string"
+    assert types["evalscope"]["dataset-args"] == "mapping"
     assert types["bfcl"]["test_case_ids_to_generate"] == "mapping of string to list of string"
 
 

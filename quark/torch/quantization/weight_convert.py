@@ -1,6 +1,6 @@
 #
 # Modifications copyright(c) 2024 Advanced Micro Devices,Inc. All rights reserved.
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: Apache-2.0 AND MIT
 #
 # Portions of this file are derived from HuggingFace transformers
 # (https://github.com/huggingface/transformers), original source

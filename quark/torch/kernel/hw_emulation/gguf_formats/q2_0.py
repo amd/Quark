@@ -1,6 +1,6 @@
 #
 # Modifications copyright(c) 2026 Advanced Micro Devices,Inc. All rights reserved.
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: Apache-2.0 AND MIT
 #
 # Copyright (c) 2023-2026 The ggml authors
 # SPDX-License-Identifier: MIT

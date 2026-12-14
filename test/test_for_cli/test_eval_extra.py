@@ -25,7 +25,7 @@ class TestEvalExtra(unittest.TestCase):
         self.assertEqual(sorted(quark), python_311_dependencies(eval_))
 
     def test_the_docs_environment_installs_the_extras_packages(self) -> None:
-        """The docs build imports quark.eval (autodoc), so each package of the extra must be in the docs
+        """The docs build imports quark.experimental.eval (autodoc), so each package of the extra must be in the docs
         requirements or in Quark's own."""
         quark = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["optional-dependencies"]["eval"]
         compiled = (ROOT / "docs" / "source" / "sphinx" / "requirements.txt").read_text().lower()

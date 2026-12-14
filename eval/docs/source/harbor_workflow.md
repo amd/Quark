@@ -7,6 +7,14 @@ server, the config, a dry run, the run, the results and the trajectories. The ba
 Linux only: Harbor runs every trial as Linux containers through `docker compose`, and quark-eval
 refuses it on Windows.
 
+```{warning}
+The agent calls the model many times per task. A model behind a hosted API gets every request, the
+task's environment included (the task's instructions and the output of every command the agent runs
+in the task's container), and its provider bills every call; the spend is neither capped nor
+recorded by quark-eval. See [Data sent to models, and
+costs](backends.md#data-sent-to-models-and-costs).
+```
+
 ## Metrics
 
 Each Terminal-Bench task is a container with a goal in plain language ("compile this project",

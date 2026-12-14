@@ -72,7 +72,7 @@ class Upstream(ABC):
 
 # Run as a file, by path: the backend's venv does not have quark-eval.
 _PROBE = Path(__file__).with_name("upstream_probe.py")
-_MODULE = f"{__package__}.upstream"  # quark_eval.upstream, or quark.eval.upstream when mounted
+_MODULE = f"{__package__}.upstream"  # quark_eval.upstream, or quark.experimental.eval.upstream when mounted
 
 
 def _probe(python: Path, query: dict[str, Any], label: str) -> dict[str, Any]:

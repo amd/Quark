@@ -17,10 +17,12 @@ shortcut: ``quark_eval.backends`` is the package of built-in backends; use
 ``Evaluator().backends()``.)
 """
 
+import warnings
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _version
 
 from .backend import BackendAdapter, BackendArgs, BackendInfo, Capabilities, Invocation, Phase
+from .command import Command as _Command
 from .config import (
     API_VERSION,
     ApiEngine,
@@ -39,14 +41,17 @@ from .config import (
 from .description import ArgDescription, BackendDescription, InterpreterDescription, PackageDescription
 from .envs import CachedVenv, EnvStatus
 from .errors import (
+    BackendInstallWarning,
     BackendRunError,
     ConfigError,
     EnvironmentBuildError,
     EnvironmentChangedWarning,
     EvaluatorMismatchWarning,
+    ExperimentalWarning,
     FieldError,
     FreshUnusedWarning,
     ImageEnvironmentWarning,
+    InstallNotAcceptedError,
     InterpreterChangedWarning,
     InterpreterOverrideError,
     MovedOutputDirWarning,
@@ -73,14 +78,20 @@ from .planning import Plan, PlannedWorkload
 from .result import BackendRun, Metric, QuarkResult, RunStatus, TaskResult
 
 # Standalone only. The version is owned by git tags (hatch-vcs), resolved from the INSTALLED package metadata,
-# never hard-coded. Mounted in another project (quark.eval) the package has no version of its own: it ships with
-# that project's, and a number here would be mistaken for it (or the reverse). Keyed on the package name, not on
-# whether a quark-eval distribution is installed, because both can be installed side by side.
+# never hard-coded. Mounted in another project (quark.experimental.eval) the package has no version of its own: it
+# ships with that project's, and a number here would be mistaken for it (or the reverse). Keyed on the package name,
+# not on whether a quark-eval distribution is installed, because both can be installed side by side.
 if __name__ == "quark_eval":
     try:
         __version__ = _version("quark-eval")
     except PackageNotFoundError:  # pragma: no cover - only in an uninstalled source tree
         __version__ = "0.0.0+unknown"
+
+# A host that ships the package as an experimental feature (Quark: quark.experimental.eval) says so to whoever
+# imports it, the command line included; the standalone package does not. stacklevel=2 names the line that imported
+# it: the warnings module skips the import system's own frames.
+if _Command.experimental:
+    warnings.warn(ExperimentalWarning.of(__name__, _Command.name), stacklevel=2)
 
 _default: Evaluator | None = None
 
@@ -124,11 +135,14 @@ __all__ = [
     "EvalRequest",
     "Evaluator",
     "EvaluatorMismatchWarning",
+    "ExperimentalWarning",
+    "BackendInstallWarning",
     "FieldError",
     "InProcessRuntimeSpec",
     "InterpreterChangedWarning",
     "InterpreterDescription",
     "InterpreterOverrideError",
+    "InstallNotAcceptedError",
     "Invocation",
     "Layer",
     "LocalExecutionSpec",

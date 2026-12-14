@@ -94,10 +94,14 @@ class PerGroupWeightedObserver(PerGroupMinMaxObserver):
         """Per group, keep the qparams with the lower *deployed* error.
 
         The search scores a continuous ``(scale, offset)``; the kernel deploys it through its own
-        rounding (and a rounded integer zero point), and can end up worse than min/max. Like
-        ``make_qkx3_quants``, min/max is replaced only where the search is not worse.
+        rounding (and a rounded integer zero point), and can end up worse than min/max, so min/max is
+        replaced only where the search is not worse. llama.cpp has no counterpart to compare against:
+        ``make_qkx3_quants`` ranks trials against a min/max incumbent *inside* its search, which
+        ``_search_asymmetric`` already does, and it has no notion of a deployed error.
         """
-        # `<=`: a tie keeps the search result.
+        # `<=`: a tie keeps the search result. `PerBlockMXWeightedObserver._search` takes the opposite
+        # default; flipping this one would also move the symmetric path's zero-importance groups off
+        # their searched seed, which is not what QUARK-2095 is about.
         better = (self._deployed_error(tensor, w, searched) <= self._deployed_error(tensor, w, baseline)).reshape(
             -1, self.group_count
         )
@@ -149,7 +153,7 @@ class PerGroupWeightedObserver(PerGroupMinMaxObserver):
             else:
                 # Round the zero point, then refit the scale to it.
                 zero_point = torch.clamp(self.quant_min - torch.round(offset / scale), self.quant_min, self.quant_max)
-                scale = self._refit_scale(x, w, assignment, zero_point, eps)
+                scale = self._refit_scale(x, w, assignment, zero_point, scale, eps)
                 zero_point = zero_point.to(torch.int32)
         return scale.to(self.scale_torch_dtype), zero_point
 
@@ -227,14 +231,29 @@ class PerGroupWeightedObserver(PerGroupMinMaxObserver):
         return best_scale.squeeze(1).clamp(min=eps), best_offset.squeeze(1), best_assignment
 
     def _refit_scale(
-        self, x: torch.Tensor, w: torch.Tensor, assignment: torch.Tensor, zero_point: torch.Tensor, eps: torch.Tensor
+        self,
+        x: torch.Tensor,
+        w: torch.Tensor,
+        assignment: torch.Tensor,
+        zero_point: torch.Tensor,
+        scale: torch.Tensor,
+        eps: torch.Tensor,
     ) -> torch.Tensor:
-        """Least-squares scale for an integer zero point; code = ``assignment + quant_min``."""
+        """Least-squares scale for an integer zero point; code = ``assignment + quant_min``.
+
+        Falls back to the search's ``scale`` where the fit is unusable: a non-positive denominator, meaning
+        every channel carrying importance has landed on the zero point, or a non-positive numerator, which
+        fits a negative scale that Quark cannot store -- the rejection ``_search_symmetric``'s ``sumlx > 0``
+        and ``_search_asymmetric``'s ``trial_scale > 0`` already make.
+        """
         centered = assignment + self.quant_min - zero_point.reshape(-1, 1)
         numerator = (w * x * centered).sum(dim=1, keepdim=True)
         denominator = (w * centered * centered).sum(dim=1, keepdim=True)
-        scale = torch.where(denominator > 0, numerator / denominator.clamp(min=eps), torch.zeros_like(numerator))
-        return scale.squeeze(1).clamp(min=eps)
+        solvable = (denominator > 0) & (numerator > 0)
+        # Not `clamp(min=eps)`: an imatrix is not normalized, so a positive denominator can be below `eps`,
+        # and clamping would replace the fit rather than guard the division.
+        fitted = numerator / torch.where(solvable, denominator, 1.0)
+        return torch.where(solvable, fitted, scale.reshape(-1, 1)).squeeze(1).clamp(min=eps)
 
 
 # E2M1 magnitudes, the midpoints between them and where an exact midpoint rounds (half to even).

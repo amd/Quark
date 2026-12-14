@@ -36,11 +36,22 @@ META = torch.device("meta")
 CUDA = torch.device("cuda")
 
 _HIPBLAS_ALLOC_FAILED = "HIPBLAS_STATUS_ALLOC_FAILED"
+_HIPBLAS_TRSM = "hipblasStrsmBatched"
 _CHOLESKY_INVERSE_FALLBACK_CHUNK_SIZE = 16
 
 
+def _is_hipblas_workspace_error(error: RuntimeError) -> bool:
+    """Whether a batched inverse failed inside hipBLAS's TRSM workspace.
+
+    ROCm 7.2 reports the same failure either as ``HIPBLAS_STATUS_ALLOC_FAILED`` or as
+    ``<unknown>``, both raised from ``hipblasStrsmBatched``. Smaller batches avoid it in both cases.
+    """
+    message = str(error)
+    return _HIPBLAS_ALLOC_FAILED in message or _HIPBLAS_TRSM in message
+
+
 def cholesky_inverse_with_workspace_fallback(H: torch.Tensor) -> torch.Tensor:
-    """Chunk a batched inverse only when hipBLAS's fixed workspace is exhausted.
+    """Chunk a batched inverse only when hipBLAS's TRSM workspace fails.
 
     On the fallback path each chunk is independent, so the inverse is written back
     into ``H`` instead of allocating a second ``[E, cols, cols]`` buffer. Chunks
@@ -50,7 +61,7 @@ def cholesky_inverse_with_workspace_fallback(H: torch.Tensor) -> torch.Tensor:
     try:
         return torch.cholesky_inverse(H)
     except RuntimeError as error:
-        if _HIPBLAS_ALLOC_FAILED not in str(error) or H.dim() < 3 or H.shape[0] <= 1:
+        if not _is_hipblas_workspace_error(error) or H.dim() < 3 or H.shape[0] <= 1:
             raise
 
     num_matrices = H.shape[0]
@@ -67,7 +78,7 @@ def cholesky_inverse_with_workspace_fallback(H: torch.Tensor) -> torch.Tensor:
         try:
             chunk_result = torch.cholesky_inverse(H[start:end])
         except RuntimeError as error:
-            if _HIPBLAS_ALLOC_FAILED not in str(error) or chunk_size == 1:
+            if not _is_hipblas_workspace_error(error) or chunk_size == 1:
                 raise
             chunk_size = max(chunk_size // 2, 1)
             logger.warning(

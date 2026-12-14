@@ -30,7 +30,7 @@ from .config import DockerRuntimeSpec, Engine, EvalRequest, Mount, ServiceConfig
 from .docker_runtime import DockerCli, DockerImage, DockerPhaseRunner, daemon_is_local
 from .endpoint import ClientNetwork, DockerBridgeNetwork, HostNetwork, ServedEndpoint, ServerNotUp
 from .env_compare import ComparedEnv
-from .envs import Accelerator, ProcessEnvironment, Venv, override_var, pin_interpreters
+from .envs import Accelerator, ProcessEnvironment, Venv, VenvCache, override_var, pin_interpreters
 from .errors import (
     ConfigError,
     EvaluatorMismatchWarning,
@@ -190,7 +190,7 @@ class RunOrchestrator:
             warnings.warn(warning, stacklevel=3)
         return plan
 
-    def run(self, plan: Plan) -> QuarkResult:
+    def run(self, plan: Plan, *, accept_backend_install: bool = True) -> QuarkResult:
         """Run a plan: each workload in order, a failure recorded as a failed run while the
         others still run. Writes the effective config and the result file into the plan's
         ``output_dir``.
@@ -241,14 +241,17 @@ class RunOrchestrator:
         """
         guard = LaunchedServers._unwinding_on_stop_signals() if plan._launched else contextlib.nullcontext()
         with guard:
-            return self._run_in_phases(plan)
+            return self._run_in_phases(plan, accept_backend_install)
 
-    def _run_in_phases(self, plan: Plan) -> QuarkResult:
+    def _run_in_phases(self, plan: Plan, accept_backend_install: bool) -> QuarkResult:
         """The body of :py:meth:`run`, inside its stop-signal guard."""
         run_id, timing = new_run_id(), Timing.start()
         # Read before anything runs: a hung tool then delays the start, never a finished result.
         provenance = {"machine": machine()} if self._ran_here(plan.request) else {}
         plan = self._reread(plan, provenance.get("machine"))
+        # After the reread, which can turn a reused workload into one to run: what it installs is decided now.
+        if not accept_backend_install:
+            plan.refuse_installs(VenvCache.default().root)
         # The run's inputs, written before anything runs: every planned server's interpreter, used or not.
         unmanaged = {p.backend: str(p.interpreter.python) for p in plan.workloads if p.interpreter.own}
         if plan._launched:

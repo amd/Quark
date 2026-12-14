@@ -16,9 +16,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .backend import BackendAdapter, EnvSpec, Invocation, Phase
+from .command import Command
 from .config import EvalRequest, Workload
 from .endpoint import ServerNotUp
-from .errors import QuarkEvalWarning
+from .envs import InstallConsent
+from .errors import InstallNotAcceptedError, QuarkEvalWarning
 from .extensions import ExtensionManifest
 from .overrides import Change, Secrets
 from .pins import PinTable
@@ -66,8 +68,8 @@ class PlannedWorkload:
 
     @property
     def phases(self) -> list[Phase]:
-        """The commands it runs, in order: each phase's ``argv``, ``env``, ``generated_files``
-        and ``links``; ``invocation.cwd`` is where they run."""
+        """The commands it runs, in order: each phase's ``argv``, ``env`` and ``generated_files``;
+        ``invocation.cwd`` is where they run."""
         return self.invocation.phases
 
     @property
@@ -101,8 +103,6 @@ class PlannedWorkload:
             for path, contents in phase.generated_files.items():
                 lines.append(f"  [phase {i}] would write {path}:")
                 lines += [f"      {line}" for line in contents.splitlines()]
-            for link, target in phase.links.items():
-                lines.append(f"  [phase {i}] would link {link} -> {target}")
             lines.append(f"  [phase {i}] argv: {' '.join(phase.argv)}")
         return "\n".join(lines)
 
@@ -180,11 +180,45 @@ class Plan:
         by = "the command line" if all(change.source == "cli" for change in self.changes) else "the overrides"
         return f"{by} changed the config:\n" + "\n".join(f"  {change}" for change in self.changes)
 
+    @property
+    def installs(self) -> list[str]:
+        """What a run of this plan would install now, before it runs anything: the backends of the
+        workloads it runs (not those it reuses) and the engines of the servers they use, by name, whose
+        quark-eval venv is not built yet. A run needs the user's consent for them (``InstallConsent``)."""
+        running = [
+            p
+            for p in self.workloads
+            if p.error is None  # one that cannot be prepared fails before its interpreter or server is
+            and (self.resume is None or not self.resume.entries[p.id].reuse)
+        ]
+        backends = [p.backend for p in running if p.interpreter.needs_install]
+        engines: list[str] = []
+        if self._launched is not None:
+            used = self._launched.only(self.request.service_name_for(p.workload) for p in running)
+            engines = used.needs_install()
+        return list(dict.fromkeys([*backends, *engines]))
+
+    def refuse_installs(self, cache: Path) -> None:
+        """Raise ``InstallNotAcceptedError`` naming :py:attr:`installs`, into the venvs under ``cache``, if
+        there are any: what a run does without the user's consent."""
+        installs = self.installs
+        if installs:
+            raise InstallNotAcceptedError(
+                f"this run would install {', '.join(map(repr, installs))}, not installed yet, with their "
+                f"dependencies, into quark-eval's virtualenvs under {cache}. No evaluator comes with quark-eval, "
+                "so it installs one only if you accept: pass --accept-backend-install, set "
+                f"{InstallConsent.VAR}=1, or use Evaluator(accept_backend_install=True). "
+                f"`{Command.of('envs build')}` installs them ahead of a run.",
+                installs,
+            )
+
     def commands(self) -> str:
-        """The dry-run text: how each server is launched, then every workload's commands,
-        environment and generated files."""
+        """The dry-run text: what a run would install, how each server is launched, then every
+        workload's commands, environment and generated files."""
+        installs = self.installs
+        head = [f"would install (not installed yet; needs your consent): {', '.join(installs)}"] if installs else []
         servers = [self.servers.commands()] if self.servers else []
-        return "\n".join([*servers, *(planned.commands() for planned in self.workloads)])
+        return "\n".join([*head, *servers, *(planned.commands() for planned in self.workloads)])
 
     def __str__(self) -> str:
         parts = [self.overview(), self.changes_text(), *(f"warning: {w}" for w in self.warnings), self.commands()]

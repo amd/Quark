@@ -1,6 +1,6 @@
 # EvalScope against the served endpoint (openai_api): two gsm8k samples. EvalScope loads gsm8k
 # from ModelScope by default; here it reads openai/gsm8k from the Hugging Face cache, the one
-# the offline CI cache already has for lm-eval and NeMo.
+# the offline CI cache already has for lm-eval.
 api_version: quark-eval/v1
 services:
   main:

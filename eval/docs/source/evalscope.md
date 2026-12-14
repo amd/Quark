@@ -285,6 +285,14 @@ reference; the metric is `accuracy`, the share judged correct (mean@N with `repe
 the eval team's protocol (AA-LCR v1.1 at a pinned revision, 16 repeats, 200,000 tokens, judged by `gpt-5.6-luna`
 at medium reasoning effort through a local forwarder on `127.0.0.1:18300`) is `examples/evalscope_aa_lcr.yaml`.
 
+```{warning}
+The model under test gets every question with its documents, in prompts of up to about 140k tokens,
+once per repeat: 100 questions × 16 repeats is on the order of 200M input tokens. A model under test
+behind a hosted API bills all of them. The judge gets much less: each question, the official answer
+and the model's answer, without the documents. The spend is neither capped nor recorded by
+quark-eval. See [Data sent to models, and costs](backends.md#data-sent-to-models-and-costs).
+```
+
 **The judge, `args.judge`.** EvalScope's `--judge`, typed: its `JudgeConfig` keys (`strategy`, `models`,
 `contract`, `repeats`, `position_swap`, `aggregation`, `min_valid_judges`), each model with its
 `JudgeModelConfig` keys but `api_key`. `--judge` (and EvalScope's deprecated `--judge-strategy` and

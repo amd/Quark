@@ -320,6 +320,10 @@ def test_local_hessian_blockwise_skips_non_fp4_linear(monkeypatch):
                     weight=FP8E4M3PerTensorSpec(is_dynamic=False).to_quantization_spec(),
                 ),
             ).eval()
+            # QuantLinear.reset_parameters() is a no-op, so the weight is uninitialized memory
+            # that may hold NaN. Give it a deterministic value.
+            with torch.no_grad():
+                self.fp8.weight.zero_()
             self.fp8.weight_quantizer.disable_fake_quant()
             self.fp8.weight_quantizer.enable_observer(False)
 

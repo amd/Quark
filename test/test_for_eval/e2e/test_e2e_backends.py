@@ -284,7 +284,6 @@ CASES = {
         "lm-eval", ["gsm8k"], served=False, docker=True, overrides=_LIMIT, samples=1, key=False, image="sglang"
     ),
     "lmeval_subprocess": Case("lm-eval", ["gsm8k"], served=False, subprocess=True, overrides=_LIMIT, samples=1),
-    "nemo_docker": Case("nemo", ["gsm8k"], served=False, docker=True),
     "bfcl_docker": Case("bfcl", ["simple_python"], served=False, docker=True, key=False),
     "evalscope_docker": Case("evalscope", ["gsm8k"], served=False, docker=True),
     # examples/frontier_stage1.yaml, smoke-sized: one workload per benchmark, against one server. On Windows the
@@ -299,9 +298,7 @@ CASES = {
         sandbox=True,
         not_run=("aa_lcr", "mmmu_pro_standard", "mmmu_pro_vision"),
     ),
-    # NeMo and EvalScope speak chat completions only.
-    "nemo": Case("nemo", ["gsm8k"], served=True, variants=(BASE, SLASH, CHAT)),
-    "nemo_quick": Case("nemo", ["gsm8k"], served=True, variants=(BASE, CHAT)),
+    # EvalScope speaks chat completions only.
     "bfcl": Case("bfcl", ["simple_python"], served=True, variants=(BASE, SLASH, CHAT, COMPLETIONS)),
     "evalscope": Case("evalscope", ["gsm8k"], served=True, variants=(BASE, SLASH, CHAT)),
     # IFBench through EvalScope's checker, on the tiny model: the four metrics reach the result, the
@@ -416,7 +413,7 @@ def _scripted_server(answers: str, root: Path) -> Iterator[tuple[str, Path]]:
 
 def _refusal(case: Case, host: str) -> tuple[str, str] | None:
     """Why the case's combination does not run on ``host``, as quark-eval names the part that
-    refuses (``backend 'nemo'``, ``runtime 'docker'``, ``runtime 'subprocess'``) and its reason; None when
+    refuses (``backend 'harbor'``, ``runtime 'docker'``, ``runtime 'subprocess'``) and its reason; None when
     it runs there. The backend is checked first, as quark-eval does."""
     reason = BackendRegistry().resolve(case.backend).unsupported_hosts.get(host)
     if reason:
@@ -585,7 +582,7 @@ def _run_variants(
         _build_the_sandbox_image(name, root)
     for i, variant in enumerate(case.variants or (None,)):
         out = root / variant.name if variant else root
-        config, written = _run(name, case, variant, out, url)
+        config, written = _run(name, case, variant, out, url, first=i == 0)
         assert written["runs"], written
         runs[f"{name}/{variant.name}" if variant else name] = written["runs"][0]
         if i == 0:  # the same run from Python, once per case
@@ -610,12 +607,14 @@ def _key(case: Case) -> str | None:
 
 
 def _run(
-    name: str, case: Case, variant: Variant | None, out: Path, url: str | None = None
+    name: str, case: Case, variant: Variant | None, out: Path, url: str | None = None, *, first: bool = False
 ) -> tuple[Path, dict[str, Any]]:
     """Run case ``name``'s config, as ``variant`` names the server (at ``url``), into ``out``; return
     the config and the result it wrote once its run completed with metrics for every task. The
     config's output_dir is a decoy: ``-O output_dir=`` sets the real one (with the case's own
-    overrides), so a broken ``-O`` fails every case."""
+    overrides), so a broken ``-O`` fails every case. The run accepts that quark-eval installs what
+    it needs (``--accept-backend-install``); the ``first`` run of a case also checks that without
+    that consent the same run is refused (``_assert_the_install_needs_consent``)."""
     config, text, decoy = _write_config(name, variant, out, url)
     label = f"{name}/{variant.name}" if variant else name
     if variant is not None:
@@ -623,7 +622,17 @@ def _run(
         LOG.info("%s: service engine %s, args %s", label, json.dumps(engine), json.dumps(dict(variant.args)))
     overrides = [f"output_dir={out.as_posix()}", *case.overrides]
     dash_o = [arg for override in overrides for arg in ("-O", override)]
-    proc = _cli(out, "run", "--config", str(config), *dash_o, timeout=SANDBOX_RUN_TIMEOUT if case.sandbox else None)
+    if first:
+        _assert_the_install_needs_consent(label, case, config, dash_o, out)
+    proc = _cli(
+        out,
+        "run",
+        "--config",
+        str(config),
+        *dash_o,
+        "--accept-backend-install",
+        timeout=SANDBOX_RUN_TIMEOUT if case.sandbox else None,
+    )
     assert proc.returncode == 0, f"{label}: {proc.stderr[-3000:]}"
     assert not decoy.exists(), f"{label}: -O output_dir did not win over the config's"
     if case.launched:
@@ -663,6 +672,41 @@ def _run(
     return config, written
 
 
+def _expected_installs(case: Case) -> list[str]:
+    """What a run of the case installs on a machine with none of quark-eval's venvs: its backend, unless it runs in
+    an image's own Python or is echo (whose lock installs nothing), then the vLLM server it launches from its own
+    venv (``subprocess``; a docker server brings its image)."""
+    backend = [] if case.in_image or case.backend == "echo" else [case.backend]
+    return [*backend, *(["vllm"] if case.subprocess else [])]
+
+
+def _assert_the_install_needs_consent(label: str, case: Case, config: Path, dash_o: list[str], out: Path) -> None:
+    """No evaluator comes with quark-eval. On a machine with none of its venvs (an empty cache), the case's own run
+    without consent (no ``--accept-backend-install``, ``QUARK_EVAL_ACCEPT_BACKEND_INSTALL=0``, no terminal) is
+    refused before anything runs, exit 1, naming what it would install, and installs and writes nothing; a dry run
+    lists the same. A case that installs nothing (echo, a backend in an image) is not asked: its dry run lists
+    nothing."""
+    expected = _expected_installs(case)
+    empty = out / "no-consent-cache"
+    env = {"QUARK_EVAL_CACHE": str(empty), "QUARK_EVAL_ACCEPT_BACKEND_INSTALL": "0"}
+    dry = _cli(out, "run", "--config", str(config), *dash_o, "--dry-run", env=env)
+    assert dry.returncode == 0, f"{label}: {dry.stderr[-3000:]}"
+    listed = re.findall(r"^would install \(not installed yet; needs your consent\): (.*)$", dry.stdout, re.MULTILINE)
+    assert listed == ([", ".join(expected)] if expected else []), f"{label}: the dry run lists {listed}"
+    if not expected:
+        shutil.rmtree(empty, ignore_errors=True)
+        return
+    proc = _cli(out, "run", "--config", str(config), *dash_o, env=env)
+    assert proc.returncode == 1, f"{label}: a run without consent was not refused:\n{proc.stderr[-3000:]}"
+    named = ", ".join(map(repr, expected))
+    assert f"Error: this run would install {named}, not installed yet" in proc.stderr, proc.stderr[-3000:]
+    assert "--accept-backend-install" in proc.stderr and "QUARK_EVAL_ACCEPT_BACKEND_INSTALL=1" in proc.stderr
+    assert not (out / "quark_eval_result.yaml").exists() and not (out / "_eval_request.snapshot.yaml").exists()
+    assert not (empty / "envs").exists() or not any((empty / "envs").iterdir()), f"{label}: it installed something"
+    shutil.rmtree(empty, ignore_errors=True)
+    LOG.info("%s: without consent, refused: %s", label, named)
+
+
 def _run_api(name: str, case: Case, variant: Variant | None, config: Path, cli: dict[str, Any], out: Path) -> None:
     """Run the same config from Python, as a user of the API would: ``EvalRequest.load`` with the
     case's overrides as Python values, then ``Evaluator().run``. It must complete like the command
@@ -675,7 +719,7 @@ def _run_api(name: str, case: Case, variant: Variant | None, config: Path, cli: 
 
     label = f"{name}/{variant.name} (api)" if variant else f"{name} (api)"
     overrides = {"output_dir": str(out), **{p: yaml.safe_load(v) for p, v in (o.split("=", 1) for o in case.overrides)}}
-    evaluator = Evaluator()
+    evaluator = Evaluator(accept_backend_install=True)  # built by the command line's run already, the same consent
     plan = evaluator.plan(EvalRequest.load(config, overrides=overrides))
     result = evaluator.run(plan)
     assert not result.failed, f"{label}: {[run.error for run in result.failed]}"
@@ -1328,18 +1372,24 @@ def _assert_the_container_got_what_it_was_given(name: str, run: dict[str, Any]) 
 
 def _assert_refused_before_any_work(name: str, case: Case, out: Path) -> None:
     """A ``refused`` case: quark-eval stops when it plans, before any work, with the message the case
-    names and exit code 1, for a run and a dry run alike (with the case's ``cli_env``); it writes no
-    result and starts no container (the backend's, for a case in an image; else the server's)."""
+    names: exit code 1 from the command line, for a run and a dry run alike (with the case's ``cli_env``),
+    and the same error from the Python API. It writes no result, installs nothing (into an empty cache of
+    its own) and, for a case with a container, starts none (the backend's, for a case in an image; else
+    the server's)."""
     assert case.refused is not None
     config, _, _ = _write_config(name, None, out)
+    cache = out / "refused-cache"
+    env = {**dict(case.cli_env), "QUARK_EVAL_CACHE": str(cache)}
     started = datetime.now(UTC)
     for dry_run in ((), ("--dry-run",)):
-        proc = _cli(
-            out, "run", "--config", str(config), "-O", f"output_dir={out.as_posix()}", *dry_run, env=dict(case.cli_env)
-        )
+        proc = _cli(out, "run", "--config", str(config), "-O", f"output_dir={out.as_posix()}", *dry_run, env=env)
         LOG.info("%s%s: refused, as expected: %s", name, " (dry run)" if dry_run else "", proc.stderr.strip())
         assert proc.returncode == 1 and case.refused in proc.stderr, proc.stderr[-3000:]
+    _assert_the_api_refuses_it_too(case, config, out, env)
     assert not (out / "quark_eval_result.yaml").exists()
+    assert not (cache / "envs").exists() or not any((cache / "envs").iterdir()), f"{name}: it installed something"
+    if not (case.in_image or case.docker):
+        return
     label = "quark-eval.workload=unmounted" if case.in_image else "quark-eval.service=main"
     events = subprocess.run(
         ["docker", "events", "--since", started.isoformat(), "--until", datetime.now(UTC).isoformat(),
@@ -1347,6 +1397,25 @@ def _assert_refused_before_any_work(name: str, case: Case, out: Path) -> None:
         capture_output=True, text=True, check=True,
     ).stdout  # fmt: skip
     assert not events.strip(), f"{name}: a container started: {events}"
+
+
+def _assert_the_api_refuses_it_too(case: Case, config: Path, out: Path, env: Mapping[str, str]) -> None:
+    """The refused case's config, loaded and run from Python with the same environment, raises the
+    error the command line printed, before any work."""
+    from quark_eval import EvalRequest, Evaluator, QuarkEvalError
+
+    saved = {key: os.environ.get(key) for key in env}
+    os.environ.update(env)
+    try:
+        with pytest.raises(QuarkEvalError) as refused:
+            Evaluator().run(EvalRequest.load(config, overrides={"output_dir": str(out)}))
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+    assert case.refused in str(refused.value), str(refused.value)
 
 
 def _assert_every_layer_is_pinned_or_says_why(name: str, case: Case, run: dict[str, Any]) -> None:
@@ -1412,6 +1481,7 @@ def _cli(
             encoding="utf-8",
             timeout=timeout,
             env={**os.environ, **env} if env else None,
+            stdin=subprocess.DEVNULL,  # no terminal: nothing is ever asked, as in CI
         )
     except subprocess.TimeoutExpired as exc:
         said = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else exc.stderr or ""

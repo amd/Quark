@@ -6,6 +6,7 @@ run one takes it from there, so a host that mounts quark-eval under its own comm
 from __future__ import annotations
 
 import ast
+import json
 import os
 import re
 import subprocess
@@ -51,8 +52,8 @@ def test_standalone_the_command_is_quark_eval():
 
 
 def test_the_default_name_follows_the_package():
-    """Standalone it is ``quark-eval``; mounted as quark.eval it is ``quark-cli eval``, so the Python API says it right
-    too (the suite itself pins the standalone wording: tests/conftest.py)."""
+    """Standalone it is ``quark-eval``; mounted as quark.experimental.eval it is ``quark-cli eval``, so the Python API
+    says it right too (the suite itself pins the standalone wording: tests/conftest.py)."""
     done = subprocess.run(
         [sys.executable, "-c", f"from {_PACKAGE}.command import Command; print(Command.name)"],
         capture_output=True,
@@ -61,7 +62,23 @@ def test_the_default_name_follows_the_package():
         errors="replace",
     )
     assert done.returncode == 0, done.stderr
-    assert done.stdout.strip() == ("quark-cli eval" if _PACKAGE == "quark.eval" else "quark-eval")
+    assert done.stdout.strip() == ("quark-cli eval" if _PACKAGE == "quark.experimental.eval" else "quark-eval")
+
+
+def test_only_a_host_that_ships_it_as_experimental_warns_when_it_is_imported():
+    """Quark ships it as an experimental feature (quark.experimental.eval); the standalone package is not one."""
+    code = (
+        "import json, warnings\n"
+        "with warnings.catch_warnings(record=True) as caught:\n"
+        "    warnings.simplefilter('always')\n"
+        f"    import {_PACKAGE}\n"
+        "print(json.dumps([type(w.message).__name__ for w in caught]))"
+    )
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, encoding="utf-8")
+    assert done.returncode == 0, done.stderr
+    experimental = _PACKAGE == "quark.experimental.eval"
+    assert json.loads(done.stdout) == (["ExperimentalWarning"] if experimental else [])
+    assert Command.experimental is experimental
 
 
 def test_the_host_sets_the_name_once(host):

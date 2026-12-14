@@ -894,7 +894,7 @@ class Workload(BaseModel):
 
     :param backend: Short backend id — the SAME identifier used on the CLI, in output
         ``runs[].backend.name``, and as the output ``extensions`` key (e.g. ``lm-eval``,
-        ``nemo``).
+        ``evalscope``).
     :param id: The workload's own name, unique within the request: its working directory
         (``<output_dir>/workloads/<id>/``) and its run's ``runs[].id`` in the output. Letters,
         digits, ``.``, ``_`` and ``-``, starting with a letter or digit, at most 128 long; not
@@ -909,11 +909,10 @@ class Workload(BaseModel):
         endpoint). Optional when exactly one service is defined (defaults to it).
     :param tasks: Tasks/benchmarks this backend should run.
     :param args: The backend's own command-line options, keyed by their exact long names
-        without ``--`` (lm-eval ``num_fewshot``, nemo ``max-problems``). Sampling params
+        without ``--`` (lm-eval ``num_fewshot``, BFCL ``num-threads``). Sampling params
         are NOT unified across backends — pass them in each backend's native form (e.g.
-        lm-eval ``gen_kwargs: {temperature, max_gen_toks}``; nemo ``temperature`` /
-        ``max-tokens``). Each backend validates them against its ``args_model`` before
-        any workload runs.
+        lm-eval ``gen_kwargs: {temperature, max_gen_toks}``). Each backend validates them
+        against its ``args_model`` before any workload runs.
     :param extra_args: Command-line tokens appended verbatim, in order, to the backend's
         main command, for an option its ``args`` do not cover yet (a new upstream flag).
         quark-eval does not validate them and warns on every run that uses them; a token

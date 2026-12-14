@@ -23,8 +23,8 @@ from quark_eval.backend import (
     RepeatFlag,
 )
 from quark_eval.backends.bfcl import BfclArgs
+from quark_eval.backends.evalscope import EvalScopeArgs
 from quark_eval.backends.lmeval import LmEvalArgs
-from quark_eval.backends.nemo import NemoArgs
 from quark_eval.config import EvalRequest, Workload
 from quark_eval.orchestrator import RunOrchestrator
 from quark_eval.registry import BackendRegistry
@@ -116,12 +116,12 @@ def test_field_docstrings_become_descriptions():
     assert _Args.model_fields["count"].description == "How many."
 
 
-@pytest.mark.parametrize("schema", [LmEvalArgs, NemoArgs, BfclArgs])
+@pytest.mark.parametrize("schema", [LmEvalArgs, EvalScopeArgs, BfclArgs])
 def test_builtin_schemas_never_both_accept_and_refuse_a_name(schema):
     assert not set(schema.native_names()) & set(schema.refused)
 
 
-@pytest.mark.parametrize("schema", [LmEvalArgs, NemoArgs, BfclArgs])
+@pytest.mark.parametrize("schema", [LmEvalArgs, EvalScopeArgs, BfclArgs])
 def test_builtin_short_forms_name_options_args_cover_or_refuse(schema):
     assert set(schema.short_options.values()) <= set(schema.native_names()) | set(schema.refused)
 

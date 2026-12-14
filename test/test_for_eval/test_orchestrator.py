@@ -554,7 +554,7 @@ def test_a_run_without_extra_args_records_none(tmp_path):
 
 
 class _Configured(_MainCommand):
-    """A main command that also gets a generated config file, as nemo's config mode does."""
+    """A main command that also gets a generated config file."""
 
     def __init__(self, name, config, **kw):
         super().__init__(name, **kw)

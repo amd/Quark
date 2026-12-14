@@ -52,7 +52,8 @@ print("loaded: " + ",".join(loaded))
 
 def _run_without_torch(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
     # Run from an empty directory: `python -c` puts the working directory first on the path, and in the checkout that
-    # would import the source tree's quark, which has no quark.eval (setup.py maps it into the installed package).
+    # would import the source tree's quark, which has no quark.experimental.eval (setup.py maps it into the installed
+    # package).
     return subprocess.run(
         [sys.executable, "-c", _WITHOUT_TORCH, *args],
         cwd=cwd,

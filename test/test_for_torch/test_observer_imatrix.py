@@ -78,6 +78,14 @@ def _minmax_qparams(
     return observer._calculate_qparams()
 
 
+def _relative_error(
+    quantizer: StaticScaledFakeQuantize, qparams: tuple[torch.Tensor, ...], weight: torch.Tensor, columns: slice
+) -> torch.Tensor:
+    """How much of ``weight[:, columns]`` fake-quantizing with ``qparams`` destroys."""
+    dequantized = quantizer.fake_quantize_with_qparams(weight, *qparams)
+    return (dequantized[:, columns] - weight[:, columns]).norm() / weight[:, columns].norm()
+
+
 def make_qx_quants(nmax: int, x: list[float], qw: list[float], qmin: int, qmax: int) -> float:
     """``ggml-quants.c:628``, ``rmse_type=1``. llama.cpp parks the largest element on ``-nmax`` (``iscale =
     -nmax/max``), a negative scale in effect; Quark's scale is positive, so codes clamp to ``[qmin, qmax]``."""
@@ -206,6 +214,63 @@ def test_ships_the_better_of_search_and_minmax_as_deployed(
     shipped = error(observer._calculate_qparams())
     assert torch.equal(shipped, torch.minimum(searched, minmax))
     assert shipped.sum() < minmax.sum()
+
+
+@pytest.mark.parametrize(
+    ("dtype", "zero_point_type"),
+    [
+        (Dtype.uint4, ZeroPointType.int32),
+        # A float zero point does not reach the refit: a non-regression guard, not a case of the bug.
+        (Dtype.uint4, ZeroPointType.float32),
+        (Dtype.int4, ZeroPointType.int32),
+        (Dtype.uint2, ZeroPointType.int32),
+        (Dtype.int8, ZeroPointType.int32),
+    ],
+)
+def test_a_group_of_zero_importance_keeps_minmax(dtype: Dtype, zero_point_type: ZeroPointType) -> None:
+    """A group whose imatrix entry is all zero carries no signal to fit to, so the search leaves it at its
+    min/max seed and it must ship that. ``_keep_better`` cannot enforce it: with no importance, both
+    weighted errors are zero (QUARK-2095)."""
+    symmetric = False
+    torch.manual_seed(11)
+    weight = torch.randn(8, GROUP * 3) * 0.02
+    importance = torch.rand(GROUP * 3) + 0.05
+    importance[GROUP : 2 * GROUP] = 0.0  # the middle group is dead on the calibration set
+
+    quantizer = StaticScaledFakeQuantize(_qspec(dtype, symmetric, zero_point_type=zero_point_type))
+    quantizer.observer.importance = importance
+    quantizer.observer(weight)
+    qparams = quantizer.observer._calculate_qparams()
+    minmax_qparams = _minmax_qparams(weight, dtype, symmetric, zero_point_type)
+
+    dead = slice(GROUP, 2 * GROUP)
+    relative_error = _relative_error(quantizer, qparams, weight, dead)
+    baseline = _relative_error(quantizer, minmax_qparams, weight, dead)
+    assert relative_error <= baseline, f"the dead group was wiped: {float(relative_error):.4f} > {float(baseline):.4f}"
+    if zero_point_type == ZeroPointType.int32:
+        # The seed the search leaves the group at *is* min/max's, so the refit must land back on it exactly.
+        assert torch.equal(qparams[0][:, 1], minmax_qparams[0][:, 1].to(qparams[0].dtype))
+        assert torch.equal(qparams[1][:, 1], minmax_qparams[1][:, 1].to(qparams[1].dtype))
+
+
+def test_refit_keeps_the_search_scale_where_the_fit_is_unusable() -> None:
+    """The refit's two degenerate branches; the end-to-end test above only reaches the first of them
+    (QUARK-2095)."""
+    observer = PerGroupWeightedObserver(_qspec(Dtype.uint4, symmetric=False))
+    x = torch.full((4, GROUP), 0.5)
+    w = torch.ones(4, GROUP)
+    assignment = torch.full((4, GROUP), 7.0)
+    zero_point = torch.zeros(4)
+    scale = torch.full((4,), 0.25)
+
+    w[0] = 0.0  # no weighted signal at all: denominator 0
+    assignment[1] = 0.0  # `quant_min` is 0 here, so every code sits on the zero point: denominator 0
+    x[2] = -0.5  # codes above the zero point but values below it: numerator < 0
+    # Row 3 is a solvable fit, so that the assertion below is not vacuous.
+
+    refit = observer._refit_scale(x, w, assignment, zero_point, scale, observer.eps.float())
+    assert torch.equal(refit[:3], scale[:3])
+    assert refit[3] == pytest.approx(0.5 / 7)
 
 
 def test_importance_is_per_input_channel_for_any_ch_axis() -> None:

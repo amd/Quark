@@ -46,7 +46,6 @@ def test_the_contract_covers_every_kind_of_component():
     ("component", "declared"),
     [
         ("lm-eval", ("LMEVAL_*",)),
-        ("nemo", ("NEMO_*",)),
         ("evalscope", ("EVALSCOPE_*",)),
         ("bfcl", ("BFCL_*",)),
     ],
@@ -153,7 +152,7 @@ def test_a_location_is_never_compared_even_when_a_component_declares_it(name):
 
 
 def test_a_parts_variable_is_compared_only_when_the_run_has_the_part():
-    environ = {"VLLM_ATTENTION_BACKEND": "FLASH", "NEMO_X": "1", "HIP_VISIBLE_DEVICES": "0"}
+    environ = {"VLLM_ATTENTION_BACKEND": "FLASH", "BFCL_X": "1", "HIP_VISIBLE_DEVICES": "0"}
     assert _recorded(environ) == {}
     assert _recorded(environ, ("VLLM_*",)) == {"VLLM_ATTENTION_BACKEND": "FLASH"}
     assert _recorded(environ, ("VLLM_*",), gpus=("*_VISIBLE_DEVICES",)) == {
@@ -439,7 +438,6 @@ def test_the_core_compares_the_accelerator_not_every_quark_eval_variable():
     environ = {
         "QUARK_EVAL_ACCELERATOR": "rocm",
         "QUARK_EVAL_E2E_DOCKER_ARGS": "--label run=123",  # a harness's own: CI's run id
-        "QUARK_EVAL_NEMO_API_KEY": "k",  # quark-eval sets it for NeMo
         "QUARK_EVAL_CACHE": "/cache",
     }
     assert _recorded(environ) == {"QUARK_EVAL_ACCELERATOR": "rocm"}

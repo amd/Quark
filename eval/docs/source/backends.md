@@ -27,13 +27,46 @@ quark-eval does ([Adding a backend](adding_a_backend.md)).
 | Backend | Linux | Windows | Notes |
 |---|---|---|---|
 | lm-eval | yes | yes | in-process, served and ONNX; on Windows on CPU or an AMD GPU (ROCm), see [Backend environments](install.md#backend-environments) |
-| nemo | yes | **no** | NeMo Evaluator imports the POSIX-only `fcntl` module (`nemo_evaluator/engine/checkpoint.py`), so `nel` fails at start on Windows |
 | bfcl | yes | yes | |
 | evalscope | yes | yes | its code-execution sandboxes (humaneval, live_code_bench) import the POSIX-only `resource` module when they run, so those benchmarks fail on Windows; the others run, except `scicode_verified`, which grades in Docker sandboxes and has been run on Linux only ([EvalScope page](evalscope.md#scicode-verified)) |
 | harbor | yes | **no** | Harbor runs every trial as Linux containers through `docker compose`, on the host's Docker daemon |
 | pier | yes | **no** | Pier, a Harbor fork, runs every trial as Linux containers through `docker compose`, on the host's Docker daemon |
 | swe-bench | yes | **no** | the SWE-bench harness imports the POSIX-only `resource` module (`swebench/harness/run_evaluation.py`); both tools also need a Docker daemon on the host |
 | echo | yes | yes | |
+
+## Data sent to models, and costs
+
+quark-eval sends no request to a model itself: each backend sends the benchmark's requests to the
+endpoints of your config, the workload's service and, where one is configured, a judge (EvalScope's
+`args.judge`). Where those endpoints are decides where the data goes and who pays:
+
+- **A server on your machine or network**: one quark-eval launches (`runtime: subprocess` or
+  `docker`), or an `api` service you run yourself. The data stays where that server is; the cost is
+  its GPU time.
+- **A hosted API**: an `api` service or a judge whose URL is a provider's (OpenAI, a cloud model
+  service, the AMD LLM gateway). Every request goes to that provider, with the benchmark's prompts,
+  its data and the model's answers, under the provider's terms and data policies, and the provider
+  bills every call at its own prices. Before you run, check that the data may be sent there (a
+  benchmark's license, a private repository or dataset) and what the run will cost.
+
+**Agentic benchmarks send far more.** Harbor (Terminal-Bench), Pier (DeepSWE) and SWE-bench run an
+agent (Terminus-2 or mini-swe-agent) that calls the model in a loop: many calls per task, each with
+the conversation so far. What they send includes the task's environment: its instructions, the
+repository's code, the issue's text, and the output of every command the agent runs in the task's
+container. A whole dataset can take thousands of calls with long contexts. Harbor's and Pier's
+`oracle` agent and SWE-bench's `eval.gold` call no model.
+
+**quark-eval neither caps nor records what a run costs.** Try a few tasks first, and bound a large
+run with the backends' own limits:
+
+- the tasks: Harbor's `n_tasks` and `task_names`, Pier's `n-tasks` and `include-task-name`,
+  SWE-bench's `instance`;
+- the calls and the time per task: Terminus-2's `max_turns` (Harbor's `agents[0].kwargs`),
+  mini-swe-agent's `agent.step_limit` and `agent.wall_time_limit_seconds` (SWE-bench's `config`);
+- mini-swe-agent's cost limit: `agent.cost_limit` in SWE-bench's `config`, `cost_limit` in Harbor's
+  `agents[0].kwargs` (Harbor passes `0` by default, which is no limit). It counts only what its model
+  library (litellm) has a price for: for a model it has none for, the limit never stops the agent
+  (quark-eval's SWE-bench backend sets the cost tracking to ignore such a model).
 
 ## lm-eval
 
@@ -88,97 +121,6 @@ service's `api_key` reaches lm-eval as `OPENAI_API_KEY`, never on its command li
 | `tasks` | is set by quark-eval from the workload's tasks. |
 | `output_path` | is set by quark-eval: results go under output_dir. |
 | `config` | is lm-eval's own config file; quark-eval builds the lm_eval command from its own config, so put those settings in args. |
-
-## nemo
-
-[NeMo Evaluator](https://github.com/NVIDIA-NeMo/Evaluator), run as `nel eval run`. quark-eval
-pins a fork that adds an entry-point plugin system
-([thiagocrepaldi/NVIDIA-Nemo-Evaluator](https://github.com/thiagocrepaldi/NVIDIA-Nemo-Evaluator)).
-It needs an `api` service. Like `nel eval run` itself, it has two modes:
-
-- **Config mode** (the default). quark-eval writes NeMo's own config file
-  (`nemo_eval.yaml` in the workdir: the `model` service pointed at the workload's endpoint,
-  one `benchmarks` entry per task with `solver: {type: simple, service: model}` (a solver
-  you set keeps its own `type`; `service: model` is added unless it is an `oracle`, which
-  takes none), `output.dir`, a local cluster) and runs every task in one
-  `nel eval run nemo_eval.yaml`. The NeMo sections you put in `args` (`services`,
-  `benchmarks`, `sandboxes`, `output`) are merged into that file under NeMo's own key names,
-  as written: an explicit `null` reaches NeMo (`shuffle_seed: null` keeps the dataset order).
-  `override` reaches nel as `--override`, which works here.
-  - **`config_file`**: your own NeMo config file is the base, layered under quark-eval's
-    through NeMo's `defaults:` composition. quark-eval only points its `model` service at the
-    workload's endpoint, sets the output directory and runs on the local cluster; it clears
-    the fields of a server `model` service (a `vllm` one's `port`, ...) and of a docker or
-    slurm cluster, which the `api` service and the local cluster reject. A `conf/` directory
-    next to your file is linked into the workdir, so its `defaults:` fragments resolve as when
-    you run the file yourself. The file's benchmarks run as written: a custom benchmark from
-    `ext` is rejected here, since quark-eval does not rewrite them to `<file>:<name>`.
-- **Quick mode** (`bench` set). `nel eval run --bench <bench>` with nel's quick-mode flags
-  under their command-line names; the workload runs that one benchmark. nel ignores
-  `--override` here, so it is refused.
-
-A setting of the other mode is rejected with where it lives in yours (`max-problems` →
-`benchmarks[].max_problems` in config mode). The API key reaches nel through its environment
-(`${QUARK_EVAL_NEMO_API_KEY}` in the config file, `NEMO_API_KEY` in quick mode), never its
-command line or the config file.
-
-```yaml
-- backend: nemo                         # config mode
-  runtime: { kind: subprocess }
-  tasks: [gsm8k, mmlu]
-  args:
-    services:
-      model: { generation: { temperature: 0.0, max_tokens: 512 } }
-    benchmarks:
-      - { name: gsm8k, max_problems: 20, fewshot: 5 }
-    override: ["benchmarks.1.repeats=3"]
-- backend: nemo                         # quick mode
-  runtime: { kind: subprocess }
-  tasks: [gsm8k]
-  args: { bench: gsm8k, max-problems: 20, temperature: 0.0 }
-```
-
-### nemo args
-
-| Key | Type | What it does |
-|---|---|---|
-| `bench` | string | Quick mode: run this one benchmark with nel's --bench flags. Leave out for config mode. |
-| `repeats` | integer | Quick mode: number of times each problem is run. |
-| `max-problems` | integer | Quick mode: run at most this many problems. |
-| `system-prompt` | string | Quick mode: system prompt sent with every problem. |
-| `temperature` | number | Quick mode: sampling temperature (nemo's default: 0.0). |
-| `max-tokens` | integer | Quick mode: maximum tokens to generate per response. |
-| `config_file` | string | Config mode: your own NeMo config file; quark-eval points its model service at the workload's endpoint. |
-| `services` | mapping (NeMo services) | Config mode: NeMo's services; services.model is the workload's endpoint (set generation, proxy, ...). |
-| `benchmarks` | list of NeMo benchmarks | Config mode: per-task NeMo benchmark settings, matched to tasks by name. |
-| `sandboxes` | mapping | Config mode: NeMo's named sandboxes. Checked by NeMo. |
-| `output` | mapping (NeMo output) | Config mode: NeMo's output settings (report, export, trajectories, ...). |
-| `override` | list of string | Config mode: NeMo config overrides in dot notation, key=value; each item becomes one --override. |
-| `resume` | true/false | Resume a partially completed evaluation. |
-| `verbose` | true/false | Verbose output. |
-
-### nemo refused
-
-| Refused key | Why |
-|---|---|
-| `model-url`, `model-id`, `api-key` | is set by quark-eval from the workload's service. |
-| `output-dir` | is set by quark-eval: results go under output_dir. |
-| `dry-run` | is quark-eval's own: run quark-eval with --dry-run. |
-| `submit`, `background` | would run nemo outside quark-eval, which waits for it and then reads its results. |
-| `cluster` | is set by quark-eval: nemo runs locally (NEL_INNER_EXECUTION=1). |
-
-### nemo config sections
-
-Inside the config-mode sections, quark-eval checks these NeMo fields by name and type (NeMo's
-`extra="forbid"` models in `nemo_evaluator/config/`); the deeper sections marked *NeMo* are
-passed through and checked by NeMo itself when `nel` starts, before any request.
-
-| Section | Fields |
-|---|---|
-| `services.model` | `generation` (`temperature` 0–2, `top_p` 0–1, `max_tokens` > 0, `seed`, `stop`, `frequency_penalty` / `presence_penalty` −2–2), `max_input_tokens`, `max_output_tokens`, `tokenizer`, `health_path`, `proxy` (*NeMo*). `type`, `url`, `protocol`, `model`, `api_key` are set by quark-eval. |
-| `services.<other>` | any NeMo service (a judge, ...), *NeMo* |
-| `benchmarks[]` | `name` (a task), `repeats`, `max_problems`, `max_concurrent`, `fewshot`, `context_window`, `timeout`, `skip_failed`, `max_system_retries`, `instruction_template`, `verifier`, `shuffle_seed`; `solver`, `sandbox`, `scoring`, `params` (*NeMo*) |
-| `output` | `timestamped`, `progress_interval`, `report`, `export`, `export_config`, `trajectories` (*NeMo*). `dir` is set by quark-eval. |
 
 ## bfcl
 

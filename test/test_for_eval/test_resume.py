@@ -523,7 +523,7 @@ def test_an_edited_ext_bundle_stops_the_reuse_of_what_finished_with_the_old_one(
     # The bundle's digest is compared like the venv: an edited bundle is another evaluation.
     bundle = tmp_path / "bundle"
     bundle.mkdir()
-    (bundle / "manifest.yaml").write_text("extensions:\n  - {name: quark_contains, kind: scorer, backends: [nemo]}\n")
+    (bundle / "manifest.yaml").write_text("extensions:\n  - {name: m, kind: metric, backends: [lm-eval]}\n")
     out = tmp_path / "out"
     _run(EvalRequest.model_validate({**_request(out, A).model_dump(exclude_none=True), "ext": str(bundle)}))
     assert _record(out, "a").ran_from["extensions"].startswith("bundle sha256:")

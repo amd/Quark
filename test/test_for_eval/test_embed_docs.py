@@ -1,6 +1,6 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
-"""``docs/embed.py``: the docs as a host that mounts quark-eval as ``quark.eval`` reads them."""
+"""``docs/embed.py``: the docs as a host that mounts quark-eval as ``quark.experimental.eval`` reads them."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ embed = importlib.util.module_from_spec(_spec)
 sys.modules["embed_docs"] = embed
 _spec.loader.exec_module(embed)
 
-PACKAGE = "quark.eval"
+PACKAGE = "quark.experimental.eval"
 COMMAND = "quark-cli eval"
 # A host that is not Quark, to show that nothing about one is written in embed.py: the script is given these.
 HOST = "Hosty"
@@ -51,16 +51,16 @@ def embedded(tmp_path_factory, embedding):
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
-        ("`import quark_eval`", "`import quark.eval`"),
-        ("from quark_eval import EvalRequest", "from quark.eval import EvalRequest"),
-        (".. automodule:: quark_eval.config", ".. automodule:: quark.eval.config"),
-        ("## Model servers — `quark_eval.servers`", "## Model servers — `quark.eval.servers`"),
+        ("`import quark_eval`", "`import quark.experimental.eval`"),
+        ("from quark_eval import EvalRequest", "from quark.experimental.eval import EvalRequest"),
+        (".. automodule:: quark_eval.config", ".. automodule:: quark.experimental.eval.config"),
+        ("## Model servers — `quark_eval.servers`", "## Model servers — `quark.experimental.eval.servers`"),
         (
             'mybench = "quark_eval.backends.mybench:MyBenchBackend"',
-            'mybench = "quark.eval.backends.mybench:MyBenchBackend"',
+            'mybench = "quark.experimental.eval.backends.mybench:MyBenchBackend"',
         ),
-        ("see `quark_eval.upstream`.", "see `quark.eval.upstream`."),
-        ("(from `quark_eval`)", "(from `quark.eval`)"),
+        ("see `quark_eval.upstream`.", "see `quark.experimental.eval.upstream`."),
+        ("(from `quark_eval`)", "(from `quark.experimental.eval`)"),
     ],
 )
 def test_a_module_reference_names_the_mounted_package(embedding, text, expected):
@@ -87,8 +87,8 @@ def test_what_is_not_a_module_keeps_its_name(embedding, text):
 
 
 def test_a_group_name_followed_by_a_module_or_a_colon_is_a_module(embedding):
-    assert embedding.text("quark_eval.backends.lmeval") == "quark.eval.backends.lmeval"
-    assert embedding.text("quark_eval.backends:MyBackend") == "quark.eval.backends:MyBackend"
+    assert embedding.text("quark_eval.backends.lmeval") == "quark.experimental.eval.backends.lmeval"
+    assert embedding.text("quark_eval.backends:MyBackend") == "quark.experimental.eval.backends:MyBackend"
 
 
 # ---- the command ----------------------------------------------------------------------------
@@ -185,7 +185,7 @@ def test_a_link_follows_the_heading_the_rewriting_renamed(tmp_path, embedding):
     assert (
         (out / "a.md")
         .read_text(encoding="utf-8")
-        .startswith("[servers](api.md#model-servers--quarkevalservers) [here](#intro)")
+        .startswith("[servers](api.md#model-servers--quarkexperimentalevalservers) [here](#intro)")
     )
 
 
@@ -194,10 +194,10 @@ def test_a_link_follows_the_heading_the_rewriting_renamed(tmp_path, embedding):
 
 def test_the_installation_is_how_the_host_installs_it(embedded):
     text = (embedded / "install.md").read_text(encoding="utf-8")
-    assert text.startswith("# Installation\n\nquark-eval ships inside Hosty as the `quark.eval` package")
+    assert text.startswith("# Installation\n\nquark-eval ships inside Hosty as the `quark.experimental.eval` package")
     assert INSTALL_COMMAND in text
     assert f"- Python {PYTHON_RANGE}, the versions Hosty supports" in text
-    assert "from quark.eval import EvalRequest, Evaluator" in text
+    assert "from quark.experimental.eval import EvalRequest, Evaluator" in text
     assert "`quark-cli eval --help`" in text
     assert "--index-url" not in text and "pip install -e ." not in text
 
@@ -311,7 +311,7 @@ def test_every_link_into_a_page_finds_its_heading(embedded):
 
 def test_the_headings_the_rewriting_renamed_are_the_api_ones(embedding):
     renamed = embedding.anchors(SOURCE)
-    assert renamed["api.md"]["model-servers--quark_evalservers"] == "model-servers--quarkevalservers"
+    assert renamed["api.md"]["model-servers--quark_evalservers"] == "model-servers--quarkexperimentalevalservers"
     assert {name for name, moved in renamed.items() if moved} == {"api.md"}
 
 
@@ -453,7 +453,7 @@ def test_a_block_that_uses_a_checkout_path_says_what_the_path_is_for_an_installe
     assert (
         "> In an installed Hosty there is no checkout: `eval/src/quark_eval` is the package's own directory" in adapted
     )
-    assert "pathlib.Path(quark.eval.__file__).parent" in adapted
+    assert "pathlib.Path(quark.experimental.eval.__file__).parent" in adapted
     assert adapted.index("```\n\n> In an installed") < adapted.index("After.")
     assert embedding.text("```bash\nuv lock\n```\n") == "```bash\nuv lock\n```\n", "no note without a path"
 
@@ -478,3 +478,39 @@ def test_a_failure_writes_nothing_and_a_page_no_longer_produced_is_removed(tmp_p
     with pytest.raises(SystemExit):
         embedding.embed(source, out)
     assert (out / "a.md").read_text(encoding="utf-8") == "# A\n", "a failed run leaves the output as it was"
+
+
+# ---- a host that ships it as an experimental feature ----------------------------------------
+
+
+def test_a_host_that_ships_it_as_experimental_gets_the_warning_under_every_title(tmp_path):
+    out = tmp_path / "out"
+    embed.Embedding(PACKAGE, COMMAND, HOST, INSTALL_COMMAND, PYTHON_RANGE, experimental=True).embed(SOURCE, out)
+    warning = (
+        "```{warning}\n"
+        f"`{PACKAGE}` is an **experimental** feature of {HOST}: its Python API, command line (`{COMMAND}`), "
+        "configuration and result formats may change or be removed at any time, without notice. It is provided "
+        '"as is", without warranty of any kind, and you use it at your own risk.\n'
+        "```\n"
+    )
+    pages = sorted(out.glob("*.md"))
+    assert pages and [p.name for p in pages] == sorted(p.name for p in SOURCE.glob("*.md"))
+    for page in pages:
+        title, _, rest = page.read_text(encoding="utf-8").partition("\n")
+        assert title.startswith("# ") and rest.startswith("\n" + warning), page.name
+
+
+def test_the_standalone_docs_and_a_host_that_does_not_ask_get_no_warning(embedded):
+    marker = "is an **experimental** feature of"
+    assert not [p.name for p in SOURCE.glob("*.md") if marker in p.read_text(encoding="utf-8")]
+    assert not [p.name for p in embedded.glob("*.md") if marker in p.read_text(encoding="utf-8")]
+
+
+def test_a_page_without_a_title_has_no_place_for_the_warning(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "a.md").write_text("no title\n", encoding="utf-8")
+    with pytest.raises(SystemExit, match="a.md: the page does not start with its title"):
+        embed.Embedding(PACKAGE, COMMAND, HOST, INSTALL_COMMAND, PYTHON_RANGE, experimental=True).embed(
+            source, tmp_path / "out"
+        )

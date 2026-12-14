@@ -6,4 +6,4 @@ nbconvert
 pypandoc
 requests
 cryptography>=50.0.0  # pin floor; otherwise only pulled transitively via pyjwt
-uv>=0.12  # quark.eval imports it: the docs build documents quark.eval, so this is the eval extra's package the docs environment lacks
+uv>=0.12  # quark.experimental.eval imports it: the docs build documents quark.experimental.eval, so this is the eval extra's package the docs environment lacks

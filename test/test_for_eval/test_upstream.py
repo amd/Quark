@@ -22,7 +22,7 @@ import pytest
 from pydantic import Field
 
 from quark_eval.backend import BackendAdapter, BackendArgs, BackendInfo, Capabilities, NativeSchema
-from quark_eval.backends.nemo import _NOT_LOCAL, _SERVER_ONLY, NemoArgs
+from quark_eval.backends.evalscope import EvalScopeArgs
 from quark_eval.envs import LockedPackage
 from quark_eval.host import Host
 from quark_eval.registry import BackendRegistry
@@ -43,7 +43,7 @@ from quark_eval.upstream import (
 from quark_eval.upstream_probe import PROBES
 
 CHECK = os.environ.get("QUARK_EVAL_CHECK_UPSTREAM") == "1"
-BACKENDS = ["lm-eval", "bfcl", "nemo", "harbor", "pier", "swe-bench"]
+BACKENDS = ["lm-eval", "bfcl", "harbor", "pier", "swe-bench"]
 
 
 # ---- compare ---------------------------------------------------------------------------
@@ -111,8 +111,8 @@ def test_a_second_command_adds_names_but_not_short_forms():
 
 
 def test_schemas_walks_every_nested_section_once():
-    names = [s.__name__ for s in schemas(NemoArgs)]
-    assert names == ["NemoArgs", "NemoServices", "NemoModelService", "NemoGeneration", "NemoBenchmark", "NemoOutput"]
+    names = [s.__name__ for s in schemas(EvalScopeArgs)]
+    assert names == ["EvalScopeArgs", "EvalScopeSandbox", "EvalScopeJudge", "EvalScopeJudgeModel"]
 
 
 class _Section(NativeSchema):
@@ -512,20 +512,3 @@ real = pytest.mark.skipif(not CHECK, reason="set QUARK_EVAL_CHECK_UPSTREAM=1 to 
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_args_match_the_pinned_evaluator(backend):
     assert UpstreamCheck(BackendRegistry().resolve(backend)).problems() == []
-
-
-def _fields(python: Path, module: str, *models: str) -> set[str]:
-    return {name for model in models for name in PydanticModel(module, model).read(python).names}
-
-
-@real
-def test_nemos_server_only_and_not_local_fields_match_its_config_models():
-    # Over a user's config_file quark-eval nulls these keys; they are NeMo's, not ours.
-    python = BackendRegistry().resolve("nemo").native_env().ensure()
-    services = "nemo_evaluator.config.services"
-    servers = ("VllmService", "SglangService", "NimService", "DockerModelService", "DynamoService")
-    api = _fields(python, services, "ExternalApiService")
-    assert set(_SERVER_ONLY) == _fields(python, services, *servers) - api
-    clusters = "nemo_evaluator.config.clusters"
-    local = _fields(python, clusters, "LocalCluster")
-    assert set(_NOT_LOCAL) == _fields(python, clusters, "DockerCluster", "SlurmCluster") - local

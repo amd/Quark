@@ -116,9 +116,11 @@ build_docs() {
     rm -f ./_docs/readme_for_zip.md
 
     # quark-eval's docs (the eval/ submodule): quark-eval adapts its own sources for the name it has here
-    # (quark.eval, the `quark-cli eval` command), and the result is one more subtree of the build.
-    python ../eval/docs/embed.py --package quark.eval --command "quark-cli eval" --out ./_docs/eval \
-        --host "AMD Quark" --install-command 'pip install "amd-quark[eval]"' --python-range "3.11 to 3.14"
+    # (quark.experimental.eval, the `quark-cli eval` command), and the result is one more subtree of the build.
+    # --experimental: Quark ships it as an experimental feature, so every page says so under its title.
+    python ../eval/docs/embed.py --package quark.experimental.eval --command "quark-cli eval" --out ./_docs/eval \
+        --host "AMD Quark" --install-command 'pip install "amd-quark[eval]"' --python-range "3.11 to 3.14" \
+        --experimental
 
     # Contrib components are self-contained: each ships its docs under
     # quark/contrib/<component>/docs/. Copy each into a per-component subdir of the

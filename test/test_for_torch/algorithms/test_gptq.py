@@ -329,6 +329,73 @@ def test_cholesky_inverse_reraises_workspace_failure_after_reaching_single_matri
     assert batch_sizes == [4, 2, 1]
 
 
+UNKNOWN_TRSM_ERROR = "CUDA error: <unknown> when calling `hipblasStrsmBatched( handle, side, uplo, trans, diag, m, n)`"
+
+
+def test_cholesky_inverse_halves_batch_after_unknown_trsm_error(monkeypatch: pytest.MonkeyPatch):
+    """ROCm 7.2 can report the TRSM workspace failure as <unknown> rather than ALLOC_FAILED."""
+    H = torch.zeros(8, 2, 2)
+    expected = H + 1
+    batch_sizes = []
+
+    def inverse(batch: torch.Tensor) -> torch.Tensor:
+        batch_sizes.append(batch.shape[0])
+        if batch.shape[0] > 2:
+            raise RuntimeError(UNKNOWN_TRSM_ERROR)
+        return batch + 1
+
+    monkeypatch.setattr(torch, "cholesky_inverse", inverse)
+
+    actual = cholesky_inverse_with_workspace_fallback(H)
+
+    assert batch_sizes == [8, 4, 2, 2, 2, 2]
+    assert actual.data_ptr() == H.data_ptr()
+    torch.testing.assert_close(actual, expected)
+
+
+def test_cholesky_inverse_resumes_after_a_later_unknown_trsm_error(monkeypatch: pytest.MonkeyPatch):
+    """A later chunk that fails with <unknown> must also shrink the batch, not re-raise."""
+    H = torch.zeros(6, 2, 2)
+    expected = H + 1
+    batch_sizes = []
+    three_matrix_attempts = 0
+
+    def inverse(batch: torch.Tensor) -> torch.Tensor:
+        nonlocal three_matrix_attempts
+        batch_sizes.append(batch.shape[0])
+        if batch.shape[0] == 6:
+            raise RuntimeError(UNKNOWN_TRSM_ERROR)
+        if batch.shape[0] == 3:
+            three_matrix_attempts += 1
+            if three_matrix_attempts == 2:
+                raise RuntimeError(UNKNOWN_TRSM_ERROR)
+        return batch + 1
+
+    monkeypatch.setattr(torch, "cholesky_inverse", inverse)
+
+    actual = cholesky_inverse_with_workspace_fallback(H)
+
+    assert batch_sizes == [6, 3, 3, 1, 1, 1]
+    assert actual.data_ptr() == H.data_ptr()
+    torch.testing.assert_close(actual, expected)
+
+
+def test_cholesky_inverse_does_not_retry_unrelated_hipblas_errors(monkeypatch: pytest.MonkeyPatch):
+    H = torch.zeros(8, 2, 2)
+    batch_sizes = []
+
+    def inverse(batch: torch.Tensor) -> torch.Tensor:
+        batch_sizes.append(batch.shape[0])
+        raise RuntimeError("CUDA error: HIPBLAS_STATUS_INVALID_VALUE when calling `hipblasCreate`")
+
+    monkeypatch.setattr(torch, "cholesky_inverse", inverse)
+
+    with pytest.raises(RuntimeError, match="HIPBLAS_STATUS_INVALID_VALUE"):
+        cholesky_inverse_with_workspace_fallback(H)
+
+    assert batch_sizes == [8]
+
+
 def test_register_original_weights_skips_modules_without_weight_quantizer() -> None:
     """Only submodules actually being quantized get a weight_orig snapshot.
 

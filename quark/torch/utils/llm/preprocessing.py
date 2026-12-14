@@ -1,6 +1,7 @@
 #
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
-# SPDX-License-Identifier: MIT
+# Modifications copyright(c) 2026 Advanced Micro Devices,Inc. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0 AND MIT
 #
 """Utilities related to saving files."""
 

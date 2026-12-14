@@ -1,6 +1,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
-"""The package imports itself only relatively, so the same sources work as ``quark_eval`` or ``quark.eval``."""
+"""The package imports itself only relatively, so the same sources work as ``quark_eval`` or
+``quark.experimental.eval``."""
 
 from __future__ import annotations
 
@@ -29,7 +30,9 @@ def _absolute_self_imports(path: Path) -> list[int]:
 
 def test_the_package_imports_itself_only_relatively():
     found = {str(p.relative_to(SRC)): lines for p in SRC.rglob("*.py") if (lines := _absolute_self_imports(p))}
-    assert not found, f"use relative imports (from .x import y) so the package can be mounted as quark.eval: {found}"
+    assert not found, (
+        f"use relative imports (from .x import y) so the package can be mounted as quark.experimental.eval: {found}"
+    )
 
 
 def _installed(monkeypatch, *entry_points):
@@ -118,7 +121,7 @@ def test_a_backend_plugin_with_a_free_name_registers(monkeypatch):
     assert "free" in registry.available()
 
 
-@pytest.mark.parametrize("name", ["echo", "lm-eval", "nemo", "evalscope", "bfcl"])
+@pytest.mark.parametrize("name", ["echo", "lm-eval", "evalscope", "bfcl"])
 def test_the_metadata_of_a_quark_eval_from_before_the_builtins_moved_is_not_a_plugin(monkeypatch, name):
     """An editable install made before this change, or an older quark-eval beside the mounted package, still
     lists the built-ins as entry points; they are the same backends, not a second registration."""
@@ -147,8 +150,8 @@ def test_every_backend_directory_is_listed_as_a_builtin_and_the_reverse():
 
 
 def test_every_logger_is_the_one_the_cli_console_shows():
-    """A logger named after its module is ``quark.eval.<module>`` when mounted, outside the ``quark_eval`` logger the
-    console handler is attached to, so its lines would never be shown."""
+    """A logger named after its module is ``quark.experimental.eval.<module>`` when mounted, outside the ``quark_eval``
+    logger the console handler is attached to, so its lines would never be shown."""
     wrong = {}
     for path in SRC.rglob("*.py"):
         if "scripts" in path.relative_to(SRC).parts:
@@ -165,39 +168,52 @@ def test_every_logger_is_the_one_the_cli_console_shows():
 
 
 _EMBEDDED = """
-import json, sys
+import json, sys, warnings
 sys.path.insert(0, sys.argv[1])
-from quark.eval import EvalRequest, Evaluator, SubprocessRuntimeSpec
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    from quark.experimental.eval import EvalRequest, Evaluator, SubprocessRuntimeSpec
+from click.testing import CliRunner
+from quark.experimental.eval.cli import cli
 import logging
 records = []
 handler = logging.Handler()
 handler.emit = records.append
 logging.getLogger("quark_eval").addHandler(handler)
 logging.getLogger("quark_eval").setLevel(logging.INFO)
-from quark.eval import docker_runtime
+from quark.experimental.eval import docker_runtime
 docker_runtime.log.info("pulling an image")
 ev = Evaluator()
 adapter = ev.registry.resolve("echo")
 request = EvalRequest.for_backend("echo", ["hellaswag"], runtime=SubprocessRuntimeSpec(), output_dir=sys.argv[2])
 plan = ev.plan(request)
-import quark.eval.upstream
+import quark.experimental.eval.upstream
 print(json.dumps({
     "backends": ev.registry.available(),
     "adapter": type(adapter).__module__,
     "workloads": [w.id for w in plan.workloads],
-    "has_version": hasattr(sys.modules["quark.eval"], "__version__"),
+    "has_version": hasattr(sys.modules["quark.experimental.eval"], "__version__"),
     "snapshot_header": [line for line in request.snapshot().splitlines() if "--config" in line],
-    "upstream": sys.modules["quark.eval.upstream"]._MODULE,
+    "upstream": sys.modules["quark.experimental.eval.upstream"]._MODULE,
     "logged": [r.getMessage() for r in records],
     "self_named_quark_eval": [m for m in sys.modules if m == "quark_eval" or m.startswith("quark_eval.")],
+    "warned": [[type(w.message).__name__, str(w.message)] for w in caught],
+    "help": " ".join(CliRunner().invoke(cli, ["--help"]).output.split()),
 }))
 """
 
+EXPERIMENTAL = (
+    "quark.experimental.eval is an experimental feature: its Python API, command line (quark-cli eval), configuration "
+    'and result formats may change or be removed at any time, without notice. It is provided "as is", without '
+    "warranty of any kind, and you use it at your own risk."
+)
 
-def test_the_package_works_when_mounted_as_quark_eval(tmp_path):
+
+def test_the_package_works_when_mounted_as_quark_experimental_eval(tmp_path):
     host = tmp_path / "host"
-    shutil.copytree(SRC, host / "quark" / "eval", ignore=shutil.ignore_patterns("__pycache__"))
-    (host / "quark" / "__init__.py").write_text("", encoding="utf-8")
+    shutil.copytree(SRC, host / "quark" / "experimental" / "eval", ignore=shutil.ignore_patterns("__pycache__"))
+    for parent in (host / "quark", host / "quark" / "experimental"):
+        (parent / "__init__.py").write_text("", encoding="utf-8")
     done = subprocess.run(
         [sys.executable, "-c", _EMBEDDED, str(host), str(tmp_path / "out")],
         capture_output=True,
@@ -206,11 +222,14 @@ def test_the_package_works_when_mounted_as_quark_eval(tmp_path):
     )
     assert done.returncode == 0, done.stderr
     seen = json.loads(done.stdout.splitlines()[-1])
-    assert seen["adapter"].startswith("quark.eval.backends.echo")
-    assert {"echo", "lm-eval", "nemo", "evalscope", "bfcl"} <= set(seen["backends"])
+    assert seen["adapter"].startswith("quark.experimental.eval.backends.echo")
+    assert {"echo", "lm-eval", "evalscope", "bfcl"} <= set(seen["backends"])
     assert seen["workloads"] == ["echo"]
     assert seen["snapshot_header"] == ["# quark-cli eval run --config _eval_request.snapshot.yaml"]
-    assert seen["upstream"] == "quark.eval.upstream"
-    assert seen["has_version"] is False, "quark.eval ships with Quark's version and has none of its own"
+    assert seen["upstream"] == "quark.experimental.eval.upstream"
+    assert seen["has_version"] is False, "quark.experimental.eval ships with Quark's version and has none of its own"
     assert seen["self_named_quark_eval"] == []
     assert "pulling an image" in seen["logged"], "a mounted module's log lines reach the quark_eval logger"
+    # Quark ships it as an experimental feature: importing it says so, once, and so does the command line's help.
+    assert seen["warned"] == [["ExperimentalWarning", EXPERIMENTAL]]
+    assert EXPERIMENTAL in seen["help"]

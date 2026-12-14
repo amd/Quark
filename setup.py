@@ -367,15 +367,16 @@ def get_extensions():
     return extensions
 
 
-# quark-eval is a git submodule at eval/ (its own repo, src layout) mounted into the wheel as ``quark.eval``.
-# Everything Quark needs to know about that lives here; see docs/source/eval/ for the glue list.
+# quark-eval is a git submodule at eval/ (its own repo, src layout) mounted into the wheel as
+# ``quark.experimental.eval``. Everything Quark needs to know about that lives here; see docs/source/eval/ for the glue
+# list.
 EVAL_SRC = Path("eval") / "src"
 EVAL_PACKAGE = "quark_eval"
 
 
 # quark-eval is private, so a fork or a checkout without access to it has an empty eval/. That still installs, without
-# quark.eval. The jobs that build the wheels that get published set QUARK_REQUIRE_EVAL=1 (tools/packaging.{sh,ps1})
-# so that such a wheel can never ship without it.
+# quark.experimental.eval. The jobs that build the wheels that get published set QUARK_REQUIRE_EVAL=1
+# (tools/packaging.{sh,ps1}) so that such a wheel can never ship without it.
 is_eval_required = string_to_bool(os.getenv('QUARK_REQUIRE_EVAL', 'false')) is True
 
 
@@ -384,16 +385,16 @@ def get_eval_packages():
     if not (EVAL_SRC / EVAL_PACKAGE / "__init__.py").is_file():
         message = (
             "eval/ is empty: quark-eval is a git submodule. Run `git submodule update --init eval` "
-            "to include quark.eval in this build."
+            "to include quark.experimental.eval in this build."
         )
         if is_eval_required:
             raise SystemExit(f"{message} QUARK_REQUIRE_EVAL is set, so this build cannot continue without it.")
-        logger.warning(f"{message} Continuing without quark.eval.")
+        logger.warning(f"{message} Continuing without quark.experimental.eval.")
         return []
     found = find_packages(
         where=str(EVAL_SRC), include=[EVAL_PACKAGE, f"{EVAL_PACKAGE}.*"], exclude=["*.test", "*.test.*"]
     )
-    return ["quark.eval" + name.removeprefix(EVAL_PACKAGE) for name in found]
+    return ["quark.experimental.eval" + name.removeprefix(EVAL_PACKAGE) for name in found]
 
 
 def get_package_data():
@@ -671,7 +672,7 @@ setup(
         ),
         *get_eval_packages(),
     ],
-    package_dir={"quark.eval": str(EVAL_SRC / EVAL_PACKAGE)} if get_eval_packages() else {},
+    package_dir={"quark.experimental.eval": str(EVAL_SRC / EVAL_PACKAGE)} if get_eval_packages() else {},
     ext_modules=ext_modules,
     include_package_data=True,
     package_data=get_package_data(),

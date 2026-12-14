@@ -80,7 +80,7 @@ class ONNXRemoveBfloat16CastPass(ONNXPass):
             output_list.append(output.name)
 
         nodes_to_remove = []
-        edges_to_reconnect: list[tuple[NodeProto, str, NodeProto]] = []
+        edges_to_reconnect: list[tuple[str, str, NodeProto]] = []
 
         for node in model.graph.node:
             first_node = node
@@ -111,18 +111,16 @@ class ONNXRemoveBfloat16CastPass(ONNXPass):
                             fourth_nodes = input_tensor_to_node_dict[third_node.output[0]]
                             nodes_to_remove.extend([second_node, third_node])
                             edges_to_reconnect.extend(
-                                (first_node, third_node.output[0], fourth_node) for fourth_node in fourth_nodes
+                                (first_node.output[i], third_node.output[0], fourth_node)
+                                for fourth_node in fourth_nodes
                             )
         nodes = model.graph.node
         for node in nodes_to_remove:
             nodes.remove(node)
-        for first_node, third_node_output, fourth_node in edges_to_reconnect:
-            for i in range(len(fourth_node.input)):
-                if fourth_node.input[i] == third_node_output:
-                    for j in range(len(first_node.output)):
-                        if first_node.output[j] in fourth_node.input[i]:
-                            fourth_node.input[i] = first_node.output[j]
-                            break
+        for first_node_output, third_node_output, fourth_node in edges_to_reconnect:
+            for k in range(len(fourth_node.input)):
+                if fourth_node.input[k] == third_node_output:
+                    fourth_node.input[k] = first_node_output
 
         return model
 

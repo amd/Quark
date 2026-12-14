@@ -1,9 +1,9 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
-"""Adapt these docs for a project that mounts quark-eval as a package of its own (Quark: ``quark.eval``).
+"""Adapt these docs for a project that mounts quark-eval as a package of its own (Quark: ``quark.experimental.eval``).
 
-    python docs/embed.py --package quark.eval --command "quark-cli eval" --host "AMD Quark" \\
-        --install-command 'pip install "amd-quark[eval]"' --python-range "3.11 to 3.14" --out DIR
+    python docs/embed.py --package quark.experimental.eval --command "quark-cli eval" --host "AMD Quark" \\
+        --install-command 'pip install "amd-quark[eval]"' --python-range "3.11 to 3.14" --experimental --out DIR
 
 copies ``docs/source/*.md`` into DIR, changing only what is true of the standalone repository alone:
 
@@ -21,7 +21,10 @@ copies ``docs/source/*.md`` into DIR, changing only what is true of the standalo
   uses a path of the checkout says what that path is for an installed package, which has no checkout;
 - the autodoc options: the standalone docs configuration gives every ``automodule`` its members, their base
   classes and source order, which a host's configuration does not, so each directive here carries them itself;
-- the heading anchors the rewriting changed, in every link that points at them.
+- the heading anchors the rewriting changed, in every link that points at them;
+- with ``--experimental`` (a host that ships it as an experimental feature; Quark does), a warning under every page's
+  title that it is experimental, may change at any time and is used at the user's own risk. The standalone docs have
+  none.
 
 Every page is adapted before any is written, and the ``*.md`` files of DIR that are no longer produced are
 removed, so a failure leaves DIR as it was and a deleted page does not linger.
@@ -42,7 +45,7 @@ GROUPS = ("backends", "engines", "runtimes", "executions")
 
 # What a user types after the command in the docs: a verb, or a backend (the built-in ones, or the placeholder).
 VERBS = ("run", "ls", "envs", "--help")
-BACKENDS = ("lm-eval", "nemo", "evalscope", "bfcl", "harbor", "pier", "swe-bench", "echo")
+BACKENDS = ("lm-eval", "evalscope", "bfcl", "harbor", "pier", "swe-bench", "echo")
 
 # What docs/source/conf.py gives every ``automodule`` by default, so a directive written without them still gets them.
 AUTODOC_OPTIONS = (":members:", ":show-inheritance:", ":member-order: bysource")
@@ -65,6 +68,16 @@ Then the Python API is `from {package} import EvalRequest, Evaluator`, and the c
 - Linux or Windows (x86-64); see [Platforms](#platforms)
 
 """
+
+# What follows every page's title for a host that ships quark-eval as an experimental feature: Quark's wording for
+# its experimental features, with the usual "as is" clause.
+EXPERIMENTAL = (
+    "```{{warning}}\n"
+    "`{package}` is an **experimental** feature of {host}: its Python API, command line (`{command}`), "
+    "configuration and result formats may change or be removed at any time, without notice. It is provided "
+    '"as is", without warranty of any kind, and you use it at your own risk.\n'
+    "```\n"
+)
 
 # What a block of code that uses a path of the checkout is followed by: an installed package has no checkout, and
 # the directory the path stands for is the package's own.
@@ -139,15 +152,26 @@ class Page:
 
 class Embedding:
     """How quark-eval's docs read when a host mounts it as ``package`` (``host`` is what the host is called), its
-    command line is ``command``, and it is installed with ``install_command`` on the Pythons ``python_range``."""
+    command line is ``command``, and it is installed with ``install_command`` on the Pythons ``python_range``;
+    ``experimental`` when the host ships it as an experimental feature."""
 
-    def __init__(self, package: str, command: str, host: str, install_command: str, python_range: str) -> None:
+    def __init__(
+        self,
+        package: str,
+        command: str,
+        host: str,
+        install_command: str,
+        python_range: str,
+        *,
+        experimental: bool = False,
+    ) -> None:
         self.package = package
+        self.experimental = experimental
         self.command = command
         self.host = host
         self.install_command = install_command
         self.python_range = python_range
-        self.directory = package.rsplit(".", 1)[-1]  # quark.eval is checked out in eval/
+        self.directory = package.rsplit(".", 1)[-1]  # quark.experimental.eval is checked out in eval/
 
     def _module(self, match: re.Match[str]) -> str:
         tail, after = match.group(1), match.string[match.end() : match.end() + 8]
@@ -273,8 +297,20 @@ class Embedding:
             text = path.read_text(encoding="utf-8")
             adapt: Callable[[str], str] = self.install if path.name == "install.md" else str
             text = self.automodule(self.text(self.prose(path.name, adapt(text))))
-            adapted[path.name] = self.relink(path.name, text, anchors)
+            adapted[path.name] = self.warn(path.name, self.relink(path.name, text, anchors))
         return adapted
+
+    def warn(self, name: str, text: str) -> str:
+        """``text`` with the experimental warning under its title, for a host that ships it as experimental."""
+        if not self.experimental:
+            return text
+        title, sep, rest = text.partition("\n")
+        if not title.startswith("# ") or not sep:
+            raise SystemExit(
+                f"{name}: the page does not start with its title, so the experimental warning has no place."
+            )
+        warning = EXPERIMENTAL.format(package=self.package, host=self.host, command=self.command)
+        return f"{title}\n\n{warning}{rest}"
 
     def embed(self, source: Path, out: Path) -> list[Path]:
         """Write the adapted copy of every ``*.md`` in ``source`` into ``out``, and remove the ``*.md`` there that
@@ -294,7 +330,9 @@ class Embedding:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0] if __doc__ else None)
-    parser.add_argument("--package", required=True, help="what the host mounts quark_eval as, e.g. quark.eval")
+    parser.add_argument(
+        "--package", required=True, help="what the host mounts quark_eval as, e.g. quark.experimental.eval"
+    )
     parser.add_argument(
         "--command", required=True, help='how the host\'s users type its commands, e.g. "quark-cli eval"'
     )
@@ -307,10 +345,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--python-range", required=True, help="the Pythons the host supports (an example is in the module docstring)"
     )
+    parser.add_argument(
+        "--experimental",
+        action="store_true",
+        help="the host ships it as an experimental feature: say so under every page's title",
+    )
     parser.add_argument("--out", required=True, type=Path, help="the directory to write the adapted docs into")
     parser.add_argument("--source", type=Path, default=Path(__file__).parent / "source", help="default: docs/source")
     args = parser.parse_args(argv)
-    embedding = Embedding(args.package, args.command, args.host, args.install_command, args.python_range)
+    embedding = Embedding(
+        args.package, args.command, args.host, args.install_command, args.python_range, experimental=args.experimental
+    )
     for path in embedding.embed(args.source, args.out):
         print(path)
     return 0

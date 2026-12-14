@@ -7,7 +7,9 @@ its flags into the calls below and prints what they return, so the two cannot dr
 ```python
 from quark_eval import EvalRequest, Evaluator
 
-ev = Evaluator()
+# A run may install the backends it needs only with your consent (--accept-backend-install, or
+# QUARK_EVAL_ACCEPT_BACKEND_INSTALL=1); without it, a run that would install one raises InstallNotAcceptedError.
+ev = Evaluator(accept_backend_install=True)
 
 # quark-eval run -C run.yaml -O 'workloads[id=gsm8k].args.limit=10'
 request = EvalRequest.load("run.yaml", overrides={"workloads[id=gsm8k].args.limit": 10})
@@ -115,6 +117,13 @@ warnings go through Python's `warnings` module, and are also kept in `plan.warni
   directory was moved or copied), so the paths in its run point to where it ran.
 - `FreshUnusedWarning`: `fresh=True` (`--fresh`) where no workload has finished yet, so every
   workload runs anyway. Naming a workload in `fresh` that has not finished is a `ConfigError`.
+- `ExperimentalWarning`: raised once, when the package is imported, by a host that ships it as an
+  experimental feature (Quark: `quark.experimental.eval`): its API, command line and formats may
+  change at any time. The standalone package raises none.
+- `BackendInstallWarning`: a run you accepted the install for (or `prepare`) is installing a
+  backend, or an engine it launches a server with, and its dependencies into its managed
+  virtualenv, not built yet ([Backend environments](install.md#backend-environments)). Raised
+  when the virtualenv is built, not when the plan is, so it is not in `plan.warnings`.
 - `OverrideReplacedWarning`: an override sets a field an earlier override, or a field of
   `EvalRequest.for_backend`, already set; the later one wins. Raised when the request is built,
   and kept in `request.warnings` and `plan.warnings`. Also when a service's `runtime.labels`
@@ -158,6 +167,7 @@ still catches a `ConfigError`:
 | `EnvironmentBuildError` | `RuntimeError` | A venv that cannot be built by `prepare` (in a run, the workload fails alone). |
 | `ServerStartError` | `RuntimeError` | A model server could not be prepared (its engine venv cannot be built, its image pulled) or did not start (the message names its log), when you start servers yourself (`LaunchedServers` on its own; `ServerRuntime.start()` raises the `RuntimeError` underneath). `run()` raises none: the server's workloads are failed runs in the result, with its error and log, and the others still run. |
 | `InterpreterOverrideError` | `RuntimeError` | A `QUARK_EVAL_<NAME>_PYTHON` interpreter that cannot run what it is for, an `EnvironmentBuildError`: `plan` raises it when the file system shows it (missing, not executable, a Python 2 virtualenv); in a run, one that does not run Python 3 or lacks the evaluator fails its workload alone. |
+| `InstallNotAcceptedError` | — | `run()` would install backends (`plan.installs`) that are not installed yet, and neither `Evaluator(accept_backend_install=True)` nor `QUARK_EVAL_ACCEPT_BACKEND_INSTALL=1` accepts it; raised before anything runs, `names` lists them ([Backend environments](install.md#backend-environments)). |
 | `PinError` | `ValueError` | A backend's declaration of how its layers are pinned breaks the contract: it does not declare `layers`, returns pins for other layers, or a completed run declared a `lock`, `ref` or `digest` and returned no value for it (that one fails the workload; the others stop the plan). |
 | `BackendRunError` | — | `result.raise_for_failures()`, with the failed and the interrupted runs; the message gives each one's status. |
 

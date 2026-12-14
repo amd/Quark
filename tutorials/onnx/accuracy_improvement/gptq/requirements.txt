@@ -16,5 +16,4 @@ Pillow
 pycocotools
 safetensors
 transformers>=5.0,<6
-Ultralytics
 zstd

@@ -13,7 +13,6 @@ import functools
 import io
 import os
 import signal
-import stat
 import subprocess
 import sys
 import time
@@ -28,7 +27,6 @@ from typing import IO, Any, ClassVar
 from .machine import LinuxMachine, MachineReader, WindowsMachine
 
 if sys.platform == "win32":
-    import _winapi
     import msvcrt
 else:
     import fcntl
@@ -182,12 +180,13 @@ class Host(ABC):
         return _Native()
 
     @abstractmethod
-    def link(self, link: Path, target: Path) -> None:
-        """Make ``link`` point at the existing ``target``, replacing a link already there."""
-
-    @abstractmethod
     def configure_console(self) -> None:
         """Make quark-eval's own output printable whatever it holds."""
+
+    @abstractmethod
+    def is_terminal(self, stream: IO[Any]) -> bool:
+        """Whether a user types into ``stream`` (stdin): a terminal, not a file, a pipe or a device. A
+        command asks a question only then; without one (CI, a script, ``< /dev/null``) it refuses."""
 
     @abstractmethod
     def build_environ(self, environ: dict[str, str]) -> dict[str, str]:
@@ -325,6 +324,17 @@ if sys.platform == "win32":
     _STILL_ACTIVE = 259
 
     @functools.cache
+    def _console_api() -> Any:
+        """kernel32's GetConsoleMode, typed for ctypes."""
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetConsoleMode.restype = wintypes.BOOL
+        kernel32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        return kernel32
+
+    @functools.cache
     def _job_api() -> Any:
         """kernel32's job object functions, typed for ctypes."""
         import ctypes
@@ -355,16 +365,6 @@ if sys.platform == "win32":
         file_lock = WindowsFileLock
         machine = WindowsMachine
 
-        def link(self, link: Path, target: Path) -> None:
-            """A directory gets a junction, which, unlike a symlink, needs neither administrator
-            rights nor Developer Mode; a file gets a symlink."""
-            if link.is_symlink() or self._is_junction(link):
-                link.unlink()  # removes the junction, not what it points at
-            if target.is_dir():
-                _winapi.CreateJunction(str(target.resolve()), str(link))
-            else:
-                link.symlink_to(target)
-
         def configure_console(self) -> None:
             """Python writes to a pipe or a file in the ANSI code page (cp1252 and the like), which
             cannot encode much of what quark-eval prints; make it UTF-8. A console takes Unicode
@@ -372,6 +372,19 @@ if sys.platform == "win32":
             for stream in (sys.stdout, sys.stderr):
                 if isinstance(stream, io.TextIOWrapper):
                     stream.reconfigure(encoding="utf-8")
+
+        def is_terminal(self, stream: IO[Any]) -> bool:
+            """A console only: ``isatty()`` is also true for any character device, ``NUL`` included,
+            which is what a CI job, a scheduled task or ``< NUL`` gives as stdin. GetConsoleMode fails
+            for every handle but a console's (click's own check does the same)."""
+            import ctypes
+            from ctypes import wintypes
+
+            try:
+                handle = msvcrt.get_osfhandle(stream.fileno())
+            except (AttributeError, OSError, ValueError):  # no file descriptor: a StringIO, a closed stream
+                return False
+            return bool(_console_api().GetConsoleMode(handle, ctypes.byref(wintypes.DWORD())))
 
         def build_environ(self, environ: dict[str, str]) -> dict[str, str]:
             """Git for Windows writes no path longer than 260 characters unless core.longpaths is
@@ -485,13 +498,6 @@ if sys.platform == "win32":
             extensions = os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD"
             return path.suffix.upper() in {ext.strip().upper() for ext in extensions.split(";") if ext.strip()}
 
-        @staticmethod
-        def _is_junction(path: Path) -> bool:
-            try:
-                return os.lstat(path).st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
-            except FileNotFoundError:
-                return False
-
     _Native: type[Host] = WindowsHost
 
 else:
@@ -525,14 +531,15 @@ else:
         file_lock = PosixFileLock
         machine = LinuxMachine
 
-        def link(self, link: Path, target: Path) -> None:
-            if link.is_symlink():
-                link.unlink()
-            link.symlink_to(target, target_is_directory=target.is_dir())
-
         def configure_console(self) -> None:
             """Nothing to do: output goes out in the locale's encoding, UTF-8 nearly everywhere
             (and in a C locale too, which Python coerces to UTF-8)."""
+
+        def is_terminal(self, stream: IO[Any]) -> bool:
+            try:
+                return stream.isatty()
+            except (AttributeError, ValueError):  # no file behind it, or closed
+                return False
 
         def build_environ(self, environ: dict[str, str]) -> dict[str, str]:
             return dict(environ)

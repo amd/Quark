@@ -115,7 +115,10 @@ The examples folder also contain integrations of other quantizers under [example
 
 ## Evaluation
 
-Quark Eval (`quark.eval`) measures the accuracy of a model, quantized or not, with existing evaluators such as lm-evaluation-harness, NeMo Evaluator and EvalScope, behind one command line, one input schema and one result schema. Each evaluator runs in its own virtual environment, so their dependencies never conflict with Quark's or with each other's.
+Quark Eval (`quark.experimental.eval`) measures the accuracy of a model, quantized or not, with existing evaluators such as lm-evaluation-harness, EvalScope and BFCL, behind one command line, one input schema and one result schema. Each evaluator runs in its own virtual environment, so their dependencies never conflict with Quark's or with each other's. No evaluator is installed with Quark: a run that needs one asks before installing it (`--accept-backend-install` accepts without asking, for scripts and CI).
+
+> [!WARNING]
+> Quark Eval is an **experimental** feature: its Python API, command line, configuration and result formats may change or be removed at any time, without notice. It is provided "as is", without warranty of any kind, and you use it at your own risk.
 
 ```bash
 pip install "amd-quark[eval]"

@@ -1,7 +1,7 @@
 # quark-eval
 
 A Quark-branded, backend-neutral **evaluation broker**. `quark-eval` dispatches
-benchmark requests to *existing* evaluators (lm-evaluation-harness, NeMo Evaluator, EvalScope, …)
+benchmark requests to *existing* evaluators (lm-evaluation-harness, EvalScope, BFCL, …)
 behind one uniform CLI, input schema, and result schema — re-implementing no evaluator
 internals. Each backend runs in its own subprocess and its own virtual environment, so
 conflicting dependencies never meet.

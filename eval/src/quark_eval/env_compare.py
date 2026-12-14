@@ -74,9 +74,8 @@ class ComparedEnv:
     """What quark-eval itself reads that changes results, among its declared variables
     (``QuarkEvalEnv``): the accelerator, which picks the torch build and the venvs. Its other
     variables do not: ``QUARK_EVAL_CACHE`` is a location, ``QUARK_EVAL_<NAME>_PYTHON`` an
-    interpreter (``_interpreters`` records it), and ``QUARK_EVAL_NEMO_API_KEY`` is one quark-eval
-    sets for NeMo. Declared names, not ``QUARK_EVAL_*``, which would also catch a harness's own
-    variables (CI's ``QUARK_EVAL_E2E_*``, a run id among them)."""
+    interpreter (``_interpreters`` records it). Declared names, not ``QUARK_EVAL_*``, which would
+    also catch a harness's own variables (CI's ``QUARK_EVAL_E2E_*``, a run id among them)."""
     MODEL_STACK: ClassVar[tuple[str, ...]] = (
         "PYTORCH_*",
         "TORCH_*",

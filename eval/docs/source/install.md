@@ -10,12 +10,62 @@ README, under "Install". It is not repeated here.
 
 ## Backend environments
 
-Installing quark-eval is all you need: you do not install the backends (lm-eval, NeMo
-Evaluator, BFCL), or uv, yourself. Each backend runs in its own virtualenv under
+Installing quark-eval installs **no evaluator**. Its own dependencies are `click`,
+`pyyaml`, `pydantic` and `uv`; lm-eval, BFCL, EvalScope, Harbor, Pier,
+SWE-bench and the vLLM server quark-eval can launch are not among them. quark-eval ships a lock
+file for each instead, and installs a backend **on demand, and only with your consent**.
+
+A run that needs a backend in its managed virtualenv (`runtime: {kind: subprocess}`), or launches
+the vLLM server from its own (`runtime: {kind: subprocess}` on the service), whose virtualenv is
+not built yet, lists everything it would install before anything runs. Only the backends of the
+workloads it runs count: a workload it reuses from an earlier run installs nothing. Then:
+
+- **on a terminal**, the command asks, `Install them? [y/N]`; anything but yes stops the run
+  (exit code 1), with nothing installed;
+- **without a terminal** (CI, a script, piped input), the run is refused, exit code 1, naming
+  what it would install and how to accept;
+- **from Python**, `Evaluator.run` raises `InstallNotAcceptedError`, before anything runs.
+
+Accept ahead, for scripts and CI, with any of:
+
+- `--accept-backend-install` on `quark-eval run` or `quark-eval <backend> run` (with `--dry-run`
+  it is a usage error: a dry run installs nothing);
+- `QUARK_EVAL_ACCEPT_BACKEND_INSTALL=1` in the environment (`0` or unset: not accepted; any other
+  value is an error), for wrappers and CI jobs whose command lines you do not control;
+- `Evaluator(accept_backend_install=True)` in Python (`False` refuses whatever the variable says;
+  the default, `None`, reads the variable).
+
+`quark-eval envs build` (Python: `Evaluator.prepare`) installs the backends it names, every
+installed backend when it names none (vLLM only when named): running it is the consent. For
+contributors, the args check against the real evaluators (`python -m quark_eval.upstream`, see
+CONTRIBUTING) builds the backends it checks too.
+
+Nothing is installed by a dry run (it lists what a run would install), `quark-eval ls`,
+`quark-eval <backend> info`, or a workload that runs in a container (`runtime: {kind: docker}`,
+with the image's own packages) or in an interpreter you prepared (`QUARK_EVAL_<BACKEND>_PYTHON`,
+below). The built-in `echo` demo needs nothing beyond Python, so it never asks. You never install
+the backends, or uv, yourself.
+
+Each backend runs in its own virtualenv under
 `~/.cache/quark-eval/envs/` (`%USERPROFILE%\.cache\quark-eval\envs\` on Windows), or
-`$QUARK_EVAL_CACHE/envs/`. The first real run builds it
-from the lock file quark-eval ships for that backend, with the uv quark-eval depends on, so
-every package version is pinned and backends never share packages. A dry run builds nothing.
+`$QUARK_EVAL_CACHE/envs/`. quark-eval builds it from the backend's lock file with the uv it
+depends on, so every package version is pinned and backends never share packages; when the
+machine has no Python the lock asks for (3.12 for most backends), uv downloads one, unless uv is
+configured not to (`UV_PYTHON_DOWNLOADS=never`). The install says so as it starts, with a
+`BackendInstallWarning`:
+
+```text
+warning: installing 'evalscope' and its dependencies, as its lock pins them (and the Python it needs, if
+this machine has none), into ~/.cache/quark-eval/envs/evalscope-<digest>, as accepted. Later runs reuse it while its
+lock is unchanged; `quark-eval envs clean` removes what no run uses.
+```
+
+Later runs reuse the virtualenv and install nothing, so they do not ask, until a quark-eval
+upgrade changes the backend's lock (or, for lm-eval and vLLM, the machine's accelerator changes):
+that builds a new one, after asking again. A run's `ext` bundle that registers lm-eval extensions
+through entry points is installed, too, into the interpreter lm-eval runs in, with the dependencies
+it declares, without asking: you name the bundle yourself in `ext:`, and it is your own code, so
+naming it is the consent.
 
 lm-eval runs models itself, so its virtualenv gets the PyTorch build for the machine's GPU:
 on Linux, ROCm when the AMD GPU driver is loaded (`/dev/kfd`), CUDA when the NVIDIA one is,
@@ -138,8 +188,6 @@ lists which do. On Windows:
 
 - quark-eval prints UTF-8 when its output goes to a pipe or a file, and runs every backend in
   Python's UTF-8 mode, so files and output are read and written the same on both systems.
-- Where a backend needs a directory of yours next to its own files (NeMo's `conf/`), quark-eval
-  makes a directory junction, which needs no administrator rights or Developer Mode.
 - On a machine with more than 61 logical CPUs, lm-eval computes its standard errors serially
   (`DISABLE_MULTIPROC`): its process pool, one process per CPU, would deadlock there.
 - Windows limits a path to 260 characters unless [long paths are enabled](https://learn.microsoft.com/windows/win32/fileio/maximum-file-path-limitation#enable-long-paths-in-windows-10-version-1607-and-later),
