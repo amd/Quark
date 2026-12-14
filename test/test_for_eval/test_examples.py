@@ -14,24 +14,29 @@ from quark_eval import envs
 from quark_eval.config import EvalRequest
 from quark_eval.registry import BackendRegistry
 
-ROOT = Path(__file__).parent.parent
-CONFIGS = sorted((ROOT / "examples").glob("*.yaml")) + sorted((ROOT / "tests" / "e2e" / "configs").glob("*.yaml"))
+from .utils.tree import TREE
+
+ROOT = TREE.root
+CONFIGS = sorted((ROOT / "examples").glob("*.yaml")) + sorted((TREE.tests / "e2e" / "configs").glob("*.yaml"))
 PLACEHOLDERS = {
     "URL": "http://h/v1",
     "ONNX_PROVIDER": "cpu",
     "GPUS": "[0]",
     "PIER_TASKS": "/data/deep-swe/tasks",
+    "E2E": (TREE.tests / "e2e").as_posix(),  # where the e2e configs' own dataset is
     "PROBE": "/data/probe",  # a runtime.volumes path: absolute
 }
 
 
-@pytest.mark.parametrize("path", CONFIGS, ids=lambda p: str(p.relative_to(ROOT)))
+@pytest.mark.parametrize("path", CONFIGS, ids=lambda p: f"{p.parent.name}/{p.name}")
 def test_config_passes_every_backend_check(path, monkeypatch, tmp_path):
-    # The configs name their paths from the repository's root (./tests/e2e/harbor_dataset), as the e2e suite
-    # runs them; a host project (Quark) runs this suite from its own root.
+    # The examples name their paths from quark-eval's root (./examples/quark_ext), as a user runs them, wherever
+    # pytest is started (a host project, Quark, runs this suite from its own root).
     monkeypatch.chdir(ROOT)
-    monkeypatch.setenv(envs.ACCELERATOR_VAR, "cpu")
     text = re.sub(r"\$\{(\w+)\}", lambda m: PLACEHOLDERS.get(m.group(1), "x"), path.read_text())
+    # On the machine it is written for: an AMD GPU one for ONNX Runtime GenAI's amdgpu provider, which only the ROCm
+    # build has (where AMD's own index answers: tests/conftest.py), else any.
+    monkeypatch.setenv(envs.ACCELERATOR_VAR, "rocm" if re.search(r"\bprovider: amdgpu\b", text) else "cpu")
     config = yaml.safe_load(text)
     for wl in config["workloads"]:
         if wl["backend"] == "pier":  # Pier reads a dataset directory that must exist: an empty one stands in
@@ -45,7 +50,7 @@ def test_config_passes_every_backend_check(path, monkeypatch, tmp_path):
 # --- the Stage 1 frontier preset ----------------------------------------------------------------
 
 FRONTIER = ROOT / "examples" / "frontier_stage1.yaml"
-FRONTIER_SMOKE = ROOT / "tests" / "e2e" / "configs" / "frontier_stage1.yaml"
+FRONTIER_SMOKE = TREE.tests / "e2e" / "configs" / "frontier_stage1.yaml"
 # What the smoke run lowers: samples, budgets and sandboxes, so the tiny model runs the preset in minutes.
 SMOKE_ARGS = {"limit", "repeats", "eval-batch-size", "generation-config"}
 

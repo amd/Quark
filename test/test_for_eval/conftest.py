@@ -4,7 +4,9 @@
 without an editable install (CI installs the package, but local `pytest` should work too).
 
 With ``QUARK_EVAL_TEST_PACKAGE=<package>`` (``quark.experimental.eval``) the suite runs against quark-eval as a host
-project mounts it instead: see ``mounted_package.py``."""
+project mounts it instead: see ``mounted_package.py``. Published in a host (``tree.py``), that is the default, and
+the suite is skipped, with the reason at the end of pytest's report, when the host was installed without quark-eval
+(``QuarkEvalTree.host_unavailable``); any other import error fails it."""
 
 from __future__ import annotations
 
@@ -16,19 +18,49 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from mounted_package import VARIABLE, MountedPackage
 
-_SRC = Path(__file__).resolve().parent.parent / "src"
-if os.environ.get(VARIABLE):
+from .utils.mounted_package import VARIABLE, MountedPackage
+from .utils.tree import TREE
+
+_UNAVAILABLE: str | None = None
+"""Why the suite does not run here: the host it is published in was installed without quark-eval."""
+if TREE.host_package and not os.environ.get(VARIABLE):
+    _UNAVAILABLE = TREE.host_unavailable()  # raises what is not a host without quark-eval
+    if _UNAVAILABLE is None:
+        os.environ[VARIABLE] = TREE.host_package  # its subprocesses run against the same package
+if _UNAVAILABLE:
+    collect_ignore_glob = ["*"]
+elif os.environ.get(VARIABLE):
     MountedPackage.install(os.environ[VARIABLE])  # before anything below imports quark_eval; src/ stays off the path
-elif _SRC.is_dir() and str(_SRC) not in sys.path:
-    sys.path.insert(0, str(_SRC))
+elif str(TREE.root / "src") not in sys.path:
+    sys.path.insert(0, str(TREE.root / "src"))
+
+
+def pytest_configure(config) -> None:
+    # Declared here too, not only in pyproject.toml: a host that publishes the suite runs it with its own pytest
+    # configuration, which knows no e2e marker (and Quark's, like ours, refuses unknown markers).
+    config.addinivalue_line("markers", "e2e: real end-to-end runs of every backend (e2e/; needs QUARK_EVAL_E2E_MODEL)")
+
+
+def pytest_terminal_summary(terminalreporter) -> None:
+    if _UNAVAILABLE:
+        terminalreporter.write_line(f"{TREE.tests}: quark-eval's tests did not run: {_UNAVAILABLE}", yellow=True)
+
+
+@pytest.fixture(autouse=True)
+def _indexes_answer(monkeypatch):
+    """Every package index answers, as it does on an AMD machine: a test of a machine where one does not
+    (``envs.OptionalExtra``) says so, and no test asks the network."""
+    from quark_eval import envs
+
+    monkeypatch.setattr(envs.OptionalExtra, "unreachable", lambda self: None)
 
 
 @pytest.fixture(autouse=True)
 def _standalone_command_name(monkeypatch):
     """The tests read quark-eval's own wording, the same wherever the package is mounted. Mounted in Quark the default
-    name is ``quark-cli eval`` (tests/test_command.py proves that); a test of how a host names it sets the name."""
+    name is ``quark-cli eval`` (tests/test_for_ci/test_command.py proves that); a test of how a host names it sets
+    the name."""
     from quark_eval.command import Command
 
     monkeypatch.setattr(Command, "name", "quark-eval")
@@ -236,10 +268,6 @@ def docker(monkeypatch, tmp_path) -> FakeDocker:
     return FakeDocker(state)
 
 
-from uv import find_uv_bin  # noqa: E402 - after src/ is importable, as quark_eval is below
-
-from quark_eval.host import Host  # noqa: E402
-
 MakeVenv = Callable[..., Path]
 
 
@@ -253,6 +281,10 @@ def make_venv() -> MakeVenv:
     stderr and exit 3, or exit 0 printing nothing. ``version`` replaces the Python version its
     ``pyvenv.cfg`` records.
     """
+
+    from uv import find_uv_bin
+
+    from quark_eval.host import Host  # here, not at the top: quark_eval is importable only once the code above ran
 
     def make(root: Path, *, startup: str | None = None, version: str | None = None) -> Path:
         subprocess.run([find_uv_bin(), "venv", "--quiet", "--python", sys.executable, str(root)], check=True)

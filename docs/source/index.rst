@@ -80,6 +80,8 @@ Key Features
    PyTorch Examples <pytorch/pytorch_examples>
    ONNX Tutorials <tutorials_onnx>
    ONNX Examples <onnx/onnx_examples>
+   Quark Eval Tutorials <tutorials_eval>
+   Quark Eval Examples <eval_examples>
 
 .. supported-accelerators:
 .. toctree::
@@ -161,6 +163,7 @@ Key Features
    PyTorch APIs <autoapi/pytorch_apis>
    ONNX APIs <autoapi/onnx_apis>
    CLI APIs <autoapi/cli_apis>
+   Quark Eval APIs <autoapi/eval_apis>
 
 .. toctree::
    :hidden:

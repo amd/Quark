@@ -30,6 +30,7 @@ from .env_compare import DeclaresResultEnv
 from .envs import (
     Accelerator,
     InterpreterOverride,
+    LeftOutExtra,
     LockedPackage,
     Venv,
     VenvCache,
@@ -60,6 +61,11 @@ class EnvSpec:
     backend: str = ""
     accelerator: Accelerator | None = None
     """The lock's ``cpu`` / ``cuda`` / ``rocm`` extra to install (which torch build), if any."""
+    extras: tuple[str, ...] = ()
+    """The lock's optional extras the venv gets on top of ``accelerator`` (``VenvCache.optional_extras``)."""
+    left_out: tuple[LeftOutExtra, ...] = ()
+    """The lock's optional extras for ``accelerator`` the venv is built without, because their index does not answer
+    from this machine: the plan says so (``ReducedBuildWarning``), and what they would run is refused."""
     cache: VenvCache | None = None
     """The venv cache ``python`` was resolved in (an ``Evaluator``'s, or the default then); None
     means whichever is current. A plan keeps it, so a run or a check later, under another cache,
@@ -110,7 +116,9 @@ class EnvSpec:
         build for an ``image``: its runner prepares the image."""
         if self.image is not None:
             return self.python
-        return self._cache.ensure(self.backend, self.python, self.lock, self.accelerator, self.packages)
+        return self._cache.ensure(
+            self.backend, self.python, self.lock, self.accelerator, self.packages, extras=self.extras
+        )
 
     def check_override(self) -> None:
         """Fail, without running anything, when this is an interpreter other than the managed
@@ -131,7 +139,7 @@ class EnvSpec:
         for any other interpreter (a ``QUARK_EVAL_<BACKEND>_PYTHON`` override, or an adapter's own)."""
         if self.lock is None:
             return None
-        venv = self._cache.venv(self.backend, self.lock, self.accelerator)
+        venv = self._cache.venv(self.backend, self.lock, self.accelerator, self.extras)
         return venv if venv.python == self.python else None
 
     @property
@@ -153,7 +161,7 @@ class Capabilities:
 
     ``creates_containers`` has no default: every backend says whether it starts containers,
     since one that does without saying so would leave containers without the run's labels
-    (a scheduler that removes unlabelled containers, Spur's, would remove them mid-run).
+    (a scheduler that removes unlabelled containers would remove them mid-run).
     """
 
     creates_containers: bool
@@ -578,11 +586,14 @@ class BackendAdapter(HostSupport, DeclaresResultEnv, ABC):
         if self.accelerated:
             accelerator = Accelerator.detect() if wl is None else self.accelerator_for(wl, svc)
         cache = VenvCache.default()
+        optional = cache.optional_extras(self.name, self.lock, accelerator)
         return EnvSpec(
-            python=cache.interpreter(self.name, self.lock, accelerator),
+            python=cache.interpreter(self.name, self.lock, accelerator, optional.added),
             lock=self.lock,
             backend=self.name,
             accelerator=accelerator,
+            extras=optional.added,
+            left_out=optional.left_out,
             cache=cache,
             package=self.info.package,
             packages=self.info.packages,

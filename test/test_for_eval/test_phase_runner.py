@@ -26,8 +26,8 @@ from quark_eval.registry import BackendRegistry
 POSIX_ONLY = pytest.mark.skipif(sys.platform == "win32", reason="relies on POSIX signals")
 
 
-# A child process does not get the import aliasing of the test run (tests/mounted_package.py), so it names the package
-# the run is configured for: the one the host mounts, or quark_eval.
+# A child process does not get the import aliasing of the test run (tests/utils/mounted_package.py), so it names
+# the package the run is configured for: the one the host mounts, or quark_eval.
 _PACKAGE = os.environ.get("QUARK_EVAL_TEST_PACKAGE", "quark_eval")
 
 

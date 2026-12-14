@@ -247,6 +247,10 @@ exclude_patterns.append('*autoapi/quark/index.rst')
 # rendered docs). Exclude them so Sphinx doesn't warn they're not in a toctree.
 exclude_patterns.append('tutorials/**/README.md')
 
+# quark-eval's tutorials (tutorials/eval) install an evaluator, and one needs Docker and a model server: they are
+# rendered as they are, never run by the docs build. Here, not in the myst_nb settings below, so Read the Docs too.
+nb_execution_excludepatterns = ['tutorials/eval/*']
+
 nitpicky = True
 
 # quark.experimental.eval's docstrings are Google style; `Args:` and `Returns:` sections render as such. Numpy style is

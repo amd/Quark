@@ -1262,7 +1262,7 @@ class HarborBackend(BackendAdapter):
     def capabilities(self) -> Capabilities:
         # Harbor starts the trial containers through docker compose, without the run's
         # containers.labels: a run that sets them refuses this backend rather than leave containers
-        # a scheduler (Spur's) would remove mid-run.
+        # a scheduler would remove mid-run.
         # TODO(QUARK-1930): pass the labels to the trial containers.
         return Capabilities(creates_containers=True, needs_url=True)
 

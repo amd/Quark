@@ -16,7 +16,7 @@ Everything a backend owns sits in `src/quark_eval/backends/<backend>/`:
   defines the results (the evaluator, and the runtime it runs models with), extras included,
   with `==` (or a git URL at a full commit SHA); a test fails on a bare name or a range. A
   package listed only to select an index or supply an undeclared import stays bare, with a
-  comment saying what requires it, and goes in `UNPINNED` in `scripts/check_pins.py`, which
+  comment saying what requires it, and goes in `UNPINNED` in `tools/ci/check_pins.py`, which
   CI runs to flag each one on every build. Then
   `uv lock --project src/quark_eval/backends/<backend>`.
 
@@ -123,7 +123,7 @@ class MyBenchBackend(BackendAdapter):
 
 | Method | Must | When it runs |
 |---|---|---|
-| `capabilities()` | Return `Capabilities(creates_containers=..., needs_url=...)`. `creates_containers` is required: `True` when the evaluator or its harness starts containers of its own (a sandbox, a judge server, a task environment), and then `honors_container_labels=True` once every one of them carries the run's `containers.labels`, which the backend reads from the request and passes on. With `containers.labels` set, a backend that creates containers without them is refused before any work, since a scheduler that removes unlabelled containers (Spur's) would remove them mid-run. `needs_url`: `True` when the evaluator can only reach a served endpoint. | Up front, for every workload. |
+| `capabilities()` | Return `Capabilities(creates_containers=..., needs_url=...)`. `creates_containers` is required: `True` when the evaluator or its harness starts containers of its own (a sandbox, a judge server, a task environment), and then `honors_container_labels=True` once every one of them carries the run's `containers.labels`, which the backend reads from the request and passes on. With `containers.labels` set, a backend that creates containers without them is refused before any work, since a scheduler that removes unlabelled containers would remove them mid-run. `needs_url`: `True` when the evaluator can only reach a served endpoint. | Up front, for every workload. |
 | `check(wl, svc)` | Raise `ValueError` for a workload the backend cannot run on its service `svc` (`None` when it has none). The default validates `args` and `extra_args`; override it (calling `super().check(wl, svc)`) to check other fields, such as task names or the service's engine on this machine. | Up front, for every workload, before any runs; dry runs too. |
 | `pins(request, wl)` | Return a `Pin` for exactly each layer in `layers`: how it is pinned for this workload, or `None` for one this workload does not use. See [Layers and pins](#layers-and-pins). | Up front, for every workload, after `check`; dry runs too. |
 | `build_invocation(request, wl, workdir)` | Return the `Invocation`: the native argv of each phase, generated files, environment. Read where the model is from `request.endpoint_for(wl)` (see [Reaching the model](#reaching-the-model)), never from the service's config. Raise `ValueError` for anything only the resolved config reveals. Must not run anything or write files. | Up front, for every workload, after all checks. |
@@ -425,13 +425,13 @@ that your backend uses**, and you do not invent `provenance` keys for them.
 - [ ] Unit tests (`tests/test_<backend>.py`): the argv for typical and edge `args`, refused
   and mistyped keys, and `parse_output` against a fixture copied from a real run.
 - [ ] A section in [Backends](backends.md) with its `args` and refused tables, and the
-  backend added to `tests/test_docs.py`, which keeps those tables equal to the schema.
+  backend added to `tests/test_for_ci/test_docs.py`, which keeps those tables equal to the schema.
 - [ ] An example in `examples/` (checked by `tests/test_examples.py`).
 - [ ] An end-to-end case: `tests/e2e/configs/<case>.yaml`, an entry in `CASES` in
   `tests/e2e/test_e2e_backends.py` (for a served backend, with the URL forms it accepts as its
   `variants`), and a matrix entry in `.github/workflows/e2e-weekly.yml`.
 - [ ] The README's backends table.
-- [ ] A row in the [Platforms](backends.md#platforms) table (`tests/test_docs.py` checks it).
+- [ ] A row in the [Platforms](backends.md#platforms) table (`tests/test_for_ci/test_docs.py` checks it).
   The end-to-end case runs on Windows too (an `os: windows` matrix entry); when the evaluator
   does not run there, set `unsupported_hosts` with the reason, and the case passes when
   quark-eval refuses it, saying why.

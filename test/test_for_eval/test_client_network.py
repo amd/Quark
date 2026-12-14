@@ -246,9 +246,9 @@ def test_this_machines_own_address_is_its_hostname_when_no_route_leaves(monkeypa
     real = REAL_HOST_ADDRESS
     real.cache_clear()
     monkeypatch.setattr(socket, "socket", NoRoute)
-    monkeypatch.setattr(socket, "gethostname", lambda: "xapl220335")
+    monkeypatch.setattr(socket, "gethostname", lambda: "gpu-host-1")
     try:
-        assert real() == "xapl220335"
+        assert real() == "gpu-host-1"
     finally:
         real.cache_clear()
 

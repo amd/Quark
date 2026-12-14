@@ -153,16 +153,19 @@ ROCm machine.
 | --- | --- | --- |
 | `cpu` | `onnxruntime` | `onnxruntime-genai` |
 | `cuda` | `onnxruntime-gpu` (CUDA 13; 1.27.1 on CUDA 12 for `cuda12`) | `onnxruntime-genai-cuda` (not on `cuda12`) |
-| `amdgpu` | (none) | `onnxruntime-genai` with `quark-hip-ep` |
+| `amdgpu` | (none) | `onnxruntime-genai` with hip-ep |
 
 `amdgpu` is ONNX Runtime GenAI's AMD GPU provider. It loads [hip-ep](https://github.com/ROCm/hip-ep),
-AMD's execution provider for ONNX Runtime, which lm-eval's ROCm virtualenv installs as the
-`quark-hip-ep` wheel (`tools/hip_ep` builds it, with fixes hip-ep needs here). The wheel runs on
+AMD's execution provider for ONNX Runtime, which lm-eval's ROCm virtualenv installs (its `hip-ep`
+extra): a build of hip-ep with fixes that are not upstream yet, so it is only on AMD's own index for
+now. A machine that cannot reach that index gets lm-eval's ROCm virtualenv without it, with a
+`ReducedBuildWarning` in the plan. There, every other model still runs on ROCm torch, and `amdgpu`
+is refused before any work (use `provider: cpu`). The build runs on
 the ROCm that PyTorch's ROCm wheel bundles and has kernels for MI210 / MI250 (`gfx90a`),
 MI300X / MI325X (`gfx942`), MI350X / MI350P / MI355X (`gfx950`) and Radeon AI PRO R9700
 (`gfx1201`). hip-ep compiles the model for the GPU when it loads, which takes a while the first
 time. `--model onnxruntime` cannot load hip-ep, so the `onnxruntime` engine has no ROCm GPU build.
-On Windows the `quark-hip-ep` wheel carries the ROCm it needs (TheRock's SDK, there being no ROCm
+On Windows the hip-ep build carries the ROCm it needs (TheRock's SDK, there being no ROCm
 torch to borrow it from) and hipBLASLt kernels for `gfx1151` and `gfx1201`.
 On `amdgpu`, ONNX Runtime GenAI captures HIP graphs for its decode steps, which keep static
 buffers on the GPU: leave memory beyond the model's weights when sizing `max_length`.
@@ -185,8 +188,8 @@ different numbers:
   lm-eval's interpreter) that first has ONNX Runtime preload the CUDA libraries from the venv's
   `nvidia-*` wheels, and then, for `--model onnxruntime`, builds a session on a tiny model and
   stops the run if the provider is not the one in use. ONNX Runtime GenAI raises by itself. On the
-  ROCm build the launcher instead imports `quark_hip_ep.lm_eval_plugin`, which points ONNX Runtime
-  GenAI at hip-ep (an `AMDGPU_EP_PATH` already set stays, with a warning) and frees the model
+  ROCm build the launcher instead sets hip-ep up: it points ONNX Runtime GenAI at hip-ep (an
+  `AMDGPU_EP_PATH` already set stays, with a warning) and frees the model
   before ONNX Runtime GenAI unloads hip-ep at exit, which would otherwise crash the process after
   the results are written.
 
@@ -1056,12 +1059,12 @@ quark-eval runs in, so one config serves every job:
 ```yaml
 containers:
   labels:
-    spur_job_id: "${SPUR_JOB_ID}"
-output_dir: ./runs/job-${SPUR_JOB_ID}
+    slurm_job_id: "${SLURM_JOB_ID}"
+output_dir: ./runs/job-${SLURM_JOB_ID}
 ```
 
 - **When.** The config is expanded once it is loaded and every override applied, before it is
-  validated: `-O 'containers.labels.job=${SPUR_JOB_ID}'` works, and an `-O` can replace a value
+  validated: `-O 'containers.labels.job=${SLURM_JOB_ID}'` works, and an `-O` can replace a value
   whose variable is not set. The list of changes shows a value as written, `${VAR}` and all.
 - **What.** Only `${NAME}` is a variable, `NAME` being letters, digits and `_`, not starting
   with a digit. `$VAR` without braces is left as it is, and so are keys.

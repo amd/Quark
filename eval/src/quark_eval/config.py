@@ -162,7 +162,7 @@ class ContainersConfig(StrictConfig):
         .. code-block:: yaml
 
             containers:
-              labels: { spur_job_id: "${SPUR_JOB_ID}", team: quark }
+              labels: { slurm_job_id: "${SLURM_JOB_ID}", team: quark }
     """
 
     labels: dict[str, str] = Field(default_factory=dict)
@@ -520,7 +520,7 @@ class DockerRuntimeSpec(ServedRuntimeSpec):
         "--gpus": "set runtime.gpus instead",
         "--device": "set runtime.gpus instead",
         "--runtime": "set runtime.gpus instead",
-        "--privileged": "it passes every device of the machine, which undoes runtime.gpus and a Spur job's confinement",
+        "--privileged": "it passes every device of the machine, undoing runtime.gpus and a Slurm job's confinement",
         "--volume": "set runtime.volumes instead",
         "--mount": "set runtime.volumes instead",
         "--shm-size": "set runtime.shm_size instead",

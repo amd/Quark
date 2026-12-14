@@ -150,7 +150,7 @@ class _ContainerBackend(_FakeBackend):
 
 def test_a_backend_whose_containers_would_miss_the_runs_labels_is_refused_on_a_dry_run(tmp_path):
     r = _request("boxed", {"url": "http://h/v1"}, tmp_path)
-    r.containers = ContainersConfig(labels={"spur_job_id": "42"})
+    r.containers = ContainersConfig(labels={"slurm_job_id": "42"})
     with pytest.raises(ConfigError, match="backend 'boxed' starts containers of its own without containers.labels"):
         _plan(_registry(_ContainerBackend("boxed", honors=False)), r)
     assert _plan(_registry(_ContainerBackend("boxed", honors=True)), r)

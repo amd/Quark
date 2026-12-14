@@ -11,8 +11,10 @@ provider, lm-eval is started through ``scripts/onnx_launch.py``, which stops the
 quark-eval runs ``cpu`` on the CPU build (any machine can), ``cuda`` on a CUDA build (CUDA 13, or
 CUDA 12 for the GPUs CUDA 13 dropped) and, for ``onnxruntime-genai``, ``amdgpu`` on the ROCm build:
 the providers its end-to-end tests cover. On ROCm, ``amdgpu`` is ONNX Runtime GenAI's AMD GPU
-provider, which loads hip-ep, AMD's ONNX Runtime execution provider, from the quark-hip-ep wheel
-(tools/hip_ep); ``--model onnxruntime`` cannot load it, so it has no ROCm build.
+provider, which loads hip-ep, AMD's ONNX Runtime execution provider; ``--model onnxruntime``
+cannot load it, so it has no ROCm build. hip-ep is the lock's ``hip-ep`` extra, a build of it that is
+only on AMD's own index for now, which a machine that cannot reach that index is built without
+(``OptionalExtra``): there ``amdgpu`` is refused before any work too.
 """
 
 from __future__ import annotations
@@ -36,6 +38,8 @@ class Build:
 
     package: str
     providers: frozenset[str]
+    extra: str | None = None
+    """The optional extra of the lock that brings it (:py:class:`OptionalExtra`), if it is one."""
 
 
 class OnnxModel(LmEvalModel):
@@ -70,15 +74,27 @@ class OnnxModel(LmEvalModel):
             return Accelerator.CPU
         return machine
 
-    def check(self, accelerator: Accelerator, managed: bool) -> None:
+    def check(self, env: EnvSpec) -> None:
+        accelerator = env.accelerator
+        if accelerator is None:  # an interpreter of the user's: no build quark-eval knows
+            return
         reason = self.unsupported.get(accelerator)
         if reason is not None:
             raise ValueError(f"lm-eval: --model {self.name} {reason}. Use provider: cpu to run it on the CPU build.")
         build = self.builds.get(accelerator)
         # Another interpreter (QUARK_EVAL_LM_EVAL_PYTHON) has a build quark-eval does not know.
-        if self.provider is None or build is None or not managed:
+        if build is None or not env.managed:
             return
-        if self.canonical(self.provider) not in build.providers:
+        # With a provider or without one: the launcher sets the extra up on that accelerator whatever the model
+        # asks for (scripts/onnx_launch.py imports quark-hip-ep on ROCm).
+        if build.extra is not None and build.extra not in env.extras:
+            why = next((lo.describe() for lo in env.left_out if lo.extra.name == build.extra), None)
+            raise ValueError(
+                f"lm-eval: --model {self.name} runs on {accelerator} through {build.package}, but "
+                f"{why or f'this venv is built without the {build.extra!r} extra'}. Use provider: cpu to run it on "
+                "the CPU build."
+            )
+        if self.provider is not None and self.canonical(self.provider) not in build.providers:
             raise ValueError(
                 f"lm-eval: execution provider {self.provider!r} is not in {build.package}, which this backend "
                 f"installs for {accelerator}; supported there: {', '.join(sorted(build.providers))}. Use that, or "
@@ -121,7 +137,9 @@ class OnnxGenaiModel(OnnxModel):
     builds = {
         Accelerator.CPU: Build("onnxruntime-genai", frozenset({"cpu"})),
         Accelerator.CUDA: Build("onnxruntime-genai-cuda", frozenset({"cuda"})),
-        Accelerator.ROCM: Build("onnxruntime-genai with quark-hip-ep", frozenset({"amdgpu"})),
+        Accelerator.ROCM: Build(
+            "onnxruntime-genai with experimental internal-only hip-ep builds", frozenset({"amdgpu"}), extra="hip-ep"
+        ),
     }
     unsupported = {
         Accelerator.CUDA12: "on cuda12 is not supported: ONNX Runtime GenAI has no CUDA 12 build, and its CUDA "

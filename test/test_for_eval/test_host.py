@@ -23,8 +23,10 @@ import pytest
 import quark_eval
 from quark_eval.host import FileLock, Host, HostSupport
 
-# A child process does not get the import aliasing of the test run (tests/mounted_package.py), so it names the package
-# the run is configured for: the one the host mounts, or quark_eval.
+from .utils.tree import TREE
+
+# A child process does not get the import aliasing of the test run (tests/utils/mounted_package.py), so it names
+# the package the run is configured for: the one the host mounts, or quark_eval.
 _PACKAGE = os.environ.get("QUARK_EVAL_TEST_PACKAGE", "quark_eval")
 
 
@@ -134,7 +136,7 @@ def test_the_venv_interpreter_is_where_a_venv_puts_it(tmp_path):
 def test_what_quark_eval_prints_survives_a_pipe():
     # A pipe is not a console: Python writes to it in the OS's default encoding, which on
     # Windows is an ANSI code page that cannot encode the dry run's box-drawing characters.
-    examples = Path(__file__).resolve().parents[1] / "examples"
+    examples = TREE.root / "examples"
     proc = subprocess.run(
         [sys.executable, "-c", f"from {_PACKAGE}.cli import cli; cli()", "run", "--config", "echo.yaml", "--dry-run"],
         cwd=examples,

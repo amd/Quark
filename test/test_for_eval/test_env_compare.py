@@ -21,6 +21,8 @@ from quark_eval.orchestrator import RunOrchestrator
 from quark_eval.registry import _BUILTIN, BackendRegistry
 from quark_eval.servers import EngineServer
 
+from .utils.tree import TREE
+
 BACKENDS = [type(BackendRegistry().resolve(name)) for name in sorted(_BUILTIN)]
 ENGINES = list(EngineServer.registered().values())
 GPUS = list(dict.fromkeys(GpuSupport.registered().values()))  # a class serves several accelerators
@@ -196,7 +198,7 @@ def _declared_table() -> str:
 
 
 def test_the_docs_list_what_every_component_declares():
-    docs = Path(__file__).parent.parent / "docs" / "source" / "overview.md"
+    docs = TREE.root / "docs" / "source" / "overview.md"
     text = docs.read_text(encoding="utf-8")
     start, end = "<!-- result-env:start -->\n", "<!-- result-env:end -->"
     listed = text[text.index(start) + len(start) : text.index(end)].strip()

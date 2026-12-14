@@ -82,6 +82,7 @@ def test_the_public_surface_is_exactly_this():
                 "FreshUnusedWarning",
                 "EvaluatorMismatchWarning",
                 "BackendInstallWarning",
+                "ReducedBuildWarning",
                 "ExperimentalWarning",
             ],
             *["ServerWarning", "OverrideReplacedWarning", "UnvalidatedDatasetWarning", "PartialResultWarning"],
@@ -219,7 +220,7 @@ def test_backends_are_described(tmp_path):
 
 
 def test_a_plugin_backend_is_loaded_by_name():
-    ev = Evaluator(plugins=["test_backend_info:_Bare"])
+    ev = Evaluator(plugins=[f"{__package__}.test_backend_info:_Bare"])
     assert ev.plugin_backends == ("bare",) and ev.backend("bare").summary == ""
 
 

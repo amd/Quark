@@ -300,7 +300,8 @@ def test_a_runtime_plugin_that_imports_quark_eval_runtime_does_not_break_importi
     """``import quark_eval`` reaches ``pins`` through ``backend``; ``config`` loads the runtime
     plugins while it imports, and a plugin that imports ``quark_eval.runtime`` reaches ``servers``,
     which imports ``pins``: that module must not import ``config`` at import time."""
-    # The child gets no import aliasing (tests/mounted_package.py): it names the package the run is configured for.
+    # The child gets no import aliasing (tests/utils/mounted_package.py): it names the package the run is
+    # configured for.
     package = os.environ.get("QUARK_EVAL_TEST_PACKAGE", "quark_eval")
     (tmp_path / "qe_fake_plugin.py").write_text(f"from {package}.runtime import ServiceRuntime  # noqa: F401\n")
     info = tmp_path / "qe_fake_plugin-0.0.0.dist-info"

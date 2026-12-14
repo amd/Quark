@@ -250,10 +250,11 @@ The dry run shows the selection (`gpus: [1] (HIP_VISIBLE_DEVICES=5 CUDA_VISIBLE_
 the result records `gpus` as written and the variables quark-eval set for it (`gpu_env`;
 none on NVIDIA's docker runtime, whose `--gpus` is in the server's command).
 
-#### On Spur
+#### In a Slurm job
 
-A Spur job sees only its own GPUs: inside the job, `/dev/dri` lists only the job's nodes, and
-Spur exports `ROCR_VISIBLE_DEVICES` (the job's GPUs, by their ids on the machine). So:
+A Slurm job whose devices are confined (`ConstrainDevices=yes` in `cgroup.conf`) sees only its
+own GPUs: inside the job, `/dev/dri` lists only the job's nodes, and Slurm exports
+`ROCR_VISIBLE_DEVICES` (the job's GPUs, which may be named by their ids on the machine). So:
 
 - a `subprocess` server gets the job's GPUs, and `runtime.gpus` indexes among them;
 - a `docker` container gets the job's GPU nodes only, since quark-eval passes the nodes it can
@@ -263,8 +264,7 @@ Spur exports `ROCR_VISIBLE_DEVICES` (the job's GPUs, by their ids on the machine
   and `runtime.gpus` (`[0]` for the job's first GPU) counts among the job's GPUs.
 
 Never write a machine id from `ROCR_VISIBLE_DEVICES` in `gpus`: in a one-GPU job, `[0]` is the
-job's GPU, and `[6]` is an error. Whether Spur's `docker-authz` plugin also restricts the devices
-a container may be given has not been verified; quark-eval does not rely on it.
+job's GPU, and `[6]` is an error.
 
 ### The docker runtime
 
@@ -583,7 +583,7 @@ the hostname), not as another option:
 | `--sig-proxy` | quark-eval stops the server gracefully through the docker CLI, which must forward SIGTERM |
 | `--label`, `-l`, `--label-file` | set `runtime.labels` or `containers.labels` instead, so the labels are checked and recorded |
 | `--gpus`, `--device`, `--runtime` | set `runtime.gpus` instead: quark-eval passes the GPUs the way the machine's vendor needs |
-| `--privileged` | it passes every device of the machine, which undoes `runtime.gpus` and a Spur job's confinement |
+| `--privileged` | it passes every device of the machine, undoing `runtime.gpus` and a Slurm job's confinement |
 | `--volume`, `-v`, `--mount` | set `runtime.volumes` instead |
 | `--shm-size` | set `runtime.shm_size` instead |
 
@@ -595,14 +595,14 @@ comment there), and without `=` or whitespace.
 Every container a run creates carries the labels in the top-level `containers.labels`: today
 that is each docker server and the short-lived probe that reads the GPUs' device groups. A
 scheduler or a cleanup script finds a run's containers by them (`docker ps --filter
-label=spur_job_id=4242`). A `${VAR}` takes its value from the environment quark-eval runs in, so
+label=slurm_job_id=4242`). A `${VAR}` takes its value from the environment quark-eval runs in, so
 one config labels every job with its own id (see
 [Environment variables in the config](overview.md#environment-variables-in-the-config)):
 
 ```yaml
 containers:
   labels:
-    spur_job_id: "${SPUR_JOB_ID}"   # an error if SPUR_JOB_ID is not set
+    slurm_job_id: "${SLURM_JOB_ID}" # an error if SLURM_JOB_ID is not set
 services:
   model:
     engine: {type: vllm, model: Qwen/Qwen3-0.6B}
@@ -636,9 +636,9 @@ start none, with one known gap: EvalScope's Docker sandbox (`args.sandbox`, whic
 grades in) starts containers that quark-eval does not label, and does not refuse yet (QUARK-1930),
 so keep such workloads out of runs whose containers must be labeled.
 
-On Spur, run quark-eval inside the job (`sbatch`, `srun`): `SPUR_JOB_ID` exists only there, and
-quark-eval starts its containers through the docker daemon of the machine it runs on. On a login
-node `${SPUR_JOB_ID}` is not set, and the config does not load.
+With Slurm, run quark-eval inside the job (`sbatch`, `srun`): `SLURM_JOB_ID` exists only there,
+and quark-eval starts its containers through the docker daemon of the machine it runs on. On a
+login node `${SLURM_JOB_ID}` is not set, and the config does not load.
 
 #### Lifecycle of one server
 

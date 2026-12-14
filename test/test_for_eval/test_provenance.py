@@ -312,7 +312,7 @@ def test_the_machine_is_not_recorded_when_every_model_runs_elsewhere(monkeypatch
         ("tcp://localhost:2375", True),
         ("ssh://me@127.0.0.1", True),
         ("tcp://gpu-farm:2376", False),
-        ("ssh://me@gpu-farm.amd.com", False),
+        ("ssh://me@gpu-farm.example.com", False),
     ],
 )
 def test_a_container_on_a_remote_docker_daemon_did_not_run_here(monkeypatch, docker_host, here):

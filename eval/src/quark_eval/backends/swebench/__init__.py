@@ -833,7 +833,7 @@ class SweBenchBackend(BackendAdapter):
         # Not needs_url: only the agent needs a served model, and eval.gold and eval.predictions
         # leave it out, so check() asks for the service itself. The agent and the harness start a
         # container per instance, without the run's containers.labels: a run that sets them refuses
-        # this backend rather than leave containers a scheduler (Spur's) would remove mid-run.
+        # this backend rather than leave containers a scheduler would remove mid-run.
         # TODO(QUARK-1930): pass the labels to both tools' containers.
         return Capabilities(creates_containers=True, needs_url=False)
 

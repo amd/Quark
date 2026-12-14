@@ -28,7 +28,7 @@ workloads:
   - backend: harbor
     runtime: { kind: subprocess }
     service: main
-    tasks: [./tests/e2e/harbor_dataset]
+    tasks: ["${E2E}/harbor_dataset"]
     args:
       n_attempts: 1
       n_concurrent_trials: 1

@@ -1,6 +1,6 @@
 # Harbor with Terminus-2 against tests/e2e/scripted_openai_server.py, which answers with the hello
 # task's solution: the whole agent loop runs against an endpoint, with no model or GPU, and scores
-# 1.0. The test starts the server and fills in URL and OUT.
+# 1.0. The test starts the server and fills in URL, OUT and E2E (the e2e directory).
 api_version: quark-eval/v1
 services:
   main:
@@ -10,7 +10,7 @@ workloads:
   - backend: harbor
     runtime: { kind: subprocess }
     service: main
-    tasks: [./tests/e2e/harbor_dataset]
+    tasks: ["${E2E}/harbor_dataset"]
     args:
       n_attempts: 1
       n_concurrent_trials: 1

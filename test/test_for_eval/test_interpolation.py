@@ -40,9 +40,9 @@ def _config(tmp_path, **top):
 
 
 def test_a_variable_takes_its_value_from_the_environment(tmp_path, monkeypatch):
-    monkeypatch.setenv("SPUR_JOB_ID", "4242")
-    request = EvalRequest.load(_config(tmp_path, containers={"labels": {"spur_job_id": "${SPUR_JOB_ID}"}}))
-    assert request.containers.labels == {"spur_job_id": "4242"}
+    monkeypatch.setenv("SLURM_JOB_ID", "4242")
+    request = EvalRequest.load(_config(tmp_path, containers={"labels": {"slurm_job_id": "${SLURM_JOB_ID}"}}))
+    assert request.containers.labels == {"slurm_job_id": "4242"}
 
 
 def test_a_variable_can_be_part_of_a_value_and_appear_twice(tmp_path, monkeypatch):
@@ -52,9 +52,9 @@ def test_a_variable_can_be_part_of_a_value_and_appear_twice(tmp_path, monkeypatc
 
 
 def test_an_unset_variable_is_an_error_naming_the_field(tmp_path, monkeypatch):
-    monkeypatch.delenv("SPUR_JOB_ID", raising=False)
-    config = _config(tmp_path, containers={"labels": {"spur_job_id": "${SPUR_JOB_ID}"}})
-    with pytest.raises(ConfigError, match=r"containers\.labels\.spur_job_id: the environment variable SPUR_JOB_ID"):
+    monkeypatch.delenv("SLURM_JOB_ID", raising=False)
+    config = _config(tmp_path, containers={"labels": {"slurm_job_id": "${SLURM_JOB_ID}"}})
+    with pytest.raises(ConfigError, match=r"containers\.labels\.slurm_job_id: the environment variable SLURM_JOB_ID"):
         EvalRequest.load(config)
 
 

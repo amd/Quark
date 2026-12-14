@@ -227,7 +227,7 @@ def test_model_flags_on_a_config_whose_workloads_use_main_are_fine(tmp_path, _ca
 
 
 def test_a_backend_plugin_this_command_does_not_run_is_a_usage_error(tmp_path):
-    plugin = ("--backend-plugin", "test_backend_info:_Bare")
+    plugin = ("--backend-plugin", f"{__package__}.test_backend_info:_Bare")
     run = _invoke("echo", "run", "--runtime", "subprocess", "--tasks", "a", *plugin, "-o", tmp_path / "o", "--dry-run")
     _usage_error(run, "--backend-plugin loads the backend 'bare', but this command runs echo")
     _usage_error(_invoke("echo", "info", *plugin), "--backend-plugin loads the backend 'bare'")

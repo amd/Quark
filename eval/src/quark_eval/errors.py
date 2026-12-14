@@ -259,6 +259,12 @@ class BackendInstallWarning(QuarkEvalWarning):
     for (:py:class:`InstallNotAcceptedError`), or ``quark-eval envs build``."""
 
 
+class ReducedBuildWarning(QuarkEvalWarning):
+    """A backend's venv is built without an optional extra of its lock, because the index the extra's packages come
+    from does not answer from this machine (lm-eval's ``hip-ep``, only on AMD's own index): what the extra would let
+    it run, it refuses before any work; everything else runs as usual."""
+
+
 class EvaluatorMismatchWarning(QuarkEvalWarning):
     """A backend runs in an interpreter other than its managed venv, whose evaluator is not the
     version its ``args`` were checked against: an option they take or refuse may be missing or

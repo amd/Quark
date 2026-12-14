@@ -1,0 +1,15 @@
+# lm-eval running an ONNX model on the AMD GPU (onnxruntime-genai's amdgpu provider, through quark-hip-ep) where
+# AMD's own index, quark-hip-ep's, does not answer, as outside AMD (the test's proxy, which answers nothing, stands
+# in for that network): refused before any work, saying why. The model is never loaded.
+api_version: quark-eval/v1
+services:
+  main:
+    engine: { type: onnxruntime-genai, model: "${E2E}/no-model", provider: amdgpu }   # in-process
+output_dir: ${OUT}
+workloads:
+  - backend: lm-eval
+    runtime: { kind: subprocess }
+    service: main
+    tasks: [lambada_openai]
+    args:
+      limit: 2

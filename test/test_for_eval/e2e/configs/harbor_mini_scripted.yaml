@@ -2,7 +2,7 @@
 # mini-swe-agent release kwargs.version names in the trial container, and it calls the server from
 # there, at the loopback URL quark-eval rewrites for Docker's bridge network (the server listens on
 # every interface); the server answers with the hello task's solution, then mini-swe-agent's
-# submit command. The test fills in URL and OUT.
+# submit command. The test fills in URL, OUT and E2E (the e2e directory).
 api_version: quark-eval/v1
 services:
   main:
@@ -12,7 +12,7 @@ workloads:
   - backend: harbor
     runtime: { kind: subprocess }
     service: main
-    tasks: [./tests/e2e/harbor_dataset]
+    tasks: ["${E2E}/harbor_dataset"]
     args:
       n_attempts: 1
       n_concurrent_trials: 1

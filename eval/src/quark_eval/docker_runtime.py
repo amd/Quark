@@ -360,7 +360,7 @@ class DockerRuntime(ServerRuntime):
     - **GPUs**: the ones ``runtime.gpus`` selects, or every GPU the quark-eval process sees,
       counted after the ``*_VISIBLE_DEVICES`` it inherits, the way the machine's vendor passes
       them (:py:class:`.GpuSupport`): on ROCm each device node the process can open, one by one,
-      never ``/dev/dri`` whole, so a Spur job's container gets the job's GPUs only, with the
+      never ``/dev/dri`` whole, so a Slurm job's container gets the job's GPUs only, with the
       selection said again in the container's ``HIP_VISIBLE_DEVICES`` and ``CUDA_VISIBLE_DEVICES``
       as positions among those nodes; ``--gpus '"device=…"'`` on NVIDIA. On ROCm the groups that
       own the device nodes are read inside the image first, since rootless Docker renumbers them.
@@ -373,7 +373,7 @@ class DockerRuntime(ServerRuntime):
       inspect`` shows it to anyone who may use that daemon. The docker CLI itself runs in the host's
       environment: a ``PATH`` or ``DOCKER_HOST`` in ``runtime.env`` is the container's, not the
       CLI's. The host's ``*_VISIBLE_DEVICES`` are not forwarded as they are, since they number the
-      host's GPUs (on Spur ``ROCR_VISIBLE_DEVICES`` names a GPU that does not exist inside the
+      host's GPUs (in a Slurm job ``ROCR_VISIBLE_DEVICES`` can name a GPU that does not exist in the
       container): what they select is passed as above.
     - **Files**: each ``runtime.volumes`` entry, where it says; quark-eval mounts nothing of its
       own. The Hugging Face cache the container's environment names (``HF_HOME`` and

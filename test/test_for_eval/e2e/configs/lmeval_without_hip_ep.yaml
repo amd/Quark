@@ -1,0 +1,16 @@
+# lm-eval on a ROCm machine where AMD's own index, quark-hip-ep's, does not answer, as outside AMD (the test's
+# proxy, which answers nothing, stands in for that network): its ROCm venv goes without the hip-ep extra, the plan
+# says so, and the model still runs on ROCm torch. Planned only (a dry run): the proxy would stop the build too.
+# The model is never loaded.
+api_version: quark-eval/v1
+services:
+  main:
+    engine: { type: pytorch, model: "${E2E}/no-model" }   # in-process: no server, no url
+output_dir: ${OUT}
+workloads:
+  - backend: lm-eval
+    runtime: { kind: subprocess }
+    service: main
+    tasks: [lambada_openai]
+    args:
+      limit: 2

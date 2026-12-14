@@ -125,7 +125,7 @@ environment instead (warned about and recorded); quark-eval checks it has `swebe
 ## Making a run repeatable
 
 A seed alone does not make two runs of a served model match (continuous batching changes the
-arithmetic; see the [reproducibility discussion](https://amd.atlassian.net/wiki/spaces/Q/pages/2117734775)).
+arithmetic).
 What you can set:
 
 - sampling, in `config`: `model.model_kwargs.temperature=0.0`, `model.model_kwargs.seed=0`;

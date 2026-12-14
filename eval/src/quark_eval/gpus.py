@@ -11,7 +11,7 @@ ask it and never branch on the vendor themselves.
 
 A ``runtime.gpus`` index counts among the GPUs the quark-eval process sees, the way a CUDA or HIP
 program counts them: after the ``*_VISIBLE_DEVICES`` it inherits (with
-``CUDA_VISIBLE_DEVICES=4,5``, ``[0]`` is GPU 4, as ``cuda:0`` is in PyTorch), and in a Spur job
+``CUDA_VISIBLE_DEVICES=4,5``, ``[0]`` is GPU 4, as ``cuda:0`` is in PyTorch), and in a Slurm job
 among the job's own GPUs. The same for the docker and the subprocess runtime; a selection the
 inherited variables do not leave is an error, never a GPU quark-eval picks instead.
 """
@@ -198,7 +198,7 @@ class RocmGpus(GpuSupport):
     they differ), in a process and in the container alike.
 
     Passing the nodes one by one confines a container to the GPUs the process sees: on an ordinary
-    machine every GPU, in a Spur job its own. ``--device /dev/dri`` would pass every GPU of the
+    machine every GPU, in a confined Slurm job its own. ``--device /dev/dri`` would pass every GPU of the
     node, since the Docker daemon runs outside the job's confinement."""
 
     accelerators = frozenset({Accelerator.ROCM})
@@ -234,7 +234,7 @@ class RocmGpus(GpuSupport):
             entries = [entry.strip() for entry in rocr.split(",") if entry.strip()]
             if entries == ["-1"]:
                 visible = []
-            elif len(entries) != passed:  # as many as the nodes: a Spur job, already confined to them
+            elif len(entries) != passed:  # as many as the nodes: a Slurm job, already confined to them
                 source = f"{self.filter_variable}={rocr}"
                 among = f"the {passed} GPU node(s) this process can open"
                 visible = [self._pick(visible, self._index(entry, source), source, among) for entry in entries]

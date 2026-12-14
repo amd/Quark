@@ -179,7 +179,7 @@ class LmEvalBackend(BackendAdapter):
         super().check(wl, svc)
         env = self.native_env(wl, svc)
         if env.accelerator is not None:
-            _model(svc, svc.endpoint if svc else None, LmEvalArgs.parse(wl)).check(env.accelerator, env.managed)
+            _model(svc, svc.endpoint if svc else None, LmEvalArgs.parse(wl)).check(env)
 
     def build_invocation(self, request: EvalRequest, wl: Workload, workdir: Path) -> Invocation:
         args = LmEvalArgs.parse(wl)

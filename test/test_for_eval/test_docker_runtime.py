@@ -968,7 +968,7 @@ def test_the_hosts_selection_reaches_the_container_as_positions_among_its_nodes(
         HostSupport.check_all([_container(tmp_path, gpus=[1])])  # before any work, a dry run included
 
 
-def test_in_a_spur_job_the_container_gets_the_jobs_gpu_and_no_variable(tmp_path, monkeypatch, rocm_nodes):
+def test_in_a_slurm_job_the_container_gets_the_jobs_gpu_and_no_variable(tmp_path, monkeypatch, rocm_nodes):
     # ROCR_VISIBLE_DEVICES holds the job's GPU's id on the machine; /dev/dri, that GPU's nodes alone.
     monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "6")
     server = _container(tmp_path)
@@ -1007,7 +1007,7 @@ def test_a_dry_run_shows_the_gpus_a_server_gets_and_what_selects_them(tmp_path, 
 
 def test_a_cpu_machine_does_not_warn_about_visible_devices(tmp_path, monkeypatch):
     monkeypatch.setenv(envs.ACCELERATOR_VAR, "cpu")
-    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "-1")  # a CPU-only Spur job
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "-1")  # a CPU-only Slurm job
     assert _container(tmp_path).check_static() == []
 
 
@@ -1449,12 +1449,12 @@ def test_a_health_path_behind_the_key_is_polled_with_it():
 
 def test_the_container_carries_the_runs_labels_and_its_own(tmp_path, monkeypatch):
     monkeypatch.setenv("HF_HOME", str(tmp_path / "no-hf"))
-    server = _container(tmp_path, containers={"spur_job_id": "42", "team": "quark"}, labels={"role": "judge"})
+    server = _container(tmp_path, containers={"slurm_job_id": "42", "team": "quark"}, labels={"role": "judge"})
     labels = _labels(server.command(1))
     assert labels == {
         "quark-eval.service": "m",
         OWNER_LABEL: str(ProcessOwner.current()),
-        "spur_job_id": "42",
+        "slurm_job_id": "42",
         "team": "quark",
         "role": "judge",
     }
@@ -1481,24 +1481,24 @@ def test_a_container_without_labels_records_none(tmp_path):
 
 
 def test_the_device_group_probe_carries_the_same_labels(tmp_path, docker, rocm_nodes):
-    server = _container(tmp_path, containers={"spur_job_id": "42"})
+    server = _container(tmp_path, containers={"slurm_job_id": "42"})
     with server:
         pass
     [probe] = [call for call in docker.calls() if "stat" in call]
     run = next(call for call in docker.calls() if call[0] == "run" and "serve" in call)
-    assert _labels(probe)["spur_job_id"] == "42" and _labels(run)["spur_job_id"] == "42"
+    assert _labels(probe)["slurm_job_id"] == "42" and _labels(run)["slurm_job_id"] == "42"
 
 
 def test_the_run_gives_each_server_its_containers_labels(tmp_path):
     request = EvalRequest.model_validate(
         {
             "services": {"m": _docker_cfg().model_dump(exclude_none=True)},
-            "containers": {"labels": {"spur_job_id": "42"}},
+            "containers": {"labels": {"slurm_job_id": "42"}},
             "workloads": [{"runtime": {"kind": "subprocess"}, "backend": "echo", "service": "m", "tasks": ["t"]}],
         }
     )
     [server] = LaunchedServers.for_request(request, tmp_path).servers.values()
-    assert isinstance(server, DockerRuntime) and server.labels == {"spur_job_id": "42"}
+    assert isinstance(server, DockerRuntime) and server.labels == {"slurm_job_id": "42"}
 
 
 def test_a_runtime_that_creates_containers_without_the_labels_is_refused(tmp_path, monkeypatch):
@@ -1506,7 +1506,7 @@ def test_a_runtime_that_creates_containers_without_the_labels_is_refused(tmp_pat
     request = EvalRequest.model_validate(
         {
             "services": {"m": _docker_cfg().model_dump(exclude_none=True)},
-            "containers": {"labels": {"spur_job_id": "42"}},
+            "containers": {"labels": {"slurm_job_id": "42"}},
             "workloads": [{"runtime": {"kind": "subprocess"}, "backend": "echo", "service": "m", "tasks": ["t"]}],
         }
     )

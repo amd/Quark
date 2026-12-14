@@ -697,8 +697,8 @@ def test_a_snapshot_with_depends_on_loads_to_the_same_request(tmp_path):
 
 
 def test_containers_labels_and_runtime_labels_are_validated_as_docker_takes_them():
-    request = _req(containers={"labels": {"spur_job_id": "42", "team": "quark"}})
-    assert request.containers.labels == {"spur_job_id": "42", "team": "quark"}
+    request = _req(containers={"labels": {"slurm_job_id": "42", "team": "quark"}})
+    assert request.containers.labels == {"slurm_job_id": "42", "team": "quark"}
     svc = ServiceConfig.model_validate(_docker(labels={"team": "eval"}))
     assert svc.runtime.labels == {"team": "eval"}
     assert ServiceConfig.model_validate(_docker()).runtime.labels == {}

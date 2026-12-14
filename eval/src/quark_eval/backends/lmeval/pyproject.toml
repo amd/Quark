@@ -14,7 +14,8 @@ dependencies = [
 # one uv.lock; quark-eval syncs exactly one (`uv sync --extra <accelerator>`), detected from the
 # machine or set by QUARK_EVAL_ACCELERATOR. onnxruntime runs `--model onnxruntime` (lm-eval needs
 # >= 1.23); onnxruntime-genai runs `--model onnxruntime-genai`. ROCm has no onnxruntime build:
-# onnxruntime-genai (0.18 has the amdgpu provider) runs on the GPU through hip-ep, from quark-hip-ep.
+# onnxruntime-genai (0.18 has the amdgpu provider) runs on the GPU through hip-ep, from quark-hip-ep,
+# which the hip-ep extra adds to rocm (see it below).
 [project.optional-dependencies]
 cpu = ["torch==2.14.1", "onnxruntime==1.31.1", "onnxruntime-genai==0.18.0"]
 cuda = ["torch==2.14.1", "onnxruntime-gpu==1.31.1", "onnxruntime-genai-cuda==0.18.0"]
@@ -38,14 +39,11 @@ cuda12 = ["torch==2.14.1", "onnxruntime-gpu[cuda,cudnn]==1.27.1"]
 # Pythons (one names the Linux-only ones), and because they are only on AMD's index (PyPI holds
 # placeholders under their names), where a source applies only to a listed dependency.
 # rocm-bootstrap, which sets the runtime up, is listed for its source and not pinned: torch requires
-# it. quark-hip-ep is hip-ep built by tools/hip_ep, one wheel per platform of the same version: the
-# Linux one runs on the ROCm torch's wheel bundles (rebuild it when the pytorch-rocm index below
-# moves to another ROCm), the Windows one carries the ROCm it needs.
+# it.
 rocm = [
     "torch==2.14.1; sys_platform != 'win32'",
     "triton-rocm; sys_platform != 'win32'",
     "onnxruntime-genai==0.18.0",
-    "quark-hip-ep==0.5.2.post65+r4",
     "torch==2.14.0; sys_platform == 'win32'",
     "rocm==10.2.0; sys_platform == 'win32'",
     "rocm-bootstrap; sys_platform == 'win32'",
@@ -99,10 +97,22 @@ rocm = [
     "rocm-sdk-device-gfx908==10.2.0; sys_platform == 'win32'",
     "rocm-sdk-device-gfx90a==10.2.0; sys_platform == 'win32'",
 ]
+# quark-hip-ep, which runs onnxruntime-genai's amdgpu provider on the AMD GPU: hip-ep built by tools/hip_ep, one wheel
+# per platform of the same version. The Linux one runs on the ROCm torch's wheel bundles (rebuild it when the
+# pytorch-rocm index below moves to another ROCm), the Windows one carries the ROCm it needs. It is only on AMD's own
+# index for now (its hip-ep fixes are not upstream yet), so it is an extra of its own, synced with rocm when that index
+# answers ([tool.quark-eval.optional-extras] below).
+hip-ep = ["quark-hip-ep==0.5.2.post65+r4"]
 
 [tool.uv]
 package = false
-conflicts = [[{ extra = "cpu" }, { extra = "cuda" }, { extra = "cuda12" }, { extra = "rocm" }]]
+conflicts = [
+    [{ extra = "cpu" }, { extra = "cuda" }, { extra = "cuda12" }, { extra = "rocm" }],
+    # hip-ep adds to rocm, and to no other accelerator's build.
+    [{ extra = "cpu" }, { extra = "hip-ep" }],
+    [{ extra = "cuda" }, { extra = "hip-ep" }],
+    [{ extra = "cuda12" }, { extra = "hip-ep" }],
+]
 
 [tool.uv.sources]
 torch = [
@@ -114,7 +124,7 @@ torch = [
 ]
 triton-rocm = [{ index = "pytorch-rocm", extra = "rocm" }]
 onnxruntime-gpu = [{ index = "onnxruntime-cuda-12", extra = "cuda12" }]
-quark-hip-ep = [{ index = "quark", extra = "rocm" }]
+quark-hip-ep = [{ index = "quark", extra = "hip-ep" }]
 # Windows ROCm: AMD's ROCm runtime and each AMD GPU's kernels (see the rocm extra).
 rocm = [{ index = "amd-rocm", extra = "rocm" }]
 rocm-bootstrap = [{ index = "amd-rocm", extra = "rocm" }]
@@ -194,7 +204,7 @@ name = "pytorch-rocm"
 url = "https://download.pytorch.org/whl/rocm7.2"
 explicit = true
 
-# AMD-NeuralOpt's own index, where quark-eval is published too.
+# AMD's own index, where quark-eval is published too.
 [[tool.uv.index]]
 name = "quark"
 url = "https://pypi.quark.amd.com/build_bot/stable/+simple/"
@@ -224,3 +234,11 @@ requires-dist = [
 name = "amd-rocm"
 url = "https://stable.repo.amd.com/rocm/whl-next/"
 explicit = true
+
+# The extras quark-eval adds to an accelerator's when the index they come from answers, and leaves out, saying so,
+# when it does not: a machine outside AMD reaches PyPI, PyTorch's and AMD's public indexes, not AMD's own.
+[tool.quark-eval.optional-extras.hip-ep]
+accelerator = "rocm"
+index = "quark"
+label = "experimental internal-only hip-ep builds"
+without = "ONNX models cannot run on the AMD GPU (onnxruntime-genai's amdgpu provider needs it); every other model still runs on ROCm"

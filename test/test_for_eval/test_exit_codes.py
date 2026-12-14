@@ -130,7 +130,7 @@ def _served(tmp_path, monkeypatch, *workloads, engine=None, depends_on=None):
         ],
     }
     (tmp_path / "c.yaml").write_text(yaml.safe_dump(config))
-    outcome = _invoke("run", "-C", tmp_path / "c.yaml", "--backend-plugin", "test_exit_codes:_Served")
+    outcome = _invoke("run", "-C", tmp_path / "c.yaml", "--backend-plugin", f"{__name__}:_Served")
     return outcome, out / "quark_eval_result.yaml"
 
 
@@ -169,7 +169,7 @@ def test_1_when_the_request_is_refused(tmp_path):
         "--runtime",
         "subprocess",
         "--backend-plugin",
-        "test_exit_codes:_Failing",
+        f"{__name__}:_Failing",
         "-O",
         "workloads=[]",
     )
@@ -221,7 +221,7 @@ def test_3_when_a_workload_failed_after_writing_the_result(tmp_path, _cache):
             }
         )
     )
-    result = _invoke("run", "-C", config, "--backend-plugin", "test_exit_codes:_Failing")
+    result = _invoke("run", "-C", config, "--backend-plugin", f"{__name__}:_Failing")
     assert result.exit_code == ExitCode.FAILED == 3, result.output
     written = yaml.safe_load((out / "quark_eval_result.yaml").read_text())
     assert [run["status"] for run in written["runs"]] == ["completed", "failed"]
@@ -332,7 +332,7 @@ def test_run_with_a_config_and_a_plugin_runs_the_config(tmp_path, _cache):
     config does the plugin's backend become a one-workload run."""
     config = tmp_path / "c.yaml"
     config.write_text(yaml.safe_dump({"workloads": _ECHO_AND_FAILING}))
-    result = _invoke("run", "-C", config, "--backend-plugin", "test_exit_codes:_Failing", "--dry-run")
+    result = _invoke("run", "-C", config, "--backend-plugin", f"{__name__}:_Failing", "--dry-run")
     assert result.exit_code == 0, result.output
     assert "backend 'echo'" in result.output and "backend 'failing'" in result.output
 
@@ -346,7 +346,7 @@ def test_3_not_4_when_a_backend_reports_a_status_of_its_own(tmp_path, _cache):
         "workloads": [{"runtime": {"kind": "subprocess"}, "backend": "made-up-status", "tasks": ["t"]}],
     }
     (tmp_path / "c.yaml").write_text(yaml.safe_dump(config))
-    outcome = _invoke("run", "-C", tmp_path / "c.yaml", "--backend-plugin", "test_exit_codes:_MadeUpStatus")
+    outcome = _invoke("run", "-C", tmp_path / "c.yaml", "--backend-plugin", f"{__name__}:_MadeUpStatus")
     assert outcome.exit_code == ExitCode.FAILED, outcome.output
     [run] = yaml.safe_load((out / "quark_eval_result.yaml").read_text())["runs"]
     assert run["status"] == "failed" and "status" in run["error"] and "skipped" in run["error"]

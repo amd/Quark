@@ -161,8 +161,8 @@ def test_the_container_lifecycle_with_a_stand_in_engine(tmp_path: Path) -> None:
     )
     out = os.environ.get("QUARK_EVAL_E2E_OUT")
     log_dir = Path(out) / "docker_runtime" if out else tmp_path
-    job = os.environ.get("SPUR_JOB_ID") or os.environ.get("GITHUB_RUN_ID") or "local"
-    containers = ContainersConfig(labels={**LABELS, "spur_job_id": job, "quark-eval-e2e-check": "containers"})
+    job = os.environ.get("SLURM_JOB_ID") or os.environ.get("GITHUB_RUN_ID") or "local"
+    containers = ContainersConfig(labels={**LABELS, "slurm_job_id": job, "quark-eval-e2e-check": "containers"})
     server = DockerRuntime("stand-in", svc, log_dir, server=_StandIn(), containers=containers)
     endpoint = server.start()
     try:
@@ -171,7 +171,7 @@ def test_the_container_lifecycle_with_a_stand_in_engine(tmp_path: Path) -> None:
             assert resp.read() == b"ok"
         assert _exists(server.container)
         labels = _labels(server.container)
-        assert labels["spur_job_id"] == job and labels["quark-eval-e2e-check"] == "runtime", labels
+        assert labels["slurm_job_id"] == job and labels["quark-eval-e2e-check"] == "runtime", labels
         assert labels["quark-eval.service"] == "stand-in" and "quark-eval.owner" in labels, labels
         assert LABELS.items() <= labels.items(), labels
         assert "sha256:" in server.versions()["image_digest"]

@@ -1,5 +1,5 @@
 # The Model Builder toolchain the end-to-end scripts export the model to ONNX with
-# (run_in_container.sh, run_windows.ps1), pinned so reruns get the same graph. Builder 0.11 writes
+# (tools/ci/e2e/run_in_container.sh, tools/ci/e2e/run_windows.ps1), pinned so reruns get the same graph. Builder 0.11 writes
 # the KV head size as a number; later ones name that axis, and lm-eval's onnxruntime backend binds
 # an unknown name to 1.
 onnxruntime-genai==0.11.0

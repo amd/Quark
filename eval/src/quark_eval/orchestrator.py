@@ -869,8 +869,11 @@ class RunOrchestrator:
         HostSupport.check_all([adapter])
         svc = request.service_for(wl)
         self._check_runtime(wl, adapter, svc)
+        image = _ImageWorkload.of(wl)
         try:
-            adapter.check(wl, svc)
+            # In an image, against the image's own python, as the plan builds it: no venv of the host's.
+            with image.building() if image else contextlib.nullcontext():
+                adapter.check(wl, svc)
         except ConfigError as exc:
             if not exc.errors:
                 raise
@@ -1198,9 +1201,11 @@ def _settle_pins(
 
 def _warnings(planned: PlannedWorkload) -> list[QuarkEvalWarning]:
     """What to say about a workload before it runs: what its backend says (``Invocation.warnings``),
-    unchecked ``extra_args``, an interpreter other than its pinned venv, and, in such an
-    interpreter, an evaluator other than the one its ``args`` were checked against."""
+    an optional extra its venv is built without (``ReducedBuildWarning``), unchecked ``extra_args``,
+    an interpreter other than its pinned venv, and, in such an interpreter, an evaluator other than
+    the one its ``args`` were checked against."""
     found: list[QuarkEvalWarning] = list(planned.invocation.warnings)
+    found += [left_out.warning(planned.backend) for left_out in planned.interpreter.left_out]
     if planned.workload.extra_args:
         found.append(_unvalidated(planned.workload))
     image = planned.interpreter.image
@@ -1525,7 +1530,7 @@ class _Interpreters:
     @staticmethod
     def _key(env: EnvSpec) -> tuple[object, ...]:
         # The image too: two workloads of one backend in two images are two environments.
-        return (env.backend, env.python, env.lock, env.accelerator, env.packages, env.cache, env.image)
+        return (env.backend, env.python, env.lock, env.accelerator, env.extras, env.packages, env.cache, env.image)
 
 
 def _with_extra_args(wl: Workload, inv: Invocation) -> Invocation:

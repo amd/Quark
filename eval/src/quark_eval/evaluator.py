@@ -24,6 +24,7 @@ a thin layer over it: it parses flags into the same calls and prints what they r
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -189,7 +190,8 @@ class Evaluator:
         A name may also be an engine quark-eval launches (``vllm``): its venv is big, so it is
         built only when named. Calling it is the consent to install them: it does not read
         ``accept_backend_install``. Returns each one's interpreter. Raises ``EnvironmentBuildError``
-        when a build fails."""
+        when a build fails. One built without an optional extra of its lock warns, as a run's plan does
+        (``ReducedBuildWarning``)."""
         built = {}
         engines = {tag: server for tag, server in EngineServer.registered().items() if server.lock is not None}
         with self.cache.activate():
@@ -199,6 +201,8 @@ class Evaluator:
                     built[name] = self._ensure_engine(name, engines[name])
                     continue
                 env = self.registry.resolve(name).native_env()
+                for left_out in env.left_out:  # as a run's plan says it
+                    warnings.warn(left_out.warning(name), stacklevel=2)
                 log.info("building the %s venv (%s)", name, env.python)
                 built[name] = env.ensure()
         return built
@@ -229,5 +233,5 @@ class Evaluator:
                 current[name] = set()
                 continue
             accelerators: list[Accelerator | None] = list(Accelerator) if adapter.accelerated else [None]
-            current[name] = {self.cache.venv(name, adapter.lock, a) for a in accelerators}
+            current[name] = self.cache.builds(name, adapter.lock, accelerators)
         return current

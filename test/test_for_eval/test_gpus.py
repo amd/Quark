@@ -155,7 +155,7 @@ class TestRocmGpus:
         assert str(dev / "dri") not in args
 
     def test_only_the_nodes_that_exist_are_passed(self, dev):
-        # In a Spur job /dev/dri lists only the job's GPUs.
+        # In a confined Slurm job /dev/dri lists only the job's GPUs.
         assert RocmGpus.device_nodes() == []
         render = _nodes(dev, "dri/renderD129")
         assert RocmGpus.device_nodes() == render
@@ -221,7 +221,7 @@ class TestRocmGpus:
         _nodes(dev, "kfd", *(f"dri/renderD{128 + i}" for i in range(8)))  # an ordinary 8-GPU machine
         assert RocmGpus().container_env(gpus, environ) == env
 
-    def test_in_a_spur_job_the_filter_is_the_nodes_themselves(self, dev):
+    def test_in_a_slurm_job_the_filter_is_the_nodes_themselves(self, dev):
         # /dev/dri holds the job's one GPU, and ROCR_VISIBLE_DEVICES its id on the machine: already applied.
         _nodes(dev, "kfd", "dri/card6", "dri/renderD134")
         assert RocmGpus().container_env(None, {"ROCR_VISIBLE_DEVICES": "6"}) == {}

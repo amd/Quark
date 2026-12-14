@@ -37,9 +37,9 @@ class LmEvalModel:
         """The accelerator whose venv runs this model on a machine that has ``machine``."""
         return machine
 
-    def check(self, accelerator: Accelerator, managed: bool) -> None:
-        """Reject, before any work, a model the ``accelerator`` venv cannot run (``managed``:
-        quark-eval built that venv, as opposed to an interpreter the user set)."""
+    def check(self, env: EnvSpec) -> None:
+        """Reject, before any work, a model ``env`` cannot run: the venv of its ``accelerator``, with its optional
+        ``extras``, when quark-eval builds it (``managed``), else an interpreter the user set."""
 
     def command(self, native: EnvSpec) -> list[str]:
         """What starts lm-eval in ``native``'s interpreter; the backend appends ``run`` and its flags."""

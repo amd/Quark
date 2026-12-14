@@ -577,7 +577,7 @@ class PierBackend(BackendAdapter):
     def capabilities(self) -> Capabilities:
         # Pier starts each trial's containers (and its egress proxy) through docker compose, without
         # the run's containers.labels: a run that sets them refuses this backend rather than leave
-        # containers a scheduler (Spur's) would remove mid-run, as for Harbor.
+        # containers a scheduler would remove mid-run, as for Harbor.
         return Capabilities(creates_containers=True, needs_url=True)
 
     def pins(self, request: EvalRequest, wl: Workload) -> dict[Layer, Pin]:

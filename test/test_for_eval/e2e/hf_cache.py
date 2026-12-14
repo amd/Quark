@@ -32,7 +32,10 @@ DATASETS = {"EleutherAI/lambada_openai": "default", "openai/gsm8k": "main", "all
 # The swe-bench cases read SWE-bench Lite at the commit the backend pins. They need only the
 # hub files: the backend prepares its own copy next to the run.
 SNAPSHOTS = [SWE_BENCH_DATASETS["lite"]]
-SEED = "Seed it with AMD-NeuralOpt/Quark's 'Seed HF model cache' workflow."
+SEED = (
+    "Seed it: run this script once online (HF_HUB_OFFLINE unset), which downloads them into HF_HOME, and run the "
+    "end-to-end cases once online, whose backends prepare the datasets."
+)
 
 
 def prepared_name(repo: str) -> str:

@@ -73,6 +73,21 @@ CPU otherwise; on Windows, ROCm when AMD's driver brings its HIP 7 runtime
 (`System32\amdhip64_7.dll`), CPU otherwise. Set `QUARK_EVAL_ACCELERATOR` to `rocm`, `cuda`,
 `cuda12` or `cpu` to choose it yourself.
 
+Its ROCm build also gets hip-ep (its `hip-ep` extra), which runs ONNX models on the AMD GPU, when the
+index that has it, AMD's own, answers from the machine. Where it does not, the build is
+the same without it (its virtualenv is `lm-eval-<digest>-rocm`, not `lm-eval-<digest>-rocm+hip-ep`),
+and the plan says so with a `ReducedBuildWarning` (so does `quark-eval envs build`): every model still runs on
+ROCm, except ONNX models on the AMD GPU (`provider: amdgpu`, or no provider), which are refused before any work. A
+virtualenv built with it is kept and used, even when the index cannot be reached later.
+
+quark-eval asks the index once per process (a command line run asks it once), giving it 5 seconds. A name that
+does not resolve, no route, no answer in time, or a server error (HTTP 5xx, from the index or a proxy in front
+of it) means it does not answer. Any other HTTP answer means it does, and so does a certificate the machine
+does not trust: the index is there, so the build goes ahead with hip-ep, and fails if uv cannot trust
+it either, saying how to fix that (`SSL_CERT_FILE`). A backend that runs in an image
+(`runtime: {kind: docker, environment: image}`), or in an interpreter you set (`QUARK_EVAL_LM_EVAL_PYTHON`),
+builds no virtualenv: the index is not asked.
+
 - ROCm on Windows is AMD's build of PyTorch (2.14.0, ROCm 10.2, from AMD's index; PyTorch
   publishes none), with every AMD GPU's kernels and the ROCm runtime as packages: the machine
   needs only AMD's driver, recent enough for ROCm 10.2 (AMD recommends the latest Adrenalin; the
@@ -341,20 +356,11 @@ quark-eval exits with code 129). Either way the run is lost, and a launched mode
   `sbatch -t 8:00:00 -o eval-%j.out --wrap 'quark-eval run config.yaml'`. When the job reaches its
   time limit, Slurm sends SIGTERM, which stops the servers like a Ctrl-C (exit code 143).
 
-On SPUR or Conductor, run the broker beside its servers, inside the allocation or on the
-reserved host, not on a workstation that reaches them:
-
-- **SPUR.** Login nodes have no GPUs; a run goes in a job. `qdev spur submit --batch` submits it
-  with `sbatch` (SPUR ignores `#SBATCH` lines in a script that comes on stdin, so qdev passes
-  every option on the command line). For an interactive allocation,
-  `qdev spur submit --persist` holds it in `tmux` on the login node, so a dropped connection
-  keeps it (rerun the same command to reattach); without qdev, start `tmux` before `salloc`.
-  Jobs on the burst QoS can be preempted once they have run 20 minutes, and everything in the
-  job ends with it: the run has to be started again. See
-  [Getting started with SPUR](https://amd.atlassian.net/wiki/spaces/Q/pages/2133463775) and
-  `qdev spur submit --help`.
-- **Conductor.** There is no scheduler: a reservation is a host. Start the run on it in `tmux`
-  or with `setsid nohup`; the end of the reservation ends the run.
+On a cluster, run the broker beside its servers, inside the job or on the reserved host, not
+on a workstation that reaches them. With Slurm, submit the run with `sbatch` as above; for an
+interactive allocation, start `tmux` before `salloc`, so a dropped connection keeps it. A job
+that is preempted or reaches its time limit ends everything in it, the run included: the run has
+to be started again.
 
 ## The vLLM lock
 
@@ -381,7 +387,7 @@ explicit = true
 ```
 
 A test checks that both extras pin the same release, that `uv.lock` locked it for both, and that
-the index URL names it. `scripts/check_pins.py` (it runs in CI) holds every other requirement of
+the index URL names it. `tools/ci/check_pins.py` (it runs in CI) holds every other requirement of
 the lock that defines the results to the same rule: pinned with `==`, unless `UNPINNED` in that
 script says why it is left bare (the packages vLLM or torch require at an exact version, listed
 only so the ROCm index applies to them). Dependabot does not bump `vllm` here (it cannot bump
@@ -396,7 +402,7 @@ the index URL), so the pin is moved by hand:
 3. `uv lock` names any package the new release needs from the index that is not listed in the
    `rocm` extra (the device packages, one per GPU family). Add it, with its entry in
    `[tool.uv.sources]`, and lock again.
-4. Run `python scripts/check_pins.py`. For each requirement it reports, read the `Requires-Dist`
+4. Run `python tools/ci/check_pins.py`. For each requirement it reports, read the `Requires-Dist`
    lines in the `METADATA` of the new `vllm`, `torch`, `torchvision` and `rocm` builds (`unzip -p
    <wheel> '*.dist-info/METADATA'`). One that a build requires at an exact version stays bare, with
    an `UNPINNED` entry that names that build; one that changes what the server computes

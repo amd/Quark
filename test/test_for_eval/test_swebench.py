@@ -30,6 +30,8 @@ from quark_eval.orchestrator import RunOrchestrator, _with_extra_args
 from quark_eval.pins import Layer, Pin, PinKind
 from quark_eval.registry import BackendRegistry
 
+from .utils.tree import TREE
+
 # A test that runs the backend's steps for real skips where the backend does not run, through its
 # own declaration, as the planner refuses it there.
 _RUNS_HERE = pytest.mark.skipif(
@@ -37,7 +39,7 @@ _RUNS_HERE = pytest.mark.skipif(
     reason=f"swe-bench does not run on {Host.current().name} (unsupported_hosts)",
 )
 
-ROOT = Path(__file__).parent.parent
+ROOT = TREE.root
 FIXTURES = Path(__file__).parent / "fixtures" / "swebench"  # from a real gold run (CI e2e)
 
 
@@ -850,6 +852,7 @@ def test_a_config_file_with_other_settings_and_builtin_names_pass(tmp_path):
 
 _STUB = """\
 import json, os, runpy, sys
+
 argv = sys.argv[1:]
 if argv[0] == "-c" and "version_info" in argv[1]:
     print(3)

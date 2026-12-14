@@ -5,9 +5,10 @@
 Each case builds its backend's venv from the lock, really runs the evaluator, and parses its
 output. Scores are meaningless (tiny random model): a case passes when its run completes with
 metrics for the expected tasks; then `quark-eval envs list` must show the venv it built as
-current, and `quark-eval envs clean` must remove it. CI runs every case as its own job
-(.github/workflows/e2e-weekly.yml); locally, run one with
-`pytest "tests/e2e/test_e2e_backends.py::test_backend[<case>]"`.
+current, and `quark-eval envs clean` must remove it. quark-eval's own CI runs every case as its own job
+(.github/workflows/e2e-weekly.yml in quark-eval's repository) on its runners: Linux machines with AMD GPUs
+(the ROCm runners, whose Docker is rootless) or NVIDIA GPUs (the CUDA runners), and Windows ones. Locally,
+run one with `pytest "tests/e2e/test_e2e_backends.py::test_backend[<case>]"`.
 
 Every case also goes through `-O`: the YAML points output_dir at a decoy and `-O` sets the
 real one, the lm-eval cases override a backend arg, and the effective-config snapshot must
@@ -52,6 +53,12 @@ run by hand: mini-swe-agent on DeepSWE's tasks, which needs QUARK_EVAL_E2E_PIER_
 a checkout of github.com/datacurve-ai/deep-swe) and QUARK_EVAL_E2E_URL on the docker0 address at port 80 or
 443, the only ports Pier's egress proxy lets a task container reach (TODO(QUARK-1933)).
 
+lmeval_without_hip_ep and lmeval_without_hip_ep_amdgpu are lm-eval on ROCm where AMD's own index, which has
+quark-hip-ep, does not answer, as on a machine outside AMD: every request of their command line and of their Python
+API calls goes to a proxy that answers nothing. The first is only planned (a dry run: the proxy would stop the build),
+on the ROCm build without the hip-ep extra and saying so (``ReducedBuildWarning``); the second, an ONNX model on the
+AMD GPU, is refused before any work. Neither needs a model, a GPU or a build.
+
 The swe-bench cases need a Docker daemon the docker CLI reaches (both of its tools start the
 instance's container there), so they run on the host. ``swe_bench_scripted`` needs no model: the
 test starts tests/e2e/scripted_openai_server.py, which answers with the instance's reference
@@ -81,8 +88,10 @@ from urllib.parse import urlsplit
 import pytest
 import yaml
 
+from quark_eval import cli as _cli_module
+from quark_eval import envs
 from quark_eval.docker_runtime import DockerPhaseRunner, DockerRuntime
-from quark_eval.envs import VenvCache
+from quark_eval.envs import Accelerator, Venv, VenvCache
 from quark_eval.host import Host
 from quark_eval.pins import Layer, PinKind
 from quark_eval.registry import BackendRegistry
@@ -220,6 +229,8 @@ class Case(NamedTuple):
     container, what it got (``_PROBE``), and the test checks it."""
     refused: str | None = None
     """What the plan must refuse the case with, before any work: it runs nothing."""
+    planned: str | None = None
+    """What the plan must warn the case with: the case is only planned (a dry run), and installs and writes nothing."""
     cli_env: tuple[tuple[str, str], ...] = ()
     """Variables the case's command line gets, on top of the job's (a refused case's cause)."""
 
@@ -239,11 +250,21 @@ class Case(NamedTuple):
 
 # lm-eval's limit is 2 in the YAML; -O lowers it, and the result must show it.
 _LIMIT = ("workloads[0].args.limit=1",)
-# Harbor's one-task dataset; run from the repository root.
-_HELLO = ["./tests/e2e/harbor_dataset"]
+# This directory, which the configs name as ${E2E}: the suite runs from wherever pytest is started, here or where a
+# host publishes it (tests/utils/tree.py).
+E2E = Path(__file__).parent.as_posix()
+# Harbor's one-task dataset.
+_HELLO = [f"{E2E}/harbor_dataset"]
 # A Terminal-Bench release by its registry revision (immutable), and the one task harbor_registry runs.
 _TB21 = "terminal-bench/terminal-bench-2-1@6"
 _TB21_TASK = "fix-git"
+# A ROCm machine where no package index answers, AMD's own included: every request goes to a proxy at a port where
+# nothing listens (the discard port), whatever this machine's own proxy settings exempt.
+_NO_INDEX = (
+    ("QUARK_EVAL_ACCELERATOR", "rocm"),
+    *((name, "http://127.0.0.1:9") for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")),
+    *((name, "") for name in ("NO_PROXY", "no_proxy")),
+)
 
 
 CASES = {
@@ -266,6 +287,18 @@ CASES = {
         cli_env=(("QUARK_EVAL_VLLM_PYTHON", sys.executable),),
     ),
     "lmeval_in_process": Case("lm-eval", ["lambada_openai"], served=False, overrides=_LIMIT, samples=1),
+    # A ROCm machine that AMD's own index (quark-hip-ep's) does not answer, as outside AMD: a model plans on the ROCm
+    # build without hip-ep, saying so, and an ONNX model on the AMD GPU is refused before any work (QUARK-2192).
+    "lmeval_without_hip_ep": Case(
+        "lm-eval", ["lambada_openai"], served=False, planned="is built without the 'hip-ep' extra", cli_env=_NO_INDEX
+    ),
+    "lmeval_without_hip_ep_amdgpu": Case(
+        "lm-eval",
+        ["lambada_openai"],
+        served=False,
+        refused="lm-eval: --model onnxruntime-genai runs on rocm through onnxruntime-genai with experimental",
+        cli_env=_NO_INDEX,
+    ),
     "lmeval_served": Case(
         "lm-eval",
         ["gsm8k"],
@@ -426,6 +459,16 @@ def _refusal(case: Case, host: str) -> tuple[str, str] | None:
     return ("runtime 'subprocess'", reason) if reason else None
 
 
+@pytest.fixture(autouse=True)
+def _indexes_answer() -> Iterator[None]:
+    """The unit tests' fixture of that name (tests/conftest.py) makes every package index answer: here each case asks
+    the real ones, as a user's run does, each with its own environment (``envs.OptionalExtra`` asks once per
+    process)."""
+    envs._unreachable.cache_clear()
+    yield
+    envs._unreachable.cache_clear()
+
+
 @pytest.mark.parametrize("name", list(CASES))
 def test_backend(name: str, tmp_path: Path) -> None:
     case = CASES[name]
@@ -439,6 +482,9 @@ def test_backend(name: str, tmp_path: Path) -> None:
     _skip_unless_set_up(case)
     if case.refused:
         _assert_refused_before_any_work(name, case, root)
+        return
+    if case.planned:
+        _assert_planned_with_its_warning(name, case, root)
         return
     started = datetime.now(UTC)
     runs: dict[str, dict[str, Any]] = {}  # every run of the case, by its label
@@ -465,14 +511,17 @@ def _assert_it_ran_in_its_managed_venv(name: str, case: Case, config: Path, out:
     """Every run of the case ran from the one managed venv built for it, the right build for the
     machine or provider, which ``envs list`` shows as current and ``envs clean`` removes."""
     run, *more = written["runs"]
-    venv_name = Path(run["provenance"]["env_spec"]).parent.parent.name  # <venv>/bin/python or <venv>/Scripts/python.exe
+    venv = Venv(Path(run["provenance"]["env_spec"]).parent.parent)  # <venv>/bin/python or <venv>/Scripts/python.exe
+    built = str(venv.accelerator)  # the build its name says, with any optional extras after it (-rocm+hip-ep)
     if name == "lmeval_in_process" and AMD_GPU and not ACCELERATOR:
-        assert venv_name.endswith("-rocm"), "lm-eval did not get the ROCm torch build"
+        assert built == "rocm", f"lm-eval did not get the ROCm torch build: {venv.path.name}"
     if case.onnx:  # the provider picks the build, whatever the machine has
         build = "cpu" if ONNX_PROVIDER == "cpu" else ACCELERATOR or _BUILD.get(ONNX_PROVIDER, ONNX_PROVIDER)
-        assert venv_name.endswith(f"-{build}"), f"lm-eval did not get its {build} venv"  # cuda: cuda or cuda12
+        assert built == build, f"lm-eval did not get its {build} venv: {venv.path.name}"  # cuda: cuda or cuda12
+        if ONNX_PROVIDER == "amdgpu":  # hip-ep, from AMD's own index, which the CI runners reach
+            assert "hip-ep" in venv.extras, f"lm-eval's rocm venv has no hip-ep: {venv.path.name}"
     elif case.backend == "lm-eval" and ACCELERATOR:
-        assert venv_name.endswith(f"-{ACCELERATOR}"), f"lm-eval did not get its {ACCELERATOR} venv"
+        assert built == ACCELERATOR, f"lm-eval did not get its {ACCELERATOR} venv: {venv.path.name}"
     if case.onnx:
         _assert_provider_in_use(config, name, out)
         _assert_run_logged_its_provider(run, name)
@@ -537,6 +586,7 @@ def _write_config(name: str, variant: Variant | None, out: Path, url: str | None
         ONNX=Path(ONNX).as_posix() if ONNX else "",
         ONNX_PROVIDER=ONNX_PROVIDER,
         PIER_TASKS=Path(PIER_TASKS).as_posix() if PIER_TASKS else "",
+        E2E=E2E,
         OUT=decoy.as_posix(),
         DEVICE="cuda" if GPU else "cpu",
         IMAGE=_image(case) or "",
@@ -1399,6 +1449,38 @@ def _assert_refused_before_any_work(name: str, case: Case, out: Path) -> None:
     assert not events.strip(), f"{name}: a container started: {events}"
 
 
+def _assert_planned_with_its_warning(name: str, case: Case, out: Path) -> None:
+    """A ``planned`` case: quark-eval plans it, warning with what the case names, from the command line (a dry run,
+    exit 0, with the case's ``cli_env``) and from the Python API (``Evaluator.plan``, its ``plan.warnings``), on the
+    ROCm build without an optional extra. It writes no result and installs nothing (into an empty cache of its
+    own)."""
+    assert case.planned is not None
+    from quark_eval import EvalRequest, Evaluator, ReducedBuildWarning
+
+    config, _, _ = _write_config(name, None, out)
+    cache = out / "planned-cache"
+    env = {**dict(case.cli_env), "QUARK_EVAL_CACHE": str(cache)}
+    proc = _cli(out, "run", "--config", str(config), "-O", f"output_dir={out.as_posix()}", "--dry-run", env=env)
+    LOG.info("%s (dry run): %s", name, proc.stderr.strip())
+    assert proc.returncode == 0 and case.planned in proc.stderr, proc.stderr[-3000:]
+    saved = {key: os.environ.get(key) for key in env}
+    os.environ.update(env)
+    try:
+        with pytest.warns(ReducedBuildWarning, match=re.escape(case.planned)):
+            plan = Evaluator(cache_dir=cache).plan(EvalRequest.load(config, overrides={"output_dir": str(out)}))
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+    [planned] = plan.workloads
+    venv = planned.interpreter.managed_venv
+    assert venv is not None and (venv.accelerator, venv.extras) == (Accelerator.ROCM, ()), planned.interpreter.python
+    assert not (out / "quark_eval_result.yaml").exists()
+    assert not (cache / "envs").exists() or not any((cache / "envs").iterdir()), f"{name}: it installed something"
+
+
 def _assert_the_api_refuses_it_too(case: Case, config: Path, out: Path, env: Mapping[str, str]) -> None:
     """The refused case's config, loaded and run from Python with the same environment, raises the
     error the command line printed, before any work."""
@@ -1476,7 +1558,9 @@ def _cli(
     on top of this process's environment."""
     try:
         proc = subprocess.run(
-            [sys.executable, "-m", "quark_eval.cli", *args],
+            # The package under test by its real name: quark.experimental.eval where a host mounts it
+            # (tests/utils/tree.py).
+            [sys.executable, "-m", _cli_module.__name__, *args],
             capture_output=True,
             encoding="utf-8",
             timeout=timeout,

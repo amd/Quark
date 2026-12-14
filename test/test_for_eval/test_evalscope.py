@@ -20,6 +20,8 @@ from quark_eval.backends.evalscope import EvalScopeBackend, EvalScopeSandbox
 from quark_eval.config import EvalRequest
 from quark_eval.registry import BackendRegistry
 
+from .utils.tree import TREE
+
 URL = "http://localhost:8000/v1"
 
 
@@ -409,7 +411,7 @@ def test_parse_use_cache_last_written_by_another_model_fails_instead_of_guessing
 
 # --- GPQA Diamond, AIME26, MMLU-Pro and SciCode-Verified ----------------------------------
 
-ROOT = Path(__file__).parent.parent
+ROOT = TREE.root
 # What each example sets: task, repeats, max_tokens, temperature.
 BENCHMARK_EXAMPLES = {
     "gpqa_diamond": ("gpqa_diamond", "8", 200000, 1.0),
@@ -500,7 +502,7 @@ def _parse_real_report(tmp_path, task, log=None, sandbox=None):
     (out / "configs" / "task_config.yaml").write_text("evalscope_version: 1.15.0\n")
     (out / "reports" / "pythia-14m").mkdir(parents=True)
     shutil.copy(
-        ROOT / "tests" / "fixtures" / f"evalscope_{task}_report.json", out / "reports" / "pythia-14m" / f"{task}.json"
+        TREE.tests / "fixtures" / f"evalscope_{task}_report.json", out / "reports" / "pythia-14m" / f"{task}.json"
     )
     return _parse(tmp_path, [task], sandbox)
 
@@ -566,7 +568,7 @@ def test_parse_ifbench_reports_all_four_metrics_primary_first(tmp_path):
     (tmp_path / "runs" / "20261111_192433" / "configs").mkdir(parents=True)
     (tmp_path / "runs" / "20261111_192433" / "configs" / "task_config.yaml").write_text("evalscope_version: 1.14.1\n")
     report_dir.mkdir(parents=True)
-    shutil.copy(ROOT / "tests" / "fixtures" / "evalscope_ifbench_report.json", report_dir / "ifbench.json")
+    shutil.copy(TREE.tests / "fixtures" / "evalscope_ifbench_report.json", report_dir / "ifbench.json")
     run = _parse(tmp_path, ["ifbench"])
     assert run.status == "completed" and run.backend["version"] == "1.14.1"
     (res,) = run.results
@@ -587,9 +589,9 @@ def test_parse_ifbench_reports_all_four_metrics_primary_first(tmp_path):
 # EvalScope's own logs/eval_log.log of two real runs of `evalscope eval --datasets scicode_verified --limit 1
 # --sandbox ...` (pythia-14m's noise against tools/tiny_openai_server.py's stand-in, problem 5), the same command
 # with a reachable Docker and with DOCKER_HOST=unix:///nonexistent. Both exited 0 with a report of 0.0 scores.
-HEALTHY_LOG = (ROOT / "tests" / "fixtures" / "evalscope_scicode_verified_eval_log.log").read_text(encoding="utf-8")
+HEALTHY_LOG = (TREE.tests / "fixtures" / "evalscope_scicode_verified_eval_log.log").read_text(encoding="utf-8")
 DOCKER_UNREACHABLE_LOG = (
-    ROOT / "tests" / "fixtures" / "evalscope_scicode_verified_eval_log_docker_unreachable.log"
+    TREE.tests / "fixtures" / "evalscope_scicode_verified_eval_log_docker_unreachable.log"
 ).read_text(encoding="utf-8")
 NO_SANDBOX = "Code execution in sandbox failed: ValueError('Sandbox pool is empty, call initialize_pool first')"
 
@@ -902,7 +904,7 @@ def test_the_judge_in_extra_args_is_refused_naming_args_judge(tmp_path, flag, ma
 # tools/tiny_openai_server.py: a judge that refused its key, one that was down, and one that answered. The tiny
 # model's verdict does not parse (parse_error): the judge answered, and scoring that is EvalScope's.
 JUDGE_REVIEWS = {
-    name: (ROOT / "tests" / "fixtures" / f"evalscope_judge_review_{name}.jsonl").read_text(encoding="utf-8")
+    name: (TREE.tests / "fixtures" / f"evalscope_judge_review_{name}.jsonl").read_text(encoding="utf-8")
     for name in ("wrong_key", "unreachable", "judged")
 }
 

@@ -9,30 +9,30 @@ from __future__ import annotations
 
 import ast
 import fnmatch
-import importlib.util
 import re
+import ssl
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
-from packaging.requirements import Requirement
 
 from quark_eval import envs
 from quark_eval.backend import BackendAdapter, EnvSpec
 from quark_eval.command import Command
-from quark_eval.errors import BackendInstallWarning
+from quark_eval.errors import BackendInstallWarning, ReducedBuildWarning
+from quark_eval.evaluator import Evaluator
 from quark_eval.host import Host
 from quark_eval.registry import BackendRegistry
 
 # Every backend quark-eval ships or discovers, so a newly added one is checked without editing
 # this file.
 BACKENDS = BackendRegistry().available()
-
-ROOT = Path(__file__).resolve().parent.parent
 
 
 @pytest.fixture(autouse=True)
@@ -357,196 +357,12 @@ def test_every_backend_ships_a_locked_environment(name):
     if backend.accelerated:
         extras = [a.value for a in envs.Accelerator]
         assert set(project["project"]["optional-dependencies"]) >= set(extras)
-        assert project["tool"]["uv"]["conflicts"] == [[{"extra": a} for a in extras]]
-
-
-@pytest.fixture
-def check_pins(monkeypatch):
-    """scripts/check_pins.py: the pin rule CI runs, and the requirements it leaves unpinned."""
-    pytest.importorskip("tomllib")
-    spec = importlib.util.spec_from_file_location("check_pins", ROOT / "scripts" / "check_pins.py")
-    module = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, "check_pins", module)  # dataclasses look their module up there
-    spec.loader.exec_module(module)
-    return module
-
-
-SHA = "d6de8164" * 5
-
-
-@pytest.mark.parametrize(
-    ("requirement", "pinned"),
-    [
-        ("evalscope==1.14.0", True),
-        ("torch==2.15.0+cpu", True),
-        (f"lm-eval[hf,api] @ git+https://github.com/org/repo.git@{SHA}", True),
-        (f"lm-eval @ git+https://github.com/org/repo.git@{SHA.upper()}", True),
-        (f"lm-eval @ git+https://github.com/org/repo.git@{SHA}#subdirectory=pkg", True),
-        ("evalscope", False),
-        ("evalscope>=1.14", False),
-        ("evalscope==1.*", False),
-        ("evalscope===1.14.0", False),
-        ("evalscope>=1.14,==1.14.0", False),
-        ("lm-eval @ git+https://github.com/org/repo.git@main", False),
-        ("lm-eval @ git+https://github.com/org/repo.git@d6de816", False),
-        (f"lm-eval @ https://example.com/lm_eval.tar.gz@{SHA}", False),
-    ],
-)
-def test_what_counts_as_pinned(check_pins, requirement, pinned):
-    assert check_pins.ProjectPins.is_pinned(requirement) is pinned
-
-
-@pytest.mark.parametrize("name", BACKENDS)
-def test_every_backend_pins_what_defines_its_results(check_pins, name):
-    # uv.lock pins every package, but rebuilding it, `uv lock --upgrade` or another package's bump
-    # can move a bare or ranged requirement: the exact pin makes changing an evaluator, or the
-    # runtime it runs models with, a deliberate edit that fails loudly otherwise.
-    pins = check_pins.ProjectPins(BackendRegistry().resolve(name).lock)
-    assert not pins.stale(), f"UNPINNED lists {pins.stale()}, which backend '{name}' does not require"
-    assert not pins.loose(), (
-        f"backend '{name}' does not pin {pins.loose()}: use name==version, or a git URL at a full commit SHA"
-    )
-
-
-def test_every_engine_pins_what_defines_its_results(check_pins):
-    # The model server defines the results as much as the evaluator does.
-    engines = check_pins.ProjectPins.under(check_pins.ENGINES)
-    assert engines, "no engine environment found"
-    for pins in engines:
-        assert not pins.stale(), f"UNPINNED lists {pins.stale()}, which engine '{pins.name}' does not require"
-        assert not pins.loose(), (
-            f"engine '{pins.name}' does not pin {pins.loose()}: use name==version, or a git URL at a full commit SHA"
-        )
-
-
-def _project(root, name, *requirements):
-    (root / name).mkdir(parents=True)
-    listed = ", ".join(f'"{r}"' for r in requirements)
-    (root / name / "pyproject.toml").write_text(
-        f"[project]\ndependencies = []\n[project.optional-dependencies]\nx = [{listed}]\n"
-    )
-    return root / name
-
-
-def test_an_unpinned_entry_can_be_a_glob(check_pins, tmp_path, monkeypatch):
-    # One entry for a family of packages that share a reason, such as a device package per GPU family.
-    monkeypatch.setitem(check_pins.UNPINNED, ("globs", "amd-torch-device-*"), "one per GPU family")
-    devices = ["amd-torch-device-gfx90a", "amd-torch-device-gfx942"]
-    pins = check_pins.ProjectPins(_project(tmp_path, "globs", "vllm==0.33.0", *devices))
-    assert pins.unpinned() == devices and not pins.loose() and not pins.stale()
-    assert pins.why_unpinned("amd-torch-device-gfx942") == "one per GPU family"
-    # The same glob is not listed for another project: its bare vllm is loose.
-    other = check_pins.ProjectPins(_project(tmp_path, "other", "vllm"))
-    assert other.loose() == ["vllm"] and not other.unpinned()
-
-
-def test_a_glob_that_matches_nothing_is_stale(check_pins, tmp_path, monkeypatch):
-    monkeypatch.setitem(check_pins.UNPINNED, ("globs", "nothing-*"), "matches no requirement")
-    pins = check_pins.ProjectPins(_project(tmp_path, "globs", "vllm==0.33.0"))
-    assert pins.stale() == ["nothing-*"]
-
-
-def _backend(tmp_path, extra="", lock=""):
-    """A backend folder pinning ``numpy`` exactly, with ``extra`` appended to its pyproject.toml
-    and ``lock`` to its uv.lock."""
-    folder = tmp_path / "demo"
-    folder.mkdir()
-    pyproject = '[project]\nname = "demo"\nversion = "0"\ndependencies = ["numpy==2.1.0"]\n'
-    (folder / "pyproject.toml").write_text(pyproject + extra)
-    numpy = '[[package]]\nname = "numpy"\nversion = "2.1.0"\nsource = { registry = "https://pypi.org/simple" }\n'
-    project = '[[package]]\nname = "demo"\nversion = "0"\nsource = { virtual = "." }\n'
-    (folder / "uv.lock").write_text(f"version = 1\n\n{project}\n{numpy}\n{lock}")
-    return folder
-
-
-@pytest.mark.parametrize(
-    "extra",
-    [
-        '[project.optional-dependencies]\ncuda = ["torch>=2"]\n',
-        '[dependency-groups]\ndev = ["pytest"]\n',
-        '[tool.uv]\noverride-dependencies = ["urllib3>=2"]\n',
-        '[tool.uv]\nconstraint-dependencies = ["urllib3<3"]\n',
-    ],
-)
-def test_every_place_that_lists_requirements_is_checked(check_pins, tmp_path, extra):
-    assert check_pins.ProjectPins(_backend(tmp_path, extra)).loose()
-
-
-@pytest.mark.parametrize(
-    "git",
-    [
-        f"https://x/y.git?rev={SHA}#{SHA}",
-        f"https://x/y.git?subdirectory=python%2Fpkg&rev={SHA}#{SHA}",  # as uv locks a #subdirectory= pin
-    ],
-)
-def test_a_backend_pinned_in_its_pyproject_and_lock_passes(check_pins, tmp_path, git):
-    lock = f'[[package]]\nname = "y"\nversion = "1.0"\nsource = {{ git = "{git}" }}\n'
-    pins = check_pins.ProjectPins(_backend(tmp_path, lock=lock))
-    assert (pins.loose(), pins.unlocked()) == ([], [])
-
-
-@pytest.mark.parametrize(
-    "source",
-    [
-        f'git = "https://x/y.git?branch=main#{SHA}"',
-        f'git = "https://x/y.git?tag=v1#{SHA}"',
-        f'git = "https://x/y.git#{SHA}"',
-        'git = "https://x/y.git?rev=abc1234#abc1234"',
-        f'git = "https://x/y.git?subdirectory=pkg&branch=main#{SHA}"',
-        f'git = "https://x/y.git?rev={SHA}#{"b" * 40}"',
-        'url = "https://example.com/y-1.0.tar.gz"',
-        'path = "../y"',
-        'directory = "../y"',
-        'editable = "../y"',
-    ],
-)
-def test_a_lock_source_that_is_not_an_index_or_a_full_sha_fails(check_pins, tmp_path, source):
-    lock = f'[[package]]\nname = "y"\nversion = "1.0"\nsource = {{ {source} }}\n'
-    [problem] = check_pins.ProjectPins(_backend(tmp_path, lock=lock)).unlocked()
-    assert problem.startswith("y ")
-
-
-def test_a_lock_entry_from_an_index_without_a_version_fails(check_pins, tmp_path):
-    lock = '[[package]]\nname = "y"\nsource = { registry = "https://pypi.org/simple" }\n'
-    assert check_pins.ProjectPins(_backend(tmp_path, lock=lock)).unlocked() == ["y has no locked version"]
-
-
-@pytest.mark.parametrize("name", BACKENDS)
-def test_every_backend_lock_is_pinned(check_pins, name):
-    assert check_pins.ProjectPins(BackendRegistry().resolve(name).lock).unlocked() == []
-
-
-def test_every_engine_lock_is_pinned(check_pins):
-    engines = check_pins.ProjectPins.under(check_pins.ENGINES)
-    assert engines, "no engine environment found"
-    for pins in engines:
-        assert pins.unlocked() == [], pins.name
-
-
-def test_ci_flags_every_requirement_left_unpinned(check_pins, tmp_path, monkeypatch, capsys):
-    # Unpinned on purpose is allowed, never silent: a banner in the log, a warning annotation on
-    # its pyproject.toml line and a row in the job summary, on every CI run.
-    monkeypatch.setenv("GITHUB_ACTIONS", "true")
-    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.md"))
-    report = check_pins.PinReport(check_pins.ProjectPins.all())
-    assert report.run() == 0
-    out = capsys.readouterr().out
-    summary = (tmp_path / "summary.md").read_text(encoding="utf-8")
-    assert f"{len(report.unpinned())} requirement(s) NOT pinned" in out
-    # One glob entry can match several requirements, so there are at least as many as entries.
-    assert len(report.unpinned()) >= len(check_pins.UNPINNED)
-    for project, requirement, _ in report.unpinned():
-        assert f"::warning {project.where(requirement)}," in out
-        assert f"| {project.name} | `{Requirement(requirement).name}` |" in summary
-
-
-def test_ci_fails_on_a_loose_requirement(check_pins, tmp_path, monkeypatch, capsys):
-    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
-    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
-    (tmp_path / "be").mkdir()
-    (tmp_path / "be" / "pyproject.toml").write_text('[project]\ndependencies = ["evalscope>=1.14"]\n')
-    assert check_pins.PinReport([*check_pins.ProjectPins.all(), check_pins.ProjectPins(tmp_path / "be")]).run() == 1
-    assert "error: be: 'evalscope>=1.14' is not pinned" in capsys.readouterr().err
+        conflicts = project["tool"]["uv"]["conflicts"]
+        assert conflicts[0] == [{"extra": a} for a in extras]
+        # An optional extra adds to its accelerator's build, and to no other's.
+        optional = envs.OptionalExtra.of(backend.lock)
+        others = [[{"extra": a}, {"extra": o.name}] for o in optional for a in extras if a != o.accelerator]
+        assert sorted(conflicts[1:], key=str) == sorted(others, key=str)
 
 
 @pytest.mark.parametrize("name", BACKENDS)
@@ -600,6 +416,168 @@ def test_an_accelerated_backend_gets_one_venv_per_accelerator(monkeypatch, tmp_p
     assert rocm.python.parent.parent.name.endswith("-rocm")
     rocm.ensure()
     assert calls[0][0][-2:] == ["--extra", "rocm"]
+
+
+_INDEX = "https://index.example/simple/"
+
+
+def _lock_with_an_optional_extra(tmp_path, name="extra"):
+    """A lock whose extra ``name`` adds to rocm from ``_INDEX``, as lm-eval's hip-ep does."""
+    lock = tmp_path / "lock" / "optional"
+    lock.mkdir(parents=True)
+    (lock / "pyproject.toml").write_text(
+        '[project]\nname = "x"\ndependencies = ["pkg==1"]\n'
+        f'[project.optional-dependencies]\nrocm = ["torch==2"]\n"{name}" = ["plugin==3"]\n'
+        f'[[tool.uv.index]]\nname = "own"\nurl = "{_INDEX}"\nexplicit = true\n'
+        f'[tool.quark-eval.optional-extras."{name}"]\naccelerator = "rocm"\nindex = "own"\nlabel = "the plugin"\n'
+        'without = "the plugin cannot run"\n'
+    )
+    (lock / "uv.lock").write_text("# optional\n")
+    return lock
+
+
+def _accelerated(lock):
+    return type("Accelerated", (_Demo,), {"lock": lock, "accelerated": True})()
+
+
+def test_an_optional_extra_is_added_when_its_index_answers(monkeypatch, tmp_path):
+    calls = _fake_uv(monkeypatch)
+    monkeypatch.setenv(envs.ACCELERATOR_VAR, "rocm")
+    env = _accelerated(_lock_with_an_optional_extra(tmp_path)).native_env()
+    assert env.extras == ("extra",) and env.left_out == ()
+    assert env.python.parent.parent.name.endswith("-rocm+extra")
+    env.ensure()
+    assert calls[0][0][-4:] == ["--extra", "rocm", "--extra", "extra"]
+    assert env.managed_venv is not None and env.managed_venv.extras == ("extra",)
+
+
+def test_an_optional_extra_whose_index_does_not_answer_is_left_out_and_the_plan_says_why(monkeypatch, tmp_path):
+    calls = _fake_uv(monkeypatch)
+    monkeypatch.setattr(envs.OptionalExtra, "unreachable", lambda self: "[Errno -2] Name or service not known")
+    monkeypatch.setenv(envs.ACCELERATOR_VAR, "rocm")
+    env = _accelerated(_lock_with_an_optional_extra(tmp_path)).native_env()
+    assert env.extras == ()
+    assert env.python.parent.parent.name.endswith("-rocm")  # the rocm build all the same
+    [left_out] = env.left_out
+    assert str(left_out.warning("demo-be")) == (
+        f"backend 'demo-be': {_INDEX} does not answer from this machine ([Errno -2] Name or service not known), so "
+        "its rocm venv is built without the 'extra' extra (the plugin): the plugin cannot run. Where that index "
+        "answers, the venv is built with it."
+    )
+    env.ensure()
+    assert calls[0][0][-2:] == ["--extra", "rocm"]
+
+
+def test_a_venv_built_with_an_optional_extra_is_kept_without_asking_its_index(monkeypatch, tmp_path):
+    _fake_uv(monkeypatch)
+    monkeypatch.setenv(envs.ACCELERATOR_VAR, "rocm")
+    backend = _accelerated(_lock_with_an_optional_extra(tmp_path))
+    backend.native_env().ensure()  # built on a machine that reached the index
+    monkeypatch.setattr(envs.OptionalExtra, "unreachable", lambda self: pytest.fail("the index was asked"))
+    assert backend.native_env().extras == ("extra",)  # offline now, the built venv is the one used
+
+
+def test_an_optional_extra_is_only_for_its_own_accelerator_and_never_for_an_interpreter_of_the_users(
+    monkeypatch, tmp_path
+):
+    backend = _accelerated(_lock_with_an_optional_extra(tmp_path))
+    monkeypatch.setattr(envs.OptionalExtra, "unreachable", lambda self: pytest.fail("the index was asked"))
+    monkeypatch.setenv(envs.ACCELERATOR_VAR, "cpu")
+    assert (backend.native_env().extras, backend.native_env().left_out) == ((), ())
+    monkeypatch.setenv(envs.ACCELERATOR_VAR, "rocm")
+    monkeypatch.setenv(envs.override_var("demo-be"), sys.executable)
+    assert (backend.native_env().extras, backend.native_env().left_out) == ((), ())
+
+
+def test_a_pinned_venv_keeps_the_optional_extras_its_name_says_whatever_the_override_and_the_index_say_by_then(
+    monkeypatch, tmp_path
+):
+    """A plan runs on the interpreter it recorded (``pin_interpreters``): an override set, or the index gone, between
+    the plan and the run changes neither the venv's extras nor that it is quark-eval's own."""
+    monkeypatch.setenv(envs.ACCELERATOR_VAR, "rocm")
+    backend = _accelerated(_lock_with_an_optional_extra(tmp_path))
+    planned = backend.native_env()
+    assert planned.extras == ("extra",)
+    monkeypatch.setenv(envs.override_var("demo-be"), sys.executable)
+    monkeypatch.setattr(envs.OptionalExtra, "unreachable", lambda self: pytest.fail("the index was asked"))
+    with envs.pin_interpreters({"demo-be": planned.python}):
+        live = backend.native_env()
+    assert (live.python, live.extras, live.left_out) == (planned.python, ("extra",), ())
+    assert live.managed_venv == planned.managed_venv is not None
+
+
+def test_a_pinned_interpreter_that_is_no_venv_of_the_cache_gets_no_optional_extra(monkeypatch, tmp_path):
+    """An image's ``python`` (a backend in a container of its own image) builds no venv: no extra, no index asked."""
+    monkeypatch.setenv(envs.ACCELERATOR_VAR, "rocm")
+    monkeypatch.setattr(envs.OptionalExtra, "unreachable", lambda self: pytest.fail("the index was asked"))
+    with envs.pin_interpreters({"demo-be": Path("python")}):
+        env = _accelerated(_lock_with_an_optional_extra(tmp_path)).native_env()
+    assert (env.python, env.extras, env.left_out, env.managed) == (Path("python"), (), (), False)
+
+
+@pytest.mark.parametrize("name", ["hip_ep", "hip.ep", "-hip", "Hip-ep"])
+def test_an_optional_extra_is_named_as_a_venvs_name_carries_it(tmp_path, name):
+    lock = _lock_with_an_optional_extra(tmp_path, name)
+    with pytest.raises(ValueError, match=re.escape(f"[tool.quark-eval.optional-extras.{name}]: an optional extra's")):
+        envs.OptionalExtra.of(lock)
+
+
+def test_envs_build_says_a_venv_is_built_without_an_optional_extra(monkeypatch, tmp_path):
+    calls = _fake_uv(monkeypatch)
+    monkeypatch.setattr(envs.OptionalExtra, "unreachable", lambda self: "[Errno -2] Name or service not known")
+    monkeypatch.setenv(envs.ACCELERATOR_VAR, "rocm")
+    backend = _accelerated(_lock_with_an_optional_extra(tmp_path))
+    evaluator = Evaluator(cache_dir=tmp_path / "cache")
+    evaluator.registry._extra["demo-be"] = lambda: backend
+    with pytest.warns(ReducedBuildWarning, match=r"^backend 'demo-be': .* built without the 'extra' extra"):
+        [python] = evaluator.prepare(["demo-be"]).values()
+    assert python.parent.parent.name.endswith("-rocm")
+    assert calls[0][0][-2:] == ["--extra", "rocm"]
+
+
+def test_a_venvs_name_says_its_accelerator_and_optional_extras(cache, tmp_path):
+    venv = cache.venv("lm-eval", _lock(tmp_path), envs.Accelerator.ROCM, ("hip-ep",))
+    assert venv.path.name.endswith("-rocm+hip-ep")
+    assert (venv.backend, venv.accelerator, venv.extras) == ("lm-eval", envs.Accelerator.ROCM, ("hip-ep",))
+    assert len(venv.lock_digest or "") == 12
+    plain = cache.venv("lm-eval", _lock(tmp_path, "pkg==2"), envs.Accelerator.CPU)
+    assert (plain.accelerator, plain.extras) == (envs.Accelerator.CPU, ())
+
+
+def test_both_builds_of_an_accelerator_with_an_optional_extra_are_current(cache, tmp_path):
+    lock = _lock_with_an_optional_extra(tmp_path)
+    builds = cache.builds("demo-be", lock, list(envs.Accelerator))
+    assert {(v.accelerator, v.extras) for v in builds} == {
+        *((a, ()) for a in envs.Accelerator),
+        (envs.Accelerator.ROCM, ("extra",)),
+    }
+
+
+@pytest.mark.parametrize(
+    ("raised", "reason"),
+    [
+        (urllib.error.HTTPError(_INDEX, 404, "Not Found", None, None), None),  # it answered
+        (urllib.error.HTTPError(_INDEX, 401, "Unauthorized", None, None), None),
+        # The index, or a gateway in front of it, failing: nothing to install from.
+        (urllib.error.HTTPError(_INDEX, 502, "Bad Gateway", None, None), "HTTP 502 Bad Gateway"),
+        (urllib.error.HTTPError(_INDEX, 503, "Service Unavailable", None, None), "HTTP 503 Service Unavailable"),
+        # A host there, with a certificate this Python does not trust: uv's build trusts it, or says why it does not.
+        (urllib.error.URLError(ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED]")), None),
+        (urllib.error.URLError(OSError(-2, "Name or service not known")), "[Errno -2] Name or service not known"),
+        (TimeoutError("timed out"), "timed out"),
+    ],
+)
+def test_an_index_answers_unless_it_fails_or_cannot_be_reached(monkeypatch, raised, reason):
+    def urlopen(request, timeout):
+        assert (request.full_url, request.get_method(), timeout) == (_INDEX, "HEAD", envs.OptionalExtra.TIMEOUT)
+        raise raised
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    envs._unreachable.cache_clear()
+    try:
+        assert envs._unreachable(_INDEX) == reason
+    finally:
+        envs._unreachable.cache_clear()
 
 
 def test_a_plain_backend_ignores_the_accelerator(monkeypatch, tmp_path):

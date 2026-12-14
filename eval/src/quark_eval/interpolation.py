@@ -1,7 +1,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
 """``${VAR}`` in the config: a string value takes a variable from the environment quark-eval runs
-in, so one config serves every job (``containers.labels: {spur_job_id: "${SPUR_JOB_ID}"}``).
+in, so one config serves every job (``containers.labels: {slurm_job_id: "${SLURM_JOB_ID}"}``).
 
 The config is expanded once it is loaded and every override applied, before it is validated, so
 an ``-O`` value can use a variable too. Only ``${NAME}`` is a variable, with ``NAME`` made of

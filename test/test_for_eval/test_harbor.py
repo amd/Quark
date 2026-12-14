@@ -45,6 +45,8 @@ from quark_eval.host import Host
 from quark_eval.pins import Layer, Pin, PinKind
 from quark_eval.registry import BackendRegistry
 
+from .utils.tree import TREE
+
 pytestmark = pytest.mark.skipif(
     Host.current().name in HarborBackend.unsupported_hosts,
     reason=f"Harbor does not run on {Host.current().name}",
@@ -267,7 +269,7 @@ def test_dry_run_prints_no_api_key(tmp_path):
 
 
 def test_bundled_config_loads_and_builds(tmp_path):
-    request = EvalRequest.load(str(Path(__file__).resolve().parents[1] / "examples/harbor_terminal_bench_2_1.yaml"))
+    request = EvalRequest.load(str(TREE.root / "examples" / "harbor_terminal_bench_2_1.yaml"))
     (wl,) = request.workloads
     svc = request.service_for(wl)
     assert svc.engine.type == "api" and svc.url
@@ -1271,6 +1273,7 @@ if sys.argv[1] == "-c" and "harbor.cli.main" not in sys.argv[2]:  # quark-eval p
 from pathlib import Path
 import yaml
 
+
 args = sys.argv[3:]
 if args[0] == "download":
     Path(args[args.index("--output-dir") + 1], args[1].split("@")[0].split("/")[-1]).mkdir(parents=True)
@@ -1473,7 +1476,7 @@ def test_an_agent_in_harbors_process_is_pinned_by_the_backends_lock():
 
 
 def test_bundled_terminal_bench_4_config_builds_with_mini_swe_agent(tmp_path):
-    request = EvalRequest.load(str(Path(__file__).resolve().parents[1] / "examples/harbor_terminal_bench_4_0.yaml"))
+    request = EvalRequest.load(str(TREE.root / "examples" / "harbor_terminal_bench_4_0.yaml"))
     (wl,) = request.workloads
     HarborBackend().check(wl, None)
     agent = _job(_inv(request, wl, tmp_path).phases[-1])["agents"][0]

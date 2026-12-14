@@ -294,7 +294,7 @@ def test_an_override_shows_what_its_interpreter_has_installed(monkeypatch, tmp_p
 
 
 def test_info_loads_a_backend_plugin_as_run_does():
-    result = CliRunner().invoke(cli, ["bare", "info", "--backend-plugin", "test_backend_info:_Bare"])
+    result = CliRunner().invoke(cli, ["bare", "info", "--backend-plugin", f"{__package__}.test_backend_info:_Bare"])
     assert result.exit_code == 0, result.output
     assert result.output.startswith("bare\n") and "the adapter's own interpreter" in result.output
     bad = CliRunner().invoke(cli, ["bare", "info", "--backend-plugin", "no_such_module:Nope"])

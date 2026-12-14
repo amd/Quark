@@ -41,7 +41,7 @@ quark-eval = "quark_eval.cli:cli"
 [tool.hatch.version]
 source = "vcs"
 # Only quark-eval's own release tags `quark-eval-vX.Y.Z` are versions (TAG_PREFIX in
-# scripts/compute_version.py). The `vX.Y.Z` and `nightly-*` tags here are Quark's, at the commits Quark
+# tools/ci/compute_version.py). The `vX.Y.Z` and `nightly-*` tags here are Quark's, at the commits Quark
 # ships, and the nightly workflow's `quark-eval-nightly-*` tags carry an already-.dev version
 # setuptools-scm can't bump (a plain `pip install .` would hard-fail on one).
 raw-options = { git_describe_command = "git describe --dirty --tags --long --match quark-eval-v[0-9]*", tag_regex = "^quark-eval-v(?P<version>[0-9]+\\.[0-9]+\\.[0-9]+)$" }

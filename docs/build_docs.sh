@@ -110,6 +110,13 @@ build_docs() {
     else
         echo "Warning: tutorials folder not found at root. Expected: ../tutorials"
     fi
+    # quark-eval's tutorials (the eval/ submodule's tutorials/) go where the public repo has them, next to Quark's
+    # own (tutorials/eval/, see tools/ci/sync_repo_with_filter.json): there they came with ../tutorials already.
+    if [ -d "../eval/tutorials" ]; then
+        mkdir -p ./source/tutorials
+        rm -rf ./source/tutorials/eval
+        cp -r ../eval/tutorials ./source/tutorials/eval
+    fi
 
     cp -r ./source _docs
     # Delete unused files

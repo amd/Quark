@@ -124,6 +124,11 @@ warnings go through Python's `warnings` module, and are also kept in `plan.warni
   backend, or an engine it launches a server with, and its dependencies into its managed
   virtualenv, not built yet ([Backend environments](install.md#backend-environments)). Raised
   when the virtualenv is built, not when the plan is, so it is not in `plan.warnings`.
+- `ReducedBuildWarning`: a backend's virtualenv is built without an optional extra of its lock,
+  because the index the extra comes from does not answer from this machine: lm-eval's ROCm build
+  without hip-ep, whose build is only on AMD's own index for now, so ONNX models cannot run on the AMD GPU
+  ([ONNX models](overview.md#onnx-models)); every other model runs as usual. Also raised by
+  `Evaluator.prepare` (`quark-eval envs build`) for such a virtualenv.
 - `OverrideReplacedWarning`: an override sets a field an earlier override, or a field of
   `EvalRequest.for_backend`, already set; the later one wins. Raised when the request is built,
   and kept in `request.warnings` and `plan.warnings`. Also when a service's `runtime.labels`

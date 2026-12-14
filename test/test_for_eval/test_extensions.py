@@ -17,7 +17,9 @@ from quark_eval.errors import UnsupportedError
 from quark_eval.extensions import ExtensionManifest
 from quark_eval.orchestrator import RunOrchestrator
 
-_BUNDLE = Path(__file__).resolve().parent.parent / "examples" / "quark_ext"
+from .utils.tree import TREE
+
+_BUNDLE = TREE.root / "examples" / "quark_ext"
 
 
 def _has(mod: str) -> bool:

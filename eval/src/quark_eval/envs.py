@@ -12,7 +12,8 @@ package in it, transitive ones included, is pinned. The venv directory is keyed 
 of those two files, so a changed lock builds a fresh venv instead of reusing a stale one.
 A lock that runs models itself carries one torch build per ``Accelerator`` as mutually
 exclusive ``cpu`` / ``cuda`` / ``rocm`` extras, and the venv gets the one ``Accelerator.detect``
-picks. ``QUARK_EVAL_<BACKEND>_PYTHON`` points a backend at an interpreter the user prepared
+picks, plus the lock's optional extras for that accelerator (:py:class:`OptionalExtra`) whose index this
+machine reaches. ``QUARK_EVAL_<BACKEND>_PYTHON`` points a backend at an interpreter the user prepared
 (pre-baked / air-gapped); quark-eval then uses it as-is.
 
 Resolving the interpreter path has no side effects; ``VenvCache.ensure`` builds the venv, and
@@ -21,17 +22,22 @@ the orchestrator calls it only for a real run, never for a dry run.
 
 from __future__ import annotations
 
+import functools
 import hashlib
+import itertools
 import logging
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import tomllib
+import urllib.error
+import urllib.request
 import warnings
 from collections import deque
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -44,7 +50,13 @@ from urllib.parse import urlsplit
 from uv import find_uv_bin
 
 from .command import Command
-from .errors import BackendInstallWarning, ConfigError, EnvironmentBuildError, InterpreterOverrideError
+from .errors import (
+    BackendInstallWarning,
+    ConfigError,
+    EnvironmentBuildError,
+    InterpreterOverrideError,
+    ReducedBuildWarning,
+)
 from .host import Host
 
 ACCELERATOR_VAR = "QUARK_EVAL_ACCELERATOR"
@@ -424,12 +436,123 @@ def dist_version(python: Path, dist: str) -> str:
     return proc.stdout.strip() if proc.returncode == 0 else "?"
 
 
-_VENV_NAME = re.compile(rf"^(?P<backend>.+)-(?P<digest>[0-9a-f]{{12}})(?:-(?P<accelerator>{'|'.join(Accelerator)}))?$")
+_EXTRA_NAME = r"[a-z0-9][a-z0-9-]*"
+"""An optional extra's name, as a venv's name carries it (``OptionalExtra``)."""
+_VENV_NAME = re.compile(
+    rf"^(?P<backend>.+)-(?P<digest>[0-9a-f]{{12}})"
+    rf"(?:-(?P<accelerator>{'|'.join(Accelerator)})(?P<extras>(?:\+{_EXTRA_NAME})*))?$"
+)
+
+
+@functools.cache
+def _unreachable(index: str) -> str | None:
+    """Why the package index at ``index`` does not answer from this machine, or None when it does. Asked once per
+    process.
+
+    An HTTP status below 500 counts as an answer, an error one too: the server is there. So does a certificate this
+    Python does not trust: the host is reachable, so the build goes ahead with the extra, and uv, which reads the
+    system's certificates, either trusts it or fails, saying how to fix that (``SSL_CERT_FILE``). A 5xx (the index or
+    a gateway in front of it failing), no route or name, or a timeout is no answer."""
+    try:
+        urllib.request.urlopen(urllib.request.Request(index, method="HEAD"), timeout=OptionalExtra.TIMEOUT).close()
+    except urllib.error.HTTPError as exc:
+        return f"HTTP {exc.code} {exc.reason}" if exc.code >= 500 else None
+    except (OSError, ValueError) as exc:
+        reason = getattr(exc, "reason", None) or exc
+        return None if isinstance(reason, ssl.SSLCertVerificationError) else str(reason)
+    return None
+
+
+@dataclass(frozen=True)
+class OptionalExtra:
+    """An extra of a lock that quark-eval adds to one accelerator's build when the index its packages come from
+    answers, and leaves out, saying so, when it does not: what ``[tool.quark-eval.optional-extras.<extra>]`` in the
+    lock's ``pyproject.toml`` declares. lm-eval's ``hip-ep`` (a build of hip-ep only on AMD's own index for now) is
+    one: a machine outside AMD gets the ``rocm`` build without it.
+
+    Args:
+        name: The extra.
+        accelerator: The accelerator whose build it adds to.
+        index: The URL of the index its packages come from (its ``[[tool.uv.index]]``).
+        packages: Its requirements.
+        label: How messages name what it installs (lm-eval's: ``experimental internal-only hip-ep builds``), rather
+            than by its packages, which may be internal names.
+        without: What a build without it cannot do.
+    """
+
+    name: str
+    accelerator: Accelerator
+    index: str
+    packages: tuple[str, ...]
+    label: str
+    without: str
+
+    TIMEOUT: ClassVar[float] = 5.0
+    """Seconds the index has to answer."""
+
+    @classmethod
+    def of(cls, lock: Path) -> tuple[OptionalExtra, ...]:
+        """The optional extras ``lock`` declares."""
+        project = tomllib.loads((lock / "pyproject.toml").read_text(encoding="utf-8"))
+        tool = project.get("tool", {})
+        indexes = {index["name"]: index["url"] for index in tool.get("uv", {}).get("index", [])}
+        requirements = project.get("project", {}).get("optional-dependencies", {})
+        declared = tool.get("quark-eval", {}).get("optional-extras", {})
+        for name in declared:
+            if not re.fullmatch(_EXTRA_NAME, name):
+                raise ValueError(
+                    f"{lock / 'pyproject.toml'}: [tool.quark-eval.optional-extras.{name}]: an optional extra's name is "
+                    "lowercase letters, digits and '-' (not first), as the name of a venv with it carries it."
+                )
+        return tuple(
+            cls(
+                name,
+                Accelerator(spec["accelerator"]),
+                indexes[spec["index"]],
+                tuple(requirements[name]),
+                spec["label"],
+                spec["without"],
+            )
+            for name, spec in declared.items()
+        )
+
+    def unreachable(self) -> str | None:
+        """Why its index does not answer from this machine, or None when it does."""
+        return _unreachable(self.index)
+
+
+@dataclass(frozen=True)
+class LeftOutExtra:
+    """An optional extra a venv is built without, because its index does not answer."""
+
+    extra: OptionalExtra
+    reason: str
+    """Why the index does not answer."""
+
+    def describe(self) -> str:
+        return (
+            f"{self.extra.index} does not answer from this machine ({self.reason}), so its {self.extra.accelerator} "
+            f"venv is built without the '{self.extra.name}' extra ({self.extra.label})"
+        )
+
+    def warning(self, backend: str) -> ReducedBuildWarning:
+        return ReducedBuildWarning(
+            f"backend '{backend}': {self.describe()}: {self.extra.without}. Where that index answers, the venv is "
+            "built with it."
+        )
+
+
+@dataclass(frozen=True)
+class OptionalExtras:
+    """The optional extras (:py:class:`OptionalExtra`) a venv gets, and the ones it is built without."""
+
+    added: tuple[str, ...] = ()
+    left_out: tuple[LeftOutExtra, ...] = ()
 
 
 @dataclass(frozen=True)
 class Venv:
-    """One backend virtualenv in the cache, ``<backend>-<lock digest>[-<accelerator>]``: the
+    """One backend virtualenv in the cache, ``<backend>-<lock digest>[-<accelerator>[+<extra>...]]``: the
     ready marker a finished build leaves in it, and the lock file next to it that whoever
     builds or removes it holds."""
 
@@ -450,6 +573,12 @@ class Venv:
     def accelerator(self) -> Accelerator | None:
         match = _VENV_NAME.match(self.path.name)
         return Accelerator(match["accelerator"]) if match and match["accelerator"] else None
+
+    @property
+    def extras(self) -> tuple[str, ...]:
+        """The optional extras it was built with (:py:class:`OptionalExtra`), as its name has them."""
+        match = _VENV_NAME.match(self.path.name)
+        return tuple(match["extras"].split("+")[1:]) if match and match["extras"] else ()
 
     @property
     def lock_digest(self) -> str | None:
@@ -504,11 +633,19 @@ class Venv:
         project = tomllib.loads((lock / "pyproject.toml").read_text(encoding="utf-8")).get("project", {})
         return bool(project.get("dependencies") or project.get("optional-dependencies"))
 
-    def build(self, backend: str, lock: Path, accelerator: Accelerator | None, output: IO[bytes] | None = None) -> None:
+    def build(
+        self,
+        backend: str,
+        lock: Path,
+        accelerator: Accelerator | None,
+        output: IO[bytes] | None = None,
+        extras: tuple[str, ...] = (),
+    ) -> None:
         """Build the venv from ``lock`` with ``uv sync --frozen`` (plus ``--extra
-        <accelerator>``) unless it is ready. A lock that installs packages says so first with a
-        ``BackendInstallWarning``; whether the user accepted the install is checked before a run
-        starts (:py:class:`InstallConsent`), not here. Concurrent builds
+        <accelerator>`` and ``--extra`` each of ``extras``) unless it is ready. A lock that
+        installs packages says so first with a ``BackendInstallWarning``; whether the user
+        accepted the install is checked before a run starts (:py:class:`InstallConsent`), not
+        here. Concurrent builds
         run once: the others wait, then find it ready. With ``output``, what the build printed is
         also written to it (a server's log), whether it succeeded or not."""
         if self.is_ready:
@@ -525,14 +662,14 @@ class Venv:
                     ),
                     stacklevel=2,
                 )
-            # --system-certs: trust what the machine trusts, as pip and curl do. lm-eval's ROCm
-            # build comes partly from pypi.quark.amd.com, whose AMD-IAM certificate is in AMD
-            # machines' certificate store but not in the roots uv ships with.
+            # --system-certs: trust what the machine trusts, as pip and curl do. lm-eval's hip-ep
+            # extra comes from pypi.quark.amd.com, whose AMD-IAM certificate is in AMD machines'
+            # certificate store but not in the roots uv ships with.
             # With ``output`` (a server's log, read while the build runs) uv's progress is not quiet.
             argv = [find_uv_bin(), "sync", "--frozen", *([] if output else ["--quiet"]), "--system-certs"]
             argv += ["--project", str(lock)]
-            if accelerator:
-                argv += ["--extra", str(accelerator)]
+            for extra in (str(accelerator), *extras) if accelerator else ():
+                argv += ["--extra", extra]
             shutil.rmtree(self.path, ignore_errors=True)
             environ = Host.current().build_environ({**backend_environ(), "UV_PROJECT_ENVIRONMENT": str(self.path)})
             if output is None:
@@ -657,15 +794,20 @@ class VenvCache:
         finally:
             _ACTIVE.reset(token)
 
-    def venv(self, backend: str, lock: Path, accelerator: Accelerator | None = None) -> Venv:
-        """The venv ``backend`` gets from ``lock`` (and ``accelerator``), ignoring overrides."""
+    def venv(
+        self, backend: str, lock: Path, accelerator: Accelerator | None = None, extras: tuple[str, ...] = ()
+    ) -> Venv:
+        """The venv ``backend`` gets from ``lock`` (and ``accelerator``, with its optional ``extras``), ignoring
+        overrides."""
         digest = hashlib.sha256()
         for name in self.LOCK_FILES:
             digest.update((lock / name).read_bytes())
-        suffix = f"-{accelerator}" if accelerator else ""
+        suffix = f"-{accelerator}{''.join(f'+{extra}' for extra in extras)}" if accelerator else ""
         return Venv(self.root / f"{backend}-{digest.hexdigest()[:12]}{suffix}")
 
-    def interpreter(self, backend: str, lock: Path, accelerator: Accelerator | None = None) -> Path:
+    def interpreter(
+        self, backend: str, lock: Path, accelerator: Accelerator | None = None, extras: tuple[str, ...] = ()
+    ) -> Path:
         """The interpreter ``backend`` runs in: the one ``pin_interpreters`` fixes, else the
         override if set, else its venv's. Nothing is built here; see ``ensure``."""
         pinned = (_PINNED.get() or {}).get(backend)
@@ -674,7 +816,45 @@ class VenvCache:
         override = os.environ.get(override_var(backend))
         # Absolute, from where quark-eval was started: a backend's phases run in their own
         # working directory, where a relative path would name another file or none.
-        return Path(override).absolute() if override else self.venv(backend, lock, accelerator).python
+        return Path(override).absolute() if override else self.venv(backend, lock, accelerator, extras).python
+
+    def optional_extras(self, backend: str, lock: Path, accelerator: Accelerator | None) -> OptionalExtras:
+        """The optional extras (:py:class:`OptionalExtra`) of ``lock`` that ``backend``'s venv for ``accelerator``
+        gets: each whose venv is built already, or whose index answers. Each other is left out, which the plan
+        says with a ``ReducedBuildWarning``. None for an interpreter the user set
+        (``QUARK_EVAL_<BACKEND>_PYTHON``): quark-eval builds nothing for it. For an interpreter
+        ``pin_interpreters`` fixes (the one a plan recorded, an image's ``python``), the extras its venv was built
+        with, as its name says, and none for any other: what it has is settled, so no index is asked."""
+        pinned = (_PINNED.get() or {}).get(backend)
+        if pinned is not None and accelerator is not None:
+            built = next((venv for venv in self.builds(backend, lock, [accelerator]) if venv.python == pinned), None)
+            return OptionalExtras(built.extras if built is not None else ())
+        if accelerator is None or os.environ.get(override_var(backend)):
+            return OptionalExtras()
+        added: list[str] = []
+        left_out: list[LeftOutExtra] = []
+        for extra in OptionalExtra.of(lock):
+            if extra.accelerator is not accelerator:
+                continue
+            reason = (
+                None if self.venv(backend, lock, accelerator, (*added, extra.name)).is_ready else extra.unreachable()
+            )
+            if reason is None:
+                added.append(extra.name)
+            else:
+                left_out.append(LeftOutExtra(extra, reason))
+        return OptionalExtras(tuple(added), tuple(left_out))
+
+    def builds(self, backend: str, lock: Path, accelerators: Iterable[Accelerator | None]) -> set[Venv]:
+        """Every venv ``lock`` builds today for ``backend`` on one of ``accelerators``: with and without each
+        combination of its optional extras, since which it gets depends on the machine."""
+        optional = OptionalExtra.of(lock)
+        found = set()
+        for accelerator in accelerators:
+            names = [extra.name for extra in optional if extra.accelerator is accelerator]
+            for count in range(len(names) + 1):
+                found |= {self.venv(backend, lock, accelerator, c) for c in itertools.combinations(names, count)}
+        return found
 
     def ensure(
         self,
@@ -684,6 +864,7 @@ class VenvCache:
         accelerator: Accelerator | None = None,
         packages: tuple[str, ...] = (),
         output: IO[bytes] | None = None,
+        extras: tuple[str, ...] = (),
     ) -> Path:
         """Make ``python`` usable for ``backend`` and return it. ``output`` takes what a build prints
         (``Venv.build``).
@@ -693,10 +874,10 @@ class VenvCache:
         ``packages``, the evaluators' distributions, when known). That venv is built if it is not ready:
         one half-built by an interrupted or failed sync, or whose interpreter is gone, is rebuilt.
         """
-        if lock is None or python != self.venv(backend, lock, accelerator).python:
+        if lock is None or python != self.venv(backend, lock, accelerator, extras).python:
             InterpreterOverride(override_var(backend), python, packages).check()
             return python
-        self.venv(backend, lock, accelerator).build(backend, lock, accelerator, output)
+        self.venv(backend, lock, accelerator, extras).build(backend, lock, accelerator, output, extras)
         return python
 
     def entries(self, current: dict[str, set[Venv]]) -> list[CachedVenv]:

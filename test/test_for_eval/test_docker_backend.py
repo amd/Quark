@@ -30,6 +30,7 @@ from quark_eval.errors import (
     ConfigError,
     ImageEnvironmentWarning,
     OverrideReplacedWarning,
+    ReducedBuildWarning,
     ServerWarning,
     UnsupportedError,
 )
@@ -221,6 +222,36 @@ def test_a_server_on_this_machine_is_reached_at_the_name_the_container_gives_it(
     assert "127.0.0.1" not in argv
 
 
+def test_a_backend_in_an_image_gets_no_optional_extra_and_no_index_is_asked(tmp_path, monkeypatch):
+    """lm-eval's ROCm venv goes without hip-ep where AMD's own index does not answer (``ReducedBuildWarning``). A
+    backend in an image builds no venv: its plan neither asks the index nor says the venv is reduced."""
+    monkeypatch.setenv(envs.ACCELERATOR_VAR, "rocm")
+    monkeypatch.setattr(envs.OptionalExtra, "unreachable", lambda self: pytest.fail("the index was asked"))
+    request = EvalRequest.model_validate(
+        {
+            "services": {"m": {"engine": {"type": "api", "url": "http://server.example:8000/v1", "id": "M"}}},
+            "workloads": [
+                {
+                    "id": "w",
+                    "backend": "lm-eval",
+                    "service": "m",
+                    "tasks": ["hellaswag"],
+                    "runtime": {"kind": "docker", "image": IMAGE},
+                }
+            ],
+            "output_dir": str(tmp_path / "out"),
+        }
+    )
+    plan = _plan(request)
+    [planned] = plan.workloads
+    assert (planned.interpreter.python, planned.interpreter.extras, planned.interpreter.left_out) == (
+        Path("python"),
+        (),
+        (),
+    )
+    assert not [w for w in plan.warnings if isinstance(w, ReducedBuildWarning)]
+
+
 # ---- the run ---------------------------------------------------------------------------------
 
 
@@ -268,13 +299,13 @@ def test_a_backend_runs_in_its_image_and_the_result_records_the_image(tmp_path, 
 def test_the_runs_container_labels_reach_the_backends_containers_and_the_package_list(tmp_path, docker):
     # #131: every container a run creates carries containers.labels, a backend's container too.
     request = _request(tmp_path).model_dump(mode="json", by_alias=True, exclude_none=True)
-    request["containers"] = {"labels": {"spur_job_id": "42", "team": "quark"}}
+    request["containers"] = {"labels": {"slurm_job_id": "42", "team": "quark"}}
     [run] = _run(EvalRequest.model_validate(request)).runs
     assert run.status == "completed", run.error
     listing = [call for call in docker.calls() if call[0] == "run" and call not in _backend_runs(docker)]
     for call in (*_backend_runs(docker), *listing):
         labels = [call[i + 1] for i, arg in enumerate(call) if arg == "--label"]
-        assert {"spur_job_id=42", "team=quark"} <= set(labels), call
+        assert {"slurm_job_id=42", "team=quark"} <= set(labels), call
         assert any(label.startswith("quark-eval.owner=") for label in labels)
     assert listing, "the package list's container was not started"
 
