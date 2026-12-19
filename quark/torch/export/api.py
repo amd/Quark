@@ -34,7 +34,7 @@ from quark.common.utils.import_utils import (
 from quark.common.utils.log import ScreenLogger
 from quark.torch.algorithm.rotation.rotation import RotationProcessor
 from quark.torch.export.config.config import JsonExporterConfig
-from quark.torch.export.constants import QUARK_AWQ_WEIGHT_CONVERSIONS, QUARK_WEIGHT_CONVERSIONS
+from quark.torch.export.constants import QUARK_WEIGHT_CONVERSIONS
 from quark.torch.export.json_export.builder.native_model_info_builder import NativeModelInfoBuilder
 from quark.torch.export.main_export.model_post_process import ModelPostProcessor
 from quark.torch.export.main_export.quant_config_parser import QuantConfigParser, get_layer_quant_config
@@ -263,7 +263,9 @@ class SafetensorsExporter(BaseExporter):
                 # like weight_quantizer.0.scale, weight_quantizer.1.scale
 
                 if self.custom_mode == "awq":
-                    processed_model._weight_conversions = QUARK_AWQ_WEIGHT_CONVERSIONS
+                    # Keys are renamed per quantized module in ``apply_export_state_dict_mappings``,
+                    # so no global renaming rules are registered.
+                    processed_model._weight_conversions = []
                 else:
                     processed_model._weight_conversions = QUARK_WEIGHT_CONVERSIONS
             else:
