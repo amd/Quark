@@ -35,7 +35,7 @@ from quark.common.utils.import_utils import (
 from quark.common.utils.log import ScreenLogger
 from quark.torch.algorithm.rotation.rotation import RotationProcessor
 from quark.torch.export.config.config import JsonExporterConfig
-from quark.torch.export.constants import QUARK_AWQ_WEIGHT_CONVERSIONS, QUARK_WEIGHT_CONVERSIONS
+from quark.torch.export.constants import QUARK_WEIGHT_CONVERSIONS
 from quark.torch.export.functional import add_functional_parameter_export_state
 from quark.torch.export.gguf_export.fake_quant_layout import (
     ColumnOrderedGgufFakeQuantize,
@@ -239,7 +239,9 @@ def _use_awq_weight_conversions(model: nn.Module) -> None:
     together with the AWQ renames. Reversed with them, its keys come out unprefixed (transformers 5.16.1)
     or as checkpoint names with unsplit scales (5.22.2).
     """
-    model._weight_conversions = list(QUARK_AWQ_WEIGHT_CONVERSIONS)
+    # Keys are renamed per quantized module in ``apply_export_state_dict_mappings``, so no global renaming
+    # rules are registered: transformers would otherwise also rename unquantized weights (``qweight``).
+    model._weight_conversions = []
 
 
 def _extend_weight_conversions(model: nn.Module, quark_conversions: list[Any]) -> None:
