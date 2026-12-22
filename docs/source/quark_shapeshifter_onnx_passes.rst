@@ -52,7 +52,7 @@ Preprocessing Passes
 
 *  **onnx_fold_batch_norm**:
 
-   -  **fold_batch_norm**: (bool). Fold BatchNormalization parameters (gamma, beta, mean, variance) into the weights and bias of the preceding Conv, ConvTranspose (group=1), or Gemm (transB=1) node. The BN node is removed from the graph and its computation is absorbed into the parent operator, reducing the number of nodes and improving inference performance. This is one of the most common preprocessing optimizations for CNN models.
+   -  **fold_batch_norm**: (bool). Fold BatchNormalization parameters (gamma, beta, mean, variance) into the weights and bias of the preceding Gemm or ConvTranspose node. The BN node is removed from the graph and its computation is absorbed into the parent operator, reducing the number of nodes and improving inference performance. Only use it for a Gemm with transB=1, beta=1 and a 1-D bias, or a 2-D ConvTranspose with group=1: the pass ignores the beta attribute of a Gemm, does not handle a broadcast Gemm bias, and assumes a 2-D ConvTranspose weight layout. A BN that follows a Conv is not folded by this pass and stays in the graph; use **onnx_optimize_with_ort** or **onnx_simplify**, which fold Conv and BatchNormalization pairs.
 
 *  **onnx_fold_batch_norm_after_concat**:
 

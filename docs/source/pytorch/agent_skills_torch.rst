@@ -19,10 +19,11 @@ Discovery and invocation
 The canonical skill tree is the repository-root ``skills/`` directory.
 Claude Code discovers it through real-file adapters in ``.claude/skills``, while Cursor and Codex use the adapters in ``.agents/skills``.
 
-Every public entry is self-contained: each carries its own instructions, references, contracts, executable helpers, and evaluation dataset, and can be copied out of this repository on its own.
+Every public entry is self-contained: each carries its own instructions, references, contracts, and executable helpers, and can be copied out of this repository on its own.
 What a copied entry still needs from outside itself is its runtime, described in :ref:`torch-skills-runtime`, rather than another skill.
 The one exception is ``quark-torch-quant-perf``: a copied entry supports automatic search, while a fixed ``--quant-strategy`` also requires a Quark checkout containing ``skills/quark-torch-ptq``.
-The ``amd-quark`` wheel bundles the complete skill tree; after installation, run ``quark-skills install --agent {claude-code,cursor,codex,all}`` to copy it into a workspace.
+The ``amd-quark`` wheel includes the skills without their ``evals/`` directories.
+Run ``quark-skills install --agent {claude-code,cursor,codex,all}`` to copy the bundled skills into a workspace.
 The command targets the current directory by default, and ``--target <path>`` selects another existing project directory. Existing Quark entries are replaced only with ``--force``, and unrelated skills are kept.
 
 Describe the task in natural language:
@@ -39,7 +40,8 @@ You can also name the public entry:
 
 Claude Code may expose the entry as ``/quark-torch-ptq``.
 
-For more example prompts, open the skill's ``evals/evals.json``: ``skills/<name>/evals/evals.json`` in this repository, or ``.claude/skills/<name>/evals/evals.json`` (``.agents/skills`` for Cursor and Codex) after ``quark-skills install``.
+For more example prompts, open the `skills directory on GitHub <https://github.com/amd/Quark/tree/HEAD/skills>`__,
+select the release branch for your Quark version, and open ``<name>/evals/evals.json``.
 Entries with ``"skill_should_trigger": true`` are requests the skill handles; entries with ``false`` are similar requests it leaves to other tools.
 Route Hugging Face repository IDs, ``config.json`` plus SafeTensors checkpoints, and ``torch`` or ``transformers`` workflows to Torch skills.
 If the model format is ambiguous, confirm it before routing, and never send an ONNX model through a Torch workflow.

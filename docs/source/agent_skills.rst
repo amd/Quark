@@ -16,8 +16,8 @@ Code, Codex and Cursor all use the same entries:
   Cursor) are discovery adapters. Each repeats only the canonical ``name`` and ``description`` and
   forwards to the canonical entry; ``test/test_for_ci/test_agent_skills_layout.py`` fails if they
   drift.
-* The ``amd-quark`` wheel bundles the tree, and ``quark-skills install`` copies every directory
-  holding a ``SKILL.md``, whole, so a skill never relies on a file outside its own directory.
+* The ``amd-quark`` wheel excludes each skill's ``evals/`` directory. Run skill evaluations from
+  a source checkout. ``quark-skills install`` copies each bundled directory that contains a ``SKILL.md``.
 
 Skills for authors
 ------------------
@@ -40,7 +40,7 @@ Use ``quark-skill-creator`` to author or restructure a skill. The public catalog
   ``License``), and ``evals/evals.json``. Frontmatter carries only ``name`` (equal to the directory
   name) and ``description``.
 * **Self-contained.** Everything the instructions use at runtime (references, contracts, helpers,
-  evals, license material) lives in the skill directory, and no skill delegates to another. Record
+  license material) lives in the skill directory, and no skill delegates to another. Record
   repository paths you checked against under a ``## Provenance`` heading; they are maintainer
   records, not runtime dependencies.
 * **Safety gates.** Every skill follows the :ref:`agent-skills-safety-gates`.
@@ -132,36 +132,63 @@ Run the mechanical checks before opening a PR:
    python3 skills/quark-skill-creator/scripts/validate_skill.py skills/quark-*
 
 The ``.github/workflows/amd-skills-checks.yml`` workflow grades the skills with
-`Skillscope <https://github.com/amd/skillscope>`_ as the ``skills`` leg of ``ci-gate``, and grades
-everything weekly and on manual dispatch.
+`Skillscope <https://github.com/amd/skillscope>`_. Routing and Behavioral run an agent on Claude and
+spend model tokens, so they do not run on pull requests:
 
 .. list-table::
    :header-rows: 1
-   :widths: 14 46 24 16
+   :widths: 12 40 24 12 12
 
    * - Check
      - What it grades
-     - Runs when
-     - Blocks merge
+     - Pull request and merge queue
+     - Weekly (Monday, ``main``)
+     - By hand
    * - Structural
      - Every ``skills/quark-*``: frontmatter, required files, skill card, eval dataset, local links.
-     - Anything under ``skills/`` changes
+       No model, free.
+     - Yes, when ``skills/``, the Skillscope workflow, or its container action changes; blocks merge
+     - Yes
      - Yes
    * - Routing
      - Every ``skills/quark-*`` installed together: each prompt in their ``evals.json`` must fire
        the right skill, or none.
-     - Any skill changes
+     - No
+     - Yes
      - Yes
    * - Behavioral
-     - Each changed graded skill runs its cases end to end.
-     - A graded skill changes
-     - No, report only for now
-
-A change to the Skillscope workflow or its container action and script runs every check.
+     - Each graded skill runs its cases end to end. Report only for now.
+     - No
+     - Yes
+     - Yes
 
 Routing puts every skill in one room and must score 100%, so a new skill is graded against all the
 others with no workflow change, and one whose description overlaps an existing skill fails Routing
-for both. Run Routing locally (see below) before opening the PR.
+for both.
+
+Grade a skill change before it merges
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A pull request that changes a skill gets only Structural; the weekly run grades it after the merge.
+When a change can affect routing or behavior (a new skill, a new ``description``, new eval cases),
+grade it on your branch before the merge:
+
+#. Push your branch.
+#. **Actions → AMD Skills Checks → Run workflow**, pick your branch, **Run workflow**. Or, from your
+   clone:
+
+   .. code-block:: bash
+
+      gh workflow run amd-skills-checks.yml --ref <your-branch>
+
+#. It grades every skill, Structural, Routing and Behavioral, in about 30 minutes. Each run spends
+   model tokens, so run it once the skill content is final, not on every push.
+#. Read the results in the run's job summaries, or download the ``skills-routing`` and
+   ``skills-behavioral-<skill>`` artifacts (reports and logs). Link the run in your pull request.
+
+Running the PR pipeline (``PR check pipelines``) by hand does not grade Routing or Behavioral; only
+running **AMD Skills Checks** does. Try Routing locally first (see below): it costs the same tokens,
+but you can run one case with ``--only <case-id>``.
 
 The agent sometimes answers a prompt itself instead of loading the skill, so a case can miss on one
 run and pass on the next. Routing therefore runs the cases that missed once more, and fails if any

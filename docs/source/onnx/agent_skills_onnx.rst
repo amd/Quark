@@ -53,10 +53,11 @@ You can start a skill in either of two ways:
 
    Claude Code also exposes each skill as a slash command, for example ``/quark-onnx-ptq``.
 
-For more example prompts, open the skill's ``evals/evals.json``: ``skills/<name>/evals/evals.json`` in
-this repository, or ``.claude/skills/<name>/evals/evals.json`` (``.agents/skills`` for Cursor and Codex)
-after ``quark-skills install``. Entries with ``"skill_should_trigger": true`` are requests the skill
-handles; entries with ``false`` are similar requests it leaves to other tools.
+For more example prompts, open the `skills directory on GitHub <https://github.com/amd/Quark/tree/HEAD/skills>`__,
+select the release branch for your Quark version, and open ``<name>/evals/evals.json``.
+The wheel omits these evaluation files.
+Entries with ``"skill_should_trigger": true`` are requests the skill handles; entries with ``false`` are
+similar requests it leaves to other tools.
 
 Which skill runs is decided by the **kind of input you hand over**. Anything that signals ONNX work — a
 ``.onnx`` file (optionally paired with an ``.onnx_data`` external-weights sidecar), code that calls

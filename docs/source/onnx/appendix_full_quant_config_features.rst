@@ -124,7 +124,7 @@ Quantization Configuration
 
           preprocess_passes:
             onnx_simplify: {simplify: true}
-            onnx_fold_batch_norm: {}
+            onnx_fold_batch_norm: {fold_batch_norm: true}
           preprocessed_model_path: /path/to/model_preprocessed.onnx  # optional
           postprocess_passes:
             onnx_align_scale: {align_scale: [Concat, MaxPool]}

@@ -47,11 +47,11 @@ cryptography==51.0.1
     # via
     #   -r source/sphinx/requirements.in
     #   pyjwt
-debugpy==1.8.22
+debugpy==1.8.23
     # via ipykernel
 defusedxml==0.7.1
     # via nbconvert
-docutils==0.23.1
+docutils==0.23.2
     # via
     #   myst-parser
     #   pydata-sphinx-theme
@@ -111,7 +111,7 @@ jupyterlab-pygments==0.3.0
     # via nbconvert
 lazy-importer==0.1.0
     # via importlib-metadata
-markdown-it-py==4.3.0
+markdown-it-py==4.4.0
     # via
     #   mdit-py-plugins
     #   myst-parser
@@ -123,7 +123,7 @@ matplotlib-inline==0.2.2
     # via
     #   ipykernel
     #   ipython
-mdit-py-plugins==0.7.0
+mdit-py-plugins==0.8.0
     # via myst-parser
 mdurl==0.1.2
     # via markdown-it-py
@@ -133,7 +133,7 @@ myst-nb==1.4.0
     # via
     #   -r source/sphinx/requirements.in
     #   rocm-docs-core
-myst-parser==5.2.0
+myst-parser==5.2.1
     # via myst-nb
 nbclient==0.11.0
     # via
@@ -162,7 +162,7 @@ parso==0.8.8
     # via jedi
 pexpect==4.9.0
     # via ipython
-platformdirs==4.14.10
+platformdirs==4.16.0
     # via jupyter-core
 prompt-toolkit==3.0.53
     # via ipython
@@ -196,7 +196,7 @@ pypandoc==1.17
     # via -r source/sphinx/requirements.in
 python-dateutil==4.0.0
     # via jupyter-client
-pyyaml==6.0.4
+pyyaml==6.0.5
     # via
     #   jupyter-cache
     #   myst-nb
@@ -230,7 +230,7 @@ smmap==5.0.3
     # via gitdb
 snowballstemmer==3.2.1
     # via sphinx
-soupsieve==4.1.5
+soupsieve==4.1.6
     # via beautifulsoup4
 sphinx==9.2.0
     # via
@@ -292,7 +292,7 @@ traitlets==5.16.1
     #   nbclient
     #   nbconvert
     #   nbformat
-turbohtml==1.17.2
+turbohtml==1.17.5
     # via nbconvert
 typing-extensions==4.16.0
     # via
@@ -303,11 +303,11 @@ typing-extensions==4.16.0
     #   sqlalchemy
 tzdata==2026.6
     # via python-dateutil
-urllib3==2.8.0
+urllib3==2.8.1
     # via
     #   pygithub
     #   requests
-uv==0.13.15
+uv==0.14.0
     # via -r source/sphinx/requirements.in
 wcwidth==0.9.6
     # via prompt-toolkit

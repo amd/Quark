@@ -196,7 +196,7 @@ Programmatic API Usage
         input_model_config=model_config,
         passes={
             "onnx_simplify": {"simplify": True},
-            "onnx_fold_batch_norm": {}
+            "onnx_fold_batch_norm": {"fold_batch_norm": True}
         },
         output_model_path="output.onnx"
     )

@@ -67,7 +67,7 @@ that works regardless of process topology. It is inert unless ``H3_CALIB_OUT`` i
 
     PYTHONPATH=calib_hook H3_CALIB_OUT=calib/absmax \
         python calibrate.py --model /models/MiniMax-H3/FL2VA \
-            --prompt-file calib_prompts.txt --steps 8
+            --prompt-file calib_prompts.txt --steps 8 --trust_remote_code
 
 With ``use_gptq=False`` and ``search_alpha=False``, ``SVDQuantProcessor`` consumes exactly one
 statistic: ``ActivationSmoother.activation_max``, the per-input-channel absmax of each

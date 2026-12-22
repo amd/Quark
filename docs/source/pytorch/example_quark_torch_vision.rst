@@ -109,7 +109,7 @@ In this section, we give an overall method of using the Quark Fx quantization to
 
       model = SimpleConv()
       # Assume the model is pre-trained in FP32 format
-      model.load_state_dict(torch.load(PRE_TRAINED_WEIGHT))
+      model.load_state_dict(torch.load(PRE_TRAINED_WEIGHT, weights_only=True))
       calib_loader # data user for calibration (PTQ)
       train_loader, val_loader # data user for train (QAT)
 
