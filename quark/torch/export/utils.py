@@ -33,6 +33,7 @@ from quark.torch.export.constants import (
     MODULE_NAME_EXPORT_MODEL_TYPES,
     QUARK_AWQ_WEIGHT_CONVERSIONS,
     QUARK_WEIGHT_CONVERSIONS,
+    REVERSE_AWQ_LOAD_MAP,
     REVERSE_LOAD_MAP,
     REVERSE_MISMATCHING_PARAMETERS_NAMES,
 )
@@ -1434,6 +1435,13 @@ def apply_export_state_dict_mappings(module: Any, destination_local: dict[str, t
                     if prefix + quark_name == key:
                         destination_local[prefix + awq_name] = destination_local[key]
                         del destination_local[key]
+    elif module._custom_mode == "awq":
+        # Transformers >= 4.57 saves through its own renaming, which would also rename unquantized
+        # weights. Rename this quantized module's keys directly instead.
+        for quark_name, awq_name in REVERSE_AWQ_LOAD_MAP.items():
+            key = prefix + quark_name
+            if key in destination_local and quark_name != awq_name:
+                destination_local[prefix + awq_name] = destination_local.pop(key)
 
     is_mx_export = (
         module.weight_quantizer is not None
