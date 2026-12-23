@@ -180,7 +180,7 @@ pydata-sphinx-theme==0.15.4
     #   sphinx-book-theme
 pygithub==2.11.0
     # via rocm-docs-core
-pygments==2.21.0
+pygments==2.21.1
     # via
     #   accessible-pygments
     #   ipython
