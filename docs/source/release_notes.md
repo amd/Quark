@@ -2,6 +2,10 @@
 
 # Release Notes
 
+## Release 0.14.1
+
+AMD Quark 0.14.1 is a patch release of 0.14 that fixes some security issues.
+
 ## Release 0.14
 
 ### Highlights

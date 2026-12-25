@@ -8,7 +8,7 @@
 
 | Version                                             | Release date        |
 | --------------------------------------------------- | ------------------- |
-| [0.14.1](https://quark.docs.amd.com/release-0.14.1/)| December 22, 2026   |
+| [0.14.1](https://quark.docs.amd.com/release-0.14/)  | December 25, 2026   |
 | [0.14](https://quark.docs.amd.com/release-0.14/)    | December 12, 2026   |
 | [0.13](https://quark.docs.amd.com/release-0.13/)    | September 23, 2026  |
 | [0.12](https://quark.docs.amd.com/release-0.12/)    | July 3, 2026        |

@@ -222,7 +222,7 @@ rocm-docs-core==1.41.0
     # via -r source/sphinx/requirements.in
 roman-numerals==4.1.0
     # via sphinx
-rpds-py==2026.9.1
+rpds-py==2026.12.2
     # via
     #   jsonschema
     #   referencing
@@ -292,7 +292,7 @@ traitlets==5.16.1
     #   nbclient
     #   nbconvert
     #   nbformat
-turbohtml==1.17.5
+turbohtml==1.18.1
     # via nbconvert
 typing-extensions==4.16.0
     # via
