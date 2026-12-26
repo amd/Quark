@@ -101,7 +101,8 @@ cli = [
   "rouge_score",
   "timm",
   "transformers>=5.17,<=5.22.2",
-  "uv>=0.13",
+  # Below 0.14: uv 0.14 refuses the rocm-sdk-core wheel (QUARK-2564).
+  "uv>=0.13,<0.14",
 ]
 
 quant_perf = [
@@ -120,11 +121,14 @@ quant_perf = [
 
 # quark.experimental.eval (the quark-eval git submodule at eval/). Must equal eval/pyproject.toml's
 # [project].dependencies for Python >= 3.11; test/test_for_cli/test_eval_extra.py checks it.
+# One temporary exception (QUARK-2564): uv is capped below 0.14 here before quark-eval caps it
+# (AMD-NeuralOpt/quark-eval#247): uv 0.14 refuses the rocm-sdk-core wheel, whose console script
+# "amdclang++" is an invalid name, so no ROCm backend venv builds.
 eval = [
   "click>=8.0",
   "pydantic>=2.7",
   "pyyaml>=6.0",
-  "uv>=0.12",
+  "uv>=0.12,<0.14",
 ]
 
 # Optional ONNX crypto mode (AES-256 model encryption). Floor pinned to

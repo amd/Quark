@@ -2,6 +2,7 @@
 # Copyright (C) 2025, Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
 #
+import logging
 import unittest
 from pathlib import Path
 
@@ -203,7 +204,15 @@ class TestTensorQuantize(unittest.TestCase):
     @use_temporary_directory
     def test_quantize_vint8(self, tmpdir: str):
         quant_config = VINT8_QCONFIG
-        output = tensor_quantize(quant_config, tmpdir)
+        # Ensure VINT8_QCONFIG uses input_tensors (not the deprecated activation field),
+        # so no deprecation warning is emitted during quantization.
+        # A sentinel record is injected so assertLogs never raises when no warnings occur.
+        maps_logger = "quark.onnx.quantization.config.maps_screen"
+        with self.assertLogs(maps_logger, level=logging.WARNING) as log_ctx:
+            logging.getLogger(maps_logger).warning("__sentinel__")
+            output = tensor_quantize(quant_config, tmpdir)
+        activation_warnings = [r for r in log_ctx.output if "activation" in r and "__sentinel__" not in r]
+        self.assertEqual(activation_warnings, [], "VINT8_QCONFIG triggered activation deprecation warning")
         comp_equal = np.allclose(output, vint8_output_golden, atol=1e-1)
         self.assertEqual(comp_equal, True)
 

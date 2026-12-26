@@ -31,7 +31,7 @@ def _load_best_into_draft(spec_model: Any, best_ckpt: str | None) -> None:
         return
     state_path = os.path.join(best_ckpt, "trainer_state.pt")
     if os.path.exists(state_path):
-        state = torch.load(state_path, map_location="cpu")
+        state = torch.load(state_path, map_location="cpu", weights_only=True)
         spec_model.draft.load_state_dict(state["draft"], strict=False)
 
 

@@ -306,6 +306,7 @@ def run(training_args, data_args, export_args):
             data_args.max_train_samples,
             data_args.max_eval_samples,
             seqlen=training_args.finetune_seqlen,
+            trust_remote_code=training_args.model_trust_remote_code,
         )
 
         # Training

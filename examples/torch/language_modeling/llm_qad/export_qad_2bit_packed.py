@@ -92,6 +92,12 @@ def main() -> None:
         default=None,
         help="Optional JSON file with training provenance (version, steps, kd params, ...).",
     )
+    ap.add_argument(
+        "--trust_remote_code",
+        action="store_true",
+        help="Run the model code bundled in the checkpoint. Default: off. "
+        "Only enable it for checkpoints you fully trust (e.g. a QAD export that ships its own modeling file).",
+    )
     args = ap.parse_args()
 
     os.makedirs(args.output_dir, exist_ok=True)
@@ -100,9 +106,12 @@ def main() -> None:
 
     print(f"[1/4] Loading model from {args.model_dir} ...")
     model = AutoModelForCausalLM.from_pretrained(
-        args.model_dir, torch_dtype=torch.bfloat16, device_map=args.device, trust_remote_code=True
+        args.model_dir,
+        torch_dtype=torch.bfloat16,
+        device_map=args.device,
+        trust_remote_code=args.trust_remote_code,
     )
-    tokenizer = AutoTokenizer.from_pretrained(args.model_dir, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(args.model_dir, trust_remote_code=args.trust_remote_code)
 
     quantized_layers = [n for n, m in model.named_modules() if _is_quantized_linear(n, m)]
     print(f"[2/4] Packing 2-bit weights from {len(quantized_layers)} layers (group_size={g}) ...")

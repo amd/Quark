@@ -104,7 +104,7 @@ python verify_export_math.py
 ```bash
 PYTHONPATH=calib_hook H3_CALIB_OUT=calib/absmax \
     python calibrate.py --model /models/MiniMax-H3/FL2VA \
-        --prompt-file calib_prompts.txt --steps 8
+        --prompt-file calib_prompts.txt --steps 8 --trust_remote_code
 ```
 
 The hook has to be reachable as `sitecustomize`, because vLLM-Omni runs the transformer in a

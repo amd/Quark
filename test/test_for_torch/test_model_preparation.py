@@ -1085,3 +1085,27 @@ def test_get_model_glm5_next_fp8_is_not_dequantized_at_load(monkeypatch):
     loader_kwargs = calls["image_text_loader"]
     assert loader_kwargs["experts_implementation"] == "eager"
     assert "quantization_config" not in loader_kwargs
+
+
+def test_get_model_balanced_forwards_the_trust_opt_in_to_the_device_map(monkeypatch, tmp_path):
+    """multi_gpu="balanced" must hand its trust_remote_code to create_auto_adjusted_device_map."""
+    config = PreTrainedConfig(model_type="unknown_day0")
+    model = torch.nn.Linear(1, 1, dtype=torch.float32)
+    model.config = config
+    captured: dict[str, object] = {}
+
+    def fake_device_map(_config, **kwargs):
+        captured.update(kwargs)
+        return {"": 0}
+
+    monkeypatch.setattr(model_preparation_module.AutoConfig, "from_pretrained", MagicMock(return_value=config))
+    monkeypatch.setattr(
+        model_preparation_module.AutoModelForCausalLM,
+        "from_pretrained",
+        MagicMock(return_value=model),
+    )
+    monkeypatch.setattr(model_preparation_module, "create_auto_adjusted_device_map", fake_device_map)
+
+    get_model(str(tmp_path), data_type="float32", device="cpu", multi_gpu="balanced", trust_remote_code=True)
+
+    assert captured["trust_remote_code"] is True

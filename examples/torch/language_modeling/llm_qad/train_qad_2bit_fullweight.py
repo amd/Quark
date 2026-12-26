@@ -386,7 +386,9 @@ def _load_student_ignore_quant(ckpt_path: str, args: argparse.Namespace) -> torc
     quark version.
     """
     dtype = torch.bfloat16 if args.bf16 else (torch.float16 if args.fp16 else torch.bfloat16)
-    cfg = AutoConfig.from_pretrained(ckpt_path, trust_remote_code=True, attn_implementation=args.attn_implementation)
+    cfg = AutoConfig.from_pretrained(
+        ckpt_path, trust_remote_code=args.trust_remote_code, attn_implementation=args.attn_implementation
+    )
     if hasattr(cfg, "quantization_config"):
         del cfg.quantization_config
     return AutoModelForCausalLM.from_pretrained(
@@ -394,7 +396,7 @@ def _load_student_ignore_quant(ckpt_path: str, args: argparse.Namespace) -> torc
         config=cfg,
         torch_dtype=dtype,
         device_map=("auto" if args.multi_gpu else args.device),
-        trust_remote_code=True,
+        trust_remote_code=args.trust_remote_code,
         attn_implementation=args.attn_implementation,
     )
 
@@ -573,6 +575,12 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--dataloader_num_workers", type=int, default=4, help=">0 prefetches batches to GPU.")
     p.add_argument("--deepspeed", type=str, default=None, help="Path to DeepSpeed json config")
+    p.add_argument(
+        "--trust_remote_code",
+        action="store_true",
+        help="Run the model code bundled in the student or teacher checkpoint. Default: off. "
+        "Only enable it for checkpoints you fully trust.",
+    )
     p.add_argument(
         "--learned_scales",
         action="store_true",
@@ -758,7 +766,7 @@ def main() -> None:
         data_type="bfloat16" if args.bf16 else ("float16" if args.fp16 else "bfloat16"),
         device=args.device,
         multi_gpu=args.multi_gpu,
-        trust_remote_code=True,
+        trust_remote_code=args.trust_remote_code,
         attn_implementation=args.attn_implementation,
     )
     teacher.eval()
@@ -808,7 +816,7 @@ def main() -> None:
         student.gradient_checkpointing_enable()
         logger.info("[QAD-2bit] Gradient checkpointing enabled on student")
 
-    tokenizer = AutoTokenizer.from_pretrained(teacher_dir, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(teacher_dir, trust_remote_code=args.trust_remote_code)
 
     # --- Optional Block-AP warmup (EfficientQAT-style) ---
     if args.block_ap_resume:
@@ -857,7 +865,7 @@ def main() -> None:
             data_type="bfloat16" if args.bf16 else ("float16" if args.fp16 else "bfloat16"),
             device=args.device,
             multi_gpu=args.multi_gpu,
-            trust_remote_code=True,
+            trust_remote_code=args.trust_remote_code,
             attn_implementation=args.attn_implementation,
         )
         teacher.eval()

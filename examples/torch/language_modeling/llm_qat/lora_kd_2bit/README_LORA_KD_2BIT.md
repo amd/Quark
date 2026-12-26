@@ -230,7 +230,8 @@ python factored_export/convert_v16_to_factored.py \
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 python factored_export/eval_factored_int16_acts.py \
-  --model_dir /tmp/phi4_lora_kd_factored --act_bits 0 --ppl_only   # bf16 baseline
+  --model_dir /tmp/phi4_lora_kd_factored --act_bits 0 --ppl_only \
+  --trust_remote_code   # the factored export ships its own modeling file
 # --act_bits 16 applies INT16-activation fake-quant (NPU-style); drop --ppl_only for 5-task downstream
 ```
 

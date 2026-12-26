@@ -281,7 +281,7 @@ def train(
             draft.config.vocab_size,
         )
     elif has_cache:
-        vc = torch.load(cache_path, map_location="cpu")
+        vc = torch.load(cache_path, map_location="cpu", weights_only=True)
         # The cache is sized by len(tokenizer) in calibrate_draft_vocab, while the draft
         # buffers are sized by the target config's vocab_size. These can differ when the
         # embedding table is padded to a multiple of N, so set_draft_vocab_mapping checks
@@ -325,7 +325,7 @@ def train(
     if train_cfg.watchdog:
         latest = find_latest_checkpoint(train_cfg.output_dir)
         if latest is not None:
-            state = torch.load(os.path.join(latest, "trainer_state.pt"), map_location="cpu")
+            state = torch.load(os.path.join(latest, "trainer_state.pt"), map_location="cpu", weights_only=True)
             draft.load_state_dict(state["draft"], strict=False)
             optim.load_state_dict(state["optim"])
             scheduler.load_state_dict(state["scheduler"])

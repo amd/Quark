@@ -32,11 +32,11 @@ def get_config(args: argparse.Namespace, model_type: str) -> PConfig:
     return pruning_config
 
 
-def get_wikitext_dataset(model_dir: str, dev: torch.device, **kwargs: Any):
+def get_wikitext_dataset(model_dir: str, dev: torch.device, trust_remote_code: bool = False, **kwargs: Any):
     testdata = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="test")
     tokenizer = AutoTokenizer.from_pretrained(
         model_dir,
-        trust_remote_code=True,
+        trust_remote_code=trust_remote_code,
     )
     testenc = tokenizer("\n\n".join(testdata["text"]), return_tensors="pt")
     seqlen_for_eval = 2048
@@ -54,14 +54,16 @@ def main(args: argparse.Namespace) -> None:
     # 1. Define original model
     print("\n[INFO]: Loading model ...")
     set_seed(args.seed)
-    model, _ = get_model(args.model_dir, args.data_type, args.device, args.multi_gpu)
+    model, _ = get_model(
+        args.model_dir, args.data_type, args.device, args.multi_gpu, trust_remote_code=args.trust_remote_code
+    )
     model_type = model.config.model_type if hasattr(model.config, "model_type") else model.config.architectures[0]
 
     # 2. Define calibration dataloader.
     print("\n[INFO]: Loading dataset ...")
     # When the model is small, accelerate will place it on the last device
     main_device = model.device if args.multi_gpu else args.device
-    validation_dataloader = get_wikitext_dataset(args.model_dir, main_device)
+    validation_dataloader = get_wikitext_dataset(args.model_dir, main_device, args.trust_remote_code)
     # 3. Pruning
     if not args.skip_pruning:
         # 3-1. Set pruning configuration
@@ -118,9 +120,9 @@ if __name__ == "__main__":
         "--no_trust_remote_code",
         action="store_false",
         dest="trust_remote_code",
-        help="Disable execution of custom model code from the Hub (safer, recommended if unsure).",
+        help="Disable execution of custom model code from the Hub (the default; safe for any repository).",
     )
-    parser.set_defaults(trust_remote_code=True)
+    parser.set_defaults(trust_remote_code=False)
 
     args = parser.parse_args()
 

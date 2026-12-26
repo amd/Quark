@@ -527,6 +527,17 @@ def prepare_config_convert_clip_to_relu():
     return quant_config
 
 
+def prepare_config_convert_split_to_slice():
+    # Newer onnxslim, such as 0.1.100, removes the Split and the Concat as a no-op,
+    # so the graph is only Conv and no Slice in the quantized one.
+    # Disable SimplifyModel to keep the Split for the conversion.
+    quant_config = QConfig(
+        global_config=QLayerConfig(activation=XInt8Spec(), weight=XInt8Spec()),
+        extra_options={"SimplifyModel": False},
+    )
+    return quant_config
+
+
 def prepare_config_fuse_layer_norm():
     quant_config = QConfig(
         global_config=QLayerConfig(activation=Int8Spec(), weight=Int8Spec()),
@@ -576,6 +587,8 @@ def tensor_quantize(input_data, input_shape, model_type, output_dir: str):
         quant_config = prepare_config_convert_bn_to_conv()
     elif model_type == "convert_clip_to_relu":
         quant_config = prepare_config_convert_clip_to_relu()
+    elif model_type == "convert_split_to_slice":
+        quant_config = prepare_config_convert_split_to_slice()
     elif model_type in ["fuse_layer_norm", "fuse_layer_norm_opset_17"]:
         quant_config = prepare_config_fuse_layer_norm()
     else:

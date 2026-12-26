@@ -410,9 +410,9 @@ def train(model, train_loader, val_loader, criterion, device_ids):
                     print("is bset: ", is_best, "not_improve_term:", not_improve_term)
                     if not_improve_term >= args.early_stop_step:
                         print("As not improved, finish training")
-                        model.load_state_dict(torch.load(best_filepath)["state_dict"])
+                        model.load_state_dict(torch.load(best_filepath, weights_only=True)["state_dict"])
                         return best_filepath
-    model.load_state_dict(torch.load(best_filepath)["state_dict"])
+    model.load_state_dict(torch.load(best_filepath, weights_only=True)["state_dict"])
     return best_filepath
 
 
@@ -422,7 +422,7 @@ def load_model(model_name):
 
     model = resnet18(pretrained=False) if model_name == "resnet18" else mobilenet_v2(pretrained=False)
     if args.pretrained is not None:
-        state_dict = torch.load(args.pretrained)
+        state_dict = torch.load(args.pretrained, weights_only=True)
         model.load_state_dict(state_dict)
     return model
 
@@ -667,7 +667,7 @@ def main():
     # Currently, model export may not support LSQ.
     if args.model_export is not None:
         # checkpoint = './qat_models/{MODEL_NAME}}/model_best_{***}.pth'
-        # quantized_model.load_state_dict(torch.load(checkpoint)['state_dict'])
+        # quantized_model.load_state_dict(torch.load(checkpoint, weights_only=True)['state_dict'])
         frozen_model = quantizer.freeze(quantized_model.eval())
         if "onnx" in args.model_export:
             # NOTE for NPU compile, it is better using batch-size = 1 for better compliance

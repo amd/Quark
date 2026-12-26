@@ -62,4 +62,4 @@ packaging
 sympy
 typing-extensions>=3.7.4
 unfoldNd
-uv>=0.12  # quark.experimental.eval (the eval extra)
+uv>=0.12,<0.14  # quark.experimental.eval (the eval extra); <0.14: QUARK-2564

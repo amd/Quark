@@ -34,6 +34,12 @@ def main():
     ap.add_argument("--model_dir", required=True)
     ap.add_argument("--output_dir", required=True)
     ap.add_argument("--group_size", type=int, default=64)
+    ap.add_argument(
+        "--trust_remote_code",
+        action="store_true",
+        help="Run the model code bundled in the checkpoint. Default: off; the native uint2 export "
+        "reads a plain HF checkpoint, so only set it for checkpoints you fully trust.",
+    )
     a = ap.parse_args()
     os.makedirs(a.output_dir, exist_ok=True)
     g = a.group_size
@@ -41,9 +47,9 @@ def main():
 
     print(f"[1/4] load {a.model_dir}")
     model = AutoModelForCausalLM.from_pretrained(
-        a.model_dir, torch_dtype=torch.bfloat16, device_map="cpu", trust_remote_code=True
+        a.model_dir, torch_dtype=torch.bfloat16, device_map="cpu", trust_remote_code=a.trust_remote_code
     )
-    tok = AutoTokenizer.from_pretrained(a.model_dir, trust_remote_code=True)
+    tok = AutoTokenizer.from_pretrained(a.model_dir, trust_remote_code=a.trust_remote_code)
     qlayers = [n for n, m in model.named_modules() if is_quant_linear(n, m)]
     print(f"[2/4] encode {len(qlayers)} proj layers (Quark native layout)")
     orig = model.state_dict()

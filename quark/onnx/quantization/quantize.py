@@ -733,11 +733,13 @@ def _quantize_static_model(
     _user_extra_snapshot = quant_config.user_extra_snapshot
 
     save_and_restore = extra_options.get("SaveAndRestore")
-    if save_and_restore is None:
+    tensors_range_file = extra_options.get("TensorsRangeFile")
+    if save_and_restore is None and tensors_range_file:
         logger.warning(
-            'WARNING: "TensorsRangeFile" is deprecated and will be removed in a future release. Please use the "SaveAndRestore" API instead.'
+            'The option "TensorsRangeFile" is deprecated and will be removed in a future release. '
+            'Please use the "SaveAndRestore" API instead.'
         )
-        save_and_restore = extra_options.get("TensorsRangeFile")
+        save_and_restore = tensors_range_file
     skip_calibration = False
     if (
         extra_options.get("UseMatMulNBits", False)

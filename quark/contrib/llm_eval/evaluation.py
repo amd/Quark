@@ -81,7 +81,8 @@ def eval_model(
     testdata = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="test")
     tokenizer: PreTrainedTokenizer = AutoTokenizer.from_pretrained(  # type: ignore
         args.model_dir,
-        trust_remote_code=True,
+        # Follow the caller's opt-in instead of trusting every checkpoint.
+        trust_remote_code=getattr(args, "trust_remote_code", False),
     )
 
     if args.num_eval_data != -1 and not args.use_mlperf_rouge:

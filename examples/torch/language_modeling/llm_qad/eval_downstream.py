@@ -26,6 +26,12 @@ def main():
     parser.add_argument(
         "--max_gen_toks", type=int, default=None, help="Override max generation tokens for generate_until tasks"
     )
+    parser.add_argument(
+        "--trust_remote_code",
+        action="store_true",
+        help="Run the model code bundled in the checkpoint or Hub repository. Default: off. "
+        "Only enable it for repositories you fully trust.",
+    )
     args = parser.parse_args()
 
     print(f"[INFO] Loading model from {args.model_dir}")
@@ -33,9 +39,9 @@ def main():
         args.model_dir,
         torch_dtype=torch.bfloat16,
         device_map=args.device,
-        trust_remote_code=True,
+        trust_remote_code=args.trust_remote_code,
     )
-    tokenizer = AutoTokenizer.from_pretrained(args.model_dir, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(args.model_dir, trust_remote_code=args.trust_remote_code)
     model.eval()
 
     task_manager = TaskManager()

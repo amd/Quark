@@ -241,7 +241,7 @@ def test_create_auto_adjusted_device_map_reads_num_hidden_layers_from_text_confi
     under config.text_config — the fallback must read it instead of bailing to 'auto'."""
     captured: dict[str, object] = {}
 
-    def fake_preview(config, max_memory, use_no_split):  # noqa: ARG001
+    def fake_preview(config, max_memory, use_no_split, trust_remote_code=False):  # noqa: ARG001
         captured["called"] = True
         return {"model.layers.0": 0, "model.layers.1": 1}, {0: 1, 1: 1}
 

@@ -88,18 +88,18 @@ adaquant_algo = AdaQuantConfig(
 )
 
 XINT8_QCONFIG = QConfig(
-    global_config=QLayerConfig(activation=XInt8Spec(), weight=XInt8Spec()),
+    global_config=QLayerConfig(input_tensors=XInt8Spec(), weight=XInt8Spec()),
     extra_options={"ForceQuantizeNoInputCheck": True},
 )
 
 XINT8_ADAROUND_QCONFIG = QConfig(
-    global_config=QLayerConfig(activation=XInt8Spec(), weight=XInt8Spec()),
+    global_config=QLayerConfig(input_tensors=XInt8Spec(), weight=XInt8Spec()),
     algo_config=[adaround_algo],
     extra_options={"ForceQuantizeNoInputCheck": True},
 )
 
 XINT8_ADAQUANT_QCONFIG = QConfig(
-    global_config=QLayerConfig(activation=XInt8Spec(), weight=XInt8Spec()),
+    global_config=QLayerConfig(input_tensors=XInt8Spec(), weight=XInt8Spec()),
     algo_config=[adaquant_algo],
     extra_options={"ForceQuantizeNoInputCheck": True},
 )
@@ -110,7 +110,7 @@ XINT8_ADAQUANT_QCONFIG = QConfig(
 # set of graph conversions tailored for that deployment path. Scalar Div folding into
 # MatMul/Gemm is on so attention scaling does not stay as a separate Div node.
 VINT8_QCONFIG = QConfig(
-    global_config=QLayerConfig(activation=XInt8Spec(), weight=XInt8Spec()),
+    global_config=QLayerConfig(input_tensors=XInt8Spec(), weight=XInt8Spec()),
     extra_options={
         "OptimizeModel": False,
         "EnableNPUCnn": False,
@@ -134,24 +134,24 @@ VINT8_QCONFIG = QConfig(
 )
 
 A8W8_QCONFIG = QConfig(
-    global_config=QLayerConfig(activation=Int8Spec(), weight=Int8Spec()),
+    global_config=QLayerConfig(input_tensors=Int8Spec(), weight=Int8Spec()),
     extra_options={"ForceQuantizeNoInputCheck": True, "AlignSlice": False, "FoldRelu": True, "AlignConcat": True},
 )
 
 A8W8_ADAROUND_QCONFIG = QConfig(
-    global_config=QLayerConfig(activation=Int8Spec(), weight=Int8Spec()),
+    global_config=QLayerConfig(input_tensors=Int8Spec(), weight=Int8Spec()),
     algo_config=[adaround_algo],
     extra_options={"ForceQuantizeNoInputCheck": True, "AlignSlice": False, "FoldRelu": True, "AlignConcat": True},
 )
 
 A8W8_ADAQUANT_QCONFIG = QConfig(
-    global_config=QLayerConfig(activation=Int8Spec(), weight=Int8Spec()),
+    global_config=QLayerConfig(input_tensors=Int8Spec(), weight=Int8Spec()),
     algo_config=[adaquant_algo],
     extra_options={"ForceQuantizeNoInputCheck": True, "AlignSlice": False, "FoldRelu": True, "AlignConcat": True},
 )
 
 A16W8_QCONFIG = QConfig(
-    QLayerConfig(activation=Int16Spec(), weight=Int8Spec()),
+    QLayerConfig(input_tensors=Int16Spec(), weight=Int8Spec()),
     extra_options={
         "ForceQuantizeNoInputCheck": True,
         "AlignSlice": False,
@@ -162,7 +162,7 @@ A16W8_QCONFIG = QConfig(
 )
 
 A16W8_ADAROUND_QCONFIG = QConfig(
-    QLayerConfig(activation=Int16Spec(), weight=Int8Spec()),
+    QLayerConfig(input_tensors=Int16Spec(), weight=Int8Spec()),
     algo_config=[adaround_algo],
     extra_options={
         "ForceQuantizeNoInputCheck": True,
@@ -174,7 +174,7 @@ A16W8_ADAROUND_QCONFIG = QConfig(
 )
 
 A16W8_ADAQUANT_QCONFIG = QConfig(
-    QLayerConfig(activation=Int16Spec(), weight=Int8Spec()),
+    QLayerConfig(input_tensors=Int16Spec(), weight=Int8Spec()),
     algo_config=[adaquant_algo],
     extra_options={
         "ForceQuantizeNoInputCheck": True,
@@ -186,10 +186,10 @@ A16W8_ADAQUANT_QCONFIG = QConfig(
 )
 
 BF16_QCONFIG = QConfig(
-    QLayerConfig(activation=BFloat16Spec(), weight=BFloat16Spec()), extra_options={"ForceQuantizeNoInputCheck": True}
+    QLayerConfig(input_tensors=BFloat16Spec(), weight=BFloat16Spec()), extra_options={"ForceQuantizeNoInputCheck": True}
 )
 
-BFP16_QCONFIG = QConfig(QLayerConfig(activation=BFP16Spec(), weight=BFP16Spec()))
+BFP16_QCONFIG = QConfig(QLayerConfig(input_tensors=BFP16Spec(), weight=BFP16Spec()))
 
 # The QConfig form of FP8_CONFIG (see the long comment beside that definition for what the
 # recipe does and the two side effects of the 'fp8' Shapeshifter template). Settings the

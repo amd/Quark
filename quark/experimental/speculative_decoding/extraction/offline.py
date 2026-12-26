@@ -59,7 +59,7 @@ class OfflineExtractor:
         return len([f for f in os.listdir(self.dir) if f.startswith("batch_")])
 
     def load_shard(self, i: int) -> dict[str, torch.Tensor]:
-        return torch.load(self._shard_path(i), map_location="cpu")
+        return torch.load(self._shard_path(i), map_location="cpu", weights_only=True)
 
     def __call__(self, input_ids: torch.Tensor, attention_mask: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
         raise RuntimeError(

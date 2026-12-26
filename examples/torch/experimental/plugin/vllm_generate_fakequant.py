@@ -75,6 +75,12 @@ def main() -> None:
         action="store_true",
         help="Enforce eager execution (disable CUDA graph)",
     )
+    parser.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="Run the model code bundled in the checkpoint or Hub repository. Default: off. "
+        "Only enable it for repositories you fully trust.",
+    )
 
     args = parser.parse_args()
 
@@ -102,7 +108,7 @@ def main() -> None:
         tensor_parallel_size=args.tensor_parallel_size,
         gpu_memory_utilization=args.gpu_memory_utilization,
         enforce_eager=args.enforce_eager,
-        trust_remote_code=True,
+        trust_remote_code=args.trust_remote_code,
     )
     # from tests.evals.gsm8k.gsm8k_eval import evaluate_gsm8k, evaluate_gsm8k_offline
     # Prepare prompts

@@ -1432,7 +1432,9 @@ def import_model_from_safetensors(
 
     if multi_gpu or multi_device:  # pragma: no cover
         max_memory = get_device_max_memory() if multi_device else None
-        device_map = create_auto_adjusted_device_map(model.config, max_memory=max_memory)
+        device_map = create_auto_adjusted_device_map(
+            model.config, max_memory=max_memory, trust_remote_code=trust_remote_code
+        )
         if isinstance(device_map, str):
             logger.warning(
                 "create_auto_adjusted_device_map returned '%s', falling back to infer_auto_device_map", device_map

@@ -294,6 +294,7 @@ def get_trainer_dataset(
     max_train_samples: int | None,
     max_eval_samples: int | None,
     seqlen: int = 1024,
+    trust_remote_code: bool = False,
 ) -> dict[str, Any]:
     def tokenize_add_label(sample: Any) -> dict[str, Any]:
         if path in ["wikitext", "Salesforce/wikitext"]:
@@ -313,15 +314,19 @@ def get_trainer_dataset(
         }
         return sample
 
+    # Follow the caller's opt-in for every dataset rather than trusting any of them outright, which
+    # is what this function used to do. Both of these were hardcoded True before.
     if path in ["wikitext", "Salesforce/wikitext"]:
         train_dataset = load_dataset(
-            path="Salesforce/wikitext", name="wikitext-2-raw-v1", split=subset, trust_remote_code=True
+            path="Salesforce/wikitext", name="wikitext-2-raw-v1", split=subset, trust_remote_code=trust_remote_code
         )
     elif path in ["shibing624/AdvertiseGen"]:
-        train_dataset = load_dataset(path=path, split=subset, trust_remote_code=True)
+        train_dataset = load_dataset(path=path, split=subset, trust_remote_code=trust_remote_code)
 
     # Using wikitext as default eval_dataset
-    eval_dataset = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="test", trust_remote_code=True)
+    eval_dataset = load_dataset(
+        "Salesforce/wikitext", "wikitext-2-raw-v1", split="test", trust_remote_code=trust_remote_code
+    )
 
     if max_train_samples:
         max_train_samples = min(len(train_dataset), max_train_samples)

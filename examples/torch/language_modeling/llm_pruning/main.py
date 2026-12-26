@@ -212,9 +212,9 @@ if __name__ == "__main__":
         "--no_trust_remote_code",
         action="store_false",
         dest="trust_remote_code",
-        help="Disable execution of custom model code from the Hub (safer, recommended if unsure).",
+        help="Disable execution of custom model code from the Hub (the default; safe for any repository).",
     )
-    parser.set_defaults(trust_remote_code=True)
+    parser.set_defaults(trust_remote_code=False)
 
     args = parser.parse_args()
 

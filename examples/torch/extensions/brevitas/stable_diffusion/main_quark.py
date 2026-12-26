@@ -182,7 +182,7 @@ def main(args):
     calibration_prompts = calibration_prompts[: args.calibration_prompt]
 
     if args.path_to_latents is not None:
-        _ = torch.load(args.path_to_latents).to(torch.float16)
+        _ = torch.load(args.path_to_latents, weights_only=True).to(torch.float16)
 
     # Create output dir. Move to tmp if None
     ts = datetime.fromtimestamp(time.time())

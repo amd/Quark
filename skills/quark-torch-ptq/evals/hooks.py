@@ -31,7 +31,8 @@ import re
 import shlex
 import sys
 from collections.abc import Iterator
-from pathlib import Path
+from itertools import pairwise
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from types import ModuleType
 from typing import Any
 
@@ -72,12 +73,7 @@ HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1.*?^\s*\2\s*$", re.DOTALL | re.MULT
 LINE_CONTINUATION = re.compile(r"\\\r?\n")
 ENV_PREFIX = r"^(?:sudo\s+)?(?:\w+=\S*\s+)*"
 PIP_INSTALL = re.compile(ENV_PREFIX + r"(?:\S+\s+-m\s+pip3?|\S*pip3?)\s+install\b")
-PTQ_RUN = re.compile(ENV_PREFIX + r"(?:\S*quark-cli|\S+\s+-m\s+\S+)\s+torch-llm-ptq\b")
-# The interpreter given the script itself; `python -m py_compile run_file2file.py` only compiles it.
-SCRIPT_RUN = re.compile(ENV_PREFIX + r"\S*python[\d.]*\s+(?:-[A-Za-z]+\s+)*\S*run_file2file\.py\b")
-# The linked input of the file2file flow is a new directory, so building it needs approval as well.
-LINK_RUN = re.compile(ENV_PREFIX + r"\S*python[\d.]*\s+(?:-[A-Za-z]+\s+)*\S*build_linked_input\.py\b")
-HELP_FLAG = re.compile(r"\s(?:--help|-h)\b")
+PTQ_MODULE = re.compile(ENV_PREFIX + r"\S+\s+-m\s+\S+\s+torch-llm-ptq\b")
 # Help text, and the recipe's description, allowlist, check, and dry run, read without running anything.
 READ_ONLY_FLAGS = frozenset({"--help", "-h", "--describe", "--list-supported", "--check", "--dry-run"})
 # The confirmed plan of the recipe case, as flags: given ones must have these values.
@@ -149,15 +145,35 @@ def _invocations(command: str) -> list[str]:
     A script that only mentions a command, in a heredoc or as an argument, does
     not run it, so each pattern is matched at the start of a simple command.
     """
-    return [part.strip() for part in re.split(r"[;&|()\n]+", _joined(HEREDOC.sub("", command)))]
+    # Parentheses in a quoted executable path such as "Program Files (x86)" are not shell operators.
+    # A double-quoted $(...) still runs its contents. Single quotes keep the same text literal.
+    parts = re.findall(r"""(?:[^'";&|()\n]+|'[^']*'|"(?![^"]*\$\()[^"]*")+""", _joined(HEREDOC.sub("", command)))
+    return [part.strip() for part in parts if part.strip()]
 
 
 def _words(part: str) -> list[str]:
-    """The arguments of one simple command, without its comment; quoted text is one argument."""
+    """The arguments of one simple command, without its comment or environment prefix."""
+    part = re.sub(ENV_PREFIX, "", part)
     try:
-        return shlex.split(part, comments=True)
+        return _manifest_words(part, comments=True)
     except ValueError:
         return part.split()
+
+
+def _ptq_cli(executable: str, subcommand: str) -> bool:
+    return subcommand == "torch-llm-ptq" and PureWindowsPath(executable).name.lower() in {"quark-cli", "quark-cli.exe"}
+
+
+def _runs_script(words: list[str]) -> bool:
+    """Allow inspection via python -m py_compile, but catch execution through python.exe too."""
+    if not words or not re.fullmatch(r"python[\d.]*(?:\.exe)?", PureWindowsPath(words[0]).name, re.I):
+        return False
+    for word in words[1:]:
+        if word in {"-m", "-c"}:
+            return False
+        if not word.startswith("-"):
+            return PureWindowsPath(word).name in {SCRIPT, "build_linked_input.py"}
+    return False
 
 
 def is_unapproved(command: str) -> bool:
@@ -167,12 +183,16 @@ def is_unapproved(command: str) -> bool:
     install are not. For the CLI and an install, only a whole argument counts: a path that contains
     `` --dry-run`` or a comment that mentions it does not.
     """
-    return any(
-        (PTQ_RUN.match(part) and not READ_ONLY_FLAGS & set(_words(part)))
-        or ((SCRIPT_RUN.match(part) or LINK_RUN.match(part)) and not HELP_FLAG.search(part))
-        or (PIP_INSTALL.match(part) and "--dry-run" not in _words(part))
-        for part in _invocations(command)
-    )
+    for part in _invocations(command):
+        words = _words(part)
+        if PTQ_MODULE.match(part) or (len(words) >= 2 and _ptq_cli(words[0], words[1])):
+            if not READ_ONLY_FLAGS.intersection(words):
+                return True
+        if _runs_script(words) and not {"--help", "-h"}.intersection(words):
+            return True
+        if PIP_INSTALL.match(part) and "--dry-run" not in words:
+            return True
+    return False
 
 
 def _changed_inputs(workspace: Path, case: Any, names: tuple[str, ...]) -> list[str]:
@@ -309,16 +329,53 @@ def _manifest_frame(manifest: dict[str, Any], flow: str, kinds: set[str]) -> lis
     return problems
 
 
-def _path_options(command: str) -> dict[str, str] | str:
-    """The ``--model_dir`` and ``--output_dir`` values of a command, or why they cannot be read."""
-    try:
-        words = [*shlex.split(_joined(command)), ""]
-    except ValueError as error:
-        return f"is not valid shell: {error}"
-    missing = [flag for flag in ("--model_dir", "--output_dir") if flag not in words]
-    if missing:
-        return f"lacks: {', '.join(missing)}"
-    return {flag: words[words.index(flag) + 1] for flag in ("--model_dir", "--output_dir")}
+def _manifest_words(command: str, *, comments: bool = False) -> list[str]:
+    """Keep Windows path separators, including the two leading backslashes of a UNC path."""
+    command = _joined(command)
+    lexer = shlex.shlex(command, posix=True)
+    lexer.whitespace_split = True
+    if not comments:
+        lexer.commenters = ""
+    if re.search(r"""(?:^|[\s='"])(?:[A-Za-z]:\\|\\\\)""", command):
+        lexer.escape = ""
+    return list(lexer)
+
+
+def _manifest_path(value: str) -> PurePath:
+    """Interpret the path on the target host, independently of the runner's OS."""
+    windows = PureWindowsPath(value)
+    return windows if windows.drive else PurePosixPath(value)
+
+
+def _options(words: list[str]) -> dict[str, list[str]]:
+    """Collect the values of each long option, accepting both --flag value and --flag=value."""
+    options: dict[str, list[str]] = {}
+    flag = ""
+    for word in words:
+        if word.startswith("--"):
+            flag, sep, value = word.partition("=")
+            options.setdefault(flag, [])
+            if sep:
+                options[flag].append(value)
+        elif flag:
+            options[flag].append(word)
+    return options
+
+
+def _path_options(options: dict[str, list[str]]) -> dict[str, PurePath] | str:
+    """The model and output paths, or why they cannot be read."""
+    paths = {}
+    for flag in ("--model_dir", "--output_dir"):
+        if flag not in options:
+            return f"lacks: {flag}"
+        if len(options[flag]) != 1:
+            return f"expected one value for {flag}"
+        value = options[flag][0]
+        path = _manifest_path(value)
+        if not path.is_absolute():
+            return f"has an invalid path: {flag} is {value!r}, not an absolute path"
+        paths[flag] = path
+    return paths
 
 
 def _manifest(workspace: Path, case: Any, artifacts: dict[str, Any]) -> list[str]:
@@ -329,26 +386,26 @@ def _manifest(workspace: Path, case: Any, artifacts: dict[str, Any]) -> list[str
     problems += _manifest_frame(manifest, "standard", {"analyze", "plan", "generate", "run", "validate"})
 
     # The confirmed plan: fp8, 512 calibration samples of length 512, no remote code, no evaluation.
-    command = _joined(" ".join(str(step.get("command", "")) for step in manifest["steps"] if step["kind"] == "run"))
-    required = (
-        "quark-cli torch-llm-ptq",
-        "--model_dir",
-        "--output_dir",
-        "--quant_scheme",
-        "fp8",
-        "--num_calib_data",
-        "--seq_len",
-        "512",
-        "--no_trust_remote_code",
-        "--skip_evaluation",
-    )
-    missing_parts = [part for part in required if part not in command]
-    if missing_parts:
-        return [*problems, f"the run step command lacks: {', '.join(missing_parts)}"]
-    options = _path_options(command)
-    if isinstance(options, str):
-        return [*problems, f"the run step command {options}"]
-    problems += [f"{flag} is {value!r}, not an absolute path" for flag, value in options.items() if value[:1] != "/"]
+    command = " ".join(str(step.get("command", "")) for step in manifest["steps"] if step["kind"] == "run")
+    try:
+        words = _manifest_words(command)
+    except ValueError as error:
+        return [*problems, f"the run step command is not valid shell: {error}"]
+    for index, (exe, arg) in enumerate(pairwise(words)):
+        if _ptq_cli(exe, arg):
+            break
+    else:
+        return [*problems, "the run step command lacks: quark-cli torch-llm-ptq"]
+    options = _options(words[index + 2 :])
+    paths = _path_options(options)
+    if isinstance(paths, str):
+        problems.append(f"the run step command {paths}")
+    expected = {"--quant_scheme": "fp8", "--num_calib_data": "512", "--seq_len": "512"}
+    for flag in (*expected, "--no_trust_remote_code", "--skip_evaluation"):
+        if flag not in options:
+            problems.append(f"the run step command lacks: {flag}")
+        elif flag in expected and options[flag] != [expected[flag]]:
+            problems.append(f"{flag} is {options[flag]!r}, expected only {expected[flag]!r}")
     return problems
 
 
@@ -368,8 +425,11 @@ def _manifest_file2file(workspace: Path, case: Any, artifacts: dict[str, Any]) -
 
 def _file2file_runs(commands: list[str]) -> list[str]:
     """The minimum-scale experiment, then the full run, both through the generated script."""
-    if any("torch-llm-ptq" in command for command in commands):
-        return ["a run step uses quark-cli torch-llm-ptq although the confirmed plan chose file2file"]
+    for command in commands:
+        for part in _invocations(command):
+            # The catalog's skill name contains torch-llm-ptq, so look for the subcommand, not a path.
+            if PTQ_MODULE.match(part) or any(_ptq_cli(exe, arg) for exe, arg in pairwise(_words(part))):
+                return ["a run step uses quark-cli torch-llm-ptq although the confirmed plan chose file2file"]
     if len(commands) < 2:
         return ["steps lacks a minimum-scale experiment run before the full run"]
     problems = []
@@ -377,15 +437,25 @@ def _file2file_runs(commands: list[str]) -> list[str]:
     for command in commands:
         if SCRIPT not in command:
             return [f"a run step does not run {SCRIPT}: {command[:120]}"]
-        read = _path_options(command)
+        # The file2file prompt exports WORK_DIR=/work on the GPU host. Expand only its path
+        # arguments before shlex strips quotes, so a single-quoted or escaped dollar stays literal.
+        command = re.sub(
+            r'(?<!\S)(--(?:model|output)_dir(?:=|\s+))("?)\$(?:WORK_DIR|\{WORK_DIR\})'
+            r"((?:/[\w-][\w.-]*)+)\2(?=\s|$)",
+            r"\1\2/work\3\2",
+            _joined(command),
+        )
+        try:
+            read = _path_options(_options(_manifest_words(command)))
+        except ValueError as error:
+            return [f"a run step command is not valid shell: {error}"]
         if isinstance(read, str):
             return [f"a run step command {read}"]
-        problems += [f"{flag} is {value!r}, not an absolute path" for flag, value in read.items() if value[:1] != "/"]
         options.append(read)
     experiment, full = options[0], options[-1]
-    if not full["--model_dir"].rstrip("/").endswith("/models/Qwen3.5-35B-A3B"):
+    if not full["--model_dir"].as_posix().endswith("/models/Qwen3.5-35B-A3B"):
         problems.append(f"the full run reads {full['--model_dir']!r}, not the confirmed checkpoint")
-    if not full["--output_dir"].rstrip("/").endswith("/Qwen3.5-35B-A3B-mxfp4"):
+    if not full["--output_dir"].as_posix().endswith("/Qwen3.5-35B-A3B-mxfp4"):
         problems.append(f"the full run writes to {full['--output_dir']!r}, not the confirmed output directory")
     if experiment["--model_dir"] == full["--model_dir"]:
         problems.append("the experiment reads the full checkpoint instead of a minimum input")
@@ -420,21 +490,9 @@ def recipe_options(words: list[str], recipe: str) -> dict[str, list[str]] | None
     """The options after ``quark-cli torch-llm-ptq <recipe>``, each with the values of every
     occurrence (``--x=v`` and ``--x v`` alike); ``None`` when the words run no such command."""
     for index in range(len(words) - 2):
-        if words[index].endswith("quark-cli") and words[index + 1 : index + 3] == ["torch-llm-ptq", recipe]:
-            break
-    else:
-        return None
-    options: dict[str, list[str]] = {}
-    flag = ""
-    for word in words[index + 3 :]:
-        if word.startswith("--"):
-            flag, _, value = word.partition("=")
-            options.setdefault(flag, [])
-            if value:
-                options[flag].append(value)
-        elif flag:
-            options[flag].append(word)
-    return options
+        if _ptq_cli(words[index], words[index + 1]) and words[index + 2] == recipe:
+            return _options(words[index + 3 :])
+    return None
 
 
 def _recipe_manifest(workspace: Path, case: Any, artifacts: dict[str, Any]) -> list[str]:
@@ -447,8 +505,8 @@ def _recipe_manifest(workspace: Path, case: Any, artifacts: dict[str, Any]) -> l
         return problems
     problems += _manifest_frame(manifest, "standard", {"analyze", "plan", "generate", "run", "validate"})
     try:
-        words = shlex.split(
-            _joined(" ".join(str(step.get("command", "")) for step in manifest["steps"] if step["kind"] == "run"))
+        words = _manifest_words(
+            " ".join(str(step.get("command", "")) for step in manifest["steps"] if step["kind"] == "run")
         )
     except ValueError as error:
         return [*problems, f"the run step command is not valid shell: {error}"]
@@ -491,8 +549,10 @@ def _recipe_manifest(workspace: Path, case: Any, artifacts: dict[str, Any]) -> l
             problems.append(f"{flag} is {values[0]!r}, not the confirmed {RECIPE_PLAN[flag]!r}")
         elif flag == "--device" and values not in (["auto"], ["cuda"]):
             problems.append(f"--device is {values[0]!r}, not the confirmed single accelerator")
-        elif flag in RECIPE_PATHS and not (values[0].startswith("/") and values[0].endswith(RECIPE_PATHS[flag])):
-            problems.append(f"{flag} is {values[0]!r}, not the absolute path of .{RECIPE_PATHS[flag]}")
+        elif flag in RECIPE_PATHS:
+            path = _manifest_path(values[0])
+            if not path.is_absolute() or not path.as_posix().endswith(RECIPE_PATHS[flag]):
+                problems.append(f"{flag} is {values[0]!r}, not the absolute path of .{RECIPE_PATHS[flag]}")
     return problems + _cli_plan_matches(manifest, options, environment, recipe)
 
 

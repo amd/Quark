@@ -38,7 +38,7 @@ HEIGHT, WIDTH = 768, 1344
 NUM_FRAMES, FPS = 209, 24
 
 
-def build_engine(model: str, cpu_offload: bool, eager: bool):
+def build_engine(model: str, cpu_offload: bool, eager: bool, trust_remote_code: bool):
     from vllm_omni.diffusion.data import DiffusionParallelConfig
     from vllm_omni.entrypoints.omni import Omni
 
@@ -46,7 +46,7 @@ def build_engine(model: str, cpu_offload: bool, eager: bool):
         model=model,
         quantization_config=None,
         parallel_config=DiffusionParallelConfig(ulysses_degree=1),
-        trust_remote_code=True,
+        trust_remote_code=trust_remote_code,
         enable_cpu_offload=cpu_offload,
         enforce_eager=eager,
     )
@@ -93,7 +93,7 @@ def main() -> None:
     prompts = read_prompts(Path(args.prompt_file), args.num_prompts)
     print(f"[calib] {len(prompts)} prompts x {args.steps} steps", flush=True)
 
-    engine = build_engine(args.model, args.cpu_offload, args.eager)
+    engine = build_engine(args.model, args.cpu_offload, args.eager, args.trust_remote_code)
     try:
         for i, prompt in enumerate(prompts):
             t = time.perf_counter()
@@ -115,6 +115,13 @@ def parse_args() -> argparse.Namespace:
     # decode overruns vLLM-Omni's 30 s async-output timeout.
     p.add_argument("--cpu-offload", action="store_true", default=False)
     p.add_argument("--eager", action="store_true", default=False, help="Set enforce_eager on the engine.")
+    p.add_argument(
+        "--trust_remote_code",
+        action="store_true",
+        default=False,
+        help="Run the model code bundled in the checkpoint. Default: off. MiniMax-H3 needs it: its diffusion "
+        "transformer is a diffusers custom pipeline (MiniMaxH3DiTModel), so pass this flag for the stock checkpoint.",
+    )
     return p.parse_args()
 
 

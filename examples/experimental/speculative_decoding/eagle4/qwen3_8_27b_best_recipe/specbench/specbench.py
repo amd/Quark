@@ -55,11 +55,17 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=0, help="first N questions only (0: all)")
     parser.add_argument("--label", default="run")
     parser.add_argument("--out", required=True, help="JSON file for the summary and every generation")
+    parser.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="Run the tokenizer code bundled in the target model directory. Default: off. "
+        "Only enable it for model directories you fully trust.",
+    )
     args = parser.parse_args()
 
     from transformers import AutoTokenizer
 
-    tokenizer = AutoTokenizer.from_pretrained(args.tokenizer, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(args.tokenizer, trust_remote_code=args.trust_remote_code)
     questions = load_questions(args.questions)
     if args.limit:
         questions = questions[: args.limit]

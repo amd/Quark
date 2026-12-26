@@ -77,6 +77,12 @@ def main():
     parser.add_argument("--seq_len", type=int, default=1024)
     parser.add_argument("--max_ppl_samples", type=int, default=256)
     parser.add_argument(
+        "--trust_remote_code",
+        action="store_true",
+        help="Run the model code bundled in the base checkpoint. Default: off. "
+        "Only enable it for checkpoints you fully trust.",
+    )
+    parser.add_argument(
         "--merge", action="store_true", help="Merge LoRA into base weights before eval (slightly faster inference)"
     )
     parser.add_argument("--save_merged", type=str, default="", help="If set, save the merged model to this path")
@@ -93,13 +99,13 @@ def main():
     print(f"  Adapters: {args.adapter_dir}")
     print("=" * 70)
 
-    tokenizer = AutoTokenizer.from_pretrained(args.base_model_dir, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(args.base_model_dir, trust_remote_code=args.trust_remote_code)
     # The base is a fake-quantized PTQ export: the 2-bit error is already baked into
     # plain bf16 weights, and its config.json carries an (informational) quark
     # quantization_config. Loading through the HF quark quantizer would try to rebuild
     # the quantizer and fail for some schemes (e.g. bfp16). Drop the quant config and
     # load the bf16 weights directly.
-    base_cfg = AutoConfig.from_pretrained(args.base_model_dir, trust_remote_code=True)
+    base_cfg = AutoConfig.from_pretrained(args.base_model_dir, trust_remote_code=args.trust_remote_code)
     if hasattr(base_cfg, "quantization_config"):
         del base_cfg.quantization_config
     base_model = AutoModelForCausalLM.from_pretrained(
@@ -107,7 +113,7 @@ def main():
         config=base_cfg,
         torch_dtype=torch.bfloat16,
         device_map=device_map,
-        trust_remote_code=True,
+        trust_remote_code=args.trust_remote_code,
         attn_implementation="sdpa",
     )
 

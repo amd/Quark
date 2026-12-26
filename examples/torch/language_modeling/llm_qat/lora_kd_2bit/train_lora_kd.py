@@ -369,6 +369,12 @@ def parse_args():
         default="*embed_tokens*,*lm_head*",
         help="Comma-separated glob patterns to exclude from snapping",
     )
+    p.add_argument(
+        "--trust_remote_code",
+        action="store_true",
+        help="Run the model code bundled in the teacher or student checkpoint. Default: off. "
+        "Only enable it for checkpoints you fully trust.",
+    )
 
     # Distillation
     p.add_argument(
@@ -493,7 +499,7 @@ def main():
         data_type="bfloat16",
         device=device,
         multi_gpu=multi_gpu,
-        trust_remote_code=True,
+        trust_remote_code=args.trust_remote_code,
     )
     teacher.eval()
     for p in teacher.parameters():
@@ -507,13 +513,13 @@ def main():
         # MoE models (GPT-OSS): load architecture from base, overlay PTQ weights
         logger.info(f"[KD] Loading STUDENT base architecture from {args.student_base_model}")
         logger.info(f"[KD] PTQ weights will be loaded from {args.student_model_dir}")
-        tokenizer = AutoTokenizer.from_pretrained(args.student_base_model, trust_remote_code=True)
+        tokenizer = AutoTokenizer.from_pretrained(args.student_base_model, trust_remote_code=args.trust_remote_code)
         student, _ = get_model(
             ckpt_path=args.student_base_model,
             data_type="bfloat16",
             device=device,
             multi_gpu=multi_gpu,
-            trust_remote_code=True,
+            trust_remote_code=args.trust_remote_code,
         )
         prepare_for_moe_quant(student)
         logger.info("[KD] Module replacement applied, loading PTQ weights...")
@@ -529,7 +535,7 @@ def main():
         logger.info(f"[KD] PTQ weights loaded from {ptq_weights_path}")
     else:
         logger.info(f"[KD] Loading STUDENT from {args.student_model_dir}")
-        tokenizer = AutoTokenizer.from_pretrained(args.student_model_dir, trust_remote_code=True)
+        tokenizer = AutoTokenizer.from_pretrained(args.student_model_dir, trust_remote_code=args.trust_remote_code)
         # The PTQ student is a *fake-quantized* export: the 2-bit error is already
         # baked into plain bf16 weights, and its config.json carries an
         # (informational) quark `quantization_config`. Loading it through the HF
@@ -537,7 +543,7 @@ def main():
         # fail for some export schemes (e.g. bfp16 raises "Serialization of bfp16
         # models is not yet supported"). Since there is nothing to re-quantize,
         # drop the quant config and load the bf16 weights directly.
-        student_cfg = AutoConfig.from_pretrained(args.student_model_dir, trust_remote_code=True)
+        student_cfg = AutoConfig.from_pretrained(args.student_model_dir, trust_remote_code=args.trust_remote_code)
         if hasattr(student_cfg, "quantization_config"):
             logger.info("[KD] Student is fake-quantized; ignoring its quantization_config and loading bf16 weights")
             del student_cfg.quantization_config
@@ -546,7 +552,7 @@ def main():
             config=student_cfg,
             torch_dtype=torch.bfloat16,
             device_map=("auto" if multi_gpu else device),
-            trust_remote_code=True,
+            trust_remote_code=args.trust_remote_code,
             attn_implementation="eager",
         )
 

@@ -5,10 +5,13 @@
 """Verify data_preparation functions: namespaced HuggingFace dataset identifiers, plus the
 blockwise-tuning pile-10k dataloader and its collate function."""
 
+from typing import Any
+
 import pytest
 import torch
 from transformers import AutoTokenizer
 
+from quark.torch.utils.llm import data_preparation
 from quark.torch.utils.llm.data_preparation import (
     _collate_blockwise_input_ids,
     get_calib_dataloader,
@@ -71,6 +74,32 @@ def test_get_trainer_dataset_wikitext() -> None:
     )
     assert "train_dataset" in result
     assert "eval_dataset" in result
+
+
+@pytest.mark.parametrize("dataset_path", ["Salesforce/wikitext", "shibing624/AdvertiseGen"])
+@pytest.mark.parametrize("trust", [False, True])
+def test_get_trainer_dataset_forwards_the_trust_opt_in(monkeypatch, dataset_path: str, trust: bool) -> None:
+    """Every dataset load must take the caller's trust_remote_code instead of trusting outright."""
+    calls: list[dict[str, Any]] = []
+
+    def load_and_stop(*_args, **kwargs):
+        calls.append(kwargs)
+        raise RuntimeError("stop after the training load")  # only its kwargs are under test
+
+    monkeypatch.setattr(data_preparation, "load_dataset", load_and_stop)
+
+    with pytest.raises(RuntimeError, match="stop after"):
+        get_trainer_dataset(
+            path=dataset_path,
+            subset="train",
+            tokenizer=TOKENIZER,
+            max_train_samples=1,
+            max_eval_samples=1,
+            seqlen=64,
+            trust_remote_code=trust,
+        )
+
+    assert calls[0]["trust_remote_code"] is trust
 
 
 def test_get_dataset_wikitext() -> None:

@@ -103,6 +103,12 @@ def main() -> None:
     ap.add_argument("--max_new_tokens", type=int, default=512)
     ap.add_argument("--batch_size", type=int, default=4)
     ap.add_argument("--device", default="cuda:0")
+    ap.add_argument(
+        "--trust_remote_code",
+        action="store_true",
+        help="Run the model code bundled in the teacher checkpoint. Default: off. "
+        "Only enable it for checkpoints you fully trust.",
+    )
     args = ap.parse_args()
 
     # Slice the source's questions for this shard. num_shards covers BOTH sources,
@@ -114,12 +120,15 @@ def main() -> None:
 
     print(f"[gpu {args.gpu_id}] model={args.model_dir} source={args.source} slice[{start}:{end}] -> {args.output}")
 
-    tok = AutoTokenizer.from_pretrained(args.model_dir, trust_remote_code=True)
+    tok = AutoTokenizer.from_pretrained(args.model_dir, trust_remote_code=args.trust_remote_code)
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
     tok.padding_side = "left"
     model = AutoModelForCausalLM.from_pretrained(
-        args.model_dir, torch_dtype=torch.bfloat16, device_map=args.device, trust_remote_code=True
+        args.model_dir,
+        torch_dtype=torch.bfloat16,
+        device_map=args.device,
+        trust_remote_code=args.trust_remote_code,
     ).eval()
 
     questions = load_questions(args.source, args.max_per_source)[start:end]

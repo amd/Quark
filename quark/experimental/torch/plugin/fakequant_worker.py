@@ -60,12 +60,12 @@ from quark.torch.utils.llm.data_preparation import get_calib_dataloader
 logger = ScreenLogger(__name__)
 
 
-def _load_calibration_tokenizer(tokenizer_path: str) -> Any:
+def _load_calibration_tokenizer(tokenizer_path: str, trust_remote_code: bool = False) -> Any:
     """Load online calibration with the same padding protocol as offline PTQ."""
     tokenizer = AutoTokenizer.from_pretrained(
         tokenizer_path,
         padding_side="left",
-        trust_remote_code=True,
+        trust_remote_code=trust_remote_code,
     )
     if tokenizer.pad_token != "<unk>":
         tokenizer.pad_token = tokenizer.eos_token
@@ -1671,7 +1671,10 @@ class QuarkFakeQuantWorker(BaseWorker):
             model, quark_config, source_modules, use_model_weight_name_mapper=use_model_weight_name_mapper
         )
         if calibration_token_ids is None:
-            tokenizer = _load_calibration_tokenizer(self.model_runner.model_config.tokenizer)
+            tokenizer = _load_calibration_tokenizer(
+                self.model_runner.model_config.tokenizer,
+                trust_remote_code=self.model_runner.model_config.trust_remote_code,
+            )
             calib_dl_kwargs: dict[str, Any] = {
                 "tokenizer": tokenizer,
                 "batch_size": 1,

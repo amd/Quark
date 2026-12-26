@@ -207,6 +207,12 @@ def main():
         default="rtn,optimal_scale,adaptive_rounding",
         help="Comma-separated re-quantization methods to try",
     )
+    parser.add_argument(
+        "--trust_remote_code",
+        action="store_true",
+        help="Run the model code bundled in the v14 checkpoint. Default: off. "
+        "Only enable it for checkpoints you fully trust.",
+    )
     args = parser.parse_args()
 
     import gc
@@ -249,12 +255,12 @@ def main():
 
     # ── Eval original v14 PPL first, then free the model ──
     print("\n[4] Evaluating original v14 model PPL...")
-    tokenizer = AutoTokenizer.from_pretrained(args.v14_dir, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(args.v14_dir, trust_remote_code=args.trust_remote_code)
     model = AutoModelForCausalLM.from_pretrained(
         args.v14_dir,
         torch_dtype=torch.bfloat16,
         device_map=device_map,
-        trust_remote_code=True,
+        trust_remote_code=args.trust_remote_code,
         attn_implementation="sdpa",
     )
     ppl_orig = eval_ppl(model, tokenizer, args.seq_len, args.max_eval)
@@ -298,7 +304,7 @@ def main():
             args.v14_dir,
             torch_dtype=torch.bfloat16,
             device_map=device_map,
-            trust_remote_code=True,
+            trust_remote_code=args.trust_remote_code,
             attn_implementation="sdpa",
         )
         sd = model.state_dict()
@@ -330,7 +336,7 @@ def main():
         args.v14_dir,
         torch_dtype=torch.bfloat16,
         device_map=device_map,
-        trust_remote_code=True,
+        trust_remote_code=args.trust_remote_code,
         attn_implementation="sdpa",
     )
     sd = model.state_dict()

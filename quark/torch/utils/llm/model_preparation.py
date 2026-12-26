@@ -807,7 +807,7 @@ def get_model(
         max_memory = get_device_max_memory()
     if multi_gpu:
         if multi_gpu == "balanced":
-            device_map = create_auto_adjusted_device_map(config)
+            device_map = create_auto_adjusted_device_map(config, trust_remote_code=trust_remote_code)
         else:
             device_map = "auto"
 

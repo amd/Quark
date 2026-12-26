@@ -478,8 +478,8 @@ class PTQQuantArguments:
         metadata={"help": "If True, use tensor-parallel evaluation path where supported. Default: False."},
     )
     trust_remote_code: bool = field(
-        default=True,
-        metadata={"help": "Whether to trust remote code when loading configs and weights. Default: True."},
+        default=False,
+        metadata={"help": "Whether to trust remote code when loading configs and weights. Default: False."},
     )
     tasks: str | None = field(
         default=None,

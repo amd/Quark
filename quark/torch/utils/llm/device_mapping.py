@@ -154,6 +154,7 @@ def preview_device_map(
     config: AutoConfig,
     max_memory: dict[int | str, int | str] | None = None,
     use_no_split: bool = True,
+    trust_remote_code: bool = False,
 ) -> tuple[dict[str, int | str] | None, dict[int, int]]:
     """
     Preview device allocation using accelerate's infer_auto_device_map.
@@ -165,7 +166,7 @@ def preview_device_map(
     logger.info("Previewing device allocation...")
 
     try:
-        model = build_skeleton_from_config(config, trust_remote_code=True)
+        model = build_skeleton_from_config(config, trust_remote_code=trust_remote_code)
         model.tie_weights()
         no_split_classes = get_no_split_modules(model) if use_no_split else []
         if use_no_split and len(no_split_classes) == 0:
@@ -361,6 +362,7 @@ def create_auto_adjusted_device_map(
     num_gpus: int | None = None,
     max_layer_imbalance: int = 1,
     max_memory: dict[int | str, int | str] | None = None,
+    trust_remote_code: bool = False,
 ) -> dict[str, int | str]:
     """
     Create a device map by first using accelerate's infer_auto_device_map to preview allocation,
@@ -377,7 +379,6 @@ def create_auto_adjusted_device_map(
         max_layer_imbalance: Maximum allowed layer count difference between the last GPU and the
                              second-to-last GPU before triggering rebalancing. Default is 1.
         max_memory: Optional max_memory dict for infer_auto_device_map.
-
     Returns:
         device_map: Dictionary mapping layer names to devices
     """
@@ -405,7 +406,9 @@ def create_auto_adjusted_device_map(
         return "auto"  # type: ignore[return-value]
 
     # Step 1: Preview allocation with no_split_module_classes to prevent layer splitting
-    device_map, gpu_layer_counts = preview_device_map(config, max_memory, use_no_split=True)
+    device_map, gpu_layer_counts = preview_device_map(
+        config, max_memory, use_no_split=True, trust_remote_code=trust_remote_code
+    )
 
     if device_map is None:
         logger.warning("Preview failed, falling back to 'auto'")

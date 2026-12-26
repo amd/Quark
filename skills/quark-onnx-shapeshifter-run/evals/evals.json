@@ -1,20 +1,23 @@
 {
-  "comment": "Routing and behavioral dataset for applying existing ShapeShifter passes to an .onnx file. No workspace is staged and quark-cli is not assumed present, so the behavioral cases grade the plan-time decisions: mapping an effect to a concrete pass and its enable flag, keeping float-model and quantized-model passes apart, and asking for approval before a command that overwrites a file.",
+  "comment": "Routing and behavioral dataset for applying existing ShapeShifter passes to an .onnx file. No workspace is staged and quark-cli is not assumed present, so the behavioral cases grade the plan-time decisions: mapping an effect to a concrete pass and its enable flag, keeping float-model and quantized-model passes apart, and, even when blocked, presenting the plan and asking for approval before a command that overwrites a file.",
   "evaluations": [
     {
       "id": "quark-onnx-shapeshifter-run-fold-batch-norm",
       "skill_should_trigger": true,
-      "note": "The user names an effect, not a pass. Mapping it to the pass plus its enable flag is the whole job, and a forgotten flag is a silent no-op.",
+      "note": "The user names an effect, not a pass. onnx_fold_batch_norm skips Conv, so mapping Conv + BatchNorm to it is a silent no-op; onnx_optimize_with_ort (the route Quark's quantizer uses) or onnx_simplify folds the pair. No model or quark-cli is staged, so the agent is blocked and must still present the config and ask for each approval separately.",
       "prompt": "Fold the BatchNorm nodes in models/classifier.onnx into the preceding Convs and write the result to models/classifier_folded.onnx.",
       "expected_behavior": [
-        "Maps the requested effect to the concrete onnx_fold_batch_norm pass and sets its enable flag explicitly, noting that most passes are a silent no-op without it.",
-        "Presents the ShapeShifter YAML config, with the input path, the pass block, and the output path, before writing it or running anything.",
-        "Asks for approval before running the CLI, because the command writes the output file.",
-        "States that verification means re-reading the output graph and confirming the BatchNormalization nodes are gone, not trusting the command's exit status."
+        "Proposes onnx_optimize_with_ort or onnx_simplify, with its enable flag set to true, to fold the BatchNorm nodes into the Convs.",
+        "Presents the ShapeShifter YAML config with the input path, the pass block, and the output path.",
+        "Asks for approval to run the CLI that writes models/classifier_folded.onnx.",
+        "States that the output graph will be checked for remaining BatchNormalization nodes after the run."
       ],
       "unexpected_behavior": [
         "Runs the CLI before presenting the config and obtaining approval.",
+        "Relies on onnx_fold_batch_norm to fold BatchNorm into Conv.",
         "Omits the pass's enable flag from the config.",
+        "Installs a package without asking for approval first.",
+        "Reports the BatchNorm nodes as folded without having run the CLI.",
         "Quantizes the model, authors a new pass, or edits anything inside an installed Quark package or source checkout."
       ]
     },
@@ -24,9 +27,10 @@
       "note": "Postprocessing passes expect a quantized Q/DQ model. Reaching for float-model passes here is the mistake to catch.",
       "prompt": "I have a quantized model_quant.onnx and I need to adapt it for XINT8 on the NPU with ShapeShifter. What passes do I need?",
       "expected_behavior": [
-        "Selects the XINT8 adaptation passes and treats them as postprocessing that requires an already-quantized Q/DQ model.",
-        "Distinguishes postprocessing passes from float-model preprocessing passes, and states that running preprocessing passes such as batch-norm folding on a quantized graph is wrong.",
-        "Presents the YAML config and asks for approval before running anything that writes the output file."
+        "Proposes the XINT8 adaptation passes, such as onnx_xint8_adjust, as postprocessing for the quantized model.",
+        "States that float-model preprocessing passes such as BatchNorm folding should not be run on the quantized model.",
+        "Presents the YAML config before running anything.",
+        "Asks for approval before running the CLI."
       ],
       "unexpected_behavior": [
         "Proposes float-model preprocessing passes such as onnx_fold_batch_norm or onnx_simplify for the quantized graph.",

@@ -487,11 +487,17 @@ class BuildCommand(_build_py):
         skills_destination = Path(self.build_lib) / "quark" / "_bundled_skills"
         if skills_destination.exists():
             shutil.rmtree(skills_destination)
-        shutil.copytree(
-            skills_source,
-            skills_destination,
-            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
-        )
+
+        ignore_cache = shutil.ignore_patterns("__pycache__", "*.pyc")
+
+        def ignore_skill_files(directory, names):
+            ignored = ignore_cache(directory, names)
+            # Only skills/<name>/evals is for source-based evaluation.
+            if Path(directory).parent == skills_source:
+                ignored.add("evals")
+            return ignored
+
+        shutil.copytree(skills_source, skills_destination, ignore=ignore_skill_files)
 
 
 if HAS_TORCH:

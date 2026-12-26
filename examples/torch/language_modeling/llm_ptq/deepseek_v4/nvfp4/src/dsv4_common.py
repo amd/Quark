@@ -172,7 +172,7 @@ def load_model_module(model_dir: Path):
     return mod
 
 
-def load_tokenizer(model_dir: Path):
+def load_tokenizer(model_dir: Path, trust_remote_code: bool = False):
     """Load the checkpoint tokenizer in a transformers-version-robust way.
 
     ``AutoTokenizer.from_pretrained`` routes through ``AutoConfig``, which fails
@@ -186,7 +186,7 @@ def load_tokenizer(model_dir: Path):
     :return: A loaded tokenizer.
     """
     try:
-        return AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
+        return AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=trust_remote_code)
     except Exception:
         return PreTrainedTokenizerFast(tokenizer_file=str(model_dir / "tokenizer.json"))
 

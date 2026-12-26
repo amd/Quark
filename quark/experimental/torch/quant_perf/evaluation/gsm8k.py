@@ -162,6 +162,7 @@ def gsm8k_eval_atom(
             runtime_env=active_spec.runtime_env,
             output_dir=output_dir,
             served_model_name=active_spec.served_model_name,
+            trust_remote_code=spec.hf_trust_remote_code,
         )
     finally:
         handle.stop()
@@ -179,6 +180,7 @@ def gsm8k_eval_openai(
     runtime_env: dict[str, str] | None = None,
     output_dir: str | Path | None = None,
     served_model_name: str = "",
+    trust_remote_code: bool = False,
 ) -> float:
     """Run lm_eval against an already-running OpenAI-compatible server."""
     if profile is None:
@@ -191,7 +193,7 @@ def gsm8k_eval_openai(
         f"model={served_model_name or model_dir},base_url=http://{request_host}:{port}/v1/{endpoint},"
         f"num_concurrent={max(1, concurrency)},max_retries=3,timeout=1800,"
         f"max_length={profile.max_model_len},max_gen_toks={profile.max_gen_toks},"
-        "tokenized_requests=False,trust_remote_code=True"
+        f"tokenized_requests=False,trust_remote_code={trust_remote_code}"
     )
     if not chat:
         # Without it, lm_eval loads the completions tokenizer from model=, which may be the served alias.

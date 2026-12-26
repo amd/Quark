@@ -22,6 +22,11 @@
 #                          which this example never takes, so the import moves into that
 #                          branch instead of forcing an Intel CPU library onto every run.
 #
+# The torch.load(model_path) on the --use-bf16 path is deliberately left alone. It is
+# context, not an edit: adding weights_only=True would mean rewriting third-party
+# MLCommons code that this patch only has to keep applying to, and that path is never
+# taken here. Load trusted checkpoints with weights_only=True in your own code.
+#
 # Apply it after copying the upstream code, from this directory:
 #     patch -p1 -d utils --forward < dlrm_third_party.patch
 diff -ruN a/backend_pytorch_native.py b/backend_pytorch_native.py
